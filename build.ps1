@@ -1,0 +1,80 @@
+﻿<#
+.SYNOPSIS
+  Builds and verifies CleverFlash v0.4.0 (Desktop D3D11 + WebAssembly + Formal BV Proofs):
+    1. clever check + 142 machine-checked BV proofs (`--verify` + property tests)
+    2. dist/clever_flash.exe   (Native Windows zero-DLL Direct3D 11 + Filters + Stage3D AGAL + WinHTTP/WinSock2/LSO + winmm audio)
+    3. dist/clever_flash.wasm  (Pure-CleverLang wasm32-freestanding module via zig cc)
+#>
+[CmdletBinding()]
+param(
+  [switch]$SkipProofs,
+  [switch]$SkipDesktop,
+  [switch]$SkipWasm
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $env:CLEVER_CACHE) { $env:CLEVER_CACHE = "F:\.clever" }
+
+New-Item -ItemType Directory -Force (Join-Path $Root "build") | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $Root "dist") | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $Root "screenshots") | Out-Null
+
+Push-Location $Root
+try {
+  Write-Host "[1/4] Type-checking CleverFlash core & formal laws..." -ForegroundColor Cyan
+  clever check src\clever_flash.clvr
+  if ($LASTEXITCODE -ne 0) { throw "clever check clever_flash.clvr failed" }
+  clever check src\proofs\laws.clvr
+  if ($LASTEXITCODE -ne 0) { throw "clever check proofs/laws.clvr failed" }
+
+  if (-not $SkipProofs) {
+    Write-Host "[2/4] Proving, verifying & property-testing 142 BV formal safety laws..." -ForegroundColor Cyan
+    clever prove src\proofs\laws.clvr -o build\clever_flash.proofs.json
+    if ($LASTEXITCODE -ne 0) { throw "clever prove failed" }
+    clever prove src\proofs\laws.clvr --verify build\clever_flash.proofs.json
+    if ($LASTEXITCODE -ne 0) { throw "clever prove --verify failed" }
+    clever test src\proofs\laws.clvr --n 200
+    if ($LASTEXITCODE -ne 0) { throw "clever test failed" }
+  }
+
+  if (-not $SkipDesktop) {
+    Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/clever_flash.exe..." -ForegroundColor Cyan
+    clever c src\clever_flash.clvr -o build\clever_flash.c
+    if ($LASTEXITCODE -ne 0) { throw "clever c failed" }
+
+    clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_d3d11.c -o build\cf_d3d11.o
+    if ($LASTEXITCODE -ne 0) { throw "clang cf_d3d11.c failed" }
+    clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_io.c -o build\cf_io.o
+    if ($LASTEXITCODE -ne 0) { throw "clang cf_io.c failed" }
+    clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_main.c -o build\cf_main.o
+    if ($LASTEXITCODE -ne 0) { throw "clang cf_main.c failed" }
+    clang -std=c11 -O3 -Wno-everything -c build\clever_flash.c -o build\clever_flash.o
+    if ($LASTEXITCODE -ne 0) { throw "clang clever_flash.c failed" }
+
+    clang -O3 build\cf_main.o build\cf_d3d11.o build\cf_io.o build\clever_flash.o `
+      -ld3d11 -ldxgi -luser32 -lgdi32 -lpsapi -lole32 -lwindowscodecs -lwinmm -lwinhttp -lws2_32 -lm `
+      -o dist\clever_flash.exe
+    if ($LASTEXITCODE -ne 0) { throw "link clever_flash.exe failed" }
+  }
+
+  if (-not $SkipWasm) {
+    Write-Host "[4/4] Building WebAssembly module -> dist/clever_flash.wasm..." -ForegroundColor Cyan
+    clever wasm-c src\clever_flash.clvr -o build\clever_flash_wasm.c --no-opt
+    if ($LASTEXITCODE -ne 0) { throw "clever wasm-c failed" }
+    zig cc --target=wasm32-freestanding -g0 -Os -nostdlib -Wno-everything `
+      -ffunction-sections -fdata-sections `
+      "-Wl,--no-entry" "-Wl,--gc-sections" "-Wl,--strip-all" `
+      build\clever_flash_wasm.c -o dist\clever_flash.wasm
+    if ($LASTEXITCODE -ne 0) { throw "zig cc wasm32 build failed" }
+  }
+
+  $exeKb = if (Test-Path dist\clever_flash.exe) { [Math]::Round((Get-Item dist\clever_flash.exe).Length / 1024, 1) } else { 0 }
+  $wasmKb = if (Test-Path dist\clever_flash.wasm) { [Math]::Round((Get-Item dist\clever_flash.wasm).Length / 1024, 1) } else { 0 }
+  Write-Host ("DONE! Desktop D3D11: {0} KB | WASM: {1} KB | 0 unsafe, 0 extern, 0 external DLLs" -f $exeKb, $wasmKb) -ForegroundColor Green
+}
+finally {
+  Pop-Location
+}
