@@ -223,6 +223,20 @@ fun allocSpriteInstance(arena: &mut Buf<SpriteInstance>, charId: U16, totalFrame
   idx
 }
 
+// Allocates a pure container sprite (`createEmptyMovieClip`) that is already initialized
+// and NEVER replays the root stage timeline!
+fun allocEmptySpriteInstance(arena: &mut Buf<SpriteInstance>): U32 {
+  for (i in 0u64 until arena.len) {
+    if (!arena[i].alive) {
+      arena[i] = SpriteInstance(true, 0u16, 0u32, 1u32, false, true, Buf<DisplayNode>())
+      return i.truncU32()
+    }
+  }
+  val idx = arena.len.truncU32()
+  arena.push(SpriteInstance(true, 0u16, 0u32, 1u32, false, true, Buf<DisplayNode>()))
+  idx
+}
+
 private fun freeSpriteSubtree(arena: &mut Buf<SpriteInstance>, rootIdx: U32) {
   if (rootIdx == NO_SPRITE || rootIdx.toU64() >= arena.len) { return }
   var stack = Buf<U32>()
@@ -302,6 +316,104 @@ private fun dlRemoveAtDepth(
     }
   }
   nodes = out
+}
+
+// Public helpers for dynamic AVM1/AVM2 MovieClip attachment, removal, and depth swapping.
+fun dlAttachDynamicNode(
+  arena: &mut Buf<SpriteInstance>,
+  parentSpIdx: U32,
+  node: DisplayNode
+) {
+  val pu = parentSpIdx.toU64()
+  if (pu >= arena.len || !arena[pu].alive) { return }
+  var nodes = arena[pu].nodes.share()
+  val existing = dlFindNodeIdx(nodes, node.depth)
+  if (existing < nodes.len) {
+    val oldSp = nodes[existing].childSpriteIdx
+    if (oldSp != NO_SPRITE && oldSp != node.childSpriteIdx) {
+      freeSpriteSubtree(arena, oldSp)
+    }
+    nodes[existing] = node
+  } else {
+    dlUpsertNode(nodes, node)
+  }
+  val upd = arena[pu].share().copy(nodes = nodes)
+  arena[pu] = upd
+}
+
+fun dlRemoveDynamicAtDepth(
+  arena: &mut Buf<SpriteInstance>,
+  parentSpIdx: U32,
+  depth: U16
+) {
+  val pu = parentSpIdx.toU64()
+  if (pu >= arena.len || !arena[pu].alive) { return }
+  var nodes = arena[pu].nodes.share()
+  dlRemoveAtDepth(nodes, depth, arena)
+  val upd = arena[pu].share().copy(nodes = nodes)
+  arena[pu] = upd
+}
+
+fun dlRemoveDynamicBySpriteIdx(
+  arena: &mut Buf<SpriteInstance>,
+  parentSpIdx: U32,
+  childSpIdx: U32
+) {
+  val pu = parentSpIdx.toU64()
+  if (pu >= arena.len || !arena[pu].alive || childSpIdx == NO_SPRITE) { return }
+  val nodes = arena[pu].nodes.share()
+  var out = Buf<DisplayNode>()
+  for (i in 0u64 until nodes.len) {
+    val cur = nodes[i].share()
+    if (cur.childSpriteIdx == childSpIdx) {
+      freeSpriteSubtree(arena, childSpIdx)
+    } else {
+      out.push(cur)
+    }
+  }
+  val upd = arena[pu].share().copy(nodes = out)
+  arena[pu] = upd
+}
+
+fun dlSwapNodeDepths(
+  arena: &mut Buf<SpriteInstance>,
+  parentSpIdx: U32,
+  childSpIdx: U32,
+  newDepth: U16
+) {
+  val pu = parentSpIdx.toU64()
+  if (pu >= arena.len || !arena[pu].alive || childSpIdx == NO_SPRITE) { return }
+  var nodes = arena[pu].nodes.share()
+  var srcIdx = nodes.len
+  for (i in 0u64 until nodes.len) {
+    if (nodes[i].childSpriteIdx == childSpIdx) { srcIdx = i; break }
+  }
+  if (srcIdx >= nodes.len) { return }
+  val oldDepth = nodes[srcIdx].depth
+  if (oldDepth == newDepth) { return }
+  val dstIdx = dlFindNodeIdx(nodes, newDepth)
+  if (dstIdx < nodes.len && dstIdx != srcIdx) {
+    val a = nodes[srcIdx].share().copy(depth = newDepth)
+    val b = nodes[dstIdx].share().copy(depth = oldDepth)
+    nodes[srcIdx] = a
+    nodes[dstIdx] = b
+  } else {
+    val moved = nodes[srcIdx].share().copy(depth = newDepth)
+    nodes[srcIdx] = moved
+  }
+  // Keep nodes strictly sorted by ascending depth
+  for (i in 1u64 until nodes.len) {
+    val key = nodes[i].share()
+    var j = i
+    while (j > 0u64 && nodes[j - 1u64].depth > key.depth) decreases (j) {
+      val prev = nodes[j - 1u64].share()
+      nodes[j] = prev
+      j = j - 1u64
+    }
+    nodes[j] = key
+  }
+  val upd = arena[pu].share().copy(nodes = nodes)
+  arena[pu] = upd
 }
 
 private fun applySingleOp(
@@ -427,7 +539,7 @@ fun applyTimelineFrame(
     nodes = Buf<DisplayNode>()
   }
 
-  if (charId == 0u16) {
+  if (spriteIdx == 0u32) {
     val ops = movie.rootTimeline.ops.share()
     for (oi in 0u64 until ops.len) {
       val op = ops[oi].share()
@@ -435,7 +547,7 @@ fun applyTimelineFrame(
         applySingleOp(movie, swfBody, arena, nodes, op, depthLimit - 1u32)
       }
     }
-  } else {
+  } else if (charId != 0u16) {
     val sIdx = findSpriteDefIdx(movie, charId)
     if (sIdx < movie.sprites.len) {
       val entry = movie.sprites[sIdx]
