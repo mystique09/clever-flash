@@ -1,0 +1,762 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+
+// ============================================================================
+// Pure-CleverLang SWF Audio Codecs: IMA-ADPCM (2/3/4/5-bit), Raw PCM & MP3 Info
+// Zero unsafe, zero extern, caps = [].
+//
+// Implements Adobe SWF v19 Specification sound codecs:
+// - Full 89-entry IMA-ADPCM step table & 2/3/4/5-bit SWF index tables
+// - Mono & Stereo SWF ADPCM decoder (4096-sample packets, MSB-first bitstream)
+// - Pure provable bounds helpers (`adpcmClampIndex`, `pcmClampI16`)
+// - 4-bit Mono & Stereo SWF ADPCM encoders (for Showcase Demo #4 & roundtrip tests)
+// - SWF uncompressed 8-bit unsigned & 16-bit LE/BE PCM decoders
+// - MPEG-1/2/2.5 Layer III (MP3) sync header & SeekSamples metadata parser
+// ============================================================================
+
+// ---- SWF Sound Format Constants --------------------------------------------
+
+const SOUND_FMT_UNCOMPRESSED_NE: U8 = 0u8
+const SOUND_FMT_ADPCM: U8           = 1u8
+const SOUND_FMT_MP3: U8             = 2u8
+const SOUND_FMT_UNCOMPRESSED_LE: U8 = 3u8
+const SOUND_FMT_NELLYMOSER_16K: U8  = 4u8
+const SOUND_FMT_NELLYMOSER_8K: U8   = 5u8
+const SOUND_FMT_NELLYMOSER: U8      = 6u8
+const SOUND_FMT_SPEEX: U8           = 11u8
+
+const ADPCM_MAX_INDEX: U32          = 88u32
+const ADPCM_PACKET_SAMPLES: U32     = 4096u32
+
+// Converts a 2-bit SWF SoundRate code (0..3) to Hz.
+fun swfSoundRateHz(rateCode: U8): U32 =
+  when (rateCode & 3u8) {
+    0u8 -> 5512u32
+    1u8 -> 11025u32
+    2u8 -> 22050u32
+    else -> 44100u32
+  }
+
+// ---- Provable Pure Clamping & ADPCM Table Helpers --------------------------
+
+// Clamps an unsigned step-table index into valid range `0..88`.
+fun adpcmClampIndex(idx: U32): U32 =
+  if (idx >= 88u32) { 88u32 } else { idx }
+
+// Clamps a signed step-table index adjustment into valid range `0..88`.
+fun adpcmClampIndexI32(idx: I32): U32 =
+  if (idx <= 0i32) { 0u32 }
+  else if (idx >= 88i32) { 88u32 }
+  else { idx.truncU32() }
+
+// Clamps a 32-bit signed PCM accumulator into 16-bit signed PCM (`-32768..32767`).
+fun pcmClampI16(v: I32): I16 =
+  if (v <= -32768i32) { -32768i16 }
+  else if (v >= 32767i32) { 32767i16 }
+  else { v.truncI16() }
+
+// Exact 89-entry IMA / Adobe SWF ADPCM step-size table (indices 0..88).
+fun adpcmStepSize(idx: U32): I32 =
+  when (adpcmClampIndex(idx)) {
+    0u32  -> 7i32
+    1u32  -> 8i32
+    2u32  -> 9i32
+    3u32  -> 10i32
+    4u32  -> 11i32
+    5u32  -> 12i32
+    6u32  -> 13i32
+    7u32  -> 14i32
+    8u32  -> 16i32
+    9u32  -> 17i32
+    10u32 -> 19i32
+    11u32 -> 21i32
+    12u32 -> 23i32
+    13u32 -> 25i32
+    14u32 -> 28i32
+    15u32 -> 31i32
+    16u32 -> 34i32
+    17u32 -> 37i32
+    18u32 -> 41i32
+    19u32 -> 45i32
+    20u32 -> 50i32
+    21u32 -> 55i32
+    22u32 -> 60i32
+    23u32 -> 66i32
+    24u32 -> 73i32
+    25u32 -> 80i32
+    26u32 -> 88i32
+    27u32 -> 97i32
+    28u32 -> 107i32
+    29u32 -> 118i32
+    30u32 -> 130i32
+    31u32 -> 143i32
+    32u32 -> 157i32
+    33u32 -> 173i32
+    34u32 -> 190i32
+    35u32 -> 209i32
+    36u32 -> 230i32
+    37u32 -> 253i32
+    38u32 -> 279i32
+    39u32 -> 307i32
+    40u32 -> 337i32
+    41u32 -> 371i32
+    42u32 -> 408i32
+    43u32 -> 449i32
+    44u32 -> 494i32
+    45u32 -> 544i32
+    46u32 -> 598i32
+    47u32 -> 658i32
+    48u32 -> 724i32
+    49u32 -> 796i32
+    50u32 -> 876i32
+    51u32 -> 963i32
+    52u32 -> 1060i32
+    53u32 -> 1166i32
+    54u32 -> 1282i32
+    55u32 -> 1411i32
+    56u32 -> 1552i32
+    57u32 -> 1707i32
+    58u32 -> 1878i32
+    59u32 -> 2066i32
+    60u32 -> 2272i32
+    61u32 -> 2499i32
+    62u32 -> 2749i32
+    63u32 -> 3024i32
+    64u32 -> 3327i32
+    65u32 -> 3660i32
+    66u32 -> 4026i32
+    67u32 -> 4428i32
+    68u32 -> 4871i32
+    69u32 -> 5358i32
+    70u32 -> 5894i32
+    71u32 -> 6484i32
+    72u32 -> 7132i32
+    73u32 -> 7845i32
+    74u32 -> 8630i32
+    75u32 -> 9493i32
+    76u32 -> 10442i32
+    77u32 -> 11487i32
+    78u32 -> 12635i32
+    79u32 -> 13899i32
+    80u32 -> 15289i32
+    81u32 -> 16818i32
+    82u32 -> 18500i32
+    83u32 -> 20350i32
+    84u32 -> 22385i32
+    85u32 -> 24623i32
+    86u32 -> 27086i32
+    87u32 -> 29794i32
+    else  -> 32767i32
+  }
+
+// Exact SWF ADPCM step-index adjustment tables for 2-bit, 3-bit, 4-bit, and 5-bit codes.
+// `mag` is the unsigned magnitude nibble (`code & ((1 << (nBits - 1)) - 1)`).
+fun adpcmIndexAdj(nBits: U32, mag: U32): I32 {
+  if (nBits == 2u32) {
+    return if ((mag & 1u32) == 0u32) { -1i32 } else { 2i32 }
+  }
+  if (nBits == 3u32) {
+    return when (mag & 3u32) {
+      0u32 -> -1i32
+      1u32 -> -1i32
+      2u32 -> 2i32
+      else -> 4i32
+    }
+  }
+  if (nBits == 4u32) {
+    return when (mag & 7u32) {
+      0u32 -> -1i32
+      1u32 -> -1i32
+      2u32 -> -1i32
+      3u32 -> -1i32
+      4u32 -> 2i32
+      5u32 -> 4i32
+      6u32 -> 6i32
+      else -> 8i32
+    }
+  }
+  // 5-bit SWF ADPCM table (16 entries)
+  when (mag & 15u32) {
+    0u32  -> -1i32
+    1u32  -> -1i32
+    2u32  -> -1i32
+    3u32  -> -1i32
+    4u32  -> -1i32
+    5u32  -> -1i32
+    6u32  -> -1i32
+    7u32  -> -1i32
+    8u32  -> 1i32
+    9u32  -> 2i32
+    10u32 -> 4i32
+    11u32 -> 6i32
+    12u32 -> 8i32
+    13u32 -> 10i32
+    14u32 -> 13i32
+    else  -> 16i32
+  }
+}
+
+// Computes the exact IMA/SWF ADPCM reconstruction delta for `nBits` (2..5) and `mag`.
+fun adpcmCalcDelta(step: I32, nBits: U32, mag: U32): I32 {
+  val su = step.truncU32()
+  var delta = (su >> (nBits - 1u32)).truncI32()
+  var bitPos = nBits - 2u32
+  var shift = 0u32
+  var rem = nBits - 1u32
+  while (rem > 0u32) decreases (rem) {
+    if ((mag & (1u32 << bitPos)) != 0u32) {
+      delta = delta + (su >> shift).truncI32()
+    }
+    if (bitPos > 0u32) { bitPos = bitPos - 1u32 }
+    shift = shift + 1u32
+    rem = rem - 1u32
+  }
+  delta
+}
+
+data AdpcmChanState(val predictor: I32, val index: U32)
+
+// Steps one channel of SWF ADPCM by one `nBits`-wide code (2..5 bits).
+fun adpcmDecodeStep(st: AdpcmChanState, code: U32, nBits: U32): AdpcmChanState {
+  val signMask = 1u32 << (nBits - 1u32)
+  val mag = code & (signMask - 1u32)
+  val step = adpcmStepSize(st.index)
+  val delta = adpcmCalcDelta(step, nBits, mag)
+  val nextRaw = if ((code & signMask) != 0u32) { st.predictor - delta } else { st.predictor + delta }
+  val nextPred = pcmClampI16(nextRaw).toI32()
+  val nextIdx = adpcmClampIndexI32(st.index.truncI32() + adpcmIndexAdj(nBits, mag))
+  AdpcmChanState(nextPred, nextIdx)
+}
+
+// ---- SWF ADPCM Decoder (Mono & Stereo, 2/3/4/5-bit, 4096-Sample Packets) ---
+
+private fun adpcmBitsLeft(br: &BitReader, endByte: U64): U64 {
+  if (br.bytePos >= endByte) { return 0u64 }
+  val total = (endByte - br.bytePos) * 8u64
+  val off = br.bitOffset.toU64()
+  if (off >= total) { 0u64 } else { total - off }
+}
+
+// Decodes Adobe SWF `ADPCMSOUNDDATA` bytes in `src[start .. start+len]`.
+// Returns mono `Buf<I16>` when `isStereo == false` (1 sample per frame) or
+// interleaved L,R stereo `Buf<I16>` when `isStereo == true` (2 samples per frame).
+// If `sampleCount > 0`, decoding stops after `sampleCount` frames; if `0`,
+// decodes until all complete packets/codes in the byte range are consumed.
+fun decodeSwfAdpcm(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  isStereo: Bool,
+  sampleCount: U32
+): Buf<I16> {
+  var out = Buf<I16>()
+  if (len == 0u64 || start >= src.len) { return out }
+  val endByte = if (start + len <= src.len) { start + len } else { src.len }
+  if (endByte <= start) { return out }
+
+  var br = bitReaderAt(start)
+  if (adpcmBitsLeft(br, endByte) < 2u64) { return out }
+  val codeSizeCode = brReadUB(src, br, 2u32)
+  val nBits = codeSizeCode + 2u32 // 2, 3, 4, or 5 bits per sample
+
+  val chanMul = if (isStereo) { 2u64 } else { 1u64 }
+  val maxFrames = if (sampleCount > 0u32) { sampleCount.toU64() } else { 0xFFFFFFFFu64 }
+  if (sampleCount > 0u32 && sampleCount <= 4194304u32) {
+    out = Buf<I16>.withCapacity(sampleCount.toU64() * chanMul)
+  }
+
+  val headerBits = if (isStereo) { 44u64 } else { 22u64 }
+  val stepBits = if (isStereo) { (nBits * 2u32).toU64() } else { nBits.toU64() }
+  var framesDecoded = 0u64
+
+  while (framesDecoded < maxFrames && adpcmBitsLeft(br, endByte) >= headerBits)
+    decreases (adpcmBitsLeft(br, endByte))
+  {
+    if (!isStereo) {
+      val initSample = brReadSB(src, br, 16u32)
+      val initIdx = adpcmClampIndex(brReadUB(src, br, 6u32))
+      var st = AdpcmChanState(pcmClampI16(initSample).toI32(), initIdx)
+      out.push(st.predictor.truncI16())
+      framesDecoded = framesDecoded + 1u64
+
+      var pktRem = ADPCM_PACKET_SAMPLES - 1u32
+      while (pktRem > 0u32 && framesDecoded < maxFrames && adpcmBitsLeft(br, endByte) >= stepBits)
+        decreases (pktRem)
+      {
+        val code = brReadUB(src, br, nBits)
+        st = adpcmDecodeStep(st, code, nBits)
+        out.push(st.predictor.truncI16())
+        framesDecoded = framesDecoded + 1u64
+        pktRem = pktRem - 1u32
+      }
+    } else {
+      val initL = brReadSB(src, br, 16u32)
+      val initIdxL = adpcmClampIndex(brReadUB(src, br, 6u32))
+      val initR = brReadSB(src, br, 16u32)
+      val initIdxR = adpcmClampIndex(brReadUB(src, br, 6u32))
+      var stL = AdpcmChanState(pcmClampI16(initL).toI32(), initIdxL)
+      var stR = AdpcmChanState(pcmClampI16(initR).toI32(), initIdxR)
+      out.push(stL.predictor.truncI16())
+      out.push(stR.predictor.truncI16())
+      framesDecoded = framesDecoded + 1u64
+
+      var pktRem = ADPCM_PACKET_SAMPLES - 1u32
+      while (pktRem > 0u32 && framesDecoded < maxFrames && adpcmBitsLeft(br, endByte) >= stepBits)
+        decreases (pktRem)
+      {
+        val codeL = brReadUB(src, br, nBits)
+        val codeR = brReadUB(src, br, nBits)
+        stL = adpcmDecodeStep(stL, codeL, nBits)
+        stR = adpcmDecodeStep(stR, codeR, nBits)
+        out.push(stL.predictor.truncI16())
+        out.push(stR.predictor.truncI16())
+        framesDecoded = framesDecoded + 1u64
+        pktRem = pktRem - 1u32
+      }
+    }
+  }
+  out
+}
+
+// ---- SWF ADPCM 4-Bit Encoder (Mono & Stereo) -------------------------------
+
+private data AdpcmBitWriter(val buf: Buf<U8>, val curByte: U8, val bitPos: U32)
+
+private fun abwNew(cap: U64): AdpcmBitWriter =
+  AdpcmBitWriter(Buf<U8>.withCapacity(cap), 0u8, 0u32)
+
+private fun abwWriteUB(bw: &mut AdpcmBitWriter, valU: U32, nBits: U32) {
+  if (nBits == 0u32) { return }
+  var b = bw.buf.share()
+  var cur = bw.curByte
+  var bp = bw.bitPos
+  var i = nBits
+  while (i > 0u32) decreases (i) {
+    i = i - 1u32
+    val bit = ((valU >> i) & 1u32).truncU8()
+    cur = (cur << 1u8) | bit
+    bp = bp + 1u32
+    if (bp == 8u32) {
+      b.push(cur)
+      cur = 0u8
+      bp = 0u32
+    }
+  }
+  bw = AdpcmBitWriter(b, cur, bp)
+}
+
+private fun abwWriteSB(bw: &mut AdpcmBitWriter, valS: I32, nBits: U32) {
+  val mask = if (nBits >= 32u32) { 0xFFFFFFFFu32 } else { (1u32 << nBits) - 1u32 }
+  abwWriteUB(bw, valS.truncU32() & mask, nBits)
+}
+
+private fun abwFinish(bw: &mut AdpcmBitWriter): Bytes {
+  var b = bw.buf.share()
+  if (bw.bitPos > 0u32) {
+    val shift = (8u32 - bw.bitPos).truncU8()
+    b.push(bw.curByte << shift)
+  }
+  bw = AdpcmBitWriter(Buf<U8>(), 0u8, 0u32)
+  b
+}
+
+// Estimates a good starting 6-bit step index (0..63) from the first sample delta.
+private fun adpcmPickInitialIndex(s0: I32, s1: I32): U32 {
+  val d = s1 - s0
+  val ad = if (d < 0i32) { 0i32 - d } else { d }
+  var idx = 0u32
+  while (idx < 63u32 && adpcmStepSize(idx) < ad) decreases (63u32 - idx) {
+    idx = idx + 1u32
+  }
+  idx
+}
+
+// Quantizes a single target sample into a 4-bit SWF ADPCM code (`0..15`).
+private fun adpcmEncodeCode4(st: AdpcmChanState, target: I32): U32 {
+  val diff = target - st.predictor
+  val signBit = if (diff < 0i32) { 8u32 } else { 0u32 }
+  var rem = if (diff < 0i32) { 0i32 - diff } else { diff }
+  val step = adpcmStepSize(st.index)
+  var mag = 0u32
+  if (rem >= step) {
+    mag = mag | 4u32
+    rem = rem - step
+  }
+  val halfStep = (step.truncU32() >> 1u32).truncI32()
+  if (rem >= halfStep) {
+    mag = mag | 2u32
+    rem = rem - halfStep
+  }
+  val quarterStep = (step.truncU32() >> 2u32).truncI32()
+  if (rem >= quarterStep) {
+    mag = mag | 1u32
+  }
+  signBit | mag
+}
+
+// Encodes mono 16-bit signed PCM into spec-compliant 4-bit SWF `ADPCMSOUNDDATA` bytes.
+// Directly embeddable in SWF `DefineSound` (tag 14, format = SOUND_FMT_ADPCM).
+fun adpcmEncodeMono4Bit(pcm: &Buf<I16>): Bytes {
+  val n = pcm.len
+  if (n == 0u64) { return Bytes() }
+  val estBytes = (n / 2u64) + ((n / 4096u64) + 1u64) * 4u64 + 8u64
+  var bw = abwNew(estBytes)
+  // ADPCMCodeSize = 2 -> 4 bits per sample
+  abwWriteUB(bw, 2u32, 2u32)
+
+  var pos = 0u64
+  while (pos < n) decreases (n - pos) {
+    val s0 = pcm[pos].toI32()
+    val s1 = if (pos + 1u64 < n) { pcm[pos + 1u64].toI32() } else { s0 }
+    val initIdx = adpcmPickInitialIndex(s0, s1)
+    abwWriteSB(bw, s0, 16u32)
+    abwWriteUB(bw, initIdx, 6u32)
+    var st = AdpcmChanState(s0, initIdx)
+    pos = pos + 1u64
+
+    var pktRem = ADPCM_PACKET_SAMPLES - 1u32
+    while (pktRem > 0u32 && pos < n) decreases (pktRem) {
+      val code = adpcmEncodeCode4(st, pcm[pos].toI32())
+      abwWriteUB(bw, code, 4u32)
+      st = adpcmDecodeStep(st, code, 4u32)
+      pos = pos + 1u64
+      pktRem = pktRem - 1u32
+    }
+  }
+  abwFinish(bw)
+}
+
+// Encodes interleaved stereo 16-bit signed PCM into 4-bit SWF `ADPCMSOUNDDATA` bytes.
+fun adpcmEncodeStereo4Bit(pcmStereo: &Buf<I16>): Bytes {
+  val frames = pcmStereo.len / 2u64
+  if (frames == 0u64) { return Bytes() }
+  val estBytes = frames + ((frames / 4096u64) + 1u64) * 8u64 + 8u64
+  var bw = abwNew(estBytes)
+  abwWriteUB(bw, 2u32, 2u32) // 4-bit
+
+  var f = 0u64
+  while (f < frames) decreases (frames - f) {
+    val l0 = pcmStereo[f * 2u64].toI32()
+    val r0 = pcmStereo[f * 2u64 + 1u64].toI32()
+    val l1 = if (f + 1u64 < frames) { pcmStereo[(f + 1u64) * 2u64].toI32() } else { l0 }
+    val r1 = if (f + 1u64 < frames) { pcmStereo[(f + 1u64) * 2u64 + 1u64].toI32() } else { r0 }
+    val idxL = adpcmPickInitialIndex(l0, l1)
+    val idxR = adpcmPickInitialIndex(r0, r1)
+    abwWriteSB(bw, l0, 16u32)
+    abwWriteUB(bw, idxL, 6u32)
+    abwWriteSB(bw, r0, 16u32)
+    abwWriteUB(bw, idxR, 6u32)
+    var stL = AdpcmChanState(l0, idxL)
+    var stR = AdpcmChanState(r0, idxR)
+    f = f + 1u64
+
+    var pktRem = ADPCM_PACKET_SAMPLES - 1u32
+    while (pktRem > 0u32 && f < frames) decreases (pktRem) {
+      val cL = adpcmEncodeCode4(stL, pcmStereo[f * 2u64].toI32())
+      val cR = adpcmEncodeCode4(stR, pcmStereo[f * 2u64 + 1u64].toI32())
+      abwWriteUB(bw, cL, 4u32)
+      abwWriteUB(bw, cR, 4u32)
+      stL = adpcmDecodeStep(stL, cL, 4u32)
+      stR = adpcmDecodeStep(stR, cR, 4u32)
+      f = f + 1u64
+      pktRem = pktRem - 1u32
+    }
+  }
+  abwFinish(bw)
+}
+
+// ---- SWF Raw PCM Decoder (8-bit Unsigned -> 16-bit Signed, 16-bit LE/BE) ---
+
+// Decodes uncompressed SWF PCM bytes into signed 16-bit PCM samples.
+// - `is16Bit == false`: SWF 8-bit unsigned PCM (`0..255`, 128 = silence) -> signed 16-bit
+// - `is16Bit == true && !isBigEndian`: 16-bit signed little-endian PCM
+// - `is16Bit == true && isBigEndian`: 16-bit signed big-endian PCM
+fun decodeSwfPcm(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  is16Bit: Bool,
+  isBigEndian: Bool
+): Buf<I16> {
+  if (len == 0u64 || start >= src.len) { return Buf<I16>() }
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  val avail = end - start
+  if (!is16Bit) {
+    var out = Buf<I16>.withCapacity(avail)
+    for (p in start until end) {
+      val s = (src[p].toI32() - 128i32) * 256i32
+      out.push(pcmClampI16(s))
+    }
+    return out
+  }
+  val count = avail / 2u64
+  var out = Buf<I16>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val p = start + i * 2u64
+    val b0 = src[p].toU16()
+    val b1 = src[p + 1u64].toU16()
+    val u16 = if (isBigEndian) { (b0 << 8u16) | b1 } else { b0 | (b1 << 8u16) }
+    out.push(u16.truncI16())
+  }
+  out
+}
+
+// Converts mono or stereo 16-bit PCM to interleaved stereo 16-bit PCM.
+fun pcmToStereo(pcm: &Buf<I16>, isStereo: Bool): Buf<I16> {
+  if (isStereo) {
+    val evenLen = pcm.len & (~1u64)
+    var out = Buf<I16>.withCapacity(evenLen)
+    for (i in 0u64 until evenLen) {
+      out.push(pcm[i])
+    }
+    return out
+  }
+  var out = Buf<I16>.withCapacity(pcm.len * 2u64)
+  for (i in 0u64 until pcm.len) {
+    val s = pcm[i]
+    out.push(s)
+    out.push(s)
+  }
+  out
+}
+
+// ---- MPEG Layer I/II/III (MP3) Header & SWF SeekSamples Parser -------------
+
+data Mp3HeaderInfo(
+  val valid: Bool,
+  val seekSamples: I16,
+  val syncOffset: U64,
+  val mpegVersion: U8,   // 1 = MPEG-1, 2 = MPEG-2, 25 = MPEG-2.5
+  val layer: U8,         // 1, 2, or 3
+  val sampleRateHz: U32,
+  val bitrateKbps: U32,
+  val isStereo: Bool,
+  val frameBytes: U32,
+  val frameCount: U32
+)
+
+private fun mp3BitrateKbps(verCode: U8, layerCode: U8, idx: U8): U32 {
+  if (idx == 0u8 || idx >= 15u8) { return 0u32 }
+  // MPEG-1
+  if (verCode == 3u8) {
+    if (layerCode == 1u8) {
+      // MPEG-1 Layer III
+      return when (idx) {
+        1u8  -> 32u32
+        2u8  -> 40u32
+        3u8  -> 48u32
+        4u8  -> 56u32
+        5u8  -> 64u32
+        6u8  -> 80u32
+        7u8  -> 96u32
+        8u8  -> 112u32
+        9u8  -> 128u32
+        10u8 -> 160u32
+        11u8 -> 192u32
+        12u8 -> 224u32
+        13u8 -> 256u32
+        else -> 320u32
+      }
+    }
+    if (layerCode == 2u8) {
+      // MPEG-1 Layer II
+      return when (idx) {
+        1u8  -> 32u32
+        2u8  -> 48u32
+        3u8  -> 56u32
+        4u8  -> 64u32
+        5u8  -> 80u32
+        6u8  -> 96u32
+        7u8  -> 112u32
+        8u8  -> 128u32
+        9u8  -> 160u32
+        10u8 -> 192u32
+        11u8 -> 224u32
+        12u8 -> 256u32
+        13u8 -> 320u32
+        else -> 384u32
+      }
+    }
+    // MPEG-1 Layer I
+    return idx.toU32() * 32u32
+  }
+  // MPEG-2 / MPEG-2.5 Layer II & III
+  if (layerCode == 1u8 || layerCode == 2u8) {
+    return when (idx) {
+      1u8  -> 8u32
+      2u8  -> 16u32
+      3u8  -> 24u32
+      4u8  -> 32u32
+      5u8  -> 40u32
+      6u8  -> 48u32
+      7u8  -> 56u32
+      8u8  -> 64u32
+      9u8  -> 80u32
+      10u8 -> 96u32
+      11u8 -> 112u32
+      12u8 -> 128u32
+      13u8 -> 144u32
+      else -> 160u32
+    }
+  }
+  // MPEG-2 / MPEG-2.5 Layer I
+  when (idx) {
+    1u8  -> 32u32
+    2u8  -> 48u32
+    3u8  -> 56u32
+    4u8  -> 64u32
+    5u8  -> 80u32
+    6u8  -> 96u32
+    7u8  -> 112u32
+    8u8  -> 128u32
+    9u8  -> 144u32
+    10u8 -> 160u32
+    11u8 -> 176u32
+    12u8 -> 192u32
+    13u8 -> 224u32
+    else -> 256u32
+  }
+}
+
+private fun mp3SampleRateHz(verCode: U8, srIdx: U8): U32 {
+  if (srIdx >= 3u8) { return 0u32 }
+  if (verCode == 3u8) {
+    // MPEG-1
+    return when (srIdx) {
+      0u8  -> 44100u32
+      1u8  -> 48000u32
+      else -> 32000u32
+    }
+  }
+  if (verCode == 2u8) {
+    // MPEG-2
+    return when (srIdx) {
+      0u8  -> 22050u32
+      1u8  -> 24000u32
+      else -> 16000u32
+    }
+  }
+  // MPEG-2.5 (verCode == 0)
+  when (srIdx) {
+    0u8  -> 11025u32
+    1u8  -> 12000u32
+    else -> 8000u32
+  }
+}
+
+private fun mp3CalcFrameBytes(verCode: U8, layerCode: U8, bitrateKbps: U32, sampleRateHz: U32, pad: U32): U32 {
+  if (bitrateKbps == 0u32 || sampleRateHz == 0u32) { return 0u32 }
+  val bps = bitrateKbps * 1000u32
+  if (layerCode == 3u8) {
+    // Layer I
+    return ((12u32 * bps) / sampleRateHz + pad) * 4u32
+  }
+  val coef = if (verCode == 3u8 || layerCode == 2u8) { 144u32 } else { 72u32 }
+  (coef * bps) / sampleRateHz + pad
+}
+
+// Scans SWF MP3 sound data for the 11-bit MPEG frame sync (`0xFFE`), extracting
+// `seekSamples`, sample rate, stereo flag, bitrate, frame size, and total frame count.
+fun parseMp3HeaderInfo(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  hasSwfSeekPrefix: Bool
+): Mp3HeaderInfo {
+  val invalid = Mp3HeaderInfo(false, 0i16, 0u64, 0u8, 0u8, 0u32, 0u32, false, 0u32, 0u32)
+  if (len == 0u64 || start >= src.len) { return invalid }
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  var pos = start
+  var seekSamples = 0i16
+  if (hasSwfSeekPrefix) {
+    if (pos + 2u64 > end) { return invalid }
+    seekSamples = u16LeAt(src, pos).truncI16()
+    pos = pos + 2u64
+  }
+
+  var found = false
+  var syncOff = 0u64
+  var mpegVer = 0u8
+  var layerNum = 0u8
+  var sampleRate = 0u32
+  var bitrate = 0u32
+  var isStereo = false
+  var firstFrameBytes = 0u32
+
+  while (pos + 4u64 <= end && !found) decreases (end - pos) {
+    val b0 = src[pos]
+    val b1 = src[pos + 1u64]
+    if (b0 == 0xFFu8 && (b1 & 0xE0u8) == 0xE0u8) {
+      val verCode = (b1 >> 3u8) & 3u8
+      val layerCode = (b1 >> 1u8) & 3u8
+      val b2 = src[pos + 2u64]
+      val b3 = src[pos + 3u64]
+      val brIdx = (b2 >> 4u8) & 0x0Fu8
+      val srIdx = (b2 >> 2u8) & 3u8
+      val pad = ((b2 >> 1u8) & 1u8).toU32()
+      val chanMode = (b3 >> 6u8) & 3u8
+      if (verCode != 1u8 && layerCode != 0u8 && brIdx != 0u8 && brIdx != 15u8 && srIdx != 3u8) {
+        val sr = mp3SampleRateHz(verCode, srIdx)
+        val br = mp3BitrateKbps(verCode, layerCode, brIdx)
+        val fb = mp3CalcFrameBytes(verCode, layerCode, br, sr, pad)
+        if (sr > 0u32 && br > 0u32 && fb >= 4u32) {
+          found = true
+          syncOff = pos
+          mpegVer = if (verCode == 3u8) { 1u8 } else if (verCode == 2u8) { 2u8 } else { 25u8 }
+          layerNum = (4u8 - layerCode)
+          sampleRate = sr
+          bitrate = br
+          isStereo = chanMode != 3u8
+          firstFrameBytes = fb
+        } else {
+          pos = pos + 1u64
+        }
+      } else {
+        pos = pos + 1u64
+      }
+    } else {
+      pos = pos + 1u64
+    }
+  }
+
+  if (!found) { return invalid }
+
+  // Count total valid MPEG frames in stream
+  var frameCount = 0u32
+  var scan = syncOff
+  while (scan + 4u64 <= end) decreases (end - scan) {
+    val b0 = src[scan]
+    val b1 = src[scan + 1u64]
+    if (b0 == 0xFFu8 && (b1 & 0xE0u8) == 0xE0u8) {
+      val verCode = (b1 >> 3u8) & 3u8
+      val layerCode = (b1 >> 1u8) & 3u8
+      val b2 = src[scan + 2u64]
+      val brIdx = (b2 >> 4u8) & 0x0Fu8
+      val srIdx = (b2 >> 2u8) & 3u8
+      val pad = ((b2 >> 1u8) & 1u8).toU32()
+      if (verCode != 1u8 && layerCode != 0u8 && brIdx != 0u8 && brIdx != 15u8 && srIdx != 3u8) {
+        val sr = mp3SampleRateHz(verCode, srIdx)
+        val br = mp3BitrateKbps(verCode, layerCode, brIdx)
+        val fb = mp3CalcFrameBytes(verCode, layerCode, br, sr, pad).toU64()
+        if (fb >= 4u64 && scan + fb <= end) {
+          frameCount = frameCount + 1u32
+          scan = scan + fb
+        } else {
+          // Partial trailing frame or corrupt size -> stop scan cleanly
+          scan = end
+        }
+      } else {
+        scan = scan + 1u64
+      }
+    } else {
+      scan = scan + 1u64
+    }
+  }
+
+  Mp3HeaderInfo(
+    true, seekSamples, syncOff, mpegVer, layerNum,
+    sampleRate, bitrate, isStereo, firstFrameBytes, frameCount
+  )
+}

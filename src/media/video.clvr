@@ -1,0 +1,358 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+
+// ============================================================================
+// Pure-CleverLang SWF Video Tags & Screen Video v1 (`codecId == 3`) Decoder
+// Zero unsafe, zero extern, caps = [].
+//
+// Implements Adobe SWF v19 Specification video structures & codec:
+// - `DefineVideoStream` (tag 60) & `VideoFrame` (tag 61) tag parsers
+// - All SWF Video Codec ID constants (H.263, Screen v1, VP6, VP6A, Screen v2, AVC)
+// - Full Screen Video v1 (`SCREENVIDEOPACKET`) decoder:
+//     * Reads UB[4] blockWidth, UB[12] imageWidth, UB[4] blockHeight, UB[12] imageHeight
+//     * Decodes big-endian UI16 `DataSize` per tile (left-to-right, bottom-to-top)
+//     * Skips `DataSize == 0` unchanged tiles cleanly (delta interframe updates!)
+//     * Inflates zlib BGR24 tiles via `inflateZlibRange` into persistent top-down
+//       RGBA8 framebuffer (`Buf<U8>`)
+// - Matching Screen Video v1 encoder (`encodeScreenVideoFrame`) with delta tile
+//   skipping for self-tests and embedded SWF video generation
+// ============================================================================
+
+// ---- SWF Video Codec ID Constants ------------------------------------------
+
+const VIDEO_CODEC_H263: U8    = 2u8
+const VIDEO_CODEC_SCREEN: U8  = 3u8
+const VIDEO_CODEC_VP6: U8     = 4u8
+const VIDEO_CODEC_VP6A: U8    = 5u8
+const VIDEO_CODEC_SCREEN2: U8 = 6u8
+const VIDEO_CODEC_AVC: U8     = 7u8
+
+// ---- SWF Video Tag Data Structures -----------------------------------------
+
+data SwfVideoStreamDef(
+  val charId: U16,
+  val numFrames: U16,
+  val width: U16,
+  val height: U16,
+  val deblocking: U8,
+  val smoothing: Bool,
+  val codecId: U8
+)
+
+data SwfVideoFrameTag(
+  val streamId: U16,
+  val frameNum: U16,
+  val dataStart: U64,
+  val dataLen: U64
+)
+
+data ScreenVideoDecodeResult(
+  val ok: Bool,
+  val width: U32,
+  val height: U32,
+  val blockWidth: U32,
+  val blockHeight: U32,
+  val totalBlocks: U32,
+  val updatedBlocks: U32,
+  val skippedBlocks: U32
+)
+
+// ---- SWF Video Tag Parsers -------------------------------------------------
+
+// Parses `DefineVideoStream` (tag 60).
+fun parseDefineVideoStreamTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfVideoStreamDef {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart + 10u64 > end) {
+    return SwfVideoStreamDef(0u16, 0u16, 0u16, 0u16, 0u8, false, 0u8)
+  }
+  val charId = u16LeAt(src, tagStart)
+  val numFrames = u16LeAt(src, tagStart + 2u64)
+  val width = u16LeAt(src, tagStart + 4u64)
+  val height = u16LeAt(src, tagStart + 6u64)
+  val flags = src[tagStart + 8u64]
+  val deblocking = (flags >> 1u8) & 0x07u8
+  val smoothing = (flags & 0x01u8) != 0u8
+  val codecId = src[tagStart + 9u64]
+  SwfVideoStreamDef(charId, numFrames, width, height, deblocking, smoothing, codecId)
+}
+
+// Parses `VideoFrame` (tag 61).
+fun parseVideoFrameTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfVideoFrameTag {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart + 4u64 > end) {
+    return SwfVideoFrameTag(0u16, 0u16, tagStart, 0u64)
+  }
+  val streamId = u16LeAt(src, tagStart)
+  val frameNum = u16LeAt(src, tagStart + 2u64)
+  val payloadStart = tagStart + 4u64
+  val payloadLen = end - payloadStart
+  SwfVideoFrameTag(streamId, frameNum, payloadStart, payloadLen)
+}
+
+// ---- Pure-CleverLang Screen Video v1 Decoder (`codecId == 3`) --------------
+
+// Ensures persistent `frameRgba` buffer holds exactly `width * height * 4` bytes.
+private fun ensureRgbaFrameBuf(frameRgba: &mut Buf<U8>, width: U32, height: U32) {
+  val need = width.toU64() * height.toU64() * 4u64
+  if (frameRgba.len == need) { return }
+  var fresh = Buf<U8>.withCapacity(need)
+  for (i in 0u64 until need) {
+    fresh.push(0u8)
+  }
+  frameRgba = fresh
+}
+
+// Decodes one Screen Video v1 (`SCREENVIDEOPACKET`) from `src[start .. start+len]`
+// into the persistent top-down RGBA8 buffer `frameRgba`.
+//
+// - Keyframes populate all tiles (`DataSize > 0`).
+// - Interframes omit unchanged tiles (`DataSize == 0`), preserving prior pixels in `frameRgba`.
+// - Tiles are ordered left-to-right, bottom-to-top; each tile inflates zlib BGR24
+//   scanlines (also bottom-to-top) and writes them directly into top-down RGBA8.
+fun decodeScreenVideoFrame(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  frameRgba: &mut Buf<U8>
+): ScreenVideoDecodeResult {
+  val fail = ScreenVideoDecodeResult(false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+  if (len < 4u64 || start >= src.len) { return fail }
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  if (start + 4u64 > end) { return fail }
+
+  // 32-bit MSB-first SCREENVIDEOPACKET header:
+  //   UB[4] BlockWidth  -> (val + 1) * 16
+  //   UB[12] ImageWidth
+  //   UB[4] BlockHeight -> (val + 1) * 16
+  //   UB[12] ImageHeight
+  var br = bitReaderAt(start)
+  val bwCode = brReadUB(src, br, 4u32)
+  val imgW = brReadUB(src, br, 12u32)
+  val bhCode = brReadUB(src, br, 4u32)
+  val imgH = brReadUB(src, br, 12u32)
+
+  val blockW = (bwCode + 1u32) * 16u32
+  val blockH = (bhCode + 1u32) * 16u32
+  if (imgW == 0u32 || imgH == 0u32 || imgW > 4096u32 || imgH > 4096u32) {
+    return fail
+  }
+
+  ensureRgbaFrameBuf(frameRgba, imgW, imgH)
+
+  val cols = (imgW + blockW - 1u32) / blockW
+  val rows = (imgH + blockH - 1u32) / blockH
+  val totalBlocks = cols * rows
+  val imgWu = imgW.toU64()
+  val imgHu = imgH.toU64()
+  val bwU = blockW.toU64()
+  val bhU = blockH.toU64()
+
+  var pos = start + 4u64
+  var updated = 0u32
+  var skipped = 0u32
+
+  // Tiles iterate row = 0 (bottom strip) .. rows-1 (top strip), col = 0 (left) .. cols-1 (right)
+  for (row in 0u64 until rows.toU64()) {
+    val bottomY0 = row * bhU
+    val tileH = if (bottomY0 + bhU <= imgHu) { bhU } else { imgHu - bottomY0 }
+    for (col in 0u64 until cols.toU64()) {
+      if (pos + 2u64 > end) {
+        return ScreenVideoDecodeResult(false, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+      }
+      // IMAGEBLOCK.DataSize is UB[16] (big-endian unsigned 16-bit)
+      val dataSize = ((src[pos].toU64() << 8u64) | src[pos + 1u64].toU64())
+      pos = pos + 2u64
+
+      if (dataSize == 0u64) {
+        skipped = skipped + 1u32
+      } else {
+        if (pos + dataSize > end) {
+          return ScreenVideoDecodeResult(false, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+        }
+        val x0 = col * bwU
+        val tileW = if (x0 + bwU <= imgWu) { bwU } else { imgWu - x0 }
+        val expectedBgr = tileW * tileH * 3u64
+        val rawOpt = inflateZlibRange(src, pos, pos + dataSize, expectedBgr)
+        pos = pos + dataSize
+        if (rawOpt == null) {
+          return ScreenVideoDecodeResult(false, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+        }
+        val bgr = rawOpt
+        if (bgr.len < expectedBgr) {
+          return ScreenVideoDecodeResult(false, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+        }
+
+        // Convert bottom-up BGR24 tile scanlines into top-down RGBA8 framebuffer
+        for (ty in 0u64 until tileH) {
+          val imgYFromBottom = bottomY0 + ty
+          val dstY = (imgHu - 1u64) - imgYFromBottom
+          val srcRowOff = ty * tileW * 3u64
+          val dstRowOff = (dstY * imgWu + x0) * 4u64
+          for (tx in 0u64 until tileW) {
+            val sp = srcRowOff + tx * 3u64
+            val dp = dstRowOff + tx * 4u64
+            val b = bgr[sp]
+            val g = bgr[sp + 1u64]
+            val r = bgr[sp + 2u64]
+            frameRgba[dp] = r
+            frameRgba[dp + 1u64] = g
+            frameRgba[dp + 2u64] = b
+            frameRgba[dp + 3u64] = 255u8
+          }
+        }
+        updated = updated + 1u32
+      }
+    }
+  }
+
+  ScreenVideoDecodeResult(true, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+}
+
+// ---- Screen Video v1 Encoder Helper (for Delta Tests & Demo SWFs) ----------
+
+private fun svAdler32(src: &Bytes): U32 {
+  var s1 = 1u32
+  var s2 = 0u32
+  var pos = 0u64
+  while (pos < src.len) decreases (src.len - pos) {
+    val rem = src.len - pos
+    val take = if (rem > 2048u64) { 2048u64 } else { rem }
+    for (i in pos until pos + take) {
+      s1 = s1 + src[i].toU32()
+      s2 = s2 + s1
+    }
+    s1 = s1 % 65521u32
+    s2 = s2 % 65521u32
+    pos = pos + take
+  }
+  (s2 << 16u32) | s1
+}
+
+private fun svZlibStore(raw: &Bytes): Bytes {
+  val n = raw.len
+  var out = Bytes.withCapacity(n + 32u64)
+  out.push(0x78u8)
+  out.push(0x01u8)
+  var off = 0u64
+  if (n == 0u64) {
+    out.push(0x01u8)
+    binPushU16(out, 0u16)
+    binPushU16(out, 0xFFFFu16)
+  } else {
+    while (off < n) decreases (n - off) {
+      val rem = n - off
+      val take = if (rem > 65535u64) { 65535u64 } else { rem }
+      val isLast = off + take >= n
+      out.push(if (isLast) { 0x01u8 } else { 0x00u8 })
+      val l16 = take.truncU16()
+      binPushU16(out, l16)
+      binPushU16(out, 0xFFFFu16 - l16)
+      out.append(raw.sub(off, take))
+      off = off + take
+    }
+  }
+  val ad = svAdler32(raw)
+  out.push(((ad >> 24u32) & 0xFFu32).truncU8())
+  out.push(((ad >> 16u32) & 0xFFu32).truncU8())
+  out.push(((ad >> 8u32) & 0xFFu32).truncU8())
+  out.push((ad & 0xFFu32).truncU8())
+  out
+}
+
+// Encodes a top-down RGBA8 frame into a spec-compliant Screen Video v1 `SCREENVIDEOPACKET`.
+// If `prevRgba.len == rgba.len`, unchanged tiles are encoded with `DataSize == 0` (delta interframe!).
+// `blockWidth` and `blockHeight` must be multiples of 16 in `16..256` (clamped automatically).
+fun encodeScreenVideoFrame(
+  rgba: &Buf<U8>,
+  prevRgba: &Buf<U8>,
+  width: U32,
+  height: U32,
+  blockWidth: U32,
+  blockHeight: U32
+): Bytes {
+  if (width == 0u32 || height == 0u32 || width > 4095u32 || height > 4095u32) {
+    return Bytes()
+  }
+  val need = width.toU64() * height.toU64() * 4u64
+  if (rgba.len < need) { return Bytes() }
+
+  val bwCode = if (blockWidth <= 16u32) { 0u32 }
+               else if (blockWidth >= 256u32) { 15u32 }
+               else { (blockWidth / 16u32) - 1u32 }
+  val bhCode = if (blockHeight <= 16u32) { 0u32 }
+               else if (blockHeight >= 256u32) { 15u32 }
+               else { (blockHeight / 16u32) - 1u32 }
+  val bw = (bwCode + 1u32) * 16u32
+  val bh = (bhCode + 1u32) * 16u32
+
+  val hasPrev = prevRgba.len >= need
+  val cols = (width + bw - 1u32) / bw
+  val rows = (height + bh - 1u32) / bh
+  val imgWu = width.toU64()
+  val imgHu = height.toU64()
+  val bwU = bw.toU64()
+  val bhU = bh.toU64()
+
+  var out = Bytes.withCapacity(64u64 + (need / 2u64))
+  // 4-byte MSB-first header: UB[4] bwCode | UB[12] width | UB[4] bhCode | UB[12] height
+  val w0 = (bwCode << 12u32) | (width & 0x0FFFu32)
+  val w1 = (bhCode << 12u32) | (height & 0x0FFFu32)
+  out.push(((w0 >> 8u32) & 0xFFu32).truncU8())
+  out.push((w0 & 0xFFu32).truncU8())
+  out.push(((w1 >> 8u32) & 0xFFu32).truncU8())
+  out.push((w1 & 0xFFu32).truncU8())
+
+  for (row in 0u64 until rows.toU64()) {
+    val bottomY0 = row * bhU
+    val tileH = if (bottomY0 + bhU <= imgHu) { bhU } else { imgHu - bottomY0 }
+    for (col in 0u64 until cols.toU64()) {
+      val x0 = col * bwU
+      val tileW = if (x0 + bwU <= imgWu) { bwU } else { imgWu - x0 }
+
+      var changed = !hasPrev
+      if (hasPrev) {
+        for (ty in 0u64 until tileH) {
+          if (changed) { break }
+          val dstY = (imgHu - 1u64) - (bottomY0 + ty)
+          val rowOff = (dstY * imgWu + x0) * 4u64
+          for (tx in 0u64 until tileW) {
+            val p = rowOff + tx * 4u64
+            if (rgba[p] != prevRgba[p] ||
+                rgba[p + 1u64] != prevRgba[p + 1u64] ||
+                rgba[p + 2u64] != prevRgba[p + 2u64]) {
+              changed = true
+              break
+            }
+          }
+        }
+      }
+
+      if (!changed) {
+        // Unchanged tile -> DataSize = 0
+        out.push(0u8)
+        out.push(0u8)
+      } else {
+        var bgr = Bytes.withCapacity(tileW * tileH * 3u64)
+        for (ty in 0u64 until tileH) {
+          val dstY = (imgHu - 1u64) - (bottomY0 + ty)
+          val rowOff = (dstY * imgWu + x0) * 4u64
+          for (tx in 0u64 until tileW) {
+            val p = rowOff + tx * 4u64
+            bgr.push(rgba[p + 2u64]) // B
+            bgr.push(rgba[p + 1u64]) // G
+            bgr.push(rgba[p])        // R
+          }
+        }
+        val z = svZlibStore(bgr)
+        val zLen = z.len
+        if (zLen > 65535u64) { return Bytes() }
+        out.push(((zLen >> 8u64) & 0xFFu64).truncU8())
+        out.push((zLen & 0xFFu64).truncU8())
+        out.append(z)
+      }
+    }
+  }
+  out
+}
