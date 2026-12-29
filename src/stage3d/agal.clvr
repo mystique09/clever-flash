@@ -1,0 +1,1698 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — Stage3D AGAL v1/v2 Parser, Disassembler & Dual Shader Transpiler
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Decodes Adobe Stage3D AGAL v1 & v2 binary shaders (7-byte header + 24-byte
+// instruction stream), covering ALL 42 active opcodes across 0x00..0x2D
+// (with reserved gap 0x22..0x25 validated & rejected), all 7 register files
+// (va, vc/fc, vt/ft, op/oc, v, fs, iid/od), write masks, 8-bit swizzles,
+// indirect constant indexing (`vc[va0.x+3]`), and sampler flags (dim/fmt/
+// wrap/filter/mipmap/lodBias).
+//
+// Targets:
+//   1. `agalToHlsl(raw)`    -> Direct3D 11 HLSL 5.0 (`vs_5_0` / `ps_5_0`)
+//   2. `agalToGlslEs3(raw)` -> WebGL2 GLSL ES 3.00 (`#version 300 es`)
+//   3. `agalDisassemble(raw)` -> Human-readable AGAL assembly listing
+// ============================================================================
+
+// ---- 1. AGAL Binary Format Constants ---------------------------------------
+
+const AGAL_MAGIC: U8              = 0xA0u8
+const AGAL_SHADER_TAG: U8         = 0xA1u8
+const AGAL_VERSION_1: U32         = 1u32
+const AGAL_VERSION_2: U32         = 2u32
+const AGAL_TYPE_VERTEX: U8        = 0x00u8
+const AGAL_TYPE_FRAGMENT: U8      = 0x01u8
+
+const AGAL_HEADER_LEN: U64        = 7u64
+const AGAL_INST_LEN: U64          = 24u64
+
+// Register file types (0..6)
+const AGAL_REG_VA: U8             = 0u8  // Vertex attribute (VS input)
+const AGAL_REG_CONST: U8          = 1u8  // Constant register (vc / fc)
+const AGAL_REG_TEMP: U8           = 2u8  // Temporary register (vt / ft)
+const AGAL_REG_OUT: U8            = 3u8  // Output register (op / oc)
+const AGAL_REG_VARYING: U8        = 4u8  // Varying register (v0..v15)
+const AGAL_REG_SAMPLER: U8        = 5u8  // Fragment texture sampler (fs0..fs15)
+const AGAL_REG_IID: U8            = 6u8  // Instance ID (iid in VS) / Depth out (od in FS v2)
+
+// Sampler flags
+const AGAL_DIM_2D: U8             = 0u8
+const AGAL_DIM_CUBE: U8           = 1u8
+const AGAL_DIM_3D: U8             = 2u8
+
+const AGAL_FMT_RGBA: U8           = 0u8
+const AGAL_FMT_DXT1: U8           = 1u8
+const AGAL_FMT_DXT5: U8           = 2u8
+
+const AGAL_WRAP_CLAMP: U8         = 0u8
+const AGAL_WRAP_REPEAT: U8        = 1u8
+const AGAL_WRAP_CLAMP_U_REP_V: U8 = 2u8
+const AGAL_WRAP_REP_U_CLAMP_V: U8 = 3u8
+
+const AGAL_MIP_NONE: U8           = 0u8
+const AGAL_MIP_NEAREST: U8        = 1u8
+const AGAL_MIP_LINEAR: U8         = 2u8
+
+const AGAL_FILTER_NEAREST: U8     = 0u8
+const AGAL_FILTER_LINEAR: U8      = 1u8
+const AGAL_FILTER_ANISO2X: U8     = 2u8
+const AGAL_FILTER_ANISO4X: U8     = 3u8
+const AGAL_FILTER_ANISO8X: U8     = 4u8
+const AGAL_FILTER_ANISO16X: U8    = 5u8
+
+// Common masks & swizzles
+const AGAL_MASK_X: U8             = 0x01u8
+const AGAL_MASK_Y: U8             = 0x02u8
+const AGAL_MASK_Z: U8             = 0x04u8
+const AGAL_MASK_W: U8             = 0x08u8
+const AGAL_MASK_XY: U8            = 0x03u8
+const AGAL_MASK_XYZ: U8           = 0x07u8
+const AGAL_MASK_XYZW: U8          = 0x0Fu8
+
+const AGAL_SWIZ_XYZW: U8          = 0xE4u8 // 0 | (1<<2) | (2<<4) | (3<<6)
+const AGAL_SWIZ_XXXX: U8          = 0x00u8
+const AGAL_SWIZ_YYYY: U8          = 0x55u8
+const AGAL_SWIZ_ZZZZ: U8          = 0xAAu8
+const AGAL_SWIZ_WWWW: U8          = 0xFFu8
+
+// All 42 active AGAL v1/v2 opcodes (0x00..0x21, 0x26..0x2D)
+const AGAL_OP_MOV: U32            = 0x00u32
+const AGAL_OP_ADD: U32            = 0x01u32
+const AGAL_OP_SUB: U32            = 0x02u32
+const AGAL_OP_MUL: U32            = 0x03u32
+const AGAL_OP_DIV: U32            = 0x04u32
+const AGAL_OP_RCP: U32            = 0x05u32
+const AGAL_OP_MIN: U32            = 0x06u32
+const AGAL_OP_MAX: U32            = 0x07u32
+const AGAL_OP_FRC: U32            = 0x08u32
+const AGAL_OP_SQT: U32            = 0x09u32
+const AGAL_OP_RSQ: U32            = 0x0Au32
+const AGAL_OP_POW: U32            = 0x0Bu32
+const AGAL_OP_LOG: U32            = 0x0Cu32
+const AGAL_OP_EXP: U32            = 0x0Du32
+const AGAL_OP_NRM: U32            = 0x0Eu32
+const AGAL_OP_SIN: U32            = 0x0Fu32
+const AGAL_OP_COS: U32            = 0x10u32
+const AGAL_OP_CRS: U32            = 0x11u32
+const AGAL_OP_DP3: U32            = 0x12u32
+const AGAL_OP_DP4: U32            = 0x13u32
+const AGAL_OP_ABS: U32            = 0x14u32
+const AGAL_OP_NEG: U32            = 0x15u32
+const AGAL_OP_SAT: U32            = 0x16u32
+const AGAL_OP_M33: U32            = 0x17u32
+const AGAL_OP_M44: U32            = 0x18u32
+const AGAL_OP_M34: U32            = 0x19u32
+const AGAL_OP_DDX: U32            = 0x1Au32
+const AGAL_OP_DDY: U32            = 0x1Bu32
+const AGAL_OP_IFE: U32            = 0x1Cu32
+const AGAL_OP_INE: U32            = 0x1Du32
+const AGAL_OP_IFG: U32            = 0x1Eu32
+const AGAL_OP_ILT: U32            = 0x1Fu32
+const AGAL_OP_ELS: U32            = 0x20u32
+const AGAL_OP_EIF: U32            = 0x21u32
+const AGAL_OP_TED: U32            = 0x26u32
+const AGAL_OP_KIL: U32            = 0x27u32
+const AGAL_OP_TEX: U32            = 0x28u32
+const AGAL_OP_SGE: U32            = 0x29u32
+const AGAL_OP_SLT: U32            = 0x2Au32
+const AGAL_OP_SGN: U32            = 0x2Bu32
+const AGAL_OP_SEQ: U32            = 0x2Cu32
+const AGAL_OP_SNE: U32            = 0x2Du32
+
+// ---- 2. Pure Provable Bitfield Unpack & Pack Helpers -----------------------
+
+fun agalDestReg(dest: U32): U16 = (dest & 0xFFFFu32).truncU16()
+
+fun agalDestMask(dest: U32): U8 = ((dest >> 16u32) & 0x0Fu32).truncU8()
+
+fun agalDestType(dest: U32): U8 = ((dest >> 20u32) & 0x0Fu32).truncU8()
+
+fun agalPackDest(regType: U8, regNum: U16, writeMask: U8): U32 =
+  regNum.toU32() |
+  ((writeMask & 0x0Fu8).toU32() << 16u32) |
+  ((regType & 0x0Fu8).toU32() << 20u32)
+
+fun agalSrcReg(src: U64): U16 = (src & 0xFFFFu64).truncU16()
+
+fun agalSrcIndirectOffset(src: U64): U8 = ((src >> 16u64) & 0xFFu64).truncU8()
+
+fun agalSrcSwizzle(src: U64): U8 = ((src >> 24u64) & 0xFFu64).truncU8()
+
+fun agalSrcType(src: U64): U8 = ((src >> 32u64) & 0x0Fu64).truncU8()
+
+fun agalSrcIndexType(src: U64): U8 = ((src >> 40u64) & 0x0Fu64).truncU8()
+
+fun agalSrcIndexSelect(src: U64): U8 = ((src >> 48u64) & 0x03u64).truncU8()
+
+fun agalSrcIsIndirect(src: U64): Bool = ((src >> 63u64) & 1u64) != 0u64
+
+fun agalPackSrcDirect(regType: U8, regNum: U16, swizzle: U8): U64 =
+  regNum.toU64() |
+  (swizzle.toU64() << 24u64) |
+  ((regType & 0x0Fu8).toU64() << 32u64)
+
+fun agalPackSrcIndirect(
+  baseType: U8,
+  indexType: U8,
+  indexRegNum: U16,
+  indexSelect: U8,
+  offset: U8,
+  swizzle: U8
+): U64 =
+  indexRegNum.toU64() |
+  (offset.toU64() << 16u64) |
+  (swizzle.toU64() << 24u64) |
+  ((baseType & 0x0Fu8).toU64() << 32u64) |
+  ((indexType & 0x0Fu8).toU64() << 40u64) |
+  ((indexSelect & 0x03u8).toU64() << 48u64) |
+  (1u64 << 63u64)
+
+fun agalSamplerReg(src: U64): U16 = (src & 0xFFFFu64).truncU16()
+
+fun agalSamplerLodBiasU8(src: U64): U8 = ((src >> 16u64) & 0xFFu64).truncU8()
+
+fun agalSamplerLodBiasRaw(src: U64): I32 {
+  val b = agalSamplerLodBiasU8(src)
+  if (b >= 128u8) { b.toI32() - 256i32 } else { b.toI32() }
+}
+
+fun agalSamplerFormat(src: U64): U8 = ((src >> 40u64) & 0x0Fu64).truncU8()
+
+fun agalSamplerDim(src: U64): U8 = ((src >> 44u64) & 0x0Fu64).truncU8()
+
+fun agalSamplerSpecial(src: U64): U8 = ((src >> 48u64) & 0x0Fu64).truncU8()
+
+fun agalSamplerWrap(src: U64): U8 = ((src >> 52u64) & 0x0Fu64).truncU8()
+
+fun agalSamplerMipmap(src: U64): U8 = ((src >> 56u64) & 0x0Fu64).truncU8()
+
+fun agalSamplerFilter(src: U64): U8 = ((src >> 60u64) & 0x0Fu64).truncU8()
+
+fun agalPackSampler(
+  regNum: U16,
+  dim: U8,
+  fmt: U8,
+  wrap: U8,
+  filter: U8,
+  mipmap: U8,
+  special: U8,
+  lodBiasRaw: I32
+): U64 {
+  val biasU8 = (lodBiasRaw.truncU32() & 0xFFu32).truncU8()
+  regNum.toU64() |
+  (biasU8.toU64() << 16u64) |
+  (AGAL_REG_SAMPLER.toU64() << 32u64) |
+  ((fmt & 0x0Fu8).toU64() << 40u64) |
+  ((dim & 0x0Fu8).toU64() << 44u64) |
+  ((special & 0x0Fu8).toU64() << 48u64) |
+  ((wrap & 0x0Fu8).toU64() << 52u64) |
+  ((mipmap & 0x0Fu8).toU64() << 56u64) |
+  ((filter & 0x0Fu8).toU64() << 60u64)
+}
+
+fun agalSwizzle(c0: U8, c1: U8, c2: U8, c3: U8): U8 =
+  (c0 & 3u8) | ((c1 & 3u8) << 2u8) | ((c2 & 3u8) << 4u8) | ((c3 & 3u8) << 6u8)
+
+fun agalSwizzleLane(swiz: U8, lane: U8): U8 =
+  (swiz >> ((lane & 3u8) << 1u8)) & 3u8
+
+// ---- 3. Opcode Metadata Queries --------------------------------------------
+
+fun agalOpIsValid(op: U32): Bool =
+  op <= AGAL_OP_EIF || (op >= AGAL_OP_TED && op <= AGAL_OP_SNE)
+
+fun agalOpHasDest(op: U32): Bool =
+  op != AGAL_OP_IFE &&
+  op != AGAL_OP_INE &&
+  op != AGAL_OP_IFG &&
+  op != AGAL_OP_ILT &&
+  op != AGAL_OP_ELS &&
+  op != AGAL_OP_EIF &&
+  op != AGAL_OP_KIL
+
+fun agalOpSrcCount(op: U32): U32 {
+  if (op == AGAL_OP_ELS || op == AGAL_OP_EIF) { return 0u32 }
+  if (
+    op == AGAL_OP_MOV || op == AGAL_OP_RCP || op == AGAL_OP_FRC ||
+    op == AGAL_OP_SQT || op == AGAL_OP_RSQ || op == AGAL_OP_LOG ||
+    op == AGAL_OP_EXP || op == AGAL_OP_NRM || op == AGAL_OP_SIN ||
+    op == AGAL_OP_COS || op == AGAL_OP_ABS || op == AGAL_OP_NEG ||
+    op == AGAL_OP_SAT || op == AGAL_OP_DDX || op == AGAL_OP_DDY ||
+    op == AGAL_OP_KIL || op == AGAL_OP_SGN
+  ) {
+    return 1u32
+  }
+  2u32
+}
+
+fun agalOpIsTex(op: U32): Bool = op == AGAL_OP_TEX || op == AGAL_OP_TED
+
+fun agalOpIsFragOnly(op: U32): Bool =
+  op == AGAL_OP_DDX || op == AGAL_OP_DDY ||
+  op == AGAL_OP_TED || op == AGAL_OP_KIL || op == AGAL_OP_TEX
+
+fun agalOpIsV2Only(op: U32): Bool =
+  (op >= AGAL_OP_DDX && op <= AGAL_OP_EIF) || op == AGAL_OP_TED
+
+fun agalOpMatrixRows(op: U32): U16 {
+  if (op == AGAL_OP_M44) { return 4u16 }
+  if (op == AGAL_OP_M33 || op == AGAL_OP_M34) { return 3u16 }
+  1u16
+}
+
+fun agalOpName(op: U32): String {
+  if (op == AGAL_OP_MOV) { return "mov" }
+  if (op == AGAL_OP_ADD) { return "add" }
+  if (op == AGAL_OP_SUB) { return "sub" }
+  if (op == AGAL_OP_MUL) { return "mul" }
+  if (op == AGAL_OP_DIV) { return "div" }
+  if (op == AGAL_OP_RCP) { return "rcp" }
+  if (op == AGAL_OP_MIN) { return "min" }
+  if (op == AGAL_OP_MAX) { return "max" }
+  if (op == AGAL_OP_FRC) { return "frc" }
+  if (op == AGAL_OP_SQT) { return "sqt" }
+  if (op == AGAL_OP_RSQ) { return "rsq" }
+  if (op == AGAL_OP_POW) { return "pow" }
+  if (op == AGAL_OP_LOG) { return "log" }
+  if (op == AGAL_OP_EXP) { return "exp" }
+  if (op == AGAL_OP_NRM) { return "nrm" }
+  if (op == AGAL_OP_SIN) { return "sin" }
+  if (op == AGAL_OP_COS) { return "cos" }
+  if (op == AGAL_OP_CRS) { return "crs" }
+  if (op == AGAL_OP_DP3) { return "dp3" }
+  if (op == AGAL_OP_DP4) { return "dp4" }
+  if (op == AGAL_OP_ABS) { return "abs" }
+  if (op == AGAL_OP_NEG) { return "neg" }
+  if (op == AGAL_OP_SAT) { return "sat" }
+  if (op == AGAL_OP_M33) { return "m33" }
+  if (op == AGAL_OP_M44) { return "m44" }
+  if (op == AGAL_OP_M34) { return "m34" }
+  if (op == AGAL_OP_DDX) { return "ddx" }
+  if (op == AGAL_OP_DDY) { return "ddy" }
+  if (op == AGAL_OP_IFE) { return "ife" }
+  if (op == AGAL_OP_INE) { return "ine" }
+  if (op == AGAL_OP_IFG) { return "ifg" }
+  if (op == AGAL_OP_ILT) { return "ilt" }
+  if (op == AGAL_OP_ELS) { return "els" }
+  if (op == AGAL_OP_EIF) { return "eif" }
+  if (op == AGAL_OP_TED) { return "ted" }
+  if (op == AGAL_OP_KIL) { return "kil" }
+  if (op == AGAL_OP_TEX) { return "tex" }
+  if (op == AGAL_OP_SGE) { return "sge" }
+  if (op == AGAL_OP_SLT) { return "slt" }
+  if (op == AGAL_OP_SGN) { return "sgn" }
+  if (op == AGAL_OP_SEQ) { return "seq" }
+  if (op == AGAL_OP_SNE) { return "sne" }
+  "unknown"
+}
+
+// ---- 4. Parsed Program & Compiled Shader Data Types ------------------------
+
+data AgalInstruction(
+  val opcode: U32,
+  val dest: U32,
+  val src1: U64,
+  val src2: U64
+)
+
+data AgalSamplerInfo(
+  val slot: U8,
+  val dim: U8,
+  val format: U8,
+  val wrap: U8,
+  val filter: U8,
+  val mipmap: U8,
+  val special: U8,
+  val lodBiasRaw: I32
+)
+
+data AgalProgram(
+  val version: U32,
+  val shaderType: U8,
+  val ops: Buf<AgalInstruction>,
+  val usedAttrsMask: U32,
+  val usedTempsMask: U32,
+  val usedVaryingsMask: U32,
+  val usedSamplersMask: U32,
+  val maxConstReg: U16,
+  val hasIndirectConst: Bool,
+  val usesIid: Bool,
+  val usesDepthOut: Bool,
+  val maxColorOut: U8,
+  val samplers: Buf<AgalSamplerInfo>
+)
+
+data AgalCompiledShader(
+  val version: U32,
+  val shaderType: U8,
+  val target: String,
+  val entryPoint: String,
+  val source: String,
+  val instructionCount: U32,
+  val usedAttrsMask: U32,
+  val usedVaryingsMask: U32,
+  val usedSamplersMask: U32,
+  val samplers: Buf<AgalSamplerInfo>
+)
+
+data AgalDemoShaderPair(
+  val vertexAgal: Bytes,
+  val fragmentAgal: Bytes
+)
+
+// ---- 5. Internal String Buffer Helpers -------------------------------------
+
+private fun sbStr(out: &mut Buf<U8>, s: &String) {
+  out.append(s.utf8)
+}
+
+private fun sbLn(out: &mut Buf<U8>, s: &String) {
+  out.append(s.utf8)
+  out.push(10u8)
+}
+
+private fun sbIndent(out: &mut Buf<U8>, depth: U32) {
+  for (i in 0u32 until depth) {
+    out.push(32u8)
+    out.push(32u8)
+  }
+}
+
+private fun laneChar(lane: U8): String {
+  val l = lane & 3u8
+  if (l == 0u8) { return "x" }
+  if (l == 1u8) { return "y" }
+  if (l == 2u8) { return "z" }
+  "w"
+}
+
+private fun formatWriteMask(mask: U8): String {
+  var out = Bytes.withCapacity(4u64)
+  if ((mask & 1u8) != 0u8) { out.push(120u8) } // 'x'
+  if ((mask & 2u8) != 0u8) { out.push(121u8) } // 'y'
+  if ((mask & 4u8) != 0u8) { out.push(122u8) } // 'z'
+  if ((mask & 8u8) != 0u8) { out.push(119u8) } // 'w'
+  fromUtf8Lossy(out)
+}
+
+private fun maskPopCount(mask: U8): U32 {
+  var c = 0u32
+  if ((mask & 1u8) != 0u8) { c = c + 1u32 }
+  if ((mask & 2u8) != 0u8) { c = c + 1u32 }
+  if ((mask & 4u8) != 0u8) { c = c + 1u32 }
+  if ((mask & 8u8) != 0u8) { c = c + 1u32 }
+  c
+}
+
+private fun formatSwizzleFull(swiz: U8): String {
+  val c0 = laneChar(agalSwizzleLane(swiz, 0u8))
+  val c1 = laneChar(agalSwizzleLane(swiz, 1u8))
+  val c2 = laneChar(agalSwizzleLane(swiz, 2u8))
+  val c3 = laneChar(agalSwizzleLane(swiz, 3u8))
+  "$c0$c1$c2$c3"
+}
+
+private fun formatSwizzleDisasm(swiz: U8): String {
+  if (swiz == AGAL_SWIZ_XYZW) { return "" }
+  val l0 = agalSwizzleLane(swiz, 0u8)
+  val l1 = agalSwizzleLane(swiz, 1u8)
+  val l2 = agalSwizzleLane(swiz, 2u8)
+  val l3 = agalSwizzleLane(swiz, 3u8)
+  if (l0 == l1 && l1 == l2 && l2 == l3) {
+    return ".${laneChar(l0)}"
+  }
+  ".${laneChar(l0)}${laneChar(l1)}${laneChar(l2)}${laneChar(l3)}"
+}
+
+private fun formatLodBias(biasRaw: I32): String {
+  val neg = biasRaw < 0i32
+  val mag = if (neg) { 0i32 - biasRaw } else { biasRaw }
+  val whole = mag / 8i32
+  val rem = mag % 8i32
+  val frac = rem * 125i32
+  val sign = if (neg) { "-" } else { "" }
+  if (frac == 0i32) {
+    return "$sign$whole.0"
+  }
+  "$sign$whole.$frac"
+}
+
+private fun agalConstLimit(version: U32, shaderType: U8): U16 {
+  if (shaderType == AGAL_TYPE_VERTEX) {
+    if (version >= AGAL_VERSION_2) { return 250u16 }
+    return 128u16
+  }
+  if (version >= AGAL_VERSION_2) { return 64u16 }
+  28u16
+}
+
+private fun agalTempLimit(version: U32): U16 =
+  if (version >= AGAL_VERSION_2) { 26u16 } else { 8u16 }
+
+private fun agalVaryingLimit(version: U32): U16 =
+  if (version >= AGAL_VERSION_2) { 10u16 } else { 8u16 }
+
+private fun agalSamplerLimit(version: U32): U16 =
+  if (version >= AGAL_VERSION_2) { 16u16 } else { 8u16 }
+
+// ---- 6. AGAL Binary Parser & Validator -------------------------------------
+
+private fun findSamplerSlot(samplers: &Buf<AgalSamplerInfo>, slot: U8): U64 {
+  for (i in 0u64 until samplers.len) {
+    if (samplers[i].slot == slot) { return i }
+  }
+  samplers.len
+}
+
+fun agalParse(raw: &Bytes): Result<AgalProgram, String> {
+  if (raw.len < AGAL_HEADER_LEN) {
+    return Err("AGAL stream too short (${raw.len} bytes, need >= 7)")
+  }
+  if (raw[0] != AGAL_MAGIC) {
+    return Err("invalid AGAL magic byte ${raw[0]} (expected 0xA0)")
+  }
+  val version = u32LeAt(raw, 1u64)
+  if (version != AGAL_VERSION_1 && version != AGAL_VERSION_2) {
+    return Err("unsupported AGAL version $version (supported: 1, 2)")
+  }
+  if (raw[5] != AGAL_SHADER_TAG) {
+    return Err("invalid AGAL shader type tag ${raw[5]} (expected 0xA1)")
+  }
+  val shaderType = raw[6]
+  if (shaderType != AGAL_TYPE_VERTEX && shaderType != AGAL_TYPE_FRAGMENT) {
+    return Err("invalid AGAL shader type $shaderType (expected 0=vertex or 1=fragment)")
+  }
+
+  val bodyLen = raw.len - AGAL_HEADER_LEN
+  if ((bodyLen % AGAL_INST_LEN) != 0u64) {
+    return Err("AGAL instruction body length $bodyLen is not a multiple of 24 bytes")
+  }
+  val opCount = bodyLen / AGAL_INST_LEN
+  val constLim = agalConstLimit(version, shaderType)
+  val tempLim = agalTempLimit(version)
+  val varLim = agalVaryingLimit(version)
+  val sampLim = agalSamplerLimit(version)
+
+  var ops = Buf<AgalInstruction>.withCapacity(opCount)
+  var usedAttrsMask = 0u32
+  var usedTempsMask = 0u32
+  var usedVaryingsMask = 0u32
+  var usedSamplersMask = 0u32
+  var maxConstReg = 0u16
+  var hasIndirectConst = false
+  var usesIid = false
+  var usesDepthOut = false
+  var maxColorOut = 0u8
+  var samplers = Buf<AgalSamplerInfo>()
+  var ifDepth = 0u32
+  var elseSeen = Buf<Bool>()
+
+  for (idx in 0u64 until opCount) {
+    val off = AGAL_HEADER_LEN + idx * AGAL_INST_LEN
+    val opcode = u32LeAt(raw, off)
+    val dest = u32LeAt(raw, off + 4u64)
+    val src1 = u64LeAt(raw, off + 8u64)
+    val src2 = u64LeAt(raw, off + 16u64)
+
+    if (!agalOpIsValid(opcode)) {
+      return Err("invalid/reserved AGAL opcode $opcode at instruction $idx")
+    }
+    if (agalOpIsV2Only(opcode) && version < AGAL_VERSION_2) {
+      return Err("AGAL v2 opcode '${agalOpName(opcode)}' used in AGAL v$version shader at instruction $idx")
+    }
+    if (agalOpIsFragOnly(opcode) && shaderType != AGAL_TYPE_FRAGMENT) {
+      return Err("fragment-only opcode '${agalOpName(opcode)}' used in vertex shader at instruction $idx")
+    }
+
+    // Track structured control flow nesting
+    if (opcode == AGAL_OP_IFE || opcode == AGAL_OP_INE || opcode == AGAL_OP_IFG || opcode == AGAL_OP_ILT) {
+      ifDepth = ifDepth + 1u32
+      elseSeen.push(false)
+    } else if (opcode == AGAL_OP_ELS) {
+      if (ifDepth == 0u32) {
+        return Err("unmatched 'els' outside conditional block at instruction $idx")
+      }
+      val topIdx = (ifDepth - 1u32).toU64()
+      if (elseSeen[topIdx]) {
+        return Err("duplicate 'els' in conditional block at instruction $idx")
+      }
+      elseSeen[topIdx] = true
+    } else if (opcode == AGAL_OP_EIF) {
+      if (ifDepth == 0u32) {
+        return Err("unmatched 'eif' outside conditional block at instruction $idx")
+      }
+      ifDepth = ifDepth - 1u32
+      elseSeen.pop()
+    }
+
+    // Inspect destination register
+    if (agalOpHasDest(opcode)) {
+      val dt = agalDestType(dest)
+      val dr = agalDestReg(dest)
+      val dm = agalDestMask(dest)
+      if (dm == 0u8) {
+        return Err("empty destination write mask at instruction $idx")
+      }
+      if (dt == AGAL_REG_VA || dt == AGAL_REG_CONST || dt == AGAL_REG_SAMPLER) {
+        return Err("cannot write to read-only register file $dt at instruction $idx")
+      }
+      if (dt == AGAL_REG_TEMP) {
+        if (dr >= tempLim) {
+          return Err("temp register index $dr out of bounds (limit $tempLim) at instruction $idx")
+        }
+        usedTempsMask = usedTempsMask | (1u32 << dr.toU32())
+      } else if (dt == AGAL_REG_VARYING) {
+        if (shaderType != AGAL_TYPE_VERTEX) {
+          return Err("cannot write varying register v$dr in fragment shader at instruction $idx")
+        }
+        if (dr >= varLim) {
+          return Err("varying register index $dr out of bounds (limit $varLim) at instruction $idx")
+        }
+        usedVaryingsMask = usedVaryingsMask | (1u32 << dr.toU32())
+      } else if (dt == AGAL_REG_OUT) {
+        if (shaderType == AGAL_TYPE_FRAGMENT) {
+          val maxOut = if (version >= AGAL_VERSION_2) { 4u16 } else { 1u16 }
+          if (dr >= maxOut) {
+            return Err("fragment output oc$dr out of bounds (limit $maxOut) at instruction $idx")
+          }
+          if (dr.truncU8() > maxColorOut) {
+            maxColorOut = dr.truncU8()
+          }
+        } else if (dr != 0u16) {
+          return Err("vertex output op must have register index 0 (got $dr) at instruction $idx")
+        }
+      } else if (dt == AGAL_REG_IID) {
+        if (shaderType != AGAL_TYPE_FRAGMENT || version < AGAL_VERSION_2) {
+          return Err("register type 6 destination (od) requires AGAL v2 fragment shader at instruction $idx")
+        }
+        usesDepthOut = true
+      } else {
+        return Err("unknown destination register type $dt at instruction $idx")
+      }
+    }
+
+    // Inspect source operands
+    val nSrc = agalOpSrcCount(opcode)
+    if (nSrc >= 1u32) {
+      val s1Err = agalScanSource(
+        src1, 1u16, shaderType, constLim, tempLim, varLim, idx,
+        usedAttrsMask, usedTempsMask, usedVaryingsMask, maxConstReg, hasIndirectConst, usesIid
+      )
+      when (s1Err) {
+        is Ok -> {
+          val st = s1Err.value
+          usedAttrsMask = st.attrs
+          usedTempsMask = st.temps
+          usedVaryingsMask = st.varyings
+          maxConstReg = st.maxConst
+          hasIndirectConst = st.indirect
+          usesIid = st.iid
+        }
+        is Err -> { return Err(s1Err.error.share()) }
+      }
+    }
+
+    if (nSrc >= 2u32) {
+      if (agalOpIsTex(opcode)) {
+        val stype = agalSrcType(src2)
+        if (stype != AGAL_REG_SAMPLER) {
+          return Err("tex/ted src2 must be sampler register fs (got type $stype) at instruction $idx")
+        }
+        val sreg = agalSamplerReg(src2)
+        if (sreg >= sampLim) {
+          return Err("sampler index fs$sreg out of bounds (limit $sampLim) at instruction $idx")
+        }
+        val slot = sreg.truncU8()
+        usedSamplersMask = usedSamplersMask | (1u32 << slot.toU32())
+        if (findSamplerSlot(samplers, slot) == samplers.len) {
+          samplers.push(
+            AgalSamplerInfo(
+              slot,
+              agalSamplerDim(src2),
+              agalSamplerFormat(src2),
+              agalSamplerWrap(src2),
+              agalSamplerFilter(src2),
+              agalSamplerMipmap(src2),
+              agalSamplerSpecial(src2),
+              agalSamplerLodBiasRaw(src2)
+            )
+          )
+        }
+      } else {
+        val rows = agalOpMatrixRows(opcode)
+        val s2Err = agalScanSource(
+          src2, rows, shaderType, constLim, tempLim, varLim, idx,
+          usedAttrsMask, usedTempsMask, usedVaryingsMask, maxConstReg, hasIndirectConst, usesIid
+        )
+        when (s2Err) {
+          is Ok -> {
+            val st = s2Err.value
+            usedAttrsMask = st.attrs
+            usedTempsMask = st.temps
+            usedVaryingsMask = st.varyings
+            maxConstReg = st.maxConst
+            hasIndirectConst = st.indirect
+            usesIid = st.iid
+          }
+          is Err -> { return Err(s2Err.error.share()) }
+        }
+      }
+    }
+
+    ops.push(AgalInstruction(opcode, dest, src1, src2))
+  }
+
+  if (ifDepth != 0u32) {
+    return Err("unclosed conditional block ($ifDepth missing 'eif' instruction(s))")
+  }
+
+  Ok(
+    AgalProgram(
+      version,
+      shaderType,
+      ops,
+      usedAttrsMask,
+      usedTempsMask,
+      usedVaryingsMask,
+      usedSamplersMask,
+      maxConstReg,
+      hasIndirectConst,
+      usesIid,
+      usesDepthOut,
+      maxColorOut,
+      samplers
+    )
+  )
+}
+
+private data AgalScanState(
+  val attrs: U32,
+  val temps: U32,
+  val varyings: U32,
+  val maxConst: U16,
+  val indirect: Bool,
+  val iid: Bool
+)
+
+private fun agalRecordSingleReg(
+  regType: U8,
+  regNum: U16,
+  rows: U16,
+  shaderType: U8,
+  constLim: U16,
+  tempLim: U16,
+  varLim: U16,
+  instIdx: U64,
+  attrsIn: U32,
+  tempsIn: U32,
+  varsIn: U32,
+  maxConstIn: U16,
+  indirectIn: Bool,
+  iidIn: Bool
+): Result<AgalScanState, String> {
+  var attrs = attrsIn
+  var temps = tempsIn
+  var vars = varsIn
+  var maxC = maxConstIn
+  var iid = iidIn
+
+  if (regType == AGAL_REG_VA) {
+    if (shaderType != AGAL_TYPE_VERTEX) {
+      return Err("vertex attribute va$regNum cannot be read in fragment shader at instruction $instIdx")
+    }
+    for (r in 0u32 until rows.toU32()) {
+      val idx = regNum + r.truncU16()
+      if (idx >= 8u16) {
+        return Err("vertex attribute va$idx out of bounds (limit 8) at instruction $instIdx")
+      }
+      attrs = attrs | (1u32 << idx.toU32())
+    }
+  } else if (regType == AGAL_REG_CONST) {
+    val hi = regNum + rows - 1u16
+    if (hi >= constLim) {
+      return Err("constant register index $hi out of bounds (limit $constLim) at instruction $instIdx")
+    }
+    if (hi > maxC) { maxC = hi }
+  } else if (regType == AGAL_REG_TEMP) {
+    for (r in 0u32 until rows.toU32()) {
+      val idx = regNum + r.truncU16()
+      if (idx >= tempLim) {
+        return Err("temp register index $idx out of bounds (limit $tempLim) at instruction $instIdx")
+      }
+      temps = temps | (1u32 << idx.toU32())
+    }
+  } else if (regType == AGAL_REG_VARYING) {
+    for (r in 0u32 until rows.toU32()) {
+      val idx = regNum + r.truncU16()
+      if (idx >= varLim) {
+        return Err("varying register v$idx out of bounds (limit $varLim) at instruction $instIdx")
+      }
+      vars = vars | (1u32 << idx.toU32())
+    }
+  } else if (regType == AGAL_REG_IID) {
+    if (shaderType == AGAL_TYPE_VERTEX) {
+      iid = true
+    }
+  } else if (regType == AGAL_REG_OUT) {
+    return Err("output register op/oc cannot be used as a source at instruction $instIdx")
+  } else if (regType == AGAL_REG_SAMPLER) {
+    return Err("sampler register fs cannot be used as non-texture source at instruction $instIdx")
+  } else {
+    return Err("unknown source register type $regType at instruction $instIdx")
+  }
+
+  Ok(AgalScanState(attrs, temps, vars, maxC, indirectIn, iid))
+}
+
+private fun agalScanSource(
+  src: U64,
+  rows: U16,
+  shaderType: U8,
+  constLim: U16,
+  tempLim: U16,
+  varLim: U16,
+  instIdx: U64,
+  attrsIn: U32,
+  tempsIn: U32,
+  varsIn: U32,
+  maxConstIn: U16,
+  indirectIn: Bool,
+  iidIn: Bool
+): Result<AgalScanState, String> {
+  val baseType = agalSrcType(src)
+  if (!agalSrcIsIndirect(src)) {
+    return agalRecordSingleReg(
+      baseType, agalSrcReg(src), rows, shaderType, constLim, tempLim, varLim, instIdx,
+      attrsIn, tempsIn, varsIn, maxConstIn, indirectIn, iidIn
+    )
+  }
+  if (baseType != AGAL_REG_CONST) {
+    return Err("indirect indexing is only valid on constant registers vc/fc (got type $baseType) at instruction $instIdx")
+  }
+  val idxType = agalSrcIndexType(src)
+  val idxReg = agalSrcReg(src)
+  agalRecordSingleReg(
+    idxType, idxReg, 1u16, shaderType, constLim, tempLim, varLim, instIdx,
+    attrsIn, tempsIn, varsIn, constLim - 1u16, true, iidIn
+  )
+}
+
+// ---- 7. Disassembler (`agalDisassemble`) -----------------------------------
+
+private fun disasmRegPrefix(regType: U8, shaderType: U8): String {
+  if (regType == AGAL_REG_VA) { return "va" }
+  if (regType == AGAL_REG_CONST) { return if (shaderType == AGAL_TYPE_VERTEX) { "vc" } else { "fc" } }
+  if (regType == AGAL_REG_TEMP) { return if (shaderType == AGAL_TYPE_VERTEX) { "vt" } else { "ft" } }
+  if (regType == AGAL_REG_OUT) { return if (shaderType == AGAL_TYPE_VERTEX) { "op" } else { "oc" } }
+  if (regType == AGAL_REG_VARYING) { return "v" }
+  if (regType == AGAL_REG_SAMPLER) { return "fs" }
+  if (regType == AGAL_REG_IID) { return if (shaderType == AGAL_TYPE_VERTEX) { "iid" } else { "od" } }
+  "r?"
+}
+
+private fun disasmDest(dest: U32, shaderType: U8): String {
+  val dt = agalDestType(dest)
+  val dr = agalDestReg(dest)
+  val dm = agalDestMask(dest)
+  val pref = disasmRegPrefix(dt, shaderType)
+  val base = if (dt == AGAL_REG_OUT && dr == 0u16) {
+    pref
+  } else if (dt == AGAL_REG_IID) {
+    pref
+  } else {
+    "$pref$dr"
+  }
+  if (dm == AGAL_MASK_XYZW) { return base }
+  "$base.${formatWriteMask(dm)}"
+}
+
+private fun disasmSrc(src: U64, shaderType: U8): String {
+  val st = agalSrcType(src)
+  val swiz = formatSwizzleDisasm(agalSrcSwizzle(src))
+  if (!agalSrcIsIndirect(src)) {
+    val sr = agalSrcReg(src)
+    val pref = disasmRegPrefix(st, shaderType)
+    val base = if (st == AGAL_REG_IID) { pref } else { "$pref$sr" }
+    return "$base$swiz"
+  }
+  val basePref = disasmRegPrefix(st, shaderType)
+  val idxType = agalSrcIndexType(src)
+  val idxReg = agalSrcReg(src)
+  val idxPref = disasmRegPrefix(idxType, shaderType)
+  val idxLane = laneChar(agalSrcIndexSelect(src))
+  val off = agalSrcIndirectOffset(src)
+  val idxBase = if (idxType == AGAL_REG_IID) { idxPref } else { "$idxPref$idxReg" }
+  val inside = if (off == 0u8) { "$idxBase.$idxLane" } else { "$idxBase.$idxLane+$off" }
+  "$basePref[$inside]$swiz"
+}
+
+private fun disasmSampler(src: U64): String {
+  val reg = agalSamplerReg(src)
+  val dim = agalSamplerDim(src)
+  val fmt = agalSamplerFormat(src)
+  val wrap = agalSamplerWrap(src)
+  val filt = agalSamplerFilter(src)
+  val mip = agalSamplerMipmap(src)
+  val bias = agalSamplerLodBiasRaw(src)
+
+  val dimStr = if (dim == AGAL_DIM_CUBE) { "cube" } else if (dim == AGAL_DIM_3D) { "3d" } else { "2d" }
+  val fmtStr = if (fmt == AGAL_FMT_DXT1) { "dxt1" } else if (fmt == AGAL_FMT_DXT5) { "dxt5" } else { "rgba" }
+  val wrapStr = if (wrap == AGAL_WRAP_REPEAT) { "repeat" }
+    else if (wrap == AGAL_WRAP_CLAMP_U_REP_V) { "clamp_u_repeat_v" }
+    else if (wrap == AGAL_WRAP_REP_U_CLAMP_V) { "repeat_u_clamp_v" }
+    else { "clamp" }
+  val filtStr = if (filt == AGAL_FILTER_NEAREST) { "nearest" }
+    else if (filt == AGAL_FILTER_ANISO2X) { "anisotropic2x" }
+    else if (filt == AGAL_FILTER_ANISO4X) { "anisotropic4x" }
+    else if (filt == AGAL_FILTER_ANISO8X) { "anisotropic8x" }
+    else if (filt == AGAL_FILTER_ANISO16X) { "anisotropic16x" }
+    else { "linear" }
+  val mipStr = if (mip == AGAL_MIP_NEAREST) { "mipnearest" }
+    else if (mip == AGAL_MIP_LINEAR) { "miplinear" }
+    else { "mipnone" }
+
+  if (bias != 0i32) {
+    return "fs$reg <$dimStr,$fmtStr,$wrapStr,$filtStr,$mipStr,lodbias=${formatLodBias(bias)}>"
+  }
+  "fs$reg <$dimStr,$fmtStr,$wrapStr,$filtStr,$mipStr>"
+}
+
+fun agalDisassemble(raw: &Bytes): Result<String, String> {
+  val parsed = agalParse(raw)
+  when (parsed) {
+    is Err -> { return Err(parsed.error.share()) }
+    is Ok -> {
+      val prog = parsed.value.share()
+      var out = Bytes.withCapacity(256u64 + prog.ops.len * 32u64)
+      val kindName = if (prog.shaderType == AGAL_TYPE_VERTEX) { "vertex" } else { "fragment" }
+      sbLn(out, "; AGAL v${prog.version} $kindName (${prog.ops.len} ops)")
+      var indent = 0u32
+      for (i in 0u64 until prog.ops.len) {
+        val inst = prog.ops[i].share()
+        val op = inst.opcode
+        if (op == AGAL_OP_ELS || op == AGAL_OP_EIF) {
+          if (indent > 0u32) { indent = indent - 1u32 }
+        }
+        sbIndent(out, indent)
+        sbStr(out, agalOpName(op))
+        val hasD = agalOpHasDest(op)
+        val nSrc = agalOpSrcCount(op)
+        if (hasD) {
+          sbStr(out, " ")
+          sbStr(out, disasmDest(inst.dest, prog.shaderType))
+        }
+        if (nSrc >= 1u32) {
+          sbStr(out, if (hasD) { ", " } else { " " })
+          sbStr(out, disasmSrc(inst.src1, prog.shaderType))
+        }
+        if (nSrc >= 2u32) {
+          sbStr(out, ", ")
+          if (agalOpIsTex(op)) {
+            sbStr(out, disasmSampler(inst.src2))
+          } else {
+            sbStr(out, disasmSrc(inst.src2, prog.shaderType))
+          }
+        }
+        out.push(10u8)
+        if (op == AGAL_OP_IFE || op == AGAL_OP_INE || op == AGAL_OP_IFG || op == AGAL_OP_ILT || op == AGAL_OP_ELS) {
+          indent = indent + 1u32
+        }
+      }
+      Ok(fromUtf8Lossy(out))
+    }
+  }
+}
+
+// ---- 8. Shared Shader Emission Helpers (HLSL 5.0 & GLSL ES 3.00) -----------
+
+private fun formatDirectRegExpr(
+  isHlsl: Bool,
+  shaderType: U8,
+  regType: U8,
+  regNum: U16,
+  usesDepthOut: Bool,
+  maxColorOut: U8
+): String {
+  if (regType == AGAL_REG_VA) {
+    return if (isHlsl) { "inp.va$regNum" } else { "va$regNum" }
+  }
+  if (regType == AGAL_REG_CONST) {
+    return if (shaderType == AGAL_TYPE_VERTEX) { "vc[$regNum]" } else { "fc[$regNum]" }
+  }
+  if (regType == AGAL_REG_TEMP) {
+    return if (shaderType == AGAL_TYPE_VERTEX) { "vt$regNum" } else { "ft$regNum" }
+  }
+  if (regType == AGAL_REG_VARYING) {
+    if (isHlsl) {
+      return if (shaderType == AGAL_TYPE_VERTEX) { "o.v$regNum" } else { "inp.v$regNum" }
+    }
+    return "v$regNum"
+  }
+  if (regType == AGAL_REG_OUT) {
+    if (shaderType == AGAL_TYPE_VERTEX) {
+      return if (isHlsl) { "o.op" } else { "op" }
+    }
+    if (isHlsl) {
+      if (usesDepthOut || maxColorOut > 0u8) {
+        return "o.oc$regNum"
+      }
+      return "oc"
+    }
+    return if (maxColorOut > 0u8) { "oc$regNum" } else { "oc" }
+  }
+  if (regType == AGAL_REG_IID) {
+    if (shaderType == AGAL_TYPE_VERTEX) {
+      return if (isHlsl) { "float4((float)inp.iid, 0.0, 0.0, 0.0)" } else { "vec4(float(gl_InstanceID), 0.0, 0.0, 0.0)" }
+    }
+    return if (isHlsl) { "o.od" } else { "gl_FragDepth" }
+  }
+  "float4(0.0, 0.0, 0.0, 0.0)"
+}
+
+private fun formatSrcExpr(
+  isHlsl: Bool,
+  prog: &AgalProgram,
+  src: U64,
+  rowOffset: U16
+): String {
+  val st = agalSrcType(src)
+  val swiz = agalSrcSwizzle(src)
+  val swizSuffix = if (swiz == AGAL_SWIZ_XYZW) { "" } else { ".${formatSwizzleFull(swiz)}" }
+
+  if (!agalSrcIsIndirect(src)) {
+    val regNum = agalSrcReg(src) + rowOffset
+    val base = formatDirectRegExpr(isHlsl, prog.shaderType, st, regNum, prog.usesDepthOut, prog.maxColorOut)
+    return "$base$swizSuffix"
+  }
+
+  val arrName = if (prog.shaderType == AGAL_TYPE_VERTEX) { "vc" } else { "fc" }
+  val maxIdx = (agalConstLimit(prog.version, prog.shaderType) - 1u16).toU32()
+  val idxType = agalSrcIndexType(src)
+  val idxReg = agalSrcReg(src)
+  val idxBase = formatDirectRegExpr(isHlsl, prog.shaderType, idxType, idxReg, prog.usesDepthOut, prog.maxColorOut)
+  val idxLane = laneChar(agalSrcIndexSelect(src))
+  val totalOff = agalSrcIndirectOffset(src).toU32() + rowOffset.toU32()
+  val intCast = if (isHlsl) { "(int)(($idxBase).$idxLane)" } else { "int(($idxBase).$idxLane)" }
+  val rawIdx = if (totalOff == 0u32) { intCast } else { "$intCast + $totalOff" }
+  "$arrName[clamp($rawIdx, 0, $maxIdx)]$swizSuffix"
+}
+
+private fun emitAssignVec4(
+  out: &mut Buf<U8>,
+  isHlsl: Bool,
+  prog: &AgalProgram,
+  dest: U32,
+  rhsVec4: &String,
+  indent: U32
+) {
+  sbIndent(out, indent)
+  val dt = agalDestType(dest)
+  val dr = agalDestReg(dest)
+  val dm = agalDestMask(dest)
+  val lhs = formatDirectRegExpr(isHlsl, prog.shaderType, dt, dr, prog.usesDepthOut, prog.maxColorOut)
+  if (dt == AGAL_REG_IID && prog.shaderType == AGAL_TYPE_FRAGMENT) {
+    sbLn(out, "$lhs = ($rhsVec4).x;")
+    return
+  }
+  if (dm == AGAL_MASK_XYZW) {
+    sbLn(out, "$lhs = $rhsVec4;")
+  } else {
+    val ms = formatWriteMask(dm)
+    sbLn(out, "$lhs.$ms = ($rhsVec4).$ms;")
+  }
+}
+
+private fun emitAssignScalar(
+  out: &mut Buf<U8>,
+  isHlsl: Bool,
+  prog: &AgalProgram,
+  dest: U32,
+  rhsScalar: &String,
+  indent: U32
+) {
+  sbIndent(out, indent)
+  val dt = agalDestType(dest)
+  val dr = agalDestReg(dest)
+  val dm = agalDestMask(dest)
+  val lhs = formatDirectRegExpr(isHlsl, prog.shaderType, dt, dr, prog.usesDepthOut, prog.maxColorOut)
+  if (dt == AGAL_REG_IID && prog.shaderType == AGAL_TYPE_FRAGMENT) {
+    sbLn(out, "$lhs = $rhsScalar;")
+    return
+  }
+  if (maskPopCount(dm) == 1u32) {
+    val ms = formatWriteMask(dm)
+    sbLn(out, "$lhs.$ms = $rhsScalar;")
+    return
+  }
+  if (dm == AGAL_MASK_XYZW) {
+    if (isHlsl) {
+      sbLn(out, "$lhs = (float4)($rhsScalar);")
+    } else {
+      sbLn(out, "$lhs = vec4($rhsScalar);")
+    }
+  } else {
+    val ms = formatWriteMask(dm)
+    if (isHlsl) {
+      sbLn(out, "$lhs.$ms = ((float4)($rhsScalar)).$ms;")
+    } else {
+      sbLn(out, "$lhs.$ms = vec4($rhsScalar).$ms;")
+    }
+  }
+}
+
+private fun emitInstructionBody(
+  out: &mut Buf<U8>,
+  isHlsl: Bool,
+  prog: &AgalProgram
+) {
+  var indent = 1u32
+  for (i in 0u64 until prog.ops.len) {
+    val inst = prog.ops[i].share()
+    val op = inst.opcode
+    val dest = inst.dest
+
+    if (op == AGAL_OP_ELS) {
+      if (indent > 1u32) { indent = indent - 1u32 }
+      sbIndent(out, indent)
+      sbLn(out, "} else {")
+      indent = indent + 1u32
+    } else if (op == AGAL_OP_EIF) {
+      if (indent > 1u32) { indent = indent - 1u32 }
+      sbIndent(out, indent)
+      sbLn(out, "}")
+    } else if (op == AGAL_OP_IFE || op == AGAL_OP_INE || op == AGAL_OP_IFG || op == AGAL_OP_ILT) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val cmp = if (op == AGAL_OP_IFE) { "==" }
+        else if (op == AGAL_OP_INE) { "!=" }
+        else if (op == AGAL_OP_IFG) { ">" }
+        else { "<" }
+      sbIndent(out, indent)
+      sbLn(out, "if (($s1).x $cmp ($s2).x) {")
+      indent = indent + 1u32
+    } else if (op == AGAL_OP_KIL) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      sbIndent(out, indent)
+      if (isHlsl) {
+        sbLn(out, "clip(($s1).x);")
+      } else {
+        sbLn(out, "if (($s1).x < 0.0) { discard; }")
+      }
+    } else if (op == AGAL_OP_MOV) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      emitAssignVec4(out, isHlsl, prog, dest, s1, indent)
+    } else if (op == AGAL_OP_ADD) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "$s1 + $s2"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SUB) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "$s1 - $s2"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_MUL) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "$s1 * $s2"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_DIV) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "$s1 / $s2"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_RCP) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = if (isHlsl) { "float4(1.0, 1.0, 1.0, 1.0) / ($s1)" } else { "vec4(1.0) / ($s1)" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_MIN) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "min($s1, $s2)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_MAX) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "max($s1, $s2)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_FRC) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = if (isHlsl) { "frac($s1)" } else { "fract($s1)" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SQT) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = "sqrt($s1)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_RSQ) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = if (isHlsl) { "rsqrt($s1)" } else { "inversesqrt($s1)" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_POW) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "pow(abs($s1), $s2)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_LOG) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = "log2($s1)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_EXP) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = "exp2($s1)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_NRM) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = if (isHlsl) {
+        "float4(normalize(($s1).xyz), 0.0)"
+      } else {
+        "vec4(normalize(($s1).xyz), 0.0)"
+      }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SIN) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = "sin($s1)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_COS) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = "cos($s1)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_CRS) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = if (isHlsl) {
+        "float4(cross(($s1).xyz, ($s2).xyz), 0.0)"
+      } else {
+        "vec4(cross(($s1).xyz, ($s2).xyz), 0.0)"
+      }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_DP3) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "dot(($s1).xyz, ($s2).xyz)"
+      emitAssignScalar(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_DP4) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = "dot($s1, $s2)"
+      emitAssignScalar(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_ABS) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = "abs($s1)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_NEG) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = "-($s1)"
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SAT) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = if (isHlsl) { "saturate($s1)" } else { "clamp($s1, 0.0, 1.0)" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_M33) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val r0 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val r1 = formatSrcExpr(isHlsl, prog, inst.src2, 1u16)
+      val r2 = formatSrcExpr(isHlsl, prog, inst.src2, 2u16)
+      val rhs = if (isHlsl) {
+        "float4(mul(float3x3(($r0).xyz, ($r1).xyz, ($r2).xyz), ($s1).xyz), 0.0)"
+      } else {
+        "vec4(dot(($s1).xyz, ($r0).xyz), dot(($s1).xyz, ($r1).xyz), dot(($s1).xyz, ($r2).xyz), 0.0)"
+      }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_M44) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val r0 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val r1 = formatSrcExpr(isHlsl, prog, inst.src2, 1u16)
+      val r2 = formatSrcExpr(isHlsl, prog, inst.src2, 2u16)
+      val r3 = formatSrcExpr(isHlsl, prog, inst.src2, 3u16)
+      val rhs = if (isHlsl) {
+        "mul(float4x4($r0, $r1, $r2, $r3), $s1)"
+      } else {
+        "vec4(dot($s1, $r0), dot($s1, $r1), dot($s1, $r2), dot($s1, $r3))"
+      }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_M34) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val r0 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val r1 = formatSrcExpr(isHlsl, prog, inst.src2, 1u16)
+      val r2 = formatSrcExpr(isHlsl, prog, inst.src2, 2u16)
+      val rhs = if (isHlsl) {
+        "float4(mul(float3x4($r0, $r1, $r2), $s1), 0.0)"
+      } else {
+        "vec4(dot($s1, $r0), dot($s1, $r1), dot($s1, $r2), 0.0)"
+      }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_DDX) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = if (isHlsl) { "ddx($s1)" } else { "dFdx($s1)" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_DDY) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = if (isHlsl) { "ddy($s1)" } else { "dFdy($s1)" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_TEX || op == AGAL_OP_TED) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val slot = agalSamplerReg(inst.src2)
+      val dim = agalSamplerDim(inst.src2)
+      val biasRaw = agalSamplerLodBiasRaw(inst.src2)
+      val coordSwiz = if (dim == AGAL_DIM_CUBE || dim == AGAL_DIM_3D) { "xyz" } else { "xy" }
+      val rhs = if (op == AGAL_OP_TED) {
+        if (isHlsl) {
+          "fs$slot.SampleLevel(ss$slot, ($s1).$coordSwiz, ($s1).w)"
+        } else {
+          "textureLod(fs$slot, ($s1).$coordSwiz, ($s1).w)"
+        }
+      } else if (biasRaw != 0i32) {
+        val biasStr = formatLodBias(biasRaw)
+        if (isHlsl) {
+          "fs$slot.SampleBias(ss$slot, ($s1).$coordSwiz, $biasStr)"
+        } else {
+          "texture(fs$slot, ($s1).$coordSwiz, $biasStr)"
+        }
+      } else {
+        if (isHlsl) {
+          "fs$slot.Sample(ss$slot, ($s1).$coordSwiz)"
+        } else {
+          "texture(fs$slot, ($s1).$coordSwiz)"
+        }
+      }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SGE) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = if (isHlsl) { "float4(($s1) >= ($s2))" } else { "vec4(greaterThanEqual($s1, $s2))" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SLT) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = if (isHlsl) { "float4(($s1) < ($s2))" } else { "vec4(lessThan($s1, $s2))" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SGN) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val rhs = if (isHlsl) { "float4(sign($s1))" } else { "sign($s1)" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SEQ) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = if (isHlsl) { "float4(($s1) == ($s2))" } else { "vec4(equal($s1, $s2))" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    } else if (op == AGAL_OP_SNE) {
+      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val rhs = if (isHlsl) { "float4(($s1) != ($s2))" } else { "vec4(notEqual($s1, $s2))" }
+      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+    }
+  }
+}
+
+// ---- 9. Target 1: Direct3D 11 HLSL 5.0 Transpiler (`agalToHlsl`) -----------
+
+fun agalToHlsl(raw: &Bytes): Result<AgalCompiledShader, String> {
+  val parsed = agalParse(raw)
+  when (parsed) {
+    is Err -> { return Err(parsed.error.share()) }
+    is Ok -> {
+      val prog = parsed.value.share()
+      var out = Bytes.withCapacity(1024u64 + prog.ops.len * 64u64)
+      val constCount = agalConstLimit(prog.version, prog.shaderType)
+
+      if (prog.shaderType == AGAL_TYPE_VERTEX) {
+        sbLn(out, "// Auto-transpiled from Stage3D AGAL v${prog.version} Vertex Shader -> HLSL 5.0 (vs_5_0)")
+        sbLn(out, "cbuffer AgalCB : register(b0) {")
+        sbLn(out, "  float4 vc[$constCount];")
+        sbLn(out, "};")
+        out.push(10u8)
+
+        sbLn(out, "struct VSIn {")
+        var anyIn = false
+        for (a in 0u32 until 8u32) {
+          if ((prog.usedAttrsMask & (1u32 << a)) != 0u32) {
+            sbLn(out, "  float4 va$a : TEXCOORD$a;")
+            anyIn = true
+          }
+        }
+        if (prog.usesIid) {
+          sbLn(out, "  uint iid : SV_InstanceID;")
+          anyIn = true
+        }
+        if (!anyIn) {
+          sbLn(out, "  uint _vid : SV_VertexID;")
+        }
+        sbLn(out, "};")
+        out.push(10u8)
+
+        sbLn(out, "struct VSOut {")
+        sbLn(out, "  float4 op : SV_POSITION;")
+        val varLim = agalVaryingLimit(prog.version).toU32()
+        for (v in 0u32 until varLim) {
+          if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+            sbLn(out, "  float4 v$v : TEXCOORD$v;")
+          }
+        }
+        sbLn(out, "};")
+        out.push(10u8)
+
+        sbLn(out, "VSOut vs_main(VSIn inp) {")
+        sbLn(out, "  VSOut o;")
+        sbLn(out, "  o.op = float4(0.0, 0.0, 0.0, 1.0);")
+        for (v in 0u32 until varLim) {
+          if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+            sbLn(out, "  o.v$v = float4(0.0, 0.0, 0.0, 0.0);")
+          }
+        }
+        val tempLim = agalTempLimit(prog.version).toU32()
+        for (t in 0u32 until tempLim) {
+          if ((prog.usedTempsMask & (1u32 << t)) != 0u32) {
+            sbLn(out, "  float4 vt$t = float4(0.0, 0.0, 0.0, 0.0);")
+          }
+        }
+        emitInstructionBody(out, true, prog)
+        sbLn(out, "  return o;")
+        sbLn(out, "}")
+
+        return Ok(
+          AgalCompiledShader(
+            prog.version,
+            prog.shaderType,
+            "hlsl5",
+            "vs_main",
+            fromUtf8Lossy(out),
+            prog.ops.len.truncU32(),
+            prog.usedAttrsMask,
+            prog.usedVaryingsMask,
+            prog.usedSamplersMask,
+            prog.samplers.share()
+          )
+        )
+      }
+
+      // Fragment shader (ps_5_0)
+      sbLn(out, "// Auto-transpiled from Stage3D AGAL v${prog.version} Fragment Shader -> HLSL 5.0 (ps_5_0)")
+      sbLn(out, "cbuffer AgalCB : register(b0) {")
+      sbLn(out, "  float4 fc[$constCount];")
+      sbLn(out, "};")
+      out.push(10u8)
+
+      for (si in 0u64 until prog.samplers.len) {
+        val smp = prog.samplers[si].share()
+        val texTy = if (smp.dim == AGAL_DIM_CUBE) { "TextureCube" }
+          else if (smp.dim == AGAL_DIM_3D) { "Texture3D" }
+          else { "Texture2D" }
+        sbLn(out, "$texTy fs${smp.slot} : register(t${smp.slot});")
+        sbLn(out, "SamplerState ss${smp.slot} : register(s${smp.slot});")
+      }
+      if (prog.samplers.len > 0u64) { out.push(10u8) }
+
+      sbLn(out, "struct PSIn {")
+      sbLn(out, "  float4 pos : SV_POSITION;")
+      val varLim = agalVaryingLimit(prog.version).toU32()
+      for (v in 0u32 until varLim) {
+        if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+          sbLn(out, "  float4 v$v : TEXCOORD$v;")
+        }
+      }
+      sbLn(out, "};")
+      out.push(10u8)
+
+      val multiOut = prog.usesDepthOut || prog.maxColorOut > 0u8
+      if (multiOut) {
+        sbLn(out, "struct PSOut {")
+        val nCol = prog.maxColorOut.toU32() + 1u32
+        for (c in 0u32 until nCol) {
+          sbLn(out, "  float4 oc$c : SV_TARGET$c;")
+        }
+        if (prog.usesDepthOut) {
+          sbLn(out, "  float od : SV_Depth;")
+        }
+        sbLn(out, "};")
+        out.push(10u8)
+        sbLn(out, "PSOut ps_main(PSIn inp) {")
+        sbLn(out, "  PSOut o;")
+        for (c in 0u32 until nCol) {
+          sbLn(out, "  o.oc$c = float4(0.0, 0.0, 0.0, 1.0);")
+        }
+        if (prog.usesDepthOut) {
+          sbLn(out, "  o.od = 0.0;")
+        }
+      } else {
+        sbLn(out, "float4 ps_main(PSIn inp) : SV_TARGET {")
+        sbLn(out, "  float4 oc = float4(0.0, 0.0, 0.0, 1.0);")
+      }
+
+      val tempLim = agalTempLimit(prog.version).toU32()
+      for (t in 0u32 until tempLim) {
+        if ((prog.usedTempsMask & (1u32 << t)) != 0u32) {
+          sbLn(out, "  float4 ft$t = float4(0.0, 0.0, 0.0, 0.0);")
+        }
+      }
+      emitInstructionBody(out, true, prog)
+      if (multiOut) {
+        sbLn(out, "  return o;")
+      } else {
+        sbLn(out, "  return oc;")
+      }
+      sbLn(out, "}")
+
+      Ok(
+        AgalCompiledShader(
+          prog.version,
+          prog.shaderType,
+          "hlsl5",
+          "ps_main",
+          fromUtf8Lossy(out),
+          prog.ops.len.truncU32(),
+          prog.usedAttrsMask,
+          prog.usedVaryingsMask,
+          prog.usedSamplersMask,
+          prog.samplers.share()
+        )
+      )
+    }
+  }
+}
+
+// ---- 10. Target 2: WebGL2 GLSL ES 3.00 Transpiler (`agalToGlslEs3`) --------
+
+fun agalToGlslEs3(raw: &Bytes): Result<AgalCompiledShader, String> {
+  val parsed = agalParse(raw)
+  when (parsed) {
+    is Err -> { return Err(parsed.error.share()) }
+    is Ok -> {
+      val prog = parsed.value.share()
+      var out = Bytes.withCapacity(1024u64 + prog.ops.len * 64u64)
+      val constCount = agalConstLimit(prog.version, prog.shaderType)
+
+      sbLn(out, "#version 300 es")
+      sbLn(out, "precision highp float;")
+
+      var has3d = false
+      for (si in 0u64 until prog.samplers.len) {
+        if (prog.samplers[si].dim == AGAL_DIM_3D) { has3d = true }
+      }
+      if (has3d) {
+        sbLn(out, "precision highp sampler3D;")
+      }
+      out.push(10u8)
+
+      if (prog.shaderType == AGAL_TYPE_VERTEX) {
+        sbLn(out, "// Auto-transpiled from Stage3D AGAL v${prog.version} Vertex Shader -> GLSL ES 3.00")
+        for (a in 0u32 until 8u32) {
+          if ((prog.usedAttrsMask & (1u32 << a)) != 0u32) {
+            sbLn(out, "layout(location = $a) in vec4 va$a;")
+          }
+        }
+        sbLn(out, "uniform vec4 vc[$constCount];")
+        val varLim = agalVaryingLimit(prog.version).toU32()
+        for (v in 0u32 until varLim) {
+          if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+            sbLn(out, "out vec4 v$v;")
+          }
+        }
+        out.push(10u8)
+
+        sbLn(out, "void main() {")
+        sbLn(out, "  vec4 op = vec4(0.0, 0.0, 0.0, 1.0);")
+        for (v in 0u32 until varLim) {
+          if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+            sbLn(out, "  v$v = vec4(0.0);")
+          }
+        }
+        val tempLim = agalTempLimit(prog.version).toU32()
+        for (t in 0u32 until tempLim) {
+          if ((prog.usedTempsMask & (1u32 << t)) != 0u32) {
+            sbLn(out, "  vec4 vt$t = vec4(0.0);")
+          }
+        }
+        emitInstructionBody(out, false, prog)
+        sbLn(out, "  gl_Position = op;")
+        sbLn(out, "}")
+
+        return Ok(
+          AgalCompiledShader(
+            prog.version,
+            prog.shaderType,
+            "glsl_es3",
+            "main",
+            fromUtf8Lossy(out),
+            prog.ops.len.truncU32(),
+            prog.usedAttrsMask,
+            prog.usedVaryingsMask,
+            prog.usedSamplersMask,
+            prog.samplers.share()
+          )
+        )
+      }
+
+      // Fragment shader (GLSL ES 3.00)
+      sbLn(out, "// Auto-transpiled from Stage3D AGAL v${prog.version} Fragment Shader -> GLSL ES 3.00")
+      val varLim = agalVaryingLimit(prog.version).toU32()
+      for (v in 0u32 until varLim) {
+        if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+          sbLn(out, "in vec4 v$v;")
+        }
+      }
+      sbLn(out, "uniform vec4 fc[$constCount];")
+      for (si in 0u64 until prog.samplers.len) {
+        val smp = prog.samplers[si].share()
+        val smpTy = if (smp.dim == AGAL_DIM_CUBE) { "samplerCube" }
+          else if (smp.dim == AGAL_DIM_3D) { "sampler3D" }
+          else { "sampler2D" }
+        sbLn(out, "uniform $smpTy fs${smp.slot};")
+      }
+      if (prog.maxColorOut > 0u8) {
+        val nCol = prog.maxColorOut.toU32() + 1u32
+        for (c in 0u32 until nCol) {
+          sbLn(out, "layout(location = $c) out vec4 oc$c;")
+        }
+      } else {
+        sbLn(out, "layout(location = 0) out vec4 oc;")
+      }
+      out.push(10u8)
+
+      sbLn(out, "void main() {")
+      if (prog.maxColorOut > 0u8) {
+        val nCol = prog.maxColorOut.toU32() + 1u32
+        for (c in 0u32 until nCol) {
+          sbLn(out, "  oc$c = vec4(0.0, 0.0, 0.0, 1.0);")
+        }
+      } else {
+        sbLn(out, "  oc = vec4(0.0, 0.0, 0.0, 1.0);")
+      }
+      val tempLim = agalTempLimit(prog.version).toU32()
+      for (t in 0u32 until tempLim) {
+        if ((prog.usedTempsMask & (1u32 << t)) != 0u32) {
+          sbLn(out, "  vec4 ft$t = vec4(0.0);")
+        }
+      }
+      emitInstructionBody(out, false, prog)
+      sbLn(out, "}")
+
+      Ok(
+        AgalCompiledShader(
+          prog.version,
+          prog.shaderType,
+          "glsl_es3",
+          "main",
+          fromUtf8Lossy(out),
+          prog.ops.len.truncU32(),
+          prog.usedAttrsMask,
+          prog.usedVaryingsMask,
+          prog.usedSamplersMask,
+          prog.samplers.share()
+        )
+      )
+    }
+  }
+}
+
+// ---- 11. Binary AGAL Assembler Helpers & Demo Cube Shaders -----------------
+
+fun agalAsmHeader(out: &mut Buf<U8>, version: U32, shaderType: U8) {
+  binPushU8(out, AGAL_MAGIC)
+  binPushU32(out, version)
+  binPushU8(out, AGAL_SHADER_TAG)
+  binPushU8(out, shaderType)
+}
+
+fun agalAsmOp(out: &mut Buf<U8>, opcode: U32, dest: U32, src1: U64, src2: U64) {
+  binPushU32(out, opcode)
+  binPushU32(out, dest)
+  binPushU64(out, src1)
+  binPushU64(out, src2)
+}
+
+// Builds a standard AGAL v1 colored 3D cube shader pair:
+//   Vertex:   m44 op, va0, vc0
+//             mov v0, va1
+//   Fragment: mov oc, v0
+fun agalBuildDemoCubeShaders(): AgalDemoShaderPair {
+  var vs = Bytes.withCapacity(7u64 + 48u64)
+  agalAsmHeader(vs, AGAL_VERSION_1, AGAL_TYPE_VERTEX)
+  agalAsmOp(
+    vs,
+    AGAL_OP_M44,
+    agalPackDest(AGAL_REG_OUT, 0u16, AGAL_MASK_XYZW),
+    agalPackSrcDirect(AGAL_REG_VA, 0u16, AGAL_SWIZ_XYZW),
+    agalPackSrcDirect(AGAL_REG_CONST, 0u16, AGAL_SWIZ_XYZW)
+  )
+  agalAsmOp(
+    vs,
+    AGAL_OP_MOV,
+    agalPackDest(AGAL_REG_VARYING, 0u16, AGAL_MASK_XYZW),
+    agalPackSrcDirect(AGAL_REG_VA, 1u16, AGAL_SWIZ_XYZW),
+    0u64
+  )
+
+  var fs = Bytes.withCapacity(7u64 + 24u64)
+  agalAsmHeader(fs, AGAL_VERSION_1, AGAL_TYPE_FRAGMENT)
+  agalAsmOp(
+    fs,
+    AGAL_OP_MOV,
+    agalPackDest(AGAL_REG_OUT, 0u16, AGAL_MASK_XYZW),
+    agalPackSrcDirect(AGAL_REG_VARYING, 0u16, AGAL_SWIZ_XYZW),
+    0u64
+  )
+
+  AgalDemoShaderPair(vs, fs)
+}
+
+// Builds a textured AGAL v1 3D cube shader pair:
+//   Vertex:   m44 op, va0, vc0
+//             mov v0, va1
+//   Fragment: tex oc, v0, fs0 <2d,rgba,clamp,linear,mipnone>
+fun agalBuildTexturedCubeShaders(): AgalDemoShaderPair {
+  var vs = Bytes.withCapacity(7u64 + 48u64)
+  agalAsmHeader(vs, AGAL_VERSION_1, AGAL_TYPE_VERTEX)
+  agalAsmOp(
+    vs,
+    AGAL_OP_M44,
+    agalPackDest(AGAL_REG_OUT, 0u16, AGAL_MASK_XYZW),
+    agalPackSrcDirect(AGAL_REG_VA, 0u16, AGAL_SWIZ_XYZW),
+    agalPackSrcDirect(AGAL_REG_CONST, 0u16, AGAL_SWIZ_XYZW)
+  )
+  agalAsmOp(
+    vs,
+    AGAL_OP_MOV,
+    agalPackDest(AGAL_REG_VARYING, 0u16, AGAL_MASK_XYZW),
+    agalPackSrcDirect(AGAL_REG_VA, 1u16, AGAL_SWIZ_XYZW),
+    0u64
+  )
+
+  var fs = Bytes.withCapacity(7u64 + 24u64)
+  agalAsmHeader(fs, AGAL_VERSION_1, AGAL_TYPE_FRAGMENT)
+  agalAsmOp(
+    fs,
+    AGAL_OP_TEX,
+    agalPackDest(AGAL_REG_OUT, 0u16, AGAL_MASK_XYZW),
+    agalPackSrcDirect(AGAL_REG_VARYING, 0u16, AGAL_SWIZ_XYZW),
+    agalPackSampler(0u16, AGAL_DIM_2D, AGAL_FMT_RGBA, AGAL_WRAP_CLAMP, AGAL_FILTER_LINEAR, AGAL_MIP_NONE, 0u8, 0i32)
+  )
+
+  AgalDemoShaderPair(vs, fs)
+}

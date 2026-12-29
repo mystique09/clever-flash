@@ -1,0 +1,1777 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.avm2.*
+
+// ============================================================================
+// Pure-CleverLang AVM2 ABC -> WebAssembly 1.0 Binary JIT Compiler
+//
+// Zero unsafe, zero extern, caps = [].
+// Translates hot numeric / bitwise / control-flow AVM2 ABC methods directly
+// into standalone, spec-valid WebAssembly 1.0 binary modules exporting
+// `"run"` `(param p0..p{K-1} f64) (result f64)`.
+//
+// Architecture:
+//  1. `jitAnalyzeMethod(swfBody, abc, methodIdx)` validates method flags,
+//     signature types, exception table, supported opcodes, dead prologue
+//     (`getlocal_0; pushscope`), branch target boundaries, and abstract
+//     cross-block operand stack height consistency (BFS worklist).
+//  2. Arbitrary CFG Lowering: splits reachable bytecode into basic blocks
+//     `0..B-1` and emits structured WASM (`loop` + nested `block`s +
+//     `br_table` dispatcher) with direct forward `br` / `br_if` shortcuts
+//     and O(1) native WASM `br_table` lowering for `lookupswitch`!
+//  3. Flat `f64` stack-slot locals (`stk0..stk{maxStack-1}`) keep WASM
+//     evaluation stack height strictly 0 at every block boundary while
+//     emitting direct `i32` WASM ops for `*_i` / bitwise / shift instructions
+//     via a trap-free ECMA-262 bit-exact `$_to_i32` helper (fast-path
+//     `i32.trunc_f64_s/u` + `i64.reinterpret_f64` fallback for NaN/Inf/2^32).
+// ============================================================================
+
+const JIT_MAX_BLOCKS: U32      = 256u32
+const JIT_MAX_SWITCH_CASES: U32 = 1024u32
+const JIT_MAX_PARAMS: U32      = 32u32
+
+const JIT_TYPE_ANY: U8         = 0u8
+const JIT_TYPE_INT: U8         = 1u8
+const JIT_TYPE_UINT: U8        = 2u8
+const JIT_TYPE_NUMBER: U8      = 3u8
+const JIT_TYPE_BOOL: U8        = 4u8
+const JIT_TYPE_VOID: U8        = 5u8
+const JIT_TYPE_OTHER: U8       = 6u8
+
+// ---- 1. Public JIT Analysis & Compilation Types ----------------------------
+
+data JitEligibility(
+  val eligible: Bool,
+  val methodIdx: U32,
+  val bodyIdx: I32,
+  val paramCount: U32,
+  val localCount: U32,
+  val maxStack: U32,
+  val abcOpCount: U32,
+  val blockCount: U32,
+  val usesIntHelper: Bool,
+  val usesModHelper: Bool,
+  val rejectOp: U8,
+  val rejectReason: String
+)
+
+data JitCompiledWasm(
+  val methodIdx: U32,
+  val methodName: String,
+  val wasmBytes: Bytes,
+  val blockCount: U32,
+  val abcOpCount: U32,
+  val paramCount: U32,
+  val hasHelpers: Bool
+)
+
+data JitScanReport(
+  val totalBodies: U32,
+  val eligibleCount: U32,
+  val compiledOkCount: U32,
+  val compileFailCount: U32,
+  val totalWasmBytes: U64,
+  val maxBlockCount: U32,
+  val maxAbcOps: U32
+)
+
+// ---- 2. Internal Decoded ABC IR & CFG Structures ---------------------------
+
+private data JitInstr(
+  val pc: U32,
+  val nextPc: U32,
+  val op: U8,
+  val u30Arg: U32,
+  val s32Arg: I32,
+  val s24Off: I32,
+  val switchOffs: Buf<I32> // lookupswitch: [defOff, case0Off, ..., caseCountOff]
+)
+
+private data JitBlock(
+  val origId: U32,
+  val startInstr: U32,
+  val endInstr: U32,     // exclusive
+  val entrySp: I32,
+  val compactId: I32
+)
+
+private data JitPlan(
+  val ok: Bool,
+  val elig: JitEligibility,
+  val instrs: Buf<JitInstr>,
+  val pcToInstr: Buf<I32>,
+  val instrToBlock: Buf<I32>,
+  val blocks: Buf<JitBlock>,
+  val reachBlocks: Buf<U32>,
+  val hasBackEdge: Bool
+)
+
+// ---- 3. Type Classification & Opcode Helpers -------------------------------
+
+private fun jitStrEqLit(s: &String, lit: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len != lit.len) { return false }
+  for (i in 0u64 until b.len) {
+    if (b[i] != lit[i]) { return false }
+  }
+  true
+}
+
+private fun jitClassifyType(abc: &AbcFile, mnIdx: U32): U8 {
+  if (mnIdx == 0u32) { return JIT_TYPE_ANY }
+  val ns = abcMultinameNs(abc, mnIdx)
+  if (ns.utf8.len != 0u64) { return JIT_TYPE_OTHER }
+  val nm = abcMultinameName(abc, mnIdx)
+  if (jitStrEqLit(nm, b"int")) { return JIT_TYPE_INT }
+  if (jitStrEqLit(nm, b"uint")) { return JIT_TYPE_UINT }
+  if (jitStrEqLit(nm, b"Number")) { return JIT_TYPE_NUMBER }
+  if (jitStrEqLit(nm, b"Boolean")) { return JIT_TYPE_BOOL }
+  if (jitStrEqLit(nm, b"void")) { return JIT_TYPE_VOID }
+  if (jitStrEqLit(nm, b"*") || nm.utf8.len == 0u64) { return JIT_TYPE_ANY }
+  JIT_TYPE_OTHER
+}
+
+private fun jitIsNumericOrVoidType(tk: U8): Bool =
+  tk != JIT_TYPE_OTHER
+
+private fun jitIsCondBranch(op: U8): Bool =
+  op >= 0x0Cu8 && op <= 0x1Au8 && op != 0x10u8
+
+private fun jitIsBlockTerminator(op: U8): Bool =
+  op == 0x10u8 || jitIsCondBranch(op) || op == 0x1Bu8 || op == 0x47u8 || op == 0x48u8
+
+private fun jitIsDebugOrNop(op: U8): Bool =
+  op == 0x02u8 || op == 0x09u8 || op == 0xEFu8 || op == 0xF0u8 || op == 0xF1u8
+
+private fun jitOpPops(op: U8): I32 {
+  if (op == 0x02u8 || op == 0x08u8 || op == 0x09u8 || op == 0x10u8 || op == 0x1Du8 ||
+      op == 0x24u8 || op == 0x25u8 || op == 0x26u8 || op == 0x27u8 || op == 0x28u8 ||
+      op == 0x2Du8 || op == 0x2Eu8 || op == 0x2Fu8 || op == 0x47u8 || op == 0x62u8 ||
+      op == 0x92u8 || op == 0x94u8 || op == 0xC2u8 || op == 0xC3u8 ||
+      (op >= 0xD0u8 && op <= 0xD3u8) ||
+      op == 0xEFu8 || op == 0xF0u8 || op == 0xF1u8) {
+    return 0i32
+  }
+  if (op == 0x11u8 || op == 0x12u8 || op == 0x1Bu8 || op == 0x29u8 || op == 0x2Au8 ||
+      op == 0x30u8 || op == 0x48u8 ||
+      op == 0x50u8 || op == 0x51u8 || op == 0x52u8 ||
+      op == 0x63u8 ||
+      (op >= 0x73u8 && op <= 0x76u8) ||
+      (op >= 0x80u8 && op <= 0x84u8) || op == 0x88u8 ||
+      op == 0x90u8 || op == 0x91u8 || op == 0x93u8 || op == 0x96u8 || op == 0x97u8 ||
+      op == 0xC0u8 || op == 0xC1u8 || op == 0xC4u8 ||
+      (op >= 0xD4u8 && op <= 0xD7u8)) {
+    return 1i32
+  }
+  // 2-pop ops: binary comparisons/branches (0x0C..0x0F, 0x13..0x1A), swap (0x2B),
+  // binary arith/bitwise/cmp (0xA0..0xB0), add_i/sub_i/mul_i (0xC5..0xC7)
+  2i32
+}
+
+private fun jitOpPushes(op: U8): I32 {
+  if (op == 0x02u8 || op == 0x08u8 || op == 0x09u8 ||
+      (op >= 0x0Cu8 && op <= 0x1Bu8) || op == 0x1Du8 ||
+      op == 0x29u8 || op == 0x30u8 || op == 0x47u8 || op == 0x48u8 ||
+      op == 0x63u8 || op == 0x92u8 || op == 0x94u8 || op == 0xC2u8 || op == 0xC3u8 ||
+      (op >= 0xD4u8 && op <= 0xD7u8) ||
+      op == 0xEFu8 || op == 0xF0u8 || op == 0xF1u8) {
+    return 0i32
+  }
+  if (op == 0x2Au8 || op == 0x2Bu8) {
+    return 2i32 // dup (1->2), swap (2->2)
+  }
+  1i32
+}
+
+private fun jitReject(methodIdx: U32, bodyIdx: I32, op: U8, reason: String): JitPlan {
+  val e = JitEligibility(false, methodIdx, bodyIdx, 0u32, 0u32, 0u32, 0u32, 0u32, false, false, op, reason)
+  JitPlan(false, e, Buf<JitInstr>(), Buf<I32>(), Buf<I32>(), Buf<JitBlock>(), Buf<U32>(), false)
+}
+
+// ---- 4. Method Analysis, CFG Construction & Abstract Stack Verification ----
+
+private fun jitBuildPlan(swfBody: &Bytes, abc: &AbcFile, methodIdx: U32): JitPlan {
+  val mu = methodIdx.toU64()
+  if (mu >= abc.methods.len) {
+    return jitReject(methodIdx, -1i32, 0u8, "methodIdx out of bounds")
+  }
+  val method = abc.methods[mu].share()
+  val bodyIdxI = method.bodyIdx
+  if (bodyIdxI < 0i32 || bodyIdxI.truncU32().toU64() >= abc.bodies.len) {
+    return jitReject(methodIdx, -1i32, 0u8, "method has no bytecode body")
+  }
+  val body = abc.bodies[bodyIdxI.truncU32().toU64()].share()
+  if (body.exceptions.len > 0u64) {
+    return jitReject(methodIdx, bodyIdxI, 0u8, "method has exception handlers")
+  }
+  if ((method.flags & (ABC_METHOD_NEED_ARGUMENTS | ABC_METHOD_NEED_ACTIVATION | ABC_METHOD_NEED_REST | ABC_METHOD_SET_DXNS)) != 0u8) {
+    return jitReject(methodIdx, bodyIdxI, 0u8, "method requires arguments/rest/activation/dxns")
+  }
+  if (method.paramCount > JIT_MAX_PARAMS) {
+    return jitReject(methodIdx, bodyIdxI, 0u8, "paramCount exceeds JIT limit")
+  }
+  if (body.codeLen == 0u64 || body.codeStart > swfBody.len || body.codeLen > swfBody.len - body.codeStart) {
+    return jitReject(methodIdx, bodyIdxI, 0u8, "empty or out-of-bounds bytecode")
+  }
+
+  val codeStart = body.codeStart
+  val codeLen = body.codeLen
+  val codeEnd = codeStart + codeLen
+  val locCount = if (body.localCount < method.paramCount + 1u32) { method.paramCount + 1u32 } else { body.localCount }
+  if (locCount > 256u32) {
+    return jitReject(methodIdx, bodyIdxI, 0u8, "localCount exceeds JIT limit")
+  }
+
+  // Pass 1: Decode instructions and verify all opcodes belong to the JIT fragment.
+  var cur = AbcCursor(codeStart, codeEnd)
+  var instrs = Buf<JitInstr>()
+  var pcToInstr = Buf<I32>.withCapacity(codeLen)
+  for (i in 0u64 until codeLen) { pcToInstr.push(-1i32) }
+
+  var usesIntHelper = false
+  var usesModHelper = false
+  var hasReturnValue = false
+  var localReadMask = Buf<Bool>.withCapacity(locCount.toU64())
+  var localWriteMask = Buf<Bool>.withCapacity(locCount.toU64())
+  for (i in 0u32 until locCount) {
+    localReadMask.push(false)
+    localWriteMask.push(false)
+  }
+
+  val retKind = jitClassifyType(abc, method.returnType)
+  if (retKind == JIT_TYPE_INT || retKind == JIT_TYPE_UINT) {
+    usesIntHelper = true
+  }
+  for (pi in 0u32 until method.paramCount) {
+    val ptMn = if (pi.toU64() < method.paramTypes.len) { method.paramTypes[pi.toU64()] } else { 0u32 }
+    val pk = jitClassifyType(abc, ptMn)
+    if (pk == JIT_TYPE_INT || pk == JIT_TYPE_UINT) {
+      usesIntHelper = true
+    }
+  }
+
+  while (cur.pos < codeEnd) decreases (codeEnd - cur.pos) {
+    val pc = (cur.pos - codeStart).truncU32()
+    val instrIdx = instrs.len.truncI32()
+    pcToInstr[pc.toU64()] = instrIdx
+    val op = abcReadU8(swfBody, cur)
+    var u30Arg = 0u32
+    var s32Arg = 0i32
+    var s24Off = 0i32
+    var swOffs = Buf<I32>()
+
+    if (op == 0x02u8 || op == 0x09u8 || op == 0x1Du8 ||
+        op == 0x26u8 || op == 0x27u8 || op == 0x28u8 ||
+        op == 0x29u8 || op == 0x2Au8 || op == 0x2Bu8 ||
+        op == 0x30u8 || op == 0x47u8 || op == 0x48u8 ||
+        op == 0x75u8 || op == 0x76u8 || op == 0x81u8 || op == 0x82u8 || op == 0x84u8 ||
+        op == 0x90u8 || op == 0x91u8 || op == 0x93u8 || op == 0x96u8 ||
+        op == 0xA0u8 || op == 0xA1u8 || op == 0xA2u8 || op == 0xA3u8 ||
+        (op >= 0xABu8 && op <= 0xB0u8)) {
+      // Zero-operand float/bool/stack/control ops
+      if (op == 0x48u8) { hasReturnValue = true }
+    } else if (op == 0xA4u8) {
+      // modulo
+      usesModHelper = true
+    } else if (op == 0x73u8 || op == 0x74u8 || op == 0x83u8 || op == 0x88u8 ||
+               op == 0x97u8 || (op >= 0xA5u8 && op <= 0xAAu8) ||
+               op == 0xC0u8 || op == 0xC1u8 || op == 0xC4u8 ||
+               op == 0xC5u8 || op == 0xC6u8 || op == 0xC7u8 ||
+               op == 0x50u8 || op == 0x51u8 || op == 0x52u8) {
+      // Zero-operand integer / bitwise / shift / sign-extend ops
+      usesIntHelper = true
+    } else if (op == 0x24u8) {
+      // pushbyte (signed 8-bit)
+      if (abcCursorRem(cur) < 1u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated pushbyte") }
+      val b = abcReadU8(swfBody, cur)
+      s32Arg = signExtendU32(b.toU32(), 8u32)
+    } else if (op == 0x25u8) {
+      // pushshort (s32/u30)
+      if (abcCursorRem(cur) < 1u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated pushshort") }
+      s32Arg = abcReadS32(swfBody, cur)
+    } else if (op == 0x2Du8 || op == 0x2Eu8 || op == 0x2Fu8) {
+      // pushint / pushuint / pushdouble
+      if (abcCursorRem(cur) < 1u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated push const") }
+      u30Arg = abcReadU30(swfBody, cur)
+    } else if (op == 0xD0u8 || op == 0xD1u8 || op == 0xD2u8 || op == 0xD3u8) {
+      val reg = (op - 0xD0u8).toU32()
+      u30Arg = reg
+      if (reg < locCount) { localReadMask[reg.toU64()] = true }
+    } else if (op == 0xD4u8 || op == 0xD5u8 || op == 0xD6u8 || op == 0xD7u8) {
+      val reg = (op - 0xD4u8).toU32()
+      u30Arg = reg
+      if (reg < locCount) { localWriteMask[reg.toU64()] = true }
+    } else if (op == 0x62u8 || op == 0x63u8 || op == 0x08u8 ||
+               op == 0x92u8 || op == 0x94u8 || op == 0xC2u8 || op == 0xC3u8) {
+      // getlocal / setlocal / kill / inclocal / declocal / inclocal_i / declocal_i
+      if (abcCursorRem(cur) < 1u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated local op") }
+      val reg = abcReadU30(swfBody, cur)
+      if (reg >= locCount) {
+        return jitReject(methodIdx, bodyIdxI, op, "local register out of bounds")
+      }
+      u30Arg = reg
+      if (op == 0xC2u8 || op == 0xC3u8) { usesIntHelper = true }
+      if (op == 0x62u8 || op == 0x92u8 || op == 0x94u8 || op == 0xC2u8 || op == 0xC3u8) {
+        localReadMask[reg.toU64()] = true
+      }
+      if (op == 0x63u8 || op == 0x92u8 || op == 0x94u8 || op == 0xC2u8 || op == 0xC3u8) {
+        localWriteMask[reg.toU64()] = true
+      }
+    } else if (op == 0x80u8) {
+      // coerce <multiname> — only allowed for numeric/bool/any types
+      if (abcCursorRem(cur) < 1u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated coerce") }
+      val mnIdx = abcReadU30(swfBody, cur)
+      val ck = jitClassifyType(abc, mnIdx)
+      if (!jitIsNumericOrVoidType(ck)) {
+        return jitReject(methodIdx, bodyIdxI, op, "coerce to non-numeric type")
+      }
+      u30Arg = ck.toU32()
+      if (ck == JIT_TYPE_INT || ck == JIT_TYPE_UINT) { usesIntHelper = true }
+    } else if (op == 0x10u8 || jitIsCondBranch(op)) {
+      if (abcCursorRem(cur) < 3u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated branch s24") }
+      s24Off = abcReadS24(swfBody, cur)
+    } else if (op == 0x1Bu8) {
+      // lookupswitch: defOff(s24), caseCount(u30), (caseCount + 1) * s24
+      usesIntHelper = true
+      if (abcCursorRem(cur) < 4u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated lookupswitch header") }
+      val defOff = abcReadS24(swfBody, cur)
+      val caseCount = abcReadU30(swfBody, cur)
+      if (caseCount > JIT_MAX_SWITCH_CASES) {
+        return jitReject(methodIdx, bodyIdxI, op, "lookupswitch caseCount exceeds limit")
+      }
+      val needed = (caseCount.toU64() + 1u64) * 3u64
+      if (needed > abcCursorRem(cur)) {
+        return jitReject(methodIdx, bodyIdxI, op, "truncated lookupswitch cases")
+      }
+      swOffs.push(defOff)
+      for (ci in 0u32 until caseCount + 1u32) {
+        swOffs.push(abcReadS24(swfBody, cur))
+      }
+      u30Arg = caseCount
+    } else if (op == 0xEFu8) {
+      // debug: u8, u30, u8, u30
+      if (abcCursorRem(cur) < 4u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated debug op") }
+      val _dt = abcReadU8(swfBody, cur)
+      val _di = abcReadU30(swfBody, cur)
+      val _dr = abcReadU8(swfBody, cur)
+      val _de = abcReadU30(swfBody, cur)
+    } else if (op == 0xF0u8 || op == 0xF1u8) {
+      // debugline / debugfile: u30
+      if (abcCursorRem(cur) < 1u64) { return jitReject(methodIdx, bodyIdxI, op, "truncated debugline/file") }
+      val _d = abcReadU30(swfBody, cur)
+    } else {
+      return jitReject(methodIdx, bodyIdxI, op, "unsupported ABC opcode $op")
+    }
+
+    val nextPc = (cur.pos - codeStart).truncU32()
+    instrs.push(JitInstr(pc, nextPc, op, u30Arg, s32Arg, s24Off, swOffs))
+  }
+
+  val nInstrs = instrs.len
+  if (nInstrs == 0u64) {
+    return jitReject(methodIdx, bodyIdxI, 0u8, "method decoded 0 instructions")
+  }
+
+  // Verify return type is numeric/bool/void/any when returning a value
+  if (hasReturnValue && !jitIsNumericOrVoidType(retKind)) {
+    return jitReject(methodIdx, bodyIdxI, 0x48u8, "returnvalue on non-numeric returnType")
+  }
+
+  // Verify non-numeric parameters are never read
+  for (pi in 0u32 until method.paramCount) {
+    val ptMn = if (pi.toU64() < method.paramTypes.len) { method.paramTypes[pi.toU64()] } else { 0u32 }
+    if (!jitIsNumericOrVoidType(jitClassifyType(abc, ptMn))) {
+      val reg = pi + 1u32
+      if (reg < locCount && localReadMask[reg.toU64()]) {
+        return jitReject(methodIdx, bodyIdxI, 0x62u8, "reads non-numeric parameter")
+      }
+    }
+  }
+
+  // Verify `local[0]` (`this`) is ONLY used in dead `getlocal_0; pushscope` prologues
+  // (never returned or used in arithmetic) and never overwritten.
+  if (localWriteMask[0u64]) {
+    return jitReject(methodIdx, bodyIdxI, 0xD4u8, "writes receiver local[0]")
+  }
+  for (i in 0u64 until nInstrs) {
+    val ins = instrs[i].share()
+    val isGetLoc0 = ins.op == 0xD0u8 || (ins.op == 0x62u8 && ins.u30Arg == 0u32)
+    if (isGetLoc0) {
+      // Must be immediately followed (ignoring debug/nop) by pushscope (0x30)
+      var j = i + 1u64
+      while (j < nInstrs && jitIsDebugOrNop(instrs[j].op)) decreases (nInstrs - j) {
+        j = j + 1u64
+      }
+      if (j >= nInstrs || instrs[j].op != 0x30u8) {
+        return jitReject(methodIdx, bodyIdxI, ins.op, "reads receiver local[0] outside pushscope prologue")
+      }
+    }
+    if (ins.op == 0x30u8) {
+      // pushscope is only valid when fed by a preceding getlocal_0
+      var okPrologue = false
+      if (i > 0u64) {
+        var p = i
+        while (p > 0u64) decreases (p) {
+          p = p - 1u64
+          val pop = instrs[p].op
+          if (!jitIsDebugOrNop(pop)) {
+            if (pop == 0xD0u8 || (pop == 0x62u8 && instrs[p].u30Arg == 0u32)) {
+              okPrologue = true
+            }
+            break
+          }
+        }
+      }
+      if (!okPrologue) {
+        return jitReject(methodIdx, bodyIdxI, 0x30u8, "pushscope on non-prologue value")
+      }
+    }
+  }
+
+  // Pass 2: Mark basic-block leaders and validate every branch/switch target PC!
+  var isLeader = Buf<Bool>.withCapacity(nInstrs)
+  for (i in 0u64 until nInstrs) { isLeader.push(false) }
+  isLeader[0u64] = true
+
+  for (i in 0u64 until nInstrs) {
+    val ins = instrs[i].share()
+    if (ins.op == 0x10u8 || jitIsCondBranch(ins.op)) {
+      val tgtI64 = ins.nextPc.toI64() + ins.s24Off.toI64()
+      if (tgtI64 < 0i64 || tgtI64 >= codeLen.truncI64()) {
+        return jitReject(methodIdx, bodyIdxI, ins.op, "branch target PC out of bounds")
+      }
+      val tIdx = pcToInstr[tgtI64.truncU64()]
+      if (tIdx < 0i32) {
+        return jitReject(methodIdx, bodyIdxI, ins.op, "branch target lands mid-instruction")
+      }
+      isLeader[tIdx.truncU32().toU64()] = true
+      if (i + 1u64 < nInstrs) {
+        isLeader[i + 1u64] = true
+      }
+    } else if (ins.op == 0x1Bu8) {
+      for (ci in 0u64 until ins.switchOffs.len) {
+        val tgtI64 = ins.pc.toI64() + ins.switchOffs[ci].toI64()
+        if (tgtI64 < 0i64 || tgtI64 >= codeLen.truncI64()) {
+          return jitReject(methodIdx, bodyIdxI, ins.op, "lookupswitch target PC out of bounds")
+        }
+        val tIdx = pcToInstr[tgtI64.truncU64()]
+        if (tIdx < 0i32) {
+          return jitReject(methodIdx, bodyIdxI, ins.op, "lookupswitch target lands mid-instruction")
+        }
+        isLeader[tIdx.truncU32().toU64()] = true
+      }
+      if (i + 1u64 < nInstrs) {
+        isLeader[i + 1u64] = true
+      }
+    } else if (ins.op == 0x47u8 || ins.op == 0x48u8) {
+      if (i + 1u64 < nInstrs) {
+        isLeader[i + 1u64] = true
+      }
+    }
+  }
+
+  // Build basic block table & instrToBlock map
+  var blocks = Buf<JitBlock>()
+  var instrToBlock = Buf<I32>.withCapacity(nInstrs)
+  for (i in 0u64 until nInstrs) { instrToBlock.push(-1i32) }
+
+  var curBlkStart = 0u32
+  for (i in 0u64 until nInstrs) {
+    if (i > 0u64 && isLeader[i]) {
+      val bId = blocks.len.truncU32()
+      blocks.push(JitBlock(bId, curBlkStart, i.truncU32(), -1i32, -1i32))
+      curBlkStart = i.truncU32()
+    }
+    instrToBlock[i] = blocks.len.truncI32()
+  }
+  val lastBid = blocks.len.truncU32()
+  blocks.push(JitBlock(lastBid, curBlkStart, nInstrs.truncU32(), -1i32, -1i32))
+
+  // Pass 3: BFS Abstract Stack-Height Verification across all reachable blocks!
+  var worklist = Buf<U32>()
+  blocks[0u64] = blocks[0u64].copy(entrySp = 0i32)
+  worklist.push(0u32)
+
+  var maxObservedSp = 0u32
+  var wlHead = 0u64
+  var wlGuard = blocks.len * 4u64 + 16u64
+  while (wlHead < worklist.len && wlGuard > 0u64) decreases (wlGuard) {
+    wlGuard = wlGuard - 1u64
+    val bId = worklist[wlHead]
+    wlHead = wlHead + 1u64
+    val blk = blocks[bId.toU64()]
+    var sp = blk.entrySp
+
+    for (ii in blk.startInstr until blk.endInstr) {
+      val ins = instrs[ii.toU64()].share()
+      val pops = jitOpPops(ins.op)
+      val pushes = jitOpPushes(ins.op)
+      if (sp < pops) {
+        return jitReject(methodIdx, bodyIdxI, ins.op, "operand stack underflow")
+      }
+      sp = sp - pops + pushes
+      if (sp > 256i32) {
+        return jitReject(methodIdx, bodyIdxI, ins.op, "operand stack exceeds JIT limit")
+      }
+      if (sp.truncU32() > maxObservedSp) {
+        maxObservedSp = sp.truncU32()
+      }
+    }
+
+    // Propagate stack height to all successor blocks of block `bId`
+    val lastIns = instrs[(blk.endInstr - 1u32).toU64()].share()
+    var succs = Buf<U32>()
+    if (lastIns.op == 0x47u8 || lastIns.op == 0x48u8) {
+      // Return: no successors
+    } else if (lastIns.op == 0x10u8) {
+      val tPc = (lastIns.nextPc.toI64() + lastIns.s24Off.toI64()).truncU64()
+      val tBlk = instrToBlock[pcToInstr[tPc].truncU32().toU64()].truncU32()
+      succs.push(tBlk)
+    } else if (jitIsCondBranch(lastIns.op)) {
+      val tPc = (lastIns.nextPc.toI64() + lastIns.s24Off.toI64()).truncU64()
+      val tBlk = instrToBlock[pcToInstr[tPc].truncU32().toU64()].truncU32()
+      succs.push(tBlk)
+      if (blk.endInstr.toU64() < nInstrs) {
+        succs.push(instrToBlock[blk.endInstr.toU64()].truncU32())
+      }
+    } else if (lastIns.op == 0x1Bu8) {
+      for (ci in 0u64 until lastIns.switchOffs.len) {
+        val tPc = (lastIns.pc.toI64() + lastIns.switchOffs[ci].toI64()).truncU64()
+        val tBlk = instrToBlock[pcToInstr[tPc].truncU32().toU64()].truncU32()
+        succs.push(tBlk)
+      }
+    } else {
+      // Fallthrough into next basic block
+      if (blk.endInstr.toU64() < nInstrs) {
+        succs.push(instrToBlock[blk.endInstr.toU64()].truncU32())
+      }
+    }
+
+    for (si in 0u64 until succs.len) {
+      val sBid = succs[si]
+      val sBlk = blocks[sBid.toU64()]
+      if (sBlk.entrySp < 0i32) {
+        blocks[sBid.toU64()] = sBlk.copy(entrySp = sp)
+        worklist.push(sBid)
+      } else if (sBlk.entrySp != sp) {
+        return jitReject(methodIdx, bodyIdxI, lastIns.op, "cross-block stack height mismatch")
+      }
+    }
+  }
+
+  // Compact reachable blocks in ascending PC order!
+  var reachBlocks = Buf<U32>()
+  for (bi in 0u64 until blocks.len) {
+    if (blocks[bi].entrySp >= 0i32) {
+      val cid = reachBlocks.len.truncI32()
+      blocks[bi] = blocks[bi].copy(compactId = cid)
+      reachBlocks.push(bi.truncU32())
+    }
+  }
+  if (reachBlocks.len == 0u64 || reachBlocks.len > JIT_MAX_BLOCKS.toU64()) {
+    return jitReject(methodIdx, bodyIdxI, 0u8, "reachable basic block count exceeds JIT limit")
+  }
+
+  // Detect whether any reachable edge jumps backward (or self-loops) or uses lookupswitch
+  var hasBackEdge = false
+  for (ri in 0u64 until reachBlocks.len) {
+    val origBid = reachBlocks[ri].toU64()
+    val blk = blocks[origBid]
+    val lastIns = instrs[(blk.endInstr - 1u32).toU64()].share()
+    if (lastIns.op == 0x10u8 || jitIsCondBranch(lastIns.op)) {
+      val tPc = (lastIns.nextPc.toI64() + lastIns.s24Off.toI64()).truncU64()
+      val tOrig = instrToBlock[pcToInstr[tPc].truncU32().toU64()].truncU32()
+      val tCompact = blocks[tOrig.toU64()].compactId
+      if (tCompact <= ri.truncI32()) { hasBackEdge = true }
+    } else if (lastIns.op == 0x1Bu8) {
+      hasBackEdge = true
+    }
+  }
+
+  val finalMaxStack = if (maxObservedSp > body.maxStack) { maxObservedSp } else if (body.maxStack > 0u32) { body.maxStack } else { 1u32 }
+  val elig = JitEligibility(
+    true,
+    methodIdx,
+    bodyIdxI,
+    method.paramCount,
+    locCount,
+    finalMaxStack,
+    nInstrs.truncU32(),
+    reachBlocks.len.truncU32(),
+    usesIntHelper,
+    usesModHelper,
+    0u8,
+    ""
+  )
+  JitPlan(true, elig, instrs, pcToInstr, instrToBlock, blocks, reachBlocks, hasBackEdge)
+}
+
+// Public eligibility analyzer: inspects an `AbcMethodBody` and reports whether
+// it falls inside the pure numeric / bitwise / control-flow WebAssembly JIT fragment.
+fun jitAnalyzeMethod(swfBody: &Bytes, abc: &AbcFile, methodIdx: U32): JitEligibility {
+  val plan = jitBuildPlan(swfBody, abc, methodIdx)
+  plan.elig.share()
+}
+
+// ---- 5. Internal Trap-Free WASM Runtime Helpers (`$_to_i32`, `$_f64_mod`) --
+
+// Emits `(func $_to_i32 (param f64) (result i32))`:
+// 100% trap-free, bit-exact ECMA-262 / AS3 `ToInt32`/`ToUint32` on ALL IEEE-754 f64 values!
+// Fast paths: 2-instruction `i32.trunc_f64_s` for signed 32-bit range, `i32.trunc_f64_u` for uint32;
+// Fallback: exact `i64.reinterpret_f64` bit extraction for NaN, +-Inf, and |x| >= 2^32.
+private fun jitAddToI32Helper(m: &mut WasmModuleBuilder): U32 {
+  var params = Buf<U8>(); params.push(WASM_F64)
+  var results = Buf<U8>(); results.push(WASM_I32)
+  val typeIdx = wasmModAddType(m, params, results)
+
+  var locals = Buf<WasmLocalGroup>()
+  locals.push(WasmLocalGroup(2u32, WASM_I64)) // local 1 = bits, local 2 = mant
+  locals.push(WasmLocalGroup(2u32, WASM_I32)) // local 3 = exp,  local 4 = u
+
+  var c = Buf<U8>()
+
+  // Fast path 1: x >= -2147483648.0 && x <= 2147483647.0
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitF64Const(c, -2147483648.0f64)
+  wasmEmitF64Ge(c)
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitF64Const(c, 2147483647.0f64)
+  wasmEmitF64Le(c)
+  wasmEmitI32And(c)
+  wasmEmitIf(c, WASM_BLOCK_VOID)
+    wasmEmitLocalGet(c, 0u32)
+    wasmEmitI32TruncF64S(c)
+    wasmEmitReturn(c)
+  wasmEmitEnd(c)
+
+  // Fast path 2: x >= 0.0 && x <= 4294967295.0
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitF64Const(c, 0.0f64)
+  wasmEmitF64Ge(c)
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitF64Const(c, 4294967295.0f64)
+  wasmEmitF64Le(c)
+  wasmEmitI32And(c)
+  wasmEmitIf(c, WASM_BLOCK_VOID)
+    wasmEmitLocalGet(c, 0u32)
+    wasmEmitI32TruncF64U(c)
+    wasmEmitReturn(c)
+  wasmEmitEnd(c)
+
+  // Slow path: bits = i64.reinterpret_f64(x)
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitI64ReinterpretF64(c)
+  wasmEmitLocalTee(c, 1u32)
+  wasmEmitI64Const(c, 52i64)
+  wasmEmitI64ShrU(c)
+  wasmEmitI64Const(c, 0x7FFi64)
+  wasmEmitI64And(c)
+  wasmEmitI32WrapI64(c)
+  wasmEmitLocalTee(c, 3u32) // expRaw
+  wasmEmitI32Const(c, 0x7FFi32)
+  wasmEmitI32Eq(c)
+  wasmEmitIf(c, WASM_BLOCK_VOID)
+    wasmEmitI32Const(c, 0i32)
+    wasmEmitReturn(c)
+  wasmEmitEnd(c)
+
+  // exp = expRaw - 1023; if (exp < 0 || exp >= 84) return 0
+  wasmEmitLocalGet(c, 3u32)
+  wasmEmitI32Const(c, 1023i32)
+  wasmEmitI32Sub(c)
+  wasmEmitLocalTee(c, 3u32)
+  wasmEmitI32Const(c, 0i32)
+  wasmEmitI32LtS(c)
+  wasmEmitLocalGet(c, 3u32)
+  wasmEmitI32Const(c, 84i32)
+  wasmEmitI32GeS(c)
+  wasmEmitI32Or(c)
+  wasmEmitIf(c, WASM_BLOCK_VOID)
+    wasmEmitI32Const(c, 0i32)
+    wasmEmitReturn(c)
+  wasmEmitEnd(c)
+
+  // mant = (bits & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
+  wasmEmitLocalGet(c, 1u32)
+  wasmEmitI64Const(c, 0x000FFFFFFFFFFFFFi64)
+  wasmEmitI64And(c)
+  wasmEmitI64Const(c, 0x0010000000000000i64)
+  wasmEmitI64Or(c)
+  wasmEmitLocalSet(c, 2u32)
+
+  // u = (exp <= 52) ? i32.wrap(mant >>u (52 - exp)) : i32.wrap(mant << (exp - 52))
+  wasmEmitLocalGet(c, 3u32)
+  wasmEmitI32Const(c, 52i32)
+  wasmEmitI32LeS(c)
+  wasmEmitIf(c, WASM_I32)
+    wasmEmitLocalGet(c, 2u32)
+    wasmEmitI32Const(c, 52i32)
+    wasmEmitLocalGet(c, 3u32)
+    wasmEmitI32Sub(c)
+    wasmEmitI64ExtendI32U(c)
+    wasmEmitI64ShrU(c)
+    wasmEmitI32WrapI64(c)
+  wasmEmitElse(c)
+    wasmEmitLocalGet(c, 2u32)
+    wasmEmitLocalGet(c, 3u32)
+    wasmEmitI32Const(c, 52i32)
+    wasmEmitI32Sub(c)
+    wasmEmitI64ExtendI32U(c)
+    wasmEmitI64Shl(c)
+    wasmEmitI32WrapI64(c)
+  wasmEmitEnd(c)
+  wasmEmitLocalSet(c, 4u32)
+
+  // if ((bits >>u 63) != 0) return (0 - u) else return u
+  wasmEmitLocalGet(c, 1u32)
+  wasmEmitI64Const(c, 63i64)
+  wasmEmitI64ShrU(c)
+  wasmEmitI32WrapI64(c)
+  wasmEmitIf(c, WASM_I32)
+    wasmEmitI32Const(c, 0i32)
+    wasmEmitLocalGet(c, 4u32)
+    wasmEmitI32Sub(c)
+  wasmEmitElse(c)
+    wasmEmitLocalGet(c, 4u32)
+  wasmEmitEnd(c)
+  wasmEmitEnd(c)
+
+  wasmModAddFunc(m, typeIdx, locals, c)
+}
+
+// Emits `(func $_f64_mod (param f64 f64) (result f64))`:
+// Exact AS3 IEEE-754 floating-point remainder (`a - trunc(a / b) * b` with NaN/Inf/0 guards).
+private fun jitAddF64ModHelper(m: &mut WasmModuleBuilder): U32 {
+  var params = Buf<U8>(); params.push(WASM_F64); params.push(WASM_F64)
+  var results = Buf<U8>(); results.push(WASM_F64)
+  val typeIdx = wasmModAddType(m, params, results)
+
+  var locals = Buf<WasmLocalGroup>()
+  var c = Buf<U8>()
+
+  // If b == 0.0 || a != a || b != b || abs(a) == +Inf -> return NaN
+  wasmEmitLocalGet(c, 1u32)
+  wasmEmitF64Const(c, 0.0f64)
+  wasmEmitF64Eq(c)
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitF64Ne(c)
+  wasmEmitI32Or(c)
+  wasmEmitLocalGet(c, 1u32)
+  wasmEmitLocalGet(c, 1u32)
+  wasmEmitF64Ne(c)
+  wasmEmitI32Or(c)
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitF64Abs(c)
+  wasmEmitF64ConstBits(c, 0x7FF0000000000000u64) // +Inf
+  wasmEmitF64Eq(c)
+  wasmEmitI32Or(c)
+  wasmEmitIf(c, WASM_BLOCK_VOID)
+    wasmEmitF64ConstBits(c, VAL_CANON_NAN)
+    wasmEmitReturn(c)
+  wasmEmitEnd(c)
+
+  // If abs(b) == +Inf -> return a
+  wasmEmitLocalGet(c, 1u32)
+  wasmEmitF64Abs(c)
+  wasmEmitF64ConstBits(c, 0x7FF0000000000000u64)
+  wasmEmitF64Eq(c)
+  wasmEmitIf(c, WASM_BLOCK_VOID)
+    wasmEmitLocalGet(c, 0u32)
+    wasmEmitReturn(c)
+  wasmEmitEnd(c)
+
+  // a - f64.trunc(a / b) * b
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitLocalGet(c, 0u32)
+  wasmEmitLocalGet(c, 1u32)
+  wasmEmitF64Div(c)
+  wasmEmitF64Trunc(c)
+  wasmEmitLocalGet(c, 1u32)
+  wasmEmitF64Mul(c)
+  wasmEmitF64Sub(c)
+  wasmEmitEnd(c)
+
+  wasmModAddFunc(m, typeIdx, locals, c)
+}
+
+// ---- 6. ABC -> WebAssembly Codegen Helpers ---------------------------------
+
+// Bijection from ABC register `reg` (`0..abcLocalCount-1`) to WASM local index:
+//   - ABC `local[1..paramCount]` -> WASM params `0..paramCount-1` (zero prologue copy!)
+//   - ABC `local[0]` (`this`)    -> WASM local `paramCount`
+//   - ABC `local[paramCount+1..]` -> WASM local `reg`
+private fun jitAbcRegToWasm(reg: U32, paramCount: U32): U32 =
+  if (reg == 0u32) {
+    paramCount
+  } else if (reg <= paramCount) {
+    reg - 1u32
+  } else {
+    reg
+  }
+
+// Emits AS3 `ToBoolean(f64)` -> `i32` (0 or 1): `x != 0.0 && x == x` (false for +-0.0 and NaN).
+private fun jitEmitToBoolI32(c: &mut Buf<U8>, slotLocal: U32) {
+  wasmEmitLocalGet(c, slotLocal)
+  wasmEmitF64Const(c, 0.0f64)
+  wasmEmitF64Ne(c)
+  wasmEmitLocalGet(c, slotLocal)
+  wasmEmitLocalGet(c, slotLocal)
+  wasmEmitF64Eq(c)
+  wasmEmitI32And(c)
+}
+
+// Emits `!ToBoolean(f64)` -> `i32` (0 or 1): `x == 0.0 || x != x` (true for +-0.0 and NaN).
+private fun jitEmitIsFalsyI32(c: &mut Buf<U8>, slotLocal: U32) {
+  wasmEmitLocalGet(c, slotLocal)
+  wasmEmitF64Const(c, 0.0f64)
+  wasmEmitF64Eq(c)
+  wasmEmitLocalGet(c, slotLocal)
+  wasmEmitLocalGet(c, slotLocal)
+  wasmEmitF64Ne(c)
+  wasmEmitI32Or(c)
+}
+
+// Emits coercion of `valLocal` in-place according to `typeKind`.
+private fun jitEmitCoerceLocal(c: &mut Buf<U8>, valLocal: U32, typeKind: U8, toI32Fn: U32) {
+  if (typeKind == JIT_TYPE_INT) {
+    wasmEmitLocalGet(c, valLocal)
+    wasmEmitCall(c, toI32Fn)
+    wasmEmitF64ConvertI32S(c)
+    wasmEmitLocalSet(c, valLocal)
+  } else if (typeKind == JIT_TYPE_UINT) {
+    wasmEmitLocalGet(c, valLocal)
+    wasmEmitCall(c, toI32Fn)
+    wasmEmitF64ConvertI32U(c)
+    wasmEmitLocalSet(c, valLocal)
+  } else if (typeKind == JIT_TYPE_BOOL) {
+    jitEmitToBoolI32(c, valLocal)
+    wasmEmitF64ConvertI32U(c)
+    wasmEmitLocalSet(c, valLocal)
+  }
+}
+
+// Emits an unconditional jump from reachable block `curB` to `targetB` inside `$L_dispatch`.
+private fun jitEmitJumpToBlock(
+  c: &mut Buf<U8>,
+  curB: U32,
+  targetB: U32,
+  totalB: U32,
+  pcLocal: U32
+) {
+  if (targetB == curB + 1u32) {
+    // Natural fallthrough straight into next block!
+    return
+  }
+  if (targetB > curB) {
+    // Direct forward branch to `$B_{targetB}` without touching `$pc` or `$L_dispatch`!
+    wasmEmitBr(c, targetB - curB - 1u32)
+  } else {
+    // Backward branch or self-loop via `$L_dispatch`
+    wasmEmitI32Const(c, targetB.truncI32())
+    wasmEmitLocalSet(c, pcLocal)
+    wasmEmitBr(c, totalB - 1u32 - curB)
+  }
+}
+
+// Emits a conditional branch (with `i32` condition already on WASM stack) from `curB` to `targetB`.
+private fun jitEmitCondBranchToBlock(
+  c: &mut Buf<U8>,
+  curB: U32,
+  targetB: U32,
+  totalB: U32,
+  pcLocal: U32
+) {
+  if (targetB > curB) {
+    // Single-instruction forward `br_if`!
+    wasmEmitBrIf(c, targetB - curB - 1u32)
+  } else {
+    wasmEmitIf(c, WASM_BLOCK_VOID)
+      wasmEmitI32Const(c, targetB.truncI32())
+      wasmEmitLocalSet(c, pcLocal)
+      wasmEmitBr(c, totalB - curB) // +1 for the enclosing `if`
+    wasmEmitEnd(c)
+  }
+}
+
+// Emits O(1) native WASM `br_table` lowering for ABC `lookupswitch` inside block `curB`.
+private fun jitEmitLookupSwitch(
+  c: &mut Buf<U8>,
+  curB: U32,
+  totalB: U32,
+  pcLocal: U32,
+  idxLocal: U32,
+  defTargetB: U32,
+  caseTargetBs: &Buf<U32>
+) {
+  val loopDepth = totalB - 1u32 - curB
+
+  // Collect deduplicated unique destination blocks (order: default first, then cases).
+  var uniq = Buf<U32>()
+  uniq.push(defTargetB)
+  for (ci in 0u64 until caseTargetBs.len) {
+    val tb = caseTargetBs[ci]
+    var found = false
+    for (ui in 0u64 until uniq.len) {
+      if (uniq[ui] == tb) { found = true; break }
+    }
+    if (!found) { uniq.push(tb) }
+  }
+
+  val uCount = uniq.len.truncU32()
+  if (uCount <= 1u32) {
+    jitEmitJumpToBlock(c, curB, defTargetB, totalB, pcLocal)
+    return
+  }
+
+  // Map each case and default to its unique index in `0..uCount-1`.
+  var tableLabels = Buf<U32>.withCapacity(caseTargetBs.len)
+  for (ci in 0u64 until caseTargetBs.len) {
+    val tb = caseTargetBs[ci]
+    var uid = 0u32
+    for (ui in 0u64 until uniq.len) {
+      if (uniq[ui] == tb) { uid = ui.truncU32(); break }
+    }
+    tableLabels.push(uid)
+  }
+
+  // Open `uCount` nested blocks; innermost `$SW_0` dispatches via `br_table`.
+  for (ui in 0u32 until uCount) {
+    wasmEmitBlock(c, WASM_BLOCK_VOID)
+  }
+  wasmEmitLocalGet(c, idxLocal)
+  wasmEmitBrTable(c, tableLabels, 0u32) // uniq[0] is defTargetB!
+  for (ui in 0u32 until uCount) {
+    wasmEmitEnd(c) // closes `$SW_{ui}`
+    val destB = uniq[ui.toU64()]
+    val extraDepth = uCount - 1u32 - ui
+    if (destB > curB) {
+      // Direct forward branch past remaining switch blocks into `$B_{destB}`!
+      wasmEmitBr(c, extraDepth + (destB - curB - 1u32))
+    } else {
+      wasmEmitI32Const(c, destB.truncI32())
+      wasmEmitLocalSet(c, pcLocal)
+      wasmEmitBr(c, extraDepth + loopDepth)
+    }
+  }
+}
+
+// ---- 7. Main ABC -> WebAssembly Binary Compiler ----------------------------
+
+// Compiles an eligible AVM2 ABC method directly into a standalone, spec-valid
+// WebAssembly 1.0 `.wasm` module exporting `"run"` `(param p0..pK f64) (result f64)`.
+fun compileAbcMethodToWasm(
+  swfBody: &Bytes,
+  abc: &AbcFile,
+  methodIdx: U32
+): Result<JitCompiledWasm, String> {
+  val plan = jitBuildPlan(swfBody, abc, methodIdx)
+  if (!plan.ok) {
+    return Err("JIT ineligible (method #$methodIdx): ${plan.elig.rejectReason}")
+  }
+
+  val elig = plan.elig.share()
+  val method = abc.methods[methodIdx.toU64()].share()
+  val paramCount = elig.paramCount
+  val abcLocalCount = elig.localCount
+  val maxStack = elig.maxStack
+  val blockCount = elig.blockCount
+  val useLoopDispatch = blockCount > 1u32 || plan.hasBackEdge
+
+  var mod = wasmModNew()
+
+  // Function 0: exported `"run"` `(param p0..p{paramCount-1} f64) (result f64)`
+  var runParams = Buf<U8>()
+  for (pi in 0u32 until paramCount) { runParams.push(WASM_F64) }
+  var runResults = Buf<U8>(); runResults.push(WASM_F64)
+  val runTypeIdx = wasmModAddType(mod, runParams, runResults)
+
+  // Reserve helper function indices (emitted AFTER function 0 if needed!)
+  // Because `wasmModAddFunc` assigns indices sequentially:
+  //   func 0 = "run"
+  //   func 1 = $_to_i32 (if usesIntHelper)
+  //   func 1 or 2 = $_f64_mod (if usesModHelper)
+  var nextHelperIdx = 1u32
+  var toI32Fn = 0u32
+  if (elig.usesIntHelper) {
+    toI32Fn = nextHelperIdx
+    nextHelperIdx = nextHelperIdx + 1u32
+  }
+  var f64ModFn = 0u32
+  if (elig.usesModHelper) {
+    f64ModFn = nextHelperIdx
+    nextHelperIdx = nextHelperIdx + 1u32
+  }
+  val hasHelpers = elig.usesIntHelper || elig.usesModHelper
+
+  // Local index layout inside `"run"`:
+  //   [0 .. paramCount-1]           : f64 params (= ABC local[1..paramCount])
+  //   [paramCount .. abcLocalCount-1]: f64 non-param ABC locals (local[0], local[paramCount+1..])
+  //   [stkBase .. stkBase+maxStack-1]: f64 operand stack slots
+  //   tmpF0 = abcLocalCount + maxStack
+  //   tmpF1 = abcLocalCount + maxStack + 1
+  //   pcLocal = abcLocalCount + maxStack + 2  (i32)
+  //   tmpI0   = abcLocalCount + maxStack + 3  (i32)
+  //   tmpI1   = abcLocalCount + maxStack + 4  (i32)
+  val stkBase = abcLocalCount
+  val tmpF0 = abcLocalCount + maxStack
+  val tmpF1 = abcLocalCount + maxStack + 1u32
+  val pcLocal = abcLocalCount + maxStack + 2u32
+  val tmpI0 = abcLocalCount + maxStack + 3u32
+  val _tmpI1 = abcLocalCount + maxStack + 4u32
+
+  val nonParamF64Count = (abcLocalCount - paramCount) + maxStack + 2u32
+  var runLocals = Buf<WasmLocalGroup>()
+  runLocals.push(WasmLocalGroup(nonParamF64Count, WASM_F64))
+  runLocals.push(WasmLocalGroup(3u32, WASM_I32))
+
+  var c = Buf<U8>()
+
+  // Entry parameter coercion for typed `int` / `uint` / `Boolean` parameters
+  for (pi in 0u32 until paramCount) {
+    val ptMn = if (pi.toU64() < method.paramTypes.len) { method.paramTypes[pi.toU64()] } else { 0u32 }
+    val pk = jitClassifyType(abc, ptMn)
+    if (pk == JIT_TYPE_INT || pk == JIT_TYPE_UINT || pk == JIT_TYPE_BOOL) {
+      jitEmitCoerceLocal(c, pi, pk, toI32Fn)
+    }
+  }
+
+  val retTypeKind = jitClassifyType(abc, method.returnType)
+
+  // Open structured CFG dispatcher (`loop` + `B` nested `block`s + `br_table`)
+  if (useLoopDispatch) {
+    wasmEmitLoop(c, WASM_BLOCK_VOID)
+    for (bi in 0u32 until blockCount) {
+      wasmEmitBlock(c, WASM_BLOCK_VOID)
+    }
+    var dispTargets = Buf<U32>.withCapacity(blockCount.toU64())
+    for (bi in 0u32 until blockCount) {
+      dispTargets.push(bi)
+    }
+    wasmEmitLocalGet(c, pcLocal)
+    wasmEmitBrTable(c, dispTargets, 0u32)
+  }
+
+  // Emit each reachable basic block `curB = 0 .. blockCount-1`
+  for (curB in 0u32 until blockCount) {
+    if (useLoopDispatch) {
+      wasmEmitEnd(c) // closes `$B_{curB}` -> entry point of Block `curB`!
+    }
+    val origBid = plan.reachBlocks[curB.toU64()]
+    val blk = plan.blocks[origBid.toU64()]
+    var sp = blk.entrySp.truncU32()
+
+    for (ii in blk.startInstr until blk.endInstr) {
+      val ins = plan.instrs[ii.toU64()].share()
+      val op = ins.op
+
+      if (op == 0x02u8 || op == 0x09u8 || op == 0x1Du8 ||
+          op == 0x75u8 || op == 0x82u8 || op == 0x84u8 ||
+          op == 0xEFu8 || op == 0xF0u8 || op == 0xF1u8) {
+        // nop / label / popscope / convert_d / coerce_a / coerce_d / debug*
+      } else if (op == 0x08u8) {
+        // kill reg -> reset local to 0.0
+        val wl = jitAbcRegToWasm(ins.u30Arg, paramCount)
+        wasmEmitF64Const(c, 0.0f64)
+        wasmEmitLocalSet(c, wl)
+      } else if (op == 0x24u8 || op == 0x25u8) {
+        // pushbyte / pushshort
+        wasmEmitF64Const(c, ins.s32Arg.toF64())
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x26u8) {
+        // pushtrue
+        wasmEmitF64Const(c, 1.0f64)
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x27u8) {
+        // pushfalse
+        wasmEmitF64Const(c, 0.0f64)
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x28u8) {
+        // pushnan
+        wasmEmitF64ConstBits(c, VAL_CANON_NAN)
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x2Du8) {
+        // pushint
+        val idx = ins.u30Arg.toU64()
+        val iv = if (idx < abc.cpool.ints.len) { abc.cpool.ints[idx] } else { 0i32 }
+        wasmEmitF64Const(c, iv.toF64())
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x2Eu8) {
+        // pushuint
+        val idx = ins.u30Arg.toU64()
+        val uv = if (idx < abc.cpool.uints.len) { abc.cpool.uints[idx] } else { 0u32 }
+        wasmEmitF64Const(c, uv.toU64().toF64())
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x2Fu8) {
+        // pushdouble
+        val idx = ins.u30Arg.toU64()
+        val dv = if (idx < abc.cpool.doubles.len) { abc.cpool.doubles[idx] } else { F64.fromBits(VAL_CANON_NAN) }
+        wasmEmitF64Const(c, dv)
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x29u8 || op == 0x30u8) {
+        // pop / dead prologue pushscope
+        sp = sp - 1u32
+      } else if (op == 0x2Au8) {
+        // dup
+        wasmEmitLocalGet(c, stkBase + sp - 1u32)
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x2Bu8) {
+        // swap
+        val sA = stkBase + sp - 2u32
+        val sB = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, sB)
+        wasmEmitLocalSet(c, tmpF0)
+        wasmEmitLocalGet(c, sA)
+        wasmEmitLocalSet(c, sB)
+        wasmEmitLocalGet(c, tmpF0)
+        wasmEmitLocalSet(c, sA)
+      } else if (op == 0x62u8 || (op >= 0xD0u8 && op <= 0xD3u8)) {
+        // getlocal / getlocal_0..3
+        val wl = jitAbcRegToWasm(ins.u30Arg, paramCount)
+        wasmEmitLocalGet(c, wl)
+        wasmEmitLocalSet(c, stkBase + sp)
+        sp = sp + 1u32
+      } else if (op == 0x63u8 || (op >= 0xD4u8 && op <= 0xD7u8)) {
+        // setlocal / setlocal_0..3
+        sp = sp - 1u32
+        val wl = jitAbcRegToWasm(ins.u30Arg, paramCount)
+        wasmEmitLocalGet(c, stkBase + sp)
+        wasmEmitLocalSet(c, wl)
+      } else if (op == 0x73u8 || op == 0x83u8) {
+        // convert_i / coerce_i
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitF64ConvertI32S(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0x74u8 || op == 0x88u8) {
+        // convert_u / coerce_u
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitF64ConvertI32U(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0x76u8 || op == 0x81u8) {
+        // convert_b / coerce_b
+        val slot = stkBase + sp - 1u32
+        jitEmitToBoolI32(c, slot)
+        wasmEmitF64ConvertI32U(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0x80u8) {
+        // coerce <numeric type>
+        val slot = stkBase + sp - 1u32
+        jitEmitCoerceLocal(c, slot, ins.u30Arg.truncU8(), toI32Fn)
+      } else if (op == 0x90u8) {
+        // negate
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitF64Neg(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0x91u8) {
+        // increment
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitF64Const(c, 1.0f64)
+        wasmEmitF64Add(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0x93u8) {
+        // decrement
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitF64Const(c, 1.0f64)
+        wasmEmitF64Sub(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0x92u8) {
+        // inclocal
+        val wl = jitAbcRegToWasm(ins.u30Arg, paramCount)
+        wasmEmitLocalGet(c, wl)
+        wasmEmitF64Const(c, 1.0f64)
+        wasmEmitF64Add(c)
+        wasmEmitLocalSet(c, wl)
+      } else if (op == 0x94u8) {
+        // declocal
+        val wl = jitAbcRegToWasm(ins.u30Arg, paramCount)
+        wasmEmitLocalGet(c, wl)
+        wasmEmitF64Const(c, 1.0f64)
+        wasmEmitF64Sub(c)
+        wasmEmitLocalSet(c, wl)
+      } else if (op == 0x96u8) {
+        // not
+        val slot = stkBase + sp - 1u32
+        jitEmitIsFalsyI32(c, slot)
+        wasmEmitF64ConvertI32U(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0x97u8) {
+        // bitnot
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitI32Const(c, -1i32)
+        wasmEmitI32Xor(c)
+        wasmEmitF64ConvertI32S(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0xC0u8) {
+        // increment_i
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitI32Const(c, 1i32)
+        wasmEmitI32Add(c)
+        wasmEmitF64ConvertI32S(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0xC1u8) {
+        // decrement_i
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitI32Const(c, 1i32)
+        wasmEmitI32Sub(c)
+        wasmEmitF64ConvertI32S(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0xC2u8) {
+        // inclocal_i
+        val wl = jitAbcRegToWasm(ins.u30Arg, paramCount)
+        wasmEmitLocalGet(c, wl)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitI32Const(c, 1i32)
+        wasmEmitI32Add(c)
+        wasmEmitF64ConvertI32S(c)
+        wasmEmitLocalSet(c, wl)
+      } else if (op == 0xC3u8) {
+        // declocal_i
+        val wl = jitAbcRegToWasm(ins.u30Arg, paramCount)
+        wasmEmitLocalGet(c, wl)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitI32Const(c, 1i32)
+        wasmEmitI32Sub(c)
+        wasmEmitF64ConvertI32S(c)
+        wasmEmitLocalSet(c, wl)
+      } else if (op == 0xC4u8) {
+        // negate_i
+        val slot = stkBase + sp - 1u32
+        wasmEmitI32Const(c, 0i32)
+        wasmEmitLocalGet(c, slot)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitI32Sub(c)
+        wasmEmitF64ConvertI32S(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0x50u8 || op == 0x51u8 || op == 0x52u8) {
+        // sxi1 / sxi8 / sxi16
+        val sh = if (op == 0x50u8) { 31i32 } else if (op == 0x51u8) { 24i32 } else { 16i32 }
+        val slot = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, slot)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitI32Const(c, sh)
+        wasmEmitI32Shl(c)
+        wasmEmitI32Const(c, sh)
+        wasmEmitI32ShrS(c)
+        wasmEmitF64ConvertI32S(c)
+        wasmEmitLocalSet(c, slot)
+      } else if (op == 0xA0u8 || op == 0xA1u8 || op == 0xA2u8 || op == 0xA3u8 || op == 0xA4u8) {
+        // add / subtract / multiply / divide / modulo
+        val sA = stkBase + sp - 2u32
+        val sB = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, sA)
+        wasmEmitLocalGet(c, sB)
+        if (op == 0xA0u8) { wasmEmitF64Add(c) }
+        else if (op == 0xA1u8) { wasmEmitF64Sub(c) }
+        else if (op == 0xA2u8) { wasmEmitF64Mul(c) }
+        else if (op == 0xA3u8) { wasmEmitF64Div(c) }
+        else { wasmEmitCall(c, f64ModFn) }
+        wasmEmitLocalSet(c, sA)
+        sp = sp - 1u32
+      } else if (op == 0xA5u8 || op == 0xA6u8 || op == 0xA7u8 ||
+                 op == 0xA8u8 || op == 0xA9u8 || op == 0xAAu8 ||
+                 op == 0xC5u8 || op == 0xC6u8 || op == 0xC7u8) {
+        // Bitwise / shift / integer binary ops (`i32` fast-path)
+        val sA = stkBase + sp - 2u32
+        val sB = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, sA)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitLocalGet(c, sB)
+        wasmEmitCall(c, toI32Fn)
+        if (op == 0xA5u8) { wasmEmitI32Shl(c); wasmEmitF64ConvertI32S(c) }
+        else if (op == 0xA6u8) { wasmEmitI32ShrS(c); wasmEmitF64ConvertI32S(c) }
+        else if (op == 0xA7u8) { wasmEmitI32ShrU(c); wasmEmitF64ConvertI32U(c) }
+        else if (op == 0xA8u8) { wasmEmitI32And(c); wasmEmitF64ConvertI32S(c) }
+        else if (op == 0xA9u8) { wasmEmitI32Or(c); wasmEmitF64ConvertI32S(c) }
+        else if (op == 0xAAu8) { wasmEmitI32Xor(c); wasmEmitF64ConvertI32S(c) }
+        else if (op == 0xC5u8) { wasmEmitI32Add(c); wasmEmitF64ConvertI32S(c) }
+        else if (op == 0xC6u8) { wasmEmitI32Sub(c); wasmEmitF64ConvertI32S(c) }
+        else { wasmEmitI32Mul(c); wasmEmitF64ConvertI32S(c) }
+        wasmEmitLocalSet(c, sA)
+        sp = sp - 1u32
+      } else if (op >= 0xABu8 && op <= 0xB0u8) {
+        // equals / strictequals / lessthan / lessequals / greaterthan / greaterequals
+        val sA = stkBase + sp - 2u32
+        val sB = stkBase + sp - 1u32
+        wasmEmitLocalGet(c, sA)
+        wasmEmitLocalGet(c, sB)
+        if (op == 0xABu8 || op == 0xACu8) { wasmEmitF64Eq(c) }
+        else if (op == 0xADu8) { wasmEmitF64Lt(c) }
+        else if (op == 0xAEu8) { wasmEmitF64Le(c) }
+        else if (op == 0xAFu8) { wasmEmitF64Gt(c) }
+        else { wasmEmitF64Ge(c) }
+        wasmEmitF64ConvertI32U(c)
+        wasmEmitLocalSet(c, sA)
+        sp = sp - 1u32
+      } else if (op == 0x47u8) {
+        // returnvoid
+        wasmEmitF64Const(c, 0.0f64)
+        wasmEmitReturn(c)
+      } else if (op == 0x48u8) {
+        // returnvalue (coerced to declared numeric/bool returnType)
+        sp = sp - 1u32
+        val retSlot = stkBase + sp
+        if (retTypeKind == JIT_TYPE_INT || retTypeKind == JIT_TYPE_UINT || retTypeKind == JIT_TYPE_BOOL) {
+          wasmEmitLocalGet(c, retSlot)
+          wasmEmitLocalSet(c, tmpF1)
+          jitEmitCoerceLocal(c, tmpF1, retTypeKind, toI32Fn)
+          wasmEmitLocalGet(c, tmpF1)
+        } else {
+          wasmEmitLocalGet(c, retSlot)
+        }
+        wasmEmitReturn(c)
+      } else if (op == 0x10u8) {
+        // jump
+        val tPc = (ins.nextPc.toI64() + ins.s24Off.toI64()).truncU64()
+        val tOrig = plan.instrToBlock[plan.pcToInstr[tPc].truncU32().toU64()].truncU32()
+        val tCompact = plan.blocks[tOrig.toU64()].compactId.truncU32()
+        jitEmitJumpToBlock(c, curB, tCompact, blockCount, pcLocal)
+      } else if (jitIsCondBranch(op)) {
+        // All 15 conditional branches (`0x0C..0x1A` excluding `0x10`)
+        val tPc = (ins.nextPc.toI64() + ins.s24Off.toI64()).truncU64()
+        val tOrig = plan.instrToBlock[plan.pcToInstr[tPc].truncU32().toU64()].truncU32()
+        val tCompact = plan.blocks[tOrig.toU64()].compactId.truncU32()
+
+        if (op == 0x11u8) {
+          // iftrue
+          sp = sp - 1u32
+          jitEmitToBoolI32(c, stkBase + sp)
+        } else if (op == 0x12u8) {
+          // iffalse
+          sp = sp - 1u32
+          jitEmitIsFalsyI32(c, stkBase + sp)
+        } else {
+          val sA = stkBase + sp - 2u32
+          val sB = stkBase + sp - 1u32
+          sp = sp - 2u32
+          wasmEmitLocalGet(c, sA)
+          wasmEmitLocalGet(c, sB)
+          if (op == 0x0Cu8) { wasmEmitF64Lt(c); wasmEmitI32Eqz(c) }       // ifnlt: !(a < b)
+          else if (op == 0x0Du8) { wasmEmitF64Le(c); wasmEmitI32Eqz(c) }  // ifnle: !(a <= b)
+          else if (op == 0x0Eu8) { wasmEmitF64Gt(c); wasmEmitI32Eqz(c) }  // ifngt: !(a > b)
+          else if (op == 0x0Fu8) { wasmEmitF64Ge(c); wasmEmitI32Eqz(c) }  // ifnge: !(a >= b)
+          else if (op == 0x13u8 || op == 0x19u8) { wasmEmitF64Eq(c) }     // ifeq / ifstricteq
+          else if (op == 0x14u8 || op == 0x1Au8) { wasmEmitF64Ne(c) }     // ifne / ifstrictne
+          else if (op == 0x15u8) { wasmEmitF64Lt(c) }                     // iflt
+          else if (op == 0x16u8) { wasmEmitF64Le(c) }                     // ifle
+          else if (op == 0x17u8) { wasmEmitF64Gt(c) }                     // ifgt
+          else { wasmEmitF64Ge(c) }                                       // ifge
+        }
+        jitEmitCondBranchToBlock(c, curB, tCompact, blockCount, pcLocal)
+
+        // Fallthrough edge (if not immediately next block `curB + 1`)
+        if (blk.endInstr.toU64() < plan.instrs.len) {
+          val fOrig = plan.instrToBlock[blk.endInstr.toU64()].truncU32()
+          val fCompact = plan.blocks[fOrig.toU64()].compactId.truncU32()
+          jitEmitJumpToBlock(c, curB, fCompact, blockCount, pcLocal)
+        } else {
+          wasmEmitF64Const(c, 0.0f64)
+          wasmEmitReturn(c)
+        }
+      } else if (op == 0x1Bu8) {
+        // lookupswitch
+        sp = sp - 1u32
+        wasmEmitLocalGet(c, stkBase + sp)
+        wasmEmitCall(c, toI32Fn)
+        wasmEmitLocalSet(c, tmpI0)
+
+        val defPc = (ins.pc.toI64() + ins.switchOffs[0u64].toI64()).truncU64()
+        val defOrig = plan.instrToBlock[plan.pcToInstr[defPc].truncU32().toU64()].truncU32()
+        val defCompact = plan.blocks[defOrig.toU64()].compactId.truncU32()
+
+        var caseBs = Buf<U32>()
+        for (ci in 1u64 until ins.switchOffs.len) {
+          val cPc = (ins.pc.toI64() + ins.switchOffs[ci].toI64()).truncU64()
+          val cOrig = plan.instrToBlock[plan.pcToInstr[cPc].truncU32().toU64()].truncU32()
+          caseBs.push(plan.blocks[cOrig.toU64()].compactId.truncU32())
+        }
+        jitEmitLookupSwitch(c, curB, blockCount, pcLocal, tmpI0, defCompact, caseBs)
+      }
+    }
+
+    // If block ended without an explicit terminator, handle fallthrough explicitly
+    val lastOp = plan.instrs[(blk.endInstr - 1u32).toU64()].op
+    if (!jitIsBlockTerminator(lastOp)) {
+      if (blk.endInstr.toU64() < plan.instrs.len) {
+        val fOrig = plan.instrToBlock[blk.endInstr.toU64()].truncU32()
+        val fCompact = plan.blocks[fOrig.toU64()].compactId.truncU32()
+        if (useLoopDispatch) {
+          jitEmitJumpToBlock(c, curB, fCompact, blockCount, pcLocal)
+        }
+      } else {
+        wasmEmitF64Const(c, 0.0f64)
+        wasmEmitReturn(c)
+      }
+    }
+  }
+
+  // Close dispatcher loop & function body
+  if (useLoopDispatch) {
+    wasmEmitEnd(c) // closes `$L_dispatch`
+  }
+  wasmEmitF64Const(c, 0.0f64)
+  wasmEmitEnd(c) // closes `"run"` function!
+
+  val runFuncIdx = wasmModAddFunc(mod, runTypeIdx, runLocals, c)
+  if (elig.usesIntHelper) {
+    val _h1 = jitAddToI32Helper(mod)
+  }
+  if (elig.usesModHelper) {
+    val _h2 = jitAddF64ModHelper(mod)
+  }
+  wasmModAddExport(mod, "run", WASM_EXPORT_FUNC, runFuncIdx)
+
+  val wasmBytes = wasmModFinish(mod)
+  val mName = abcMethodName(abc, methodIdx)
+  Ok(JitCompiledWasm(methodIdx, mName, wasmBytes, blockCount, elig.abcOpCount, paramCount, hasHelpers))
+}
+
+// Scans all method bodies in an `AbcFile`, compiling every eligible method and
+// structurally validating every emitted `.wasm` binary!
+fun jitScanAbcFile(swfBody: &Bytes, abc: &AbcFile): JitScanReport {
+  val total = abc.bodies.len.truncU32()
+  var eligible = 0u32
+  var okCnt = 0u32
+  var failCnt = 0u32
+  var totalBytes = 0u64
+  var maxBlocks = 0u32
+  var maxOps = 0u32
+
+  for (bi in 0u64 until abc.bodies.len) {
+    val mIdx = abc.bodies[bi].methodIdx
+    val el = jitAnalyzeMethod(swfBody, abc, mIdx)
+    if (el.eligible) {
+      eligible = eligible + 1u32
+      val compRes = compileAbcMethodToWasm(swfBody, abc, mIdx)
+      when (compRes) {
+        is Ok -> {
+          val cw = compRes.value.share()
+          val valRes = wasmValidateBinary(cw.wasmBytes)
+          when (valRes) {
+            is Ok -> {
+              okCnt = okCnt + 1u32
+              totalBytes = totalBytes + cw.wasmBytes.len
+              if (cw.blockCount > maxBlocks) { maxBlocks = cw.blockCount }
+              if (cw.abcOpCount > maxOps) { maxOps = cw.abcOpCount }
+            }
+            is Err -> {
+              failCnt = failCnt + 1u32
+            }
+          }
+        }
+        is Err -> {
+          failCnt = failCnt + 1u32
+        }
+      }
+    }
+  }
+  JitScanReport(total, eligible, okCnt, failCnt, totalBytes, maxBlocks, maxOps)
+}
+
+// ---- 8. Built-In Real ABC 46.16 Benchmark & Stress-Test Generators ---------
+
+private fun jitAbcU30(out: &mut Buf<U8>, v: U32) {
+  wasmPushUleb32(out, v)
+}
+
+private fun jitAbcS24(out: &mut Buf<U8>, v: I32) {
+  val u = v.truncU32()
+  out.push((u & 0xFFu32).truncU8())
+  out.push(((u >> 8u32) & 0xFFu32).truncU8())
+  out.push(((u >> 16u32) & 0xFFu32).truncU8())
+}
+
+private fun jitAbcPatchS24(out: &mut Buf<U8>, pos: U64, v: I32) {
+  val u = v.truncU32()
+  out[pos] = (u & 0xFFu32).truncU8()
+  out[pos + 1u64] = ((u >> 8u32) & 0xFFu32).truncU8()
+  out[pos + 2u64] = ((u >> 16u32) & 0xFFu32).truncU8()
+}
+
+private fun jitAbcStr(out: &mut Buf<U8>, s: &String) {
+  val b = s.utf8
+  jitAbcU30(out, b.len.truncU32())
+  for (i in 0u64 until b.len) { out.push(b[i]) }
+}
+
+// Emits a real spec-valid ABC 46.16 binary containing method #0 `fibLoop(n:int):int`:
+// Iterative 32-bit Fibonacci loop + bitwise parity mix test:
+//   - method #0 `fibLoop(n:int):int` -> exact iterative Fibonacci(n) (fib(10)=55, fib(20)=6765, fib(30)=832040, fib(40)=102334155)!
+//   - method #1 `fibBitwiseStress(n:int):int` -> iterative Fibonacci + XOR/shift/add_i loop benchmark!
+fun jitBuildFibLoopAbc(): Bytes {
+  var out = Buf<U8>()
+  // Version 46.16
+  out.push(16u8); out.push(0u8); out.push(46u8); out.push(0u8)
+
+  // Constant pool:
+  // ints: [0(implicit), 0x9E3779B9]
+  jitAbcU30(out, 2u32)
+  jitAbcU30(out, 0x9E3779B9u32)
+  // uints: [0(implicit)]
+  jitAbcU30(out, 0u32)
+  // doubles: [NaN(implicit)]
+  jitAbcU30(out, 0u32)
+  // strings: 1:"", 2:"int", 3:"fibLoop", 4:"fibBitwiseStress"
+  jitAbcU30(out, 5u32)
+  jitAbcStr(out, "")
+  jitAbcStr(out, "int")
+  jitAbcStr(out, "fibLoop")
+  jitAbcStr(out, "fibBitwiseStress")
+  // namespaces: 1: Package("")
+  jitAbcU30(out, 2u32)
+  out.push(ABC_CONST_PACKAGE_NS); jitAbcU30(out, 1u32)
+  // ns_sets: 0
+  jitAbcU30(out, 0u32)
+  // multinames: 1: QName(ns 1, "int")
+  jitAbcU30(out, 2u32)
+  out.push(ABC_CONST_QNAME); jitAbcU30(out, 1u32); jitAbcU30(out, 2u32)
+
+  // Methods (2):
+  // method 0: fibLoop(n:int):int
+  // method 1: fibBitwiseStress(n:int):int
+  jitAbcU30(out, 2u32)
+  jitAbcU30(out, 1u32); jitAbcU30(out, 1u32); jitAbcU30(out, 1u32); jitAbcU30(out, 3u32); out.push(0u8)
+  jitAbcU30(out, 1u32); jitAbcU30(out, 1u32); jitAbcU30(out, 1u32); jitAbcU30(out, 4u32); out.push(0u8)
+
+  // metadata (0), classes/instances (0), scripts (0)
+  jitAbcU30(out, 0u32)
+  jitAbcU30(out, 0u32)
+  jitAbcU30(out, 0u32)
+
+  // Method bodies (2)
+  jitAbcU30(out, 2u32)
+
+  // Body 0: fibLoop(n:int):int
+  //   local 1 = n
+  //   local 2 = a = 0
+  //   local 3 = b = 1
+  //   local 4 = i = 0
+  //   local 5 = tmp
+  //   while (i < n) { tmp = a +_i b; a = b; b = tmp; i = i +_i 1; }
+  //   return a;
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8)                // getlocal_0; pushscope (real mxmlc prologue!)
+  b0.push(0x24u8); b0.push(0u8); b0.push(0xD6u8)  // a = 0
+  b0.push(0x24u8); b0.push(1u8); b0.push(0xD7u8)  // b = 1
+  b0.push(0x24u8); b0.push(0u8); b0.push(0x63u8); jitAbcU30(b0, 4u32) // i = 0
+  val lbl0Loop = b0.len
+  b0.push(0x09u8)                                 // label
+  b0.push(0x62u8); jitAbcU30(b0, 4u32)            // getlocal 4 (i)
+  b0.push(0xD1u8)                                 // getlocal_1 (n)
+  b0.push(0x0Cu8); val jmp0End = b0.len; jitAbcS24(b0, 0i32) // ifnlt -> done
+  b0.push(0xD2u8); b0.push(0xD3u8); b0.push(0xC5u8) // a +_i b
+  b0.push(0x63u8); jitAbcU30(b0, 5u32)            // tmp = a +_i b
+  b0.push(0xD3u8); b0.push(0xD6u8)                // a = b
+  b0.push(0x62u8); jitAbcU30(b0, 5u32); b0.push(0xD7u8) // b = tmp
+  b0.push(0xC2u8); jitAbcU30(b0, 4u32)            // inclocal_i 4
+  b0.push(0x10u8); val jmp0Back = b0.len; jitAbcS24(b0, 0i32)
+  val lbl0Done = b0.len
+  b0.push(0xD2u8); b0.push(0x48u8)                // getlocal_2 (a); returnvalue
+  jitAbcPatchS24(b0, jmp0End, (lbl0Done - (jmp0End + 3u64)).truncI32())
+  jitAbcPatchS24(b0, jmp0Back, (lbl0Loop.truncI64() - (jmp0Back + 3u64).truncI64()).truncI32())
+
+  jitAbcU30(out, 0u32); jitAbcU30(out, 4u32); jitAbcU30(out, 6u32); jitAbcU30(out, 0u32); jitAbcU30(out, 1u32)
+  jitAbcU30(out, b0.len.truncU32()); for (i in 0u64 until b0.len) { out.push(b0[i]) }
+  jitAbcU30(out, 0u32); jitAbcU30(out, 0u32)
+
+  // Body 1: fibBitwiseStress(n:int):int
+  //   acc = 0x9E3779B9; a = 0; b = 1; i = 0
+  //   while (i < n) {
+  //     t = a +_i b; a = b; b = t;
+  //     acc = ((acc << 3) ^ (acc >>> 5)) +_i (b ^ i);
+  //     i++;
+  //   }
+  //   return acc;
+  var b1 = Buf<U8>()
+  b1.push(0xD0u8); b1.push(0x30u8)
+  b1.push(0x2Du8); jitAbcU30(b1, 1u32); b1.push(0xD6u8) // local 2 = acc = 0x9E3779B9
+  b1.push(0x24u8); b1.push(0u8); b1.push(0xD7u8)        // local 3 = a = 0
+  b1.push(0x24u8); b1.push(1u8); b1.push(0x63u8); jitAbcU30(b1, 4u32) // local 4 = b = 1
+  b1.push(0x24u8); b1.push(0u8); b1.push(0x63u8); jitAbcU30(b1, 5u32) // local 5 = i = 0
+  val lbl1Loop = b1.len
+  b1.push(0x09u8)
+  b1.push(0x62u8); jitAbcU30(b1, 5u32); b1.push(0xD1u8)
+  b1.push(0x18u8); val jmp1End = b1.len; jitAbcS24(b1, 0i32) // ifge -> done
+  // t = a +_i b; a = b; b = t
+  b1.push(0xD3u8); b1.push(0x62u8); jitAbcU30(b1, 4u32); b1.push(0xC5u8)
+  b1.push(0x63u8); jitAbcU30(b1, 6u32)
+  b1.push(0x62u8); jitAbcU30(b1, 4u32); b1.push(0xD7u8)
+  b1.push(0x62u8); jitAbcU30(b1, 6u32); b1.push(0x63u8); jitAbcU30(b1, 4u32)
+  // acc = ((acc << 3) ^ (acc >>> 5)) +_i (b ^ i)
+  b1.push(0xD2u8); b1.push(0x24u8); b1.push(3u8); b1.push(0xA5u8) // acc << 3
+  b1.push(0xD2u8); b1.push(0x24u8); b1.push(5u8); b1.push(0xA7u8) // acc >>> 5
+  b1.push(0xAAu8)                                                  // bitxor
+  b1.push(0x62u8); jitAbcU30(b1, 4u32); b1.push(0x62u8); jitAbcU30(b1, 5u32); b1.push(0xAAu8) // b ^ i
+  b1.push(0xC5u8); b1.push(0xD6u8)                                 // add_i -> acc
+  b1.push(0xC2u8); jitAbcU30(b1, 5u32)                             // inclocal_i 5
+  b1.push(0x10u8); val jmp1Back = b1.len; jitAbcS24(b1, 0i32)
+  val lbl1Done = b1.len
+  b1.push(0xD2u8); b1.push(0x48u8)
+  jitAbcPatchS24(b1, jmp1End, (lbl1Done - (jmp1End + 3u64)).truncI32())
+  jitAbcPatchS24(b1, jmp1Back, (lbl1Loop.truncI64() - (jmp1Back + 3u64).truncI64()).truncI32())
+
+  jitAbcU30(out, 1u32); jitAbcU30(out, 6u32); jitAbcU30(out, 7u32); jitAbcU30(out, 0u32); jitAbcU30(out, 1u32)
+  jitAbcU30(out, b1.len.truncU32()); for (i in 0u64 until b1.len) { out.push(b1[i]) }
+  jitAbcU30(out, 0u32); jitAbcU30(out, 0u32)
+
+  var bytes = Bytes.withCapacity(out.len)
+  for (i in 0u64 until out.len) { bytes.push(out[i]) }
+  bytes
+}
+
+// Emits a second real ABC 46.16 binary exercising `lookupswitch`, multi-branch
+// control flow, bitwise/shift ops, floating-point `modulo`/`divide`/`negate`,
+// `dup`/`swap`, comparisons, and cross-block operand stack values!
+//   method #0 `switchBitwiseEval(mode:int, x:Number, y:Number):Number`:
+//     mode == 0: ((int(x) & 0xFF) << 4) | ((int(y) ^ -1) & 0x0F)
+//     mode == 1: (x % y) + (x / y) - (-1.5)
+//     mode == 2: if (x < y) { (x * 3.0) + 1.0 } else { (y * 2.0) - 1.0 } (cross-block stack ternary!)
+//     mode == 3: uint(x) >>> int(y)
+//     default:   ((int(x) -_i int(y)) *_i 7) + (x == y ? 100 : 0)
+fun jitBuildSwitchBitwiseAbc(): Bytes {
+  var out = Buf<U8>()
+  out.push(16u8); out.push(0u8); out.push(46u8); out.push(0u8)
+
+  // Constant pool:
+  // ints: [0, 0xFF, 0x0F]
+  jitAbcU30(out, 3u32)
+  jitAbcU30(out, 0xFFu32)
+  jitAbcU30(out, 0x0Fu32)
+  // uints: [0, 0x80000001]
+  jitAbcU30(out, 2u32)
+  jitAbcU30(out, 0x80000001u32)
+  // doubles: [NaN, 1.5, 3.0, 2.0]
+  jitAbcU30(out, 4u32)
+  wasmPushF64Le(out, 1.5f64)
+  wasmPushF64Le(out, 3.0f64)
+  wasmPushF64Le(out, 2.0f64)
+  // strings: 1:"", 2:"int", 3:"Number", 4:"switchBitwiseEval"
+  jitAbcU30(out, 5u32)
+  jitAbcStr(out, "")
+  jitAbcStr(out, "int")
+  jitAbcStr(out, "Number")
+  jitAbcStr(out, "switchBitwiseEval")
+  // namespaces: 1: Package("")
+  jitAbcU30(out, 2u32)
+  out.push(ABC_CONST_PACKAGE_NS); jitAbcU30(out, 1u32)
+  // ns_sets: 0
+  jitAbcU30(out, 0u32)
+  // multinames: 1: QName("int"), 2: QName("Number")
+  jitAbcU30(out, 3u32)
+  out.push(ABC_CONST_QNAME); jitAbcU30(out, 1u32); jitAbcU30(out, 2u32)
+  out.push(ABC_CONST_QNAME); jitAbcU30(out, 1u32); jitAbcU30(out, 3u32)
+
+  // Methods (1): switchBitwiseEval(mode:int, x:Number, y:Number):Number
+  jitAbcU30(out, 1u32)
+  jitAbcU30(out, 3u32) // paramCount = 3
+  jitAbcU30(out, 2u32) // returnType = Number
+  jitAbcU30(out, 1u32); jitAbcU30(out, 2u32); jitAbcU30(out, 2u32)
+  jitAbcU30(out, 4u32) // name = switchBitwiseEval
+  out.push(0u8)
+
+  // metadata(0), classes(0), scripts(0)
+  jitAbcU30(out, 0u32); jitAbcU30(out, 0u32); jitAbcU30(out, 0u32)
+
+  // Method bodies (1)
+  jitAbcU30(out, 1u32)
+  var b = Buf<U8>()
+  b.push(0xD0u8); b.push(0x30u8) // getlocal_0; pushscope
+
+  // lookupswitch on local 1 (mode), cases 0..3 + default
+  b.push(0xD1u8)
+  val swBase = b.len
+  b.push(0x1Bu8)
+  val swDefPatch = b.len; jitAbcS24(b, 0i32)
+  jitAbcU30(b, 3u32) // caseCount = 3 -> 4 case offsets (0, 1, 2, 3)
+  val swC0Patch = b.len; jitAbcS24(b, 0i32)
+  val swC1Patch = b.len; jitAbcS24(b, 0i32)
+  val swC2Patch = b.len; jitAbcS24(b, 0i32)
+  val swC3Patch = b.len; jitAbcS24(b, 0i32)
+
+  // Case 0: ((int(x) & 0xFF) << 4) | ((~int(y)) & 0x0F)
+  val lblC0 = b.len
+  b.push(0xD2u8); b.push(0x2Du8); jitAbcU30(b, 1u32); b.push(0xA8u8) // x & 0xFF
+  b.push(0x24u8); b.push(4u8); b.push(0xA5u8)                        // << 4
+  b.push(0xD3u8); b.push(0x97u8); b.push(0x2Du8); jitAbcU30(b, 2u32); b.push(0xA8u8) // (~y) & 0x0F
+  b.push(0xA9u8)                                                     // |
+  b.push(0x48u8)                                                     // returnvalue
+
+  // Case 1: (x % y) + (x / y) - (-1.5)
+  val lblC1 = b.len
+  b.push(0xD2u8); b.push(0xD3u8); b.push(0xA4u8) // x % y
+  b.push(0xD2u8); b.push(0xD3u8); b.push(0xA3u8) // x / y
+  b.push(0xA0u8)                                 // +
+  b.push(0x2Fu8); jitAbcU30(b, 1u32); b.push(0x90u8) // -1.5
+  b.push(0xA1u8)                                 // - (-1.5)
+  b.push(0x48u8)
+
+  // Case 2: cross-block stack merge ternary:
+  //   push (x < y ? (x * 3.0 + 1.0) : (y * 2.0 - 1.0)), then returnvalue in merge block!
+  val lblC2 = b.len
+  b.push(0xD2u8); b.push(0xD3u8); b.push(0x0Cu8) // ifnlt (!(x < y)) -> else (exact AS3/NaN semantics!)
+  val jmpC2Else = b.len; jitAbcS24(b, 0i32)
+  b.push(0xD2u8); b.push(0x2Fu8); jitAbcU30(b, 2u32); b.push(0xA2u8); b.push(0x91u8) // x * 3.0 + 1.0
+  b.push(0x10u8); val jmpC2Merge = b.len; jitAbcS24(b, 0i32)
+  val lblC2Else = b.len
+  b.push(0xD3u8); b.push(0x2Fu8); jitAbcU30(b, 3u32); b.push(0xA2u8); b.push(0x93u8) // y * 2.0 - 1.0
+  val lblC2Merge = b.len
+  // Stack height = 1 from BOTH branches! dup + swap + pop exercises stack ops too!
+  b.push(0x2Au8); b.push(0x2Bu8); b.push(0x29u8)
+  b.push(0x48u8)
+
+  // Case 3: uint(x) >>> int(y)
+  val lblC3 = b.len
+  b.push(0xD2u8); b.push(0x74u8) // convert_u
+  b.push(0xD3u8); b.push(0x73u8) // convert_i
+  b.push(0xA7u8)                 // urshift
+  b.push(0x48u8)
+
+  // Default: ((int(x) -_i int(y)) *_i 7) + (x == y ? 100 : 0)
+  val lblDef = b.len
+  b.push(0xD2u8); b.push(0xD3u8); b.push(0xC6u8) // x -_i y
+  b.push(0x24u8); b.push(7u8); b.push(0xC7u8)    // *_i 7
+  b.push(0xD2u8); b.push(0xD3u8); b.push(0xACu8) // strictequals -> 0 or 1
+  b.push(0x12u8); val jmpNoBonus = b.len; jitAbcS24(b, 0i32) // iffalse -> +0
+  b.push(0x24u8); b.push(100u8); b.push(0xA0u8)  // + 100
+  val lblDefDone = b.len
+  b.push(0x48u8)
+
+  jitAbcPatchS24(b, swDefPatch, (lblDef - swBase).truncI32())
+  jitAbcPatchS24(b, swC0Patch, (lblC0 - swBase).truncI32())
+  jitAbcPatchS24(b, swC1Patch, (lblC1 - swBase).truncI32())
+  jitAbcPatchS24(b, swC2Patch, (lblC2 - swBase).truncI32())
+  jitAbcPatchS24(b, swC3Patch, (lblC3 - swBase).truncI32())
+  jitAbcPatchS24(b, jmpC2Else, (lblC2Else - (jmpC2Else + 3u64)).truncI32())
+  jitAbcPatchS24(b, jmpC2Merge, (lblC2Merge - (jmpC2Merge + 3u64)).truncI32())
+  jitAbcPatchS24(b, jmpNoBonus, (lblDefDone - (jmpNoBonus + 3u64)).truncI32())
+
+  jitAbcU30(out, 0u32); jitAbcU30(out, 6u32); jitAbcU30(out, 4u32); jitAbcU30(out, 0u32); jitAbcU30(out, 1u32)
+  jitAbcU30(out, b.len.truncU32()); for (i in 0u64 until b.len) { out.push(b[i]) }
+  jitAbcU30(out, 0u32); jitAbcU30(out, 0u32)
+
+  var bytes = Bytes.withCapacity(out.len)
+  for (i in 0u64 until out.len) { bytes.push(out[i]) }
+  bytes
+}

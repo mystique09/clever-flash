@@ -1,0 +1,990 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — Stage3D `Context3D` Resource & Draw State Machine
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Models the Flash `flash.display3D.Context3D` GPU state machine with flat
+// arenas for vertex buffers, index buffers, textures, and AGAL programs
+// (auto-transpiled to BOTH Direct3D 11 HLSL 5.0 and WebGL2 GLSL ES 3.00),
+// constant banks (`vc` 128x4, `fc` 28x4), vertex/sampler bindings, depth/cull/
+// blend/scissor state, draw call snapshots, and `CF3D` binary command encoding.
+// ============================================================================
+
+// ---- 1. Stage3D Enumerations & Limits --------------------------------------
+
+const S3D_NO_HANDLE: U32            = 0xFFFFFFFFu32
+
+const S3D_MAX_VC_REGS: U32          = 128u32
+const S3D_MAX_FC_REGS: U32          = 28u32
+const S3D_MAX_ATTRS: U32            = 8u32
+const S3D_MAX_SAMPLERS: U32         = 8u32
+
+// Context3DCompareMode
+const S3D_CMP_ALWAYS: U8            = 0u8
+const S3D_CMP_EQUAL: U8             = 1u8
+const S3D_CMP_GREATER: U8           = 2u8
+const S3D_CMP_GREATER_EQUAL: U8     = 3u8
+const S3D_CMP_LESS: U8              = 4u8
+const S3D_CMP_LESS_EQUAL: U8        = 5u8
+const S3D_CMP_NEVER: U8             = 6u8
+const S3D_CMP_NOT_EQUAL: U8         = 7u8
+
+// Context3DTriangleFace (culling)
+const S3D_CULL_NONE: U8             = 0u8
+const S3D_CULL_BACK: U8             = 1u8
+const S3D_CULL_FRONT: U8            = 2u8
+const S3D_CULL_FRONT_AND_BACK: U8   = 3u8
+
+// Context3DBlendFactor
+const S3D_BLEND_ONE: U8             = 0u8
+const S3D_BLEND_ZERO: U8            = 1u8
+const S3D_BLEND_SRC_ALPHA: U8       = 2u8
+const S3D_BLEND_SRC_COLOR: U8       = 3u8
+const S3D_BLEND_DST_ALPHA: U8       = 4u8
+const S3D_BLEND_DST_COLOR: U8       = 5u8
+const S3D_BLEND_ONE_MINUS_SRC_A: U8 = 6u8
+const S3D_BLEND_ONE_MINUS_SRC_C: U8 = 7u8
+const S3D_BLEND_ONE_MINUS_DST_A: U8 = 8u8
+const S3D_BLEND_ONE_MINUS_DST_C: U8 = 9u8
+
+// Context3DVertexBufferFormat
+const S3D_VBFMT_FLOAT_1: U8         = 0u8
+const S3D_VBFMT_FLOAT_2: U8         = 1u8
+const S3D_VBFMT_FLOAT_3: U8         = 2u8
+const S3D_VBFMT_FLOAT_4: U8         = 3u8
+const S3D_VBFMT_BYTES_4: U8         = 4u8
+
+// Context3DTextureFormat
+const S3D_TEXFMT_BGRA: U8           = 0u8
+const S3D_TEXFMT_RGBA: U8           = 1u8
+const S3D_TEXFMT_BGR_PACKED: U8     = 2u8
+const S3D_TEXFMT_BGRA_PACKED: U8    = 3u8
+const S3D_TEXFMT_COMPRESSED: U8     = 4u8
+const S3D_TEXFMT_COMPRESSED_A: U8   = 5u8
+
+// Context3DProgramType
+const S3D_PROG_VERTEX: U8           = 0u8
+const S3D_PROG_FRAGMENT: U8         = 1u8
+
+// Context3DClearMask
+const S3D_CLEAR_COLOR: U8           = 1u8
+const S3D_CLEAR_DEPTH: U8           = 2u8
+const S3D_CLEAR_STENCIL: U8         = 4u8
+const S3D_CLEAR_ALL: U8             = 7u8
+
+// Binary command stream protocol (`CF3D` v1)
+const CF3D_MAGIC: U32               = 0x44334643u32 // "CF3D" LE
+const CF3D_VERSION: U16             = 1u16
+
+const S3D_CMD_UPLOAD_VB: U8         = 1u8
+const S3D_CMD_UPLOAD_IB: U8         = 2u8
+const S3D_CMD_UPLOAD_TEX: U8        = 3u8
+const S3D_CMD_UPLOAD_PROG: U8       = 4u8
+const S3D_CMD_CLEAR: U8             = 5u8
+const S3D_CMD_DRAW: U8              = 6u8
+const S3D_CMD_END: U8               = 0xFFu8
+
+// ---- 2. Resource & State Records -------------------------------------------
+
+data S3dVertexBuffer(
+  val alive: Bool,
+  val numVerts: U32,
+  val data32PerVert: U32,
+  val floats: Buf<F32>,
+  val dirty: Bool
+)
+
+data S3dIndexBuffer(
+  val alive: Bool,
+  val numIndices: U32,
+  val indices: Buf<U16>,
+  val dirty: Bool
+)
+
+data S3dTexture(
+  val alive: Bool,
+  val width: U32,
+  val height: U32,
+  val format: U8,
+  val rgba: Bytes,
+  val dirty: Bool
+)
+
+data S3dProgram(
+  val alive: Bool,
+  val uploaded: Bool,
+  val vsAgal: Bytes,
+  val fsAgal: Bytes,
+  val vsHlsl: String,
+  val fsHlsl: String,
+  val vsGlsl: String,
+  val fsGlsl: String,
+  val vsVersion: U32,
+  val fsVersion: U32,
+  val dirty: Bool
+)
+
+data S3dAttrBinding(
+  val active: Bool,
+  val vbHandle: U32,
+  val bufferOffset: U32,
+  val format: U8
+)
+
+data S3dScissorRect(
+  val x: I32,
+  val y: I32,
+  val w: I32,
+  val h: I32
+)
+
+data S3dClearState(
+  val r: F32,
+  val g: F32,
+  val b: F32,
+  val a: F32,
+  val depth: F32,
+  val stencil: U32,
+  val mask: U8
+)
+
+data S3dDrawCall(
+  val programHandle: U32,
+  val ibHandle: U32,
+  val firstIndex: U32,
+  val numTriangles: U32,
+  val depthCompare: U8,
+  val depthMask: Bool,
+  val cullMode: U8,
+  val srcBlend: U8,
+  val dstBlend: U8,
+  val scissorEnabled: Bool,
+  val scissorRect: S3dScissorRect,
+  val attrs: Buf<S3dAttrBinding>,
+  val textures: Buf<U32>,
+  val vcSnapshot: Buf<F32>,
+  val fcSnapshot: Buf<F32>
+)
+
+data S3dContext(
+  val backBufW: U32,
+  val backBufH: U32,
+  val antiAlias: U32,
+  val enableDepth: Bool,
+  val depthCompare: U8,
+  val depthMask: Bool,
+  val cullMode: U8,
+  val srcBlend: U8,
+  val dstBlend: U8,
+  val scissorEnabled: Bool,
+  val scissorRect: S3dScissorRect,
+  val hasPendingClear: Bool,
+  val clearState: S3dClearState,
+  val vc: Buf<F32>,
+  val fc: Buf<F32>,
+  val activeAttrs: Buf<S3dAttrBinding>,
+  val activeTextures: Buf<U32>,
+  val activeProgram: U32,
+  val vertexBuffers: Buf<S3dVertexBuffer>,
+  val indexBuffers: Buf<S3dIndexBuffer>,
+  val textures: Buf<S3dTexture>,
+  val programs: Buf<S3dProgram>,
+  val drawCalls: Buf<S3dDrawCall>,
+  val presentCount: U32
+)
+
+// ---- 3. Initialization & Render State Configuration ------------------------
+
+private fun makeZeroFloats(count: U64): Buf<F32> {
+  var b = Buf<F32>.withCapacity(count)
+  for (i in 0u64 until count) {
+    b.push(0.0f32)
+  }
+  b
+}
+
+private fun makeZeroU16s(count: U64): Buf<U16> {
+  var b = Buf<U16>.withCapacity(count)
+  for (i in 0u64 until count) {
+    b.push(0u16)
+  }
+  b
+}
+
+private fun cloneFloats(src: &Buf<F32>): Buf<F32> {
+  var dst = Buf<F32>.withCapacity(src.len)
+  for (i in 0u64 until src.len) {
+    dst.push(src[i])
+  }
+  dst
+}
+
+private fun cloneAttrs(src: &Buf<S3dAttrBinding>): Buf<S3dAttrBinding> {
+  var dst = Buf<S3dAttrBinding>.withCapacity(src.len)
+  for (i in 0u64 until src.len) {
+    dst.push(src[i].share())
+  }
+  dst
+}
+
+private fun cloneU32s(src: &Buf<U32>): Buf<U32> {
+  var dst = Buf<U32>.withCapacity(src.len)
+  for (i in 0u64 until src.len) {
+    dst.push(src[i])
+  }
+  dst
+}
+
+fun s3dContextNew(): S3dContext {
+  var attrs = Buf<S3dAttrBinding>.withCapacity(S3D_MAX_ATTRS.toU64())
+  for (i in 0u32 until S3D_MAX_ATTRS) {
+    attrs.push(S3dAttrBinding(false, S3D_NO_HANDLE, 0u32, S3D_VBFMT_FLOAT_4))
+  }
+  var texSlots = Buf<U32>.withCapacity(S3D_MAX_SAMPLERS.toU64())
+  for (i in 0u32 until S3D_MAX_SAMPLERS) {
+    texSlots.push(S3D_NO_HANDLE)
+  }
+
+  S3dContext(
+    640u32,
+    480u32,
+    0u32,
+    true,
+    S3D_CMP_LESS,
+    true,
+    S3D_CULL_NONE,
+    S3D_BLEND_ONE,
+    S3D_BLEND_ZERO,
+    false,
+    S3dScissorRect(0i32, 0i32, 0i32, 0i32),
+    false,
+    S3dClearState(0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0u32, S3D_CLEAR_ALL),
+    makeZeroFloats((S3D_MAX_VC_REGS * 4u32).toU64()),
+    makeZeroFloats((S3D_MAX_FC_REGS * 4u32).toU64()),
+    attrs,
+    texSlots,
+    S3D_NO_HANDLE,
+    Buf<S3dVertexBuffer>(),
+    Buf<S3dIndexBuffer>(),
+    Buf<S3dTexture>(),
+    Buf<S3dProgram>(),
+    Buf<S3dDrawCall>(),
+    0u32
+  )
+}
+
+fun s3dConfigureBackBuffer(
+  ctx: &mut S3dContext,
+  width: U32,
+  height: U32,
+  antiAlias: U32,
+  enableDepthAndStencil: Bool
+) {
+  val w = if (width < 1u32) { 1u32 } else { width }
+  val h = if (height < 1u32) { 1u32 } else { height }
+  ctx = ctx.copy(
+    backBufW = w,
+    backBufH = h,
+    antiAlias = antiAlias,
+    enableDepth = enableDepthAndStencil
+  )
+}
+
+fun s3dSetDepthTest(ctx: &mut S3dContext, depthMask: Bool, passCompareMode: U8) {
+  ctx = ctx.copy(depthMask = depthMask, depthCompare = passCompareMode)
+}
+
+fun s3dSetCulling(ctx: &mut S3dContext, triangleFaceToCull: U8) {
+  ctx = ctx.copy(cullMode = triangleFaceToCull)
+}
+
+fun s3dSetBlendFactors(ctx: &mut S3dContext, srcFactor: U8, dstFactor: U8) {
+  ctx = ctx.copy(srcBlend = srcFactor, dstBlend = dstFactor)
+}
+
+fun s3dSetScissorRectangle(
+  ctx: &mut S3dContext,
+  enabled: Bool,
+  x: I32,
+  y: I32,
+  w: I32,
+  h: I32
+) {
+  ctx = ctx.copy(
+    scissorEnabled = enabled,
+    scissorRect = S3dScissorRect(x, y, w, h)
+  )
+}
+
+fun s3dClear(
+  ctx: &mut S3dContext,
+  r: F32,
+  g: F32,
+  b: F32,
+  a: F32,
+  depth: F32,
+  stencil: U32,
+  mask: U8
+) {
+  ctx = ctx.copy(
+    hasPendingClear = true,
+    clearState = S3dClearState(r, g, b, a, depth, stencil, mask)
+  )
+}
+
+// ---- 4. Vertex Buffer Arena ------------------------------------------------
+
+fun s3dCreateVertexBuffer(ctx: &mut S3dContext, numVerts: U32, data32PerVert: U32): U32 {
+  val total = numVerts.toU64() * data32PerVert.toU64()
+  val vb = S3dVertexBuffer(true, numVerts, data32PerVert, makeZeroFloats(total), true)
+  for (i in 0u64 until ctx.vertexBuffers.len) {
+    if (!ctx.vertexBuffers[i].alive) {
+      ctx.vertexBuffers[i] = vb
+      return i.truncU32()
+    }
+  }
+  val id = ctx.vertexBuffers.len.truncU32()
+  ctx.vertexBuffers.push(vb)
+  id
+}
+
+fun s3dUploadVertexBuffer(
+  ctx: &mut S3dContext,
+  handle: U32,
+  srcFloats: &Buf<F32>,
+  startVertex: U32,
+  numVerts: U32
+): Result<U32, String> {
+  val idx = handle.toU64()
+  if (idx >= ctx.vertexBuffers.len || !ctx.vertexBuffers[idx].alive) {
+    return Err("invalid vertex buffer handle $handle")
+  }
+  val vb = ctx.vertexBuffers[idx].share()
+  if (startVertex.toU64() + numVerts.toU64() > vb.numVerts.toU64()) {
+    return Err("vertex buffer upload range out of bounds")
+  }
+  val need = numVerts.toU64() * vb.data32PerVert.toU64()
+  if (srcFloats.len < need) {
+    return Err("vertex upload source too short (${srcFloats.len} < $need floats)")
+  }
+  var floats = cloneFloats(vb.floats)
+  val dstBase = startVertex.toU64() * vb.data32PerVert.toU64()
+  for (i in 0u64 until need) {
+    floats[dstBase + i] = srcFloats[i]
+  }
+  ctx.vertexBuffers[idx] = vb.copy(floats = floats, dirty = true)
+  Ok(numVerts)
+}
+
+fun s3dDisposeVertexBuffer(ctx: &mut S3dContext, handle: U32) {
+  val idx = handle.toU64()
+  if (idx >= ctx.vertexBuffers.len) { return }
+  ctx.vertexBuffers[idx] = S3dVertexBuffer(false, 0u32, 0u32, Buf<F32>(), false)
+  for (s in 0u64 until ctx.activeAttrs.len) {
+    if (ctx.activeAttrs[s].vbHandle == handle) {
+      ctx.activeAttrs[s] = S3dAttrBinding(false, S3D_NO_HANDLE, 0u32, S3D_VBFMT_FLOAT_4)
+    }
+  }
+}
+
+fun s3dSetVertexBufferAt(
+  ctx: &mut S3dContext,
+  index: U32,
+  vbHandle: U32,
+  bufferOffset: U32,
+  format: U8
+) {
+  if (index >= S3D_MAX_ATTRS) { return }
+  val active = vbHandle != S3D_NO_HANDLE
+  ctx.activeAttrs[index.toU64()] = S3dAttrBinding(active, vbHandle, bufferOffset, format)
+}
+
+// ---- 5. Index Buffer Arena -------------------------------------------------
+
+fun s3dCreateIndexBuffer(ctx: &mut S3dContext, numIndices: U32): U32 {
+  val ib = S3dIndexBuffer(true, numIndices, makeZeroU16s(numIndices.toU64()), true)
+  for (i in 0u64 until ctx.indexBuffers.len) {
+    if (!ctx.indexBuffers[i].alive) {
+      ctx.indexBuffers[i] = ib
+      return i.truncU32()
+    }
+  }
+  val id = ctx.indexBuffers.len.truncU32()
+  ctx.indexBuffers.push(ib)
+  id
+}
+
+fun s3dUploadIndexBuffer(
+  ctx: &mut S3dContext,
+  handle: U32,
+  srcIndices: &Buf<U16>,
+  startOffset: U32,
+  count: U32
+): Result<U32, String> {
+  val idx = handle.toU64()
+  if (idx >= ctx.indexBuffers.len || !ctx.indexBuffers[idx].alive) {
+    return Err("invalid index buffer handle $handle")
+  }
+  val ib = ctx.indexBuffers[idx].share()
+  if (startOffset.toU64() + count.toU64() > ib.numIndices.toU64()) {
+    return Err("index buffer upload range out of bounds")
+  }
+  if (srcIndices.len < count.toU64()) {
+    return Err("index upload source too short (${srcIndices.len} < $count indices)")
+  }
+  var inds = Buf<U16>.withCapacity(ib.indices.len)
+  for (i in 0u64 until ib.indices.len) {
+    inds.push(ib.indices[i])
+  }
+  val base = startOffset.toU64()
+  for (i in 0u64 until count.toU64()) {
+    inds[base + i] = srcIndices[i]
+  }
+  ctx.indexBuffers[idx] = ib.copy(indices = inds, dirty = true)
+  Ok(count)
+}
+
+fun s3dDisposeIndexBuffer(ctx: &mut S3dContext, handle: U32) {
+  val idx = handle.toU64()
+  if (idx >= ctx.indexBuffers.len) { return }
+  ctx.indexBuffers[idx] = S3dIndexBuffer(false, 0u32, Buf<U16>(), false)
+}
+
+// ---- 6. Texture Arena ------------------------------------------------------
+
+fun s3dCreateTexture(ctx: &mut S3dContext, width: U32, height: U32, format: U8): U32 {
+  val byteCount = width.toU64() * height.toU64() * 4u64
+  val tex = S3dTexture(true, width, height, format, Bytes.zeros(byteCount), true)
+  for (i in 0u64 until ctx.textures.len) {
+    if (!ctx.textures[i].alive) {
+      ctx.textures[i] = tex
+      return i.truncU32()
+    }
+  }
+  val id = ctx.textures.len.truncU32()
+  ctx.textures.push(tex)
+  id
+}
+
+fun s3dUploadTextureRgba(
+  ctx: &mut S3dContext,
+  handle: U32,
+  rgba: &Bytes
+): Result<U32, String> {
+  val idx = handle.toU64()
+  if (idx >= ctx.textures.len || !ctx.textures[idx].alive) {
+    return Err("invalid texture handle $handle")
+  }
+  val tex = ctx.textures[idx].share()
+  val need = tex.width.toU64() * tex.height.toU64() * 4u64
+  if (rgba.len < need) {
+    return Err("texture upload RGBA too short (${rgba.len} < $need bytes)")
+  }
+  var copyBuf = Bytes.withCapacity(need)
+  copyBuf.append(rgba.sub(0u64, need))
+  ctx.textures[idx] = tex.copy(rgba = copyBuf, dirty = true)
+  Ok(need.truncU32())
+}
+
+fun s3dDisposeTexture(ctx: &mut S3dContext, handle: U32) {
+  val idx = handle.toU64()
+  if (idx >= ctx.textures.len) { return }
+  ctx.textures[idx] = S3dTexture(false, 0u32, 0u32, S3D_TEXFMT_RGBA, Bytes(), false)
+  for (s in 0u64 until ctx.activeTextures.len) {
+    if (ctx.activeTextures[s] == handle) {
+      ctx.activeTextures[s] = S3D_NO_HANDLE
+    }
+  }
+}
+
+fun s3dSetTextureAt(ctx: &mut S3dContext, sampler: U32, texHandle: U32) {
+  if (sampler >= S3D_MAX_SAMPLERS) { return }
+  ctx.activeTextures[sampler.toU64()] = texHandle
+}
+
+// ---- 7. Shader Program Arena (Auto-Transpiles AGAL -> HLSL 5.0 & GLSL ES 3) -
+
+fun s3dCreateProgram(ctx: &mut S3dContext): U32 {
+  val prog = S3dProgram(
+    true, false, Bytes(), Bytes(), "", "", "", "", 0u32, 0u32, false
+  )
+  for (i in 0u64 until ctx.programs.len) {
+    if (!ctx.programs[i].alive) {
+      ctx.programs[i] = prog
+      return i.truncU32()
+    }
+  }
+  val id = ctx.programs.len.truncU32()
+  ctx.programs.push(prog)
+  id
+}
+
+fun s3dUploadProgram(
+  ctx: &mut S3dContext,
+  handle: U32,
+  vsAgal: &Bytes,
+  fsAgal: &Bytes
+): Result<U32, String> {
+  val idx = handle.toU64()
+  if (idx >= ctx.programs.len || !ctx.programs[idx].alive) {
+    return Err("invalid program handle $handle")
+  }
+
+  val vsHlslRes = agalToHlsl(vsAgal)
+  var vsHlslSrc = ""
+  var vsVer = 1u32
+  when (vsHlslRes) {
+    is Err -> { return Err("vertex AGAL->HLSL failed: ${vsHlslRes.error.share()}") }
+    is Ok -> {
+      val compiled = vsHlslRes.value.share()
+      if (compiled.shaderType != AGAL_TYPE_VERTEX) {
+        return Err("expected vertex AGAL shader for vertex program slot")
+      }
+      vsHlslSrc = compiled.source.share()
+      vsVer = compiled.version
+    }
+  }
+
+  val fsHlslRes = agalToHlsl(fsAgal)
+  var fsHlslSrc = ""
+  var fsVer = 1u32
+  when (fsHlslRes) {
+    is Err -> { return Err("fragment AGAL->HLSL failed: ${fsHlslRes.error.share()}") }
+    is Ok -> {
+      val compiled = fsHlslRes.value.share()
+      if (compiled.shaderType != AGAL_TYPE_FRAGMENT) {
+        return Err("expected fragment AGAL shader for fragment program slot")
+      }
+      fsHlslSrc = compiled.source.share()
+      fsVer = compiled.version
+    }
+  }
+
+  val vsGlslRes = agalToGlslEs3(vsAgal)
+  var vsGlslSrc = ""
+  when (vsGlslRes) {
+    is Err -> { return Err("vertex AGAL->GLSL failed: ${vsGlslRes.error.share()}") }
+    is Ok -> { vsGlslSrc = vsGlslRes.value.share().source.share() }
+  }
+
+  val fsGlslRes = agalToGlslEs3(fsAgal)
+  var fsGlslSrc = ""
+  when (fsGlslRes) {
+    is Err -> { return Err("fragment AGAL->GLSL failed: ${fsGlslRes.error.share()}") }
+    is Ok -> { fsGlslSrc = fsGlslRes.value.share().source.share() }
+  }
+
+  var vsCopy = Bytes.withCapacity(vsAgal.len)
+  vsCopy.append(vsAgal)
+  var fsCopy = Bytes.withCapacity(fsAgal.len)
+  fsCopy.append(fsAgal)
+
+  ctx.programs[idx] = S3dProgram(
+    true,
+    true,
+    vsCopy,
+    fsCopy,
+    vsHlslSrc,
+    fsHlslSrc,
+    vsGlslSrc,
+    fsGlslSrc,
+    vsVer,
+    fsVer,
+    true
+  )
+  Ok(handle)
+}
+
+fun s3dDisposeProgram(ctx: &mut S3dContext, handle: U32) {
+  val idx = handle.toU64()
+  if (idx >= ctx.programs.len) { return }
+  ctx.programs[idx] = S3dProgram(
+    false, false, Bytes(), Bytes(), "", "", "", "", 0u32, 0u32, false
+  )
+  if (ctx.activeProgram == handle) {
+    ctx = ctx.copy(activeProgram = S3D_NO_HANDLE)
+  }
+}
+
+fun s3dSetProgram(ctx: &mut S3dContext, progHandle: U32) {
+  ctx = ctx.copy(activeProgram = progHandle)
+}
+
+// ---- 8. Program Constants (`vc` 128x4, `fc` 28x4) --------------------------
+
+fun s3dSetProgramConstantsFromVector(
+  ctx: &mut S3dContext,
+  progType: U8,
+  firstRegister: U32,
+  vals: &Buf<F32>,
+  numRegisters: U32
+) {
+  val maxRegs = if (progType == S3D_PROG_VERTEX) { S3D_MAX_VC_REGS } else { S3D_MAX_FC_REGS }
+  if (firstRegister >= maxRegs) { return }
+  val availRegs = maxRegs - firstRegister
+  val reqRegs = if (numRegisters == 0u32) {
+    (vals.len / 4u64).truncU32()
+  } else {
+    numRegisters
+  }
+  val countRegs = if (reqRegs < availRegs) { reqRegs } else { availRegs }
+  val totalFloats = countRegs.toU64() * 4u64
+  val copyLen = if (totalFloats < vals.len) { totalFloats } else { vals.len }
+  val dstBase = firstRegister.toU64() * 4u64
+
+  if (progType == S3D_PROG_VERTEX) {
+    for (i in 0u64 until copyLen) {
+      ctx.vc[dstBase + i] = vals[i]
+    }
+  } else {
+    for (i in 0u64 until copyLen) {
+      ctx.fc[dstBase + i] = vals[i]
+    }
+  }
+}
+
+fun s3dSetProgramConstantsFromMatrix(
+  ctx: &mut S3dContext,
+  progType: U8,
+  firstRegister: U32,
+  mat16: &Buf<F32>,
+  transposedMatrix: Bool
+) {
+  if (mat16.len < 16u64) { return }
+  if (!transposedMatrix) {
+    s3dSetProgramConstantsFromVector(ctx, progType, firstRegister, mat16, 4u32)
+    return
+  }
+  var t = Buf<F32>.withCapacity(16u64)
+  for (r in 0u64 until 4u64) {
+    for (c in 0u64 until 4u64) {
+      t.push(mat16[c * 4u64 + r])
+    }
+  }
+  s3dSetProgramConstantsFromVector(ctx, progType, firstRegister, t, 4u32)
+}
+
+// ---- 9. Draw Call Recording & Present Lifecycle ----------------------------
+
+fun s3dDrawTriangles(
+  ctx: &mut S3dContext,
+  ibHandle: U32,
+  firstIndex: U32,
+  numTriangles: I32
+): Result<U32, String> {
+  if (ctx.activeProgram == S3D_NO_HANDLE) {
+    return Err("drawTriangles called with no active Program3D")
+  }
+  val pIdx = ctx.activeProgram.toU64()
+  if (pIdx >= ctx.programs.len || !ctx.programs[pIdx].alive || !ctx.programs[pIdx].uploaded) {
+    return Err("active Program3D handle ${ctx.activeProgram} is invalid or not uploaded")
+  }
+  val ibIdx = ibHandle.toU64()
+  if (ibIdx >= ctx.indexBuffers.len || !ctx.indexBuffers[ibIdx].alive) {
+    return Err("invalid IndexBuffer3D handle $ibHandle")
+  }
+  val ib = ctx.indexBuffers[ibIdx].share()
+  if (firstIndex >= ib.numIndices) {
+    return Err("drawTriangles firstIndex $firstIndex >= numIndices ${ib.numIndices}")
+  }
+  val remIndices = ib.numIndices - firstIndex
+  val tris = if (numTriangles < 0i32) {
+    remIndices / 3u32
+  } else {
+    numTriangles.truncU32()
+  }
+  if (tris.toU64() * 3u64 > remIndices.toU64()) {
+    return Err("drawTriangles requests ${tris * 3u32} indices but only $remIndices remain")
+  }
+
+  val dc = S3dDrawCall(
+    ctx.activeProgram,
+    ibHandle,
+    firstIndex,
+    tris,
+    ctx.depthCompare,
+    ctx.depthMask,
+    ctx.cullMode,
+    ctx.srcBlend,
+    ctx.dstBlend,
+    ctx.scissorEnabled,
+    ctx.scissorRect.share(),
+    cloneAttrs(ctx.activeAttrs),
+    cloneU32s(ctx.activeTextures),
+    cloneFloats(ctx.vc),
+    cloneFloats(ctx.fc)
+  )
+  ctx.drawCalls.push(dc)
+  Ok(tris)
+}
+
+// ---- 10. Binary Command Buffer Serializer (`s3dEncodeCmds`, `CF3D` v1) -----
+
+private fun s3dPushLongStr(out: &mut Buf<U8>, s: &String) {
+  val b = s.utf8
+  binPushU32(out, b.len.truncU32())
+  out.append(b)
+}
+
+fun s3dEncodeCmds(ctx: &S3dContext): Bytes {
+  var out = Bytes.withCapacity(4096u64)
+
+  // CF3D header (21 bytes)
+  binPushU32(out, CF3D_MAGIC)
+  binPushU16(out, CF3D_VERSION)
+  binPushU16(out, 0u16)
+  binPushU32(out, ctx.backBufW)
+  binPushU32(out, ctx.backBufH)
+  binPushU32(out, ctx.antiAlias)
+  binPushU8(out, if (ctx.enableDepth) { 1u8 } else { 0u8 })
+
+  // Upload dirty vertex buffers
+  for (i in 0u64 until ctx.vertexBuffers.len) {
+    val vb = ctx.vertexBuffers[i].share()
+    if (vb.alive && vb.dirty) {
+      binPushU8(out, S3D_CMD_UPLOAD_VB)
+      binPushU32(out, i.truncU32())
+      binPushU32(out, vb.numVerts)
+      binPushU32(out, vb.data32PerVert)
+      binPushU32(out, vb.floats.len.truncU32())
+      for (fi in 0u64 until vb.floats.len) {
+        binPushF32(out, vb.floats[fi])
+      }
+    }
+  }
+
+  // Upload dirty index buffers
+  for (i in 0u64 until ctx.indexBuffers.len) {
+    val ib = ctx.indexBuffers[i].share()
+    if (ib.alive && ib.dirty) {
+      binPushU8(out, S3D_CMD_UPLOAD_IB)
+      binPushU32(out, i.truncU32())
+      binPushU32(out, ib.numIndices)
+      for (ii in 0u64 until ib.indices.len) {
+        binPushU16(out, ib.indices[ii])
+      }
+    }
+  }
+
+  // Upload dirty textures
+  for (i in 0u64 until ctx.textures.len) {
+    val tex = ctx.textures[i].share()
+    if (tex.alive && tex.dirty) {
+      binPushU8(out, S3D_CMD_UPLOAD_TEX)
+      binPushU32(out, i.truncU32())
+      binPushU32(out, tex.width)
+      binPushU32(out, tex.height)
+      binPushU8(out, tex.format)
+      binPushBytes(out, tex.rgba)
+    }
+  }
+
+  // Upload dirty programs (dual HLSL 5.0 + GLSL ES 3.00 payloads)
+  for (i in 0u64 until ctx.programs.len) {
+    val prog = ctx.programs[i].share()
+    if (prog.alive && prog.uploaded && prog.dirty) {
+      binPushU8(out, S3D_CMD_UPLOAD_PROG)
+      binPushU32(out, i.truncU32())
+      binPushU32(out, prog.vsVersion)
+      binPushU32(out, prog.fsVersion)
+      s3dPushLongStr(out, prog.vsHlsl)
+      s3dPushLongStr(out, prog.fsHlsl)
+      s3dPushLongStr(out, prog.vsGlsl)
+      s3dPushLongStr(out, prog.fsGlsl)
+    }
+  }
+
+  // Clear command
+  if (ctx.hasPendingClear) {
+    val cl = ctx.clearState.share()
+    binPushU8(out, S3D_CMD_CLEAR)
+    binPushF32(out, cl.r)
+    binPushF32(out, cl.g)
+    binPushF32(out, cl.b)
+    binPushF32(out, cl.a)
+    binPushF32(out, cl.depth)
+    binPushU32(out, cl.stencil)
+    binPushU8(out, cl.mask)
+  }
+
+  // Draw commands
+  for (di in 0u64 until ctx.drawCalls.len) {
+    val dc = ctx.drawCalls[di].share()
+    binPushU8(out, S3D_CMD_DRAW)
+    binPushU32(out, dc.programHandle)
+    binPushU32(out, dc.ibHandle)
+    binPushU32(out, dc.firstIndex)
+    binPushU32(out, dc.numTriangles)
+    binPushU8(out, dc.depthCompare)
+    binPushU8(out, if (dc.depthMask) { 1u8 } else { 0u8 })
+    binPushU8(out, dc.cullMode)
+    binPushU8(out, dc.srcBlend)
+    binPushU8(out, dc.dstBlend)
+    binPushU8(out, if (dc.scissorEnabled) { 1u8 } else { 0u8 })
+    binPushI32(out, dc.scissorRect.x)
+    binPushI32(out, dc.scissorRect.y)
+    binPushI32(out, dc.scissorRect.w)
+    binPushI32(out, dc.scissorRect.h)
+
+    binPushU8(out, dc.attrs.len.truncU8())
+    for (ai in 0u64 until dc.attrs.len) {
+      val ab = dc.attrs[ai].share()
+      binPushU8(out, if (ab.active) { 1u8 } else { 0u8 })
+      binPushU32(out, ab.vbHandle)
+      binPushU32(out, ab.bufferOffset)
+      binPushU8(out, ab.format)
+    }
+
+    binPushU8(out, dc.textures.len.truncU8())
+    for (ti in 0u64 until dc.textures.len) {
+      binPushU32(out, dc.textures[ti])
+    }
+
+    binPushU16(out, dc.vcSnapshot.len.truncU16())
+    for (vi in 0u64 until dc.vcSnapshot.len) {
+      binPushF32(out, dc.vcSnapshot[vi])
+    }
+    binPushU16(out, dc.fcSnapshot.len.truncU16())
+    for (fi in 0u64 until dc.fcSnapshot.len) {
+      binPushF32(out, dc.fcSnapshot[fi])
+    }
+  }
+
+  binPushU8(out, S3D_CMD_END)
+  out
+}
+
+fun s3dPresent(ctx: &mut S3dContext): Bytes {
+  val cmds = s3dEncodeCmds(ctx)
+
+  for (i in 0u64 until ctx.vertexBuffers.len) {
+    if (ctx.vertexBuffers[i].dirty) {
+      val clean = ctx.vertexBuffers[i].share().copy(dirty = false)
+      ctx.vertexBuffers[i] = clean
+    }
+  }
+  for (i in 0u64 until ctx.indexBuffers.len) {
+    if (ctx.indexBuffers[i].dirty) {
+      val clean = ctx.indexBuffers[i].share().copy(dirty = false)
+      ctx.indexBuffers[i] = clean
+    }
+  }
+  for (i in 0u64 until ctx.textures.len) {
+    if (ctx.textures[i].dirty) {
+      val clean = ctx.textures[i].share().copy(dirty = false)
+      ctx.textures[i] = clean
+    }
+  }
+  for (i in 0u64 until ctx.programs.len) {
+    if (ctx.programs[i].dirty) {
+      val clean = ctx.programs[i].share().copy(dirty = false)
+      ctx.programs[i] = clean
+    }
+  }
+
+  ctx = ctx.copy(
+    hasPendingClear = false,
+    drawCalls = Buf<S3dDrawCall>(),
+    presentCount = ctx.presentCount + 1u32
+  )
+  cmds
+}
+
+// ---- 11. Built-In 3D Demo Cube Context Helper ------------------------------
+
+fun s3dBuildDemoCubeContext(): Result<S3dContext, String> {
+  var ctx = s3dContextNew()
+  s3dConfigureBackBuffer(ctx, 640u32, 480u32, 4u32, true)
+  s3dSetDepthTest(ctx, true, S3D_CMP_LESS)
+  s3dSetCulling(ctx, S3D_CULL_BACK)
+  s3dSetBlendFactors(ctx, S3D_BLEND_SRC_ALPHA, S3D_BLEND_ONE_MINUS_SRC_A)
+
+  // 8 colored cube vertices: (x, y, z, r, g, b) = 6 floats/vertex
+  val vb = s3dCreateVertexBuffer(ctx, 8u32, 6u32)
+  var vFloats = Buf<F32>.withCapacity(48u64)
+  // v0: (-1,-1,-1) red
+  vFloats.push(-1.0f32); vFloats.push(-1.0f32); vFloats.push(-1.0f32); vFloats.push(1.0f32); vFloats.push(0.2f32); vFloats.push(0.2f32)
+  // v1: ( 1,-1,-1) green
+  vFloats.push( 1.0f32); vFloats.push(-1.0f32); vFloats.push(-1.0f32); vFloats.push(0.2f32); vFloats.push(1.0f32); vFloats.push(0.2f32)
+  // v2: ( 1, 1,-1) blue
+  vFloats.push( 1.0f32); vFloats.push( 1.0f32); vFloats.push(-1.0f32); vFloats.push(0.2f32); vFloats.push(0.2f32); vFloats.push(1.0f32)
+  // v3: (-1, 1,-1) yellow
+  vFloats.push(-1.0f32); vFloats.push( 1.0f32); vFloats.push(-1.0f32); vFloats.push(1.0f32); vFloats.push(1.0f32); vFloats.push(0.2f32)
+  // v4: (-1,-1, 1) magenta
+  vFloats.push(-1.0f32); vFloats.push(-1.0f32); vFloats.push( 1.0f32); vFloats.push(1.0f32); vFloats.push(0.2f32); vFloats.push(1.0f32)
+  // v5: ( 1,-1, 1) cyan
+  vFloats.push( 1.0f32); vFloats.push(-1.0f32); vFloats.push( 1.0f32); vFloats.push(0.2f32); vFloats.push(1.0f32); vFloats.push(1.0f32)
+  // v6: ( 1, 1, 1) white
+  vFloats.push( 1.0f32); vFloats.push( 1.0f32); vFloats.push( 1.0f32); vFloats.push(1.0f32); vFloats.push(1.0f32); vFloats.push(1.0f32)
+  // v7: (-1, 1, 1) orange
+  vFloats.push(-1.0f32); vFloats.push( 1.0f32); vFloats.push( 1.0f32); vFloats.push(1.0f32); vFloats.push(0.6f32); vFloats.push(0.1f32)
+
+  val vbRes = s3dUploadVertexBuffer(ctx, vb, vFloats, 0u32, 8u32)
+  when (vbRes) {
+    is Err -> { return Err(vbRes.error.share()) }
+    is Ok -> {}
+  }
+
+  // 12 triangles (36 indices)
+  val ib = s3dCreateIndexBuffer(ctx, 36u32)
+  var idxBuf = Buf<U16>.withCapacity(36u64)
+  // Back (-Z)
+  idxBuf.push(0u16); idxBuf.push(2u16); idxBuf.push(1u16)
+  idxBuf.push(0u16); idxBuf.push(3u16); idxBuf.push(2u16)
+  // Front (+Z)
+  idxBuf.push(4u16); idxBuf.push(5u16); idxBuf.push(6u16)
+  idxBuf.push(4u16); idxBuf.push(6u16); idxBuf.push(7u16)
+  // Left (-X)
+  idxBuf.push(0u16); idxBuf.push(4u16); idxBuf.push(7u16)
+  idxBuf.push(0u16); idxBuf.push(7u16); idxBuf.push(3u16)
+  // Right (+X)
+  idxBuf.push(1u16); idxBuf.push(2u16); idxBuf.push(6u16)
+  idxBuf.push(1u16); idxBuf.push(6u16); idxBuf.push(5u16)
+  // Bottom (-Y)
+  idxBuf.push(0u16); idxBuf.push(1u16); idxBuf.push(5u16)
+  idxBuf.push(0u16); idxBuf.push(5u16); idxBuf.push(4u16)
+  // Top (+Y)
+  idxBuf.push(3u16); idxBuf.push(7u16); idxBuf.push(6u16)
+  idxBuf.push(3u16); idxBuf.push(6u16); idxBuf.push(2u16)
+
+  val ibRes = s3dUploadIndexBuffer(ctx, ib, idxBuf, 0u32, 36u32)
+  when (ibRes) {
+    is Err -> { return Err(ibRes.error.share()) }
+    is Ok -> {}
+  }
+
+  // Upload demo cube AGAL v1 program (auto-transpiled to HLSL 5.0 & GLSL ES 3.00)
+  val prog = s3dCreateProgram(ctx)
+  val demoPair = agalBuildDemoCubeShaders()
+  val progRes = s3dUploadProgram(ctx, prog, demoPair.vertexAgal, demoPair.fragmentAgal)
+  when (progRes) {
+    is Err -> { return Err(progRes.error.share()) }
+    is Ok -> {}
+  }
+
+  // Identity MVP matrix into vc0..vc3
+  var mvp = Buf<F32>.withCapacity(16u64)
+  mvp.push(1.0f32); mvp.push(0.0f32); mvp.push(0.0f32); mvp.push(0.0f32)
+  mvp.push(0.0f32); mvp.push(1.0f32); mvp.push(0.0f32); mvp.push(0.0f32)
+  mvp.push(0.0f32); mvp.push(0.0f32); mvp.push(1.0f32); mvp.push(0.0f32)
+  mvp.push(0.0f32); mvp.push(0.0f32); mvp.push(0.0f32); mvp.push(1.0f32)
+
+  s3dSetProgram(ctx, prog)
+  s3dSetVertexBufferAt(ctx, 0u32, vb, 0u32, S3D_VBFMT_FLOAT_3)
+  s3dSetVertexBufferAt(ctx, 1u32, vb, 3u32, S3D_VBFMT_FLOAT_3)
+  s3dSetProgramConstantsFromMatrix(ctx, S3D_PROG_VERTEX, 0u32, mvp, false)
+  s3dClear(ctx, 0.08f32, 0.10f32, 0.16f32, 1.0f32, 1.0f32, 0u32, S3D_CLEAR_ALL)
+
+  val drawRes = s3dDrawTriangles(ctx, ib, 0u32, -1i32)
+  when (drawRes) {
+    is Err -> { return Err(drawRes.error.share()) }
+    is Ok -> {}
+  }
+
+  Ok(ctx)
+}
