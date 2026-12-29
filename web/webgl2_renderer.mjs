@@ -624,7 +624,7 @@ export class WebGL2FlashRenderer {
       antialias: false,
       stencil: true,
       premultipliedAlpha: false,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
     if (!gl) throw new Error("WebGL2 unavailable");
     this.gl = gl;
@@ -751,6 +751,117 @@ export class WebGL2FlashRenderer {
     this.stageRect = { minX: 0, minY: 0, w: 800, h: 500 };
     this.vp = { x: 0, y: 0, w: 800, h: 500 };
     this.maxSamples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 1);
+
+    // Lightweight GL state cache & preallocated per-draw scratch vectors
+    this.curProg = null;
+    this.curVao = null;
+    this.curBlend = -1;     // -1 unknown, 0 disabled, >0 enabled key ((premul ? 32 : 0) | m)
+    this.curBlendEq = -1;   // configured GL blendFunc/blendEquation key, -1 unknown
+    this.curStencil = {
+      enabled: -1,          // -1 unknown, 0 disabled, 1 enabled
+      mask: -1,
+      func: -1,
+      ref: -1,
+      funcMask: -1,
+      zpass: -1,
+    };
+    this.curColorMask = -1; // -1 unknown, 0 false, 1 true
+    this.curCoverFillKind = -1;
+    this.cxmScratch = new Float32Array(4);
+    this.cxaScratch = new Float32Array(4);
+  }
+
+  invalidateStateCache() {
+    this.curProg = null;
+    this.curVao = null;
+    this.curBlend = -1;
+    this.curBlendEq = -1;
+    this.curStencil.enabled = -1;
+    this.curStencil.mask = -1;
+    this.curStencil.func = -1;
+    this.curStencil.ref = -1;
+    this.curStencil.funcMask = -1;
+    this.curStencil.zpass = -1;
+    this.curColorMask = -1;
+    this.curCoverFillKind = -1;
+  }
+
+  useProg(prog) {
+    if (this.curProg !== prog) {
+      this.gl.useProgram(prog);
+      this.curProg = prog;
+    }
+  }
+
+  bindVao(vao) {
+    if (this.curVao !== vao) {
+      this.gl.bindVertexArray(vao);
+      this.curVao = vao;
+    }
+  }
+
+  setColorMask(on) {
+    const v = on ? 1 : 0;
+    if (this.curColorMask !== v) {
+      this.gl.colorMask(on, on, on, on);
+      this.curColorMask = v;
+    }
+  }
+
+  disableBlend() {
+    if (this.curBlend !== 0) {
+      this.gl.disable(this.gl.BLEND);
+      this.curBlend = 0;
+    }
+  }
+
+  enableBlendMode(mode, premul) {
+    const m = (mode <= 1 || mode > 14) ? 1 : mode;
+    const key = (premul ? 32 : 0) | m;
+    if (this.curBlend !== key) {
+      if (this.curBlend <= 0) {
+        this.gl.enable(this.gl.BLEND);
+      }
+      if (this.curBlendEq !== key) {
+        this.applyBlendMode(m, premul);
+        this.curBlendEq = key;
+      }
+      this.curBlend = key;
+    }
+  }
+
+  setStencilEnabled(on) {
+    const v = on ? 1 : 0;
+    if (this.curStencil.enabled !== v) {
+      if (on) this.gl.enable(this.gl.STENCIL_TEST);
+      else this.gl.disable(this.gl.STENCIL_TEST);
+      this.curStencil.enabled = v;
+    }
+  }
+
+  setStencilMask(mask) {
+    if (this.curStencil.mask !== mask) {
+      this.gl.stencilMask(mask);
+      this.curStencil.mask = mask;
+    }
+  }
+
+  setStencilFunc(func, ref, funcMask) {
+    const st = this.curStencil;
+    if (st.func !== func || st.ref !== ref || st.funcMask !== funcMask) {
+      this.gl.stencilFunc(func, ref, funcMask);
+      st.func = func;
+      st.ref = ref;
+      st.funcMask = funcMask;
+    }
+  }
+
+  setStencilOpZPass(zpass) {
+    if (this.curStencil.zpass !== zpass) {
+      const gl = this.gl;
+      gl.stencilOp(gl.KEEP, gl.KEEP, zpass);
+      this.curStencil.zpass = zpass;
+    }
   }
 
   destroyFilterPool() {
@@ -958,6 +1069,7 @@ export class WebGL2FlashRenderer {
       if (pr && pr.prog) gl.deleteProgram(pr.prog);
     }
     this.s3dPrograms.clear();
+    this.invalidateStateCache();
   }
 
   uploadRgbaTex(texId, w, h, rgba) {
@@ -998,13 +1110,13 @@ export class WebGL2FlashRenderer {
     const stepY = blurY > 0.25 ? Math.max((blurY * scale) / 6.0, 0.5) / ch : 0.0;
     const nPasses = Math.max(1, Math.min(3, passes | 0));
 
-    gl.useProgram(this.pBlur);
-    gl.bindVertexArray(this.emptyVao);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.STENCIL_TEST);
+    this.useProg(this.pBlur);
+    this.bindVao(this.emptyVao);
+    this.disableBlend();
+    this.setStencilEnabled(false);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
-    gl.colorMask(true, true, true, true);
+    this.setColorMask(true);
     gl.viewport(0, 0, cw, ch);
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(this.uBlur.tex, 0);
@@ -1032,12 +1144,12 @@ export class WebGL2FlashRenderer {
     const slotFbo = this.filterMsaa[frame.slot].fbo;
 
     // 1. Resolve MSAA filter FBO -> ping-pong texture 0 (non-MSAA RGBA8)
-    gl.colorMask(true, true, true, true);
-    gl.disable(gl.STENCIL_TEST);
+    this.setColorMask(true);
+    this.setStencilEnabled(false);
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
-    gl.disable(gl.BLEND);
+    this.disableBlend();
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, slotFbo);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.filterPp[0].fbo);
     gl.blitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, gl.COLOR_BUFFER_BIT, gl.NEAREST);
@@ -1062,9 +1174,9 @@ export class WebGL2FlashRenderer {
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
         gl.viewport(0, 0, cw, ch);
-        gl.disable(gl.BLEND);
-        gl.useProgram(this.pGlowShadow);
-        gl.bindVertexArray(this.emptyVao);
+        this.disableBlend();
+        this.useProg(this.pGlowShadow);
+        this.bindVao(this.emptyVao);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
         gl.uniform1i(this.uGlowShadow.src, 0);
@@ -1087,9 +1199,9 @@ export class WebGL2FlashRenderer {
         const m = flt.matrix;
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
         gl.viewport(0, 0, cw, ch);
-        gl.disable(gl.BLEND);
-        gl.useProgram(this.pColorMatrix);
-        gl.bindVertexArray(this.emptyVao);
+        this.disableBlend();
+        this.useProg(this.pColorMatrix);
+        this.bindVao(this.emptyVao);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
         gl.uniform1i(this.uColorMatrix.tex, 0);
@@ -1121,9 +1233,9 @@ export class WebGL2FlashRenderer {
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
         gl.viewport(0, 0, cw, ch);
-        gl.disable(gl.BLEND);
-        gl.useProgram(this.pConvolution);
-        gl.bindVertexArray(this.emptyVao);
+        this.disableBlend();
+        this.useProg(this.pConvolution);
+        this.bindVao(this.emptyVao);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
         gl.uniform1i(this.uConvolution.tex, 0);
@@ -1146,9 +1258,9 @@ export class WebGL2FlashRenderer {
         if (mapTex && mapTex.w > 0 && mapTex.h > 0) {
           gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
           gl.viewport(0, 0, cw, ch);
-          gl.disable(gl.BLEND);
-          gl.useProgram(this.pDisplacement);
-          gl.bindVertexArray(this.emptyVao);
+          this.disableBlend();
+          this.useProg(this.pDisplacement);
+          this.bindVao(this.emptyVao);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
           gl.uniform1i(this.uDisplacement.src, 0);
@@ -1188,9 +1300,9 @@ export class WebGL2FlashRenderer {
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
         gl.viewport(0, 0, cw, ch);
-        gl.disable(gl.BLEND);
-        gl.useProgram(this.pGradientFilter);
-        gl.bindVertexArray(this.emptyVao);
+        this.disableBlend();
+        this.useProg(this.pGradientFilter);
+        this.bindVao(this.emptyVao);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
         gl.uniform1i(this.uGradientFilter.src, 0);
@@ -1217,21 +1329,20 @@ export class WebGL2FlashRenderer {
     // 3. Composite filtered result onto parent FBO with the group's BlendMode
     gl.bindFramebuffer(gl.FRAMEBUFFER, frame.prevFbo);
     gl.viewport(0, 0, cw, ch);
-    gl.colorMask(true, true, true, true);
+    this.setColorMask(true);
     if (frame.parentClipLvl > 0) {
-      gl.enable(gl.STENCIL_TEST);
-      gl.stencilMask(0x00);
-      gl.stencilFunc(gl.EQUAL, frame.parentClipLvl << 1, 0xFE);
-      gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+      this.setStencilEnabled(true);
+      this.setStencilMask(0x00);
+      this.setStencilFunc(gl.EQUAL, frame.parentClipLvl << 1, 0xFE);
+      this.setStencilOpZPass(gl.KEEP);
     } else {
-      gl.disable(gl.STENCIL_TEST);
+      this.setStencilEnabled(false);
     }
-    gl.enable(gl.BLEND);
     const compMode = (frame.compositeBlend <= 1 || frame.compositeBlend > 14) ? 1 : frame.compositeBlend;
-    this.applyBlendMode(compMode, true);
+    this.enableBlendMode(compMode, true);
 
-    gl.useProgram(this.pComposite);
-    gl.bindVertexArray(this.emptyVao);
+    this.useProg(this.pComposite);
+    this.bindVao(this.emptyVao);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
     gl.uniform1i(this.uComposite.tex, 0);
@@ -1239,8 +1350,8 @@ export class WebGL2FlashRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // 4. Restore standard 2D viewport & stencil state on parent FBO
-    gl.enable(gl.STENCIL_TEST);
-    gl.stencilMask(0xFF);
+    this.setStencilEnabled(true);
+    this.setStencilMask(0xFF);
     gl.viewport(vpX, vpY, vpW, vpH);
   }
 
@@ -1546,19 +1657,19 @@ export class WebGL2FlashRenderer {
       }
     }
 
-    // Restore 2D Loop-Blinn state cleanly
-    gl.bindVertexArray(this.emptyVao);
+    // Restore 2D Loop-Blinn state cleanly and resync state cache
+    this.invalidateStateCache();
+    this.bindVao(this.emptyVao);
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.disable(gl.CULL_FACE);
     gl.frontFace(gl.CCW);
     gl.disable(gl.SCISSOR_TEST);
-    gl.enable(gl.STENCIL_TEST);
-    gl.stencilMask(0xFF);
-    gl.colorMask(true, true, true, true);
+    this.setStencilEnabled(true);
+    this.setStencilMask(0xFF);
+    this.setColorMask(true);
     gl.viewport(vpX, vpY, vpW, vpH);
-    gl.enable(gl.BLEND);
-    this.applyBlendMode(activeBlend, false);
+    this.enableBlendMode(activeBlend, false);
   }
 
   execute(cmdBytes) {
@@ -1592,6 +1703,7 @@ export class WebGL2FlashRenderer {
     const filterStack = [];
     let filterOverflow = 0;
 
+    this.invalidateStateCache();
     gl.bindFramebuffer(gl.FRAMEBUFFER, currentFbo);
     gl.viewport(0, 0, cw, ch);
     gl.disable(gl.CULL_FACE);
@@ -1599,19 +1711,21 @@ export class WebGL2FlashRenderer {
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(true);
     gl.disable(gl.SCISSOR_TEST);
-    gl.enable(gl.STENCIL_TEST);
-    gl.stencilMask(0xFF);
-    gl.colorMask(true, true, true, true);
+    this.setStencilEnabled(true);
+    this.setStencilMask(0xFF);
+    this.setColorMask(true);
     gl.clearColor(0.04, 0.05, 0.09, 1.0);
     gl.clearDepth(1.0);
     gl.clearStencil(0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     gl.depthMask(false);
     gl.viewport(vpX, vpY, vpW, vpH);
-    gl.enable(gl.BLEND);
-    this.applyBlendMode(0, false);
+    this.enableBlendMode(0, false);
 
     const invW = 1.0 / stageW, invH = 1.0 / stageH;
+    let srStencilDirty = true;
+    let srCoverDirty = true;
+    let srStrokeDirty = true;
 
     while (pos < cmdBytes.byteLength) {
       const op = u8();
@@ -1621,7 +1735,7 @@ export class WebGL2FlashRenderer {
         // CMD_CLEAR
         const r = u8() / 255, g = u8() / 255, b = u8() / 255, a = u8() / 255;
         gl.viewport(0, 0, cw, ch);
-        gl.colorMask(true, true, true, true);
+        this.setColorMask(true);
         gl.clearColor(r, g, b, a);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.viewport(vpX, vpY, vpW, vpH);
@@ -1647,6 +1761,7 @@ export class WebGL2FlashRenderer {
         const cid = u16(), flags = u8(), lcnt = u16();
         const prev = this.shapes.get(cid);
         if (prev) {
+          this.curVao = null;
           for (const ly of prev.layers) {
             for (const fb of ly.fills) { gl.deleteBuffer(fb.vb); gl.deleteVertexArray(fb.vao); }
             for (const sb of ly.strokes) { gl.deleteBuffer(sb.vb); gl.deleteVertexArray(sb.vao); }
@@ -1658,15 +1773,16 @@ export class WebGL2FlashRenderer {
           const fills = [];
           for (let fi = 0; fi < fcnt; fi++) {
             const fillKind = u8(), spreadMode = u8(), bmpClip = u8(), stopCnt = u8(), bmpId = u16();
-            const solid = [u8() / 255, u8() / 255, u8() / 255, u8() / 255];
+            const solid = new Float32Array([u8() / 255, u8() / 255, u8() / 255, u8() / 255]);
             const focal = f32();
             const invMat = [f32(), f32(), f32(), f32(), f32(), f32()];
             const bbox = [f32(), f32(), f32(), f32()];
-            const gColors = new Float32Array(64);
-            const gRatios = new Float32Array(16);
+            const needsGrad = fillKind >= 1 && fillKind <= 3;
+            const gColors = needsGrad ? new Float32Array(64) : null;
+            const gRatios = needsGrad ? new Float32Array(16) : null;
             for (let si = 0; si < stopCnt; si++) {
               const rat = u8() / 255, cr = u8() / 255, cg = u8() / 255, cb = u8() / 255, ca = u8() / 255;
-              if (si < 16) {
+              if (needsGrad && si < 16) {
                 gRatios[si] = rat;
                 gColors[si * 4] = cr; gColors[si * 4 + 1] = cg;
                 gColors[si * 4 + 2] = cb; gColors[si * 4 + 3] = ca;
@@ -1678,7 +1794,7 @@ export class WebGL2FlashRenderer {
             for (let k = 0; k < fltCnt; k++) verts[k] = f32();
             const vao = gl.createVertexArray();
             const vb = gl.createBuffer();
-            gl.bindVertexArray(vao);
+            this.bindVao(vao);
             gl.bindBuffer(gl.ARRAY_BUFFER, vb);
             gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
             gl.enableVertexAttribArray(0);
@@ -1688,14 +1804,14 @@ export class WebGL2FlashRenderer {
           const scnt = u16();
           const strokes = [];
           for (let si = 0; si < scnt; si++) {
-            const col = [u8() / 255, u8() / 255, u8() / 255, u8() / 255];
+            const col = new Float32Array([u8() / 255, u8() / 255, u8() / 255, u8() / 255]);
             const triCnt = u32();
             const fltCnt = triCnt * 6;
             const verts = new Float32Array(fltCnt);
             for (let k = 0; k < fltCnt; k++) verts[k] = f32();
             const vao = gl.createVertexArray();
             const vb = gl.createBuffer();
-            gl.bindVertexArray(vao);
+            this.bindVao(vao);
             gl.bindBuffer(gl.ARRAY_BUFFER, vb);
             gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
             gl.enableVertexAttribArray(0);
@@ -1710,6 +1826,7 @@ export class WebGL2FlashRenderer {
         const cid = u16();
         const prev = this.shapes.get(cid);
         if (prev) {
+          this.curVao = null;
           for (const ly of prev.layers) {
             for (const fb of ly.fills) { gl.deleteBuffer(fb.vb); gl.deleteVertexArray(fb.vao); }
             for (const sb of ly.strokes) { gl.deleteBuffer(sb.vb); gl.deleteVertexArray(sb.vao); }
@@ -1720,8 +1837,10 @@ export class WebGL2FlashRenderer {
         // CMD_DRAW_SHAPE
         const cid = u16(), clipLvl = u8(), isMaskPush = (u8() & 1) !== 0;
         const ma = f32(), mb = f32(), mc = f32(), md = f32(), mtx = f32(), mty = f32();
-        const cxm = [f32(), f32(), f32(), f32()];
-        const cxa = [f32(), f32(), f32(), f32()];
+        const cxm = this.cxmScratch;
+        cxm[0] = f32(); cxm[1] = f32(); cxm[2] = f32(); cxm[3] = f32();
+        const cxa = this.cxaScratch;
+        cxa[0] = f32(); cxa[1] = f32(); cxa[2] = f32(); cxa[3] = f32();
         const sh = this.shapes.get(cid);
         if (!sh) continue;
 
@@ -1732,7 +1851,7 @@ export class WebGL2FlashRenderer {
             top.stencilInit = true;
             top.parentClipLvl = clipLvl;
             gl.viewport(0, 0, cw, ch);
-            gl.stencilMask(0xFF);
+            this.setStencilMask(0xFF);
             gl.clearStencil(clipLvl << 1);
             gl.clear(gl.STENCIL_BUFFER_BIT);
             gl.viewport(vpX, vpY, vpW, vpH);
@@ -1749,62 +1868,92 @@ export class WebGL2FlashRenderer {
 
         const ref1 = clipLvl << 1;
         const ref2 = ref1 | 1;
+        let stencilMatSent = false;
+        let coverMatSent = false;
+        let coverCxSent = false;
+        let strokeMatSent = false;
 
         for (const ly of sh.layers) {
           for (const fb of ly.fills) {
             if (fb.triCnt === 0) continue;
 
             // Pass 1: Loop-Blinn Stencil Invert on bit 0 (blend disabled)
-            gl.useProgram(this.pStencil);
-            gl.uniform4f(this.uStencil.m0, ma, mc, mtx, 0);
-            gl.uniform4f(this.uStencil.m1, mb, md, mty, 0);
-            gl.uniform4f(this.uStencil.sr, minX, minY, invW, invH);
-            gl.disable(gl.BLEND);
-            gl.colorMask(false, false, false, false);
-            gl.stencilMask(0x01);
-            gl.stencilFunc(gl.EQUAL, ref1, 0xFE);
-            gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
-            gl.bindVertexArray(fb.vao);
+            this.useProg(this.pStencil);
+            if (!stencilMatSent) {
+              gl.uniform4f(this.uStencil.m0, ma, mc, mtx, 0);
+              gl.uniform4f(this.uStencil.m1, mb, md, mty, 0);
+              stencilMatSent = true;
+            }
+            if (srStencilDirty) {
+              gl.uniform4f(this.uStencil.sr, minX, minY, invW, invH);
+              srStencilDirty = false;
+            }
+            this.disableBlend();
+            this.setColorMask(false);
+            this.setStencilMask(0x01);
+            this.setStencilFunc(gl.EQUAL, ref1, 0xFE);
+            this.setStencilOpZPass(gl.INVERT);
+            this.bindVao(fb.vao);
             gl.drawArrays(gl.TRIANGLES, 0, fb.triCnt * 3);
 
             // Pass 2: Cover Quad (normal fill with active BlendMode, or atomic clip push)
-            gl.useProgram(this.pCover);
-            gl.uniform4f(this.uCover.m0, ma, mc, mtx, 0);
-            gl.uniform4f(this.uCover.m1, mb, md, mty, 0);
-            gl.uniform4f(this.uCover.sr, minX, minY, invW, invH);
+            this.useProg(this.pCover);
+            if (!coverMatSent) {
+              gl.uniform4f(this.uCover.m0, ma, mc, mtx, 0);
+              gl.uniform4f(this.uCover.m1, mb, md, mty, 0);
+              coverMatSent = true;
+            }
+            if (srCoverDirty) {
+              gl.uniform4f(this.uCover.sr, minX, minY, invW, invH);
+              srCoverDirty = false;
+            }
             gl.uniform4f(this.uCover.bbox, fb.bbox[0], fb.bbox[1], fb.bbox[2], fb.bbox[3]);
-            gl.bindVertexArray(this.emptyVao);
+            this.bindVao(this.emptyVao);
 
             if (isMaskPush) {
-              gl.disable(gl.BLEND);
-              gl.colorMask(false, false, false, false);
-              gl.stencilMask(0xFF);
-              gl.stencilFunc(gl.EQUAL, ref2, 0xFF);
-              gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
+              this.disableBlend();
+              this.setColorMask(false);
+              this.setStencilMask(0xFF);
+              this.setStencilFunc(gl.EQUAL, ref2, 0xFF);
+              this.setStencilOpZPass(gl.INCR);
             } else {
-              gl.uniform4f(this.uCover.if0, fb.invMat[0], fb.invMat[2], fb.invMat[4], 0);
-              gl.uniform4f(this.uCover.if1, fb.invMat[1], fb.invMat[3], fb.invMat[5], 0);
-              gl.uniform4fv(this.uCover.cxm, cxm);
-              gl.uniform4fv(this.uCover.cxa, cxa);
-              gl.uniform4fv(this.uCover.col, fb.solid);
-              gl.uniform4f(this.uCover.fp, fb.fillKind, fb.spreadMode, fb.focal, fb.stopCnt);
-              const gt = fb.fillKind === 4 ? this.textures.get(fb.bmpId) : null;
-              if (gt) {
-                gl.activeTexture(gl.TEXTURE0);
-                gl.bindTexture(gl.TEXTURE_2D, gt.tex);
-                gl.uniform1i(this.uCover.tex, 0);
-                gl.uniform4f(this.uCover.tp, 1 / gt.w, 1 / gt.h, fb.bmpClip, 1);
-              } else {
-                gl.uniform4f(this.uCover.tp, 1, 1, fb.bmpClip, 0);
+              if (!coverCxSent) {
+                gl.uniform4fv(this.uCover.cxm, cxm);
+                gl.uniform4fv(this.uCover.cxa, cxa);
+                coverCxSent = true;
               }
-              gl.uniform4fv(this.uCover.gc, fb.gColors);
-              gl.uniform1fv(this.uCover.gr, fb.gRatios);
-              gl.enable(gl.BLEND);
-              this.applyBlendMode(drawBlend, false);
-              gl.colorMask(true, true, true, true);
-              gl.stencilMask(0x01);
-              gl.stencilFunc(gl.EQUAL, ref2, 0xFF);
-              gl.stencilOp(gl.KEEP, gl.KEEP, gl.ZERO);
+              gl.uniform4fv(this.uCover.col, fb.solid);
+              if (fb.fillKind === 0) {
+                // Solid fill (92%+ of fills): skip invMat, texture, and 80-float gradient uploads
+                if (this.curCoverFillKind !== 0) {
+                  gl.uniform4f(this.uCover.fp, 0, 0, 0, 0);
+                  this.curCoverFillKind = 0;
+                }
+              } else {
+                gl.uniform4f(this.uCover.fp, fb.fillKind, fb.spreadMode, fb.focal, fb.stopCnt);
+                this.curCoverFillKind = fb.fillKind;
+                gl.uniform4f(this.uCover.if0, fb.invMat[0], fb.invMat[2], fb.invMat[4], 0);
+                gl.uniform4f(this.uCover.if1, fb.invMat[1], fb.invMat[3], fb.invMat[5], 0);
+                if (fb.fillKind === 4) {
+                  const gt = this.textures.get(fb.bmpId);
+                  if (gt) {
+                    gl.activeTexture(gl.TEXTURE0);
+                    gl.bindTexture(gl.TEXTURE_2D, gt.tex);
+                    gl.uniform1i(this.uCover.tex, 0);
+                    gl.uniform4f(this.uCover.tp, 1 / gt.w, 1 / gt.h, fb.bmpClip, 1);
+                  } else {
+                    gl.uniform4f(this.uCover.tp, 1, 1, fb.bmpClip, 0);
+                  }
+                } else if (fb.fillKind >= 1 && fb.fillKind <= 3) {
+                  gl.uniform4fv(this.uCover.gc, fb.gColors);
+                  gl.uniform1fv(this.uCover.gr, fb.gRatios);
+                }
+              }
+              this.enableBlendMode(drawBlend, false);
+              this.setColorMask(true);
+              this.setStencilMask(0x01);
+              this.setStencilFunc(gl.EQUAL, ref2, 0xFF);
+              this.setStencilOpZPass(gl.ZERO);
             }
             gl.drawArrays(gl.TRIANGLES, 0, 6);
           }
@@ -1812,20 +1961,25 @@ export class WebGL2FlashRenderer {
           if (!isMaskPush) {
             for (const sb of ly.strokes) {
               if (sb.triCnt === 0) continue;
-              gl.useProgram(this.pStroke);
-              gl.uniform4f(this.uStroke.m0, ma, mc, mtx, 0);
-              gl.uniform4f(this.uStroke.m1, mb, md, mty, 0);
-              gl.uniform4f(this.uStroke.sr, minX, minY, invW, invH);
+              this.useProg(this.pStroke);
+              if (!strokeMatSent) {
+                gl.uniform4f(this.uStroke.m0, ma, mc, mtx, 0);
+                gl.uniform4f(this.uStroke.m1, mb, md, mty, 0);
+                gl.uniform4fv(this.uStroke.cxm, cxm);
+                gl.uniform4fv(this.uStroke.cxa, cxa);
+                strokeMatSent = true;
+              }
+              if (srStrokeDirty) {
+                gl.uniform4f(this.uStroke.sr, minX, minY, invW, invH);
+                srStrokeDirty = false;
+              }
               gl.uniform4fv(this.uStroke.col, sb.col);
-              gl.uniform4fv(this.uStroke.cxm, cxm);
-              gl.uniform4fv(this.uStroke.cxa, cxa);
-              gl.enable(gl.BLEND);
-              this.applyBlendMode(drawBlend, false);
-              gl.colorMask(true, true, true, true);
-              gl.stencilMask(0x00);
-              gl.stencilFunc(gl.EQUAL, ref1, 0xFE);
-              gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
-              gl.bindVertexArray(sb.vao);
+              this.enableBlendMode(drawBlend, false);
+              this.setColorMask(true);
+              this.setStencilMask(0x00);
+              this.setStencilFunc(gl.EQUAL, ref1, 0xFE);
+              this.setStencilOpZPass(gl.KEEP);
+              this.bindVao(sb.vao);
               gl.drawArrays(gl.TRIANGLES, 0, sb.triCnt * 3);
             }
           }
@@ -1833,13 +1987,13 @@ export class WebGL2FlashRenderer {
       } else if (op === 8) {
         // CMD_CLIP_POP (stencil only — blend disabled)
         const targetLvl = u8();
-        gl.useProgram(this.pFull);
-        gl.disable(gl.BLEND);
-        gl.colorMask(false, false, false, false);
-        gl.stencilMask(0xFF);
-        gl.stencilFunc(gl.LESS, targetLvl << 1, 0xFF);
-        gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
-        gl.bindVertexArray(this.emptyVao);
+        this.useProg(this.pFull);
+        this.disableBlend();
+        this.setColorMask(false);
+        this.setStencilMask(0xFF);
+        this.setStencilFunc(gl.LESS, targetLvl << 1, 0xFF);
+        this.setStencilOpZPass(gl.REPLACE);
+        this.bindVao(this.emptyVao);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       } else if (op === 9) {
         // CMD_SET_BLEND
@@ -1885,8 +2039,8 @@ export class WebGL2FlashRenderer {
           currentFbo = this.filterMsaa[slot].fbo;
           gl.bindFramebuffer(gl.FRAMEBUFFER, currentFbo);
           gl.viewport(0, 0, cw, ch);
-          gl.colorMask(true, true, true, true);
-          gl.stencilMask(0xFF);
+          this.setColorMask(true);
+          this.setStencilMask(0xFF);
           gl.clearColor(0.0, 0.0, 0.0, 0.0);
           gl.clearStencil(0);
           gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
@@ -1963,8 +2117,7 @@ export class WebGL2FlashRenderer {
           const frame = filterStack.pop();
           this.applyFilterChainAndComposite(frame, filters, sc, cw, ch, vpX, vpY, vpW, vpH);
           currentFbo = frame.prevFbo;
-          gl.enable(gl.BLEND);
-          this.applyBlendMode(activeBlend, false);
+          this.enableBlendMode(activeBlend, false);
         }
       } else if (op === 12) {
         // CMD_STAGE3D_STREAM
@@ -1979,8 +2132,8 @@ export class WebGL2FlashRenderer {
 
     // Blit 4x MSAA color buffer -> default swapchain framebuffer (ensure colorMask enabled!)
     if (this.msaaFbo) {
-      gl.colorMask(true, true, true, true);
-      gl.disable(gl.STENCIL_TEST);
+      this.setColorMask(true);
+      this.setStencilEnabled(false);
       gl.disable(gl.SCISSOR_TEST);
       gl.disable(gl.DEPTH_TEST);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.msaaFbo);

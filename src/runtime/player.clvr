@@ -94,7 +94,8 @@ data PlayerState(
   val focusedEditCharId: U16,
   val editOverrides: Buf<SwfEditTextOverride>,
   val previewInited: Bool,
-  val previewMat: Affine2D
+  val previewMat: Affine2D,
+  val audioFracSamples: F32
 )
 
 data FrameTelemetry(
@@ -159,7 +160,8 @@ fun createInitialPlayerState(movie: &SwfMovie): PlayerState {
     0u16,
     Buf<SwfEditTextOverride>(),
     false,
-    affineIdentity()
+    affineIdentity(),
+    0.0f32
   )
 }
 
@@ -205,6 +207,7 @@ fun encodePlayerState(st: &PlayerState): Bytes {
     binPushU8(out, if (sp.playing) { 1u8 } else { 0u8 })
     binPushU8(out, if (sp.initialized) { 1u8 } else { 0u8 })
     binPushU32(out, sp.lastScriptFrame)
+    binPushU32(out, sp.uid)
     binPushU32(out, sp.nodes.len.truncU32())
     for (ni in 0u64 until sp.nodes.len) {
       val nd = sp.nodes[ni].share()
@@ -230,7 +233,7 @@ fun encodePlayerState(st: &PlayerState): Bytes {
       val hasCa = nd.clipActLen > 0u64
       val hasBlend = nd.blendMode > 0u8
       val hasFilt = nd.filters.len > 0u64
-      val hasExtraVis = nd.cacheAsBitmap || !nd.visible || nd.isDynamic
+      val hasExtraVis = nd.cacheAsBitmap || !nd.visible || nd.isDynamic || nd.scriptLocked
       var packedBtn = nd.btnState & 0x0Fu8
       if (hasExtraVis) { packedBtn = packedBtn | 0x10u8 }
       if (hasBlend) { packedBtn = packedBtn | 0x20u8 }
@@ -240,7 +243,8 @@ fun encodePlayerState(st: &PlayerState): Bytes {
       if (hasExtraVis) {
         val ev = (if (nd.cacheAsBitmap) { 1u8 } else { 0u8 }) |
                  (if (!nd.visible) { 2u8 } else { 0u8 }) |
-                 (if (nd.isDynamic) { 4u8 } else { 0u8 })
+                 (if (nd.isDynamic) { 4u8 } else { 0u8 }) |
+                 (if (nd.scriptLocked) { 8u8 } else { 0u8 })
         binPushU8(out, ev)
       }
       if (hasCa) {
@@ -307,6 +311,7 @@ fun encodePlayerState(st: &PlayerState): Bytes {
     binPushBytes(out, cs.metaBytes)
     binPushBytes(out, cs.body)
   }
+  binPushF32(out, st.audioFracSamples)
   out
 }
 
@@ -352,6 +357,7 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
     val pl = curReadU8(raw, cur) != 0u8
     val init = curReadU8(raw, cur) != 0u8
     val lsf = curReadU32(raw, cur)
+    val spUid = curReadU32(raw, cur)
     val nCnt = curReadU32(raw, cur).toU64()
     var nodes = Buf<DisplayNode>()
     for (ni in 0u64 until nCnt) {
@@ -380,11 +386,13 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
       var cacheBmp = false
       var vis = true
       var isDyn = false
+      var scriptLocked = false
       if ((packedBtn & 0x10u8) != 0u8) {
         val ev = curReadU8(raw, cur)
         cacheBmp = (ev & 1u8) != 0u8
         vis = (ev & 2u8) == 0u8
         isDyn = (ev & 4u8) != 0u8
+        scriptLocked = (ev & 8u8) != 0u8
       }
       var caStart = 0u64
       var caLen = 0u64
@@ -409,10 +417,10 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
         depth, ncid,
         Affine2D(ma, mb, mc, md, mtx, mty),
         SwfCxform(rm, gm, bm, am, ra, ga, ba, aa),
-        ratio, clip, cSp, bSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis, isDyn
+        ratio, clip, cSp, bSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis, isDyn, scriptLocked
       ))
     }
-    sprites.push(SpriteInstance(alive, cid, cf, tf, pl, init, lsf, nodes))
+    sprites.push(SpriteInstance(alive, cid, cf, tf, pl, init, lsf, nodes, spUid))
   }
 
   var prevMx = -1000.0f32
@@ -492,11 +500,16 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
     }
   }
 
+  var audioFrac = 0.0f32
+  if (cur.pos + 4u64 <= raw.len) {
+    audioFrac = curReadF32(raw, cur)
+  }
+
   PlayerState(
     tick, accumMs, playing, LruBudget(lruUsed, lruLim, lruPeak, lruEv),
     resources, sprites, vmBytes, prevMx, prevMy, prevMb, prevKm,
     audChans, audMaster, nextAudId, lastSndF,
-    childSwfs, streamLastF, focusedEditCid, editOverrides, previewInited, previewMat
+    childSwfs, streamLastF, focusedEditCid, editOverrides, previewInited, previewMat, audioFrac
   )
 }
 
@@ -1173,8 +1186,12 @@ private fun mixStreamBlockIntoPcm(
   val headSpan = movie.streamHeads[0u64]
   val head = parseSoundStreamHeadTag(swfBody, headSpan.tagStart, headSpan.tagLen)
   val blk = movie.streamBlocks[blkIdx]
-  var mp3St = mp3DecoderNew()
-  val rawStereo = decodeSwfSoundStreamBlock(head, swfBody, blk.tagStart, blk.tagLen, mp3St)
+  val rawStereo = if (head.format == 2u8) {
+    decodeMp3StreamBlockWithPreroll(swfBody, movie.streamBlocks, blkIdx, head.latencySeek)
+  } else {
+    var mp3St = mp3DecoderNew()
+    decodeSwfSoundStreamBlock(head, swfBody, blk.tagStart, blk.tagLen, mp3St)
+  }
   if (rawStereo.len < 2u64) { return }
 
   // Resample to 44100 Hz stereo if stream rate differs
@@ -1307,16 +1324,27 @@ private fun renderFrameAudio(
   swfBody: &Bytes,
   dtMs: F32,
   channels: &mut Buf<ActiveAudioChannel>,
-  masterVol: F32
+  masterVol: F32,
+  audioFracSamples: &mut F32
 ): AudioRenderOut {
   if (channels.len == 0u64) {
+    audioFracSamples = 0.0f32
     return AudioRenderOut(Bytes(), 0u32)
   }
-  val effDt = if (dtMs <= 0.1f32) { 16.666667f32 } else { dtMs }
-  val rawSamp = (effDt * 44.1f32).truncI32()
-  val numSamples = if (rawSamp < 256i32) { 256u32 }
-                   else if (rawSamp > 2048i32) { 2048u32 }
-                   else { rawSamp.truncU32() }
+  val effDt = if (dtMs <= 0.1f32) { 16.666667f32 } else if (dtMs > 200.0f32) { 200.0f32 } else { dtMs }
+  val exactSamp = effDt * 44.1f32 + audioFracSamples
+  var rawSamp = exactSamp.truncI32()
+  if (rawSamp < 0i32) { rawSamp = 0i32 }
+  if (rawSamp > 8820i32) {
+    rawSamp = 8820i32
+    audioFracSamples = 0.0f32
+  } else {
+    audioFracSamples = exactSamp - rawSamp.toF32()
+  }
+  if (rawSamp == 0i32) {
+    return AudioRenderOut(Bytes(), channels.len.truncU32())
+  }
+  val numSamples = rawSamp.truncU32()
 
   var mixer = audioMixerNew()
   mixerSetMasterVolume(mixer, masterVol)
@@ -2360,7 +2388,7 @@ private fun initPreviewSymbolsAndAutoFit(
       var nodes = sprites[0u64].nodes.share()
       nodes.push(DisplayNode(
         depth, cid, affineIdentity(), cxformIdentity(),
-        0u16, 0u16, childSp, BTN_STATE_UP, 0u64, 0u64, 0u8, Buf<SwfFilter>(), "", false, true, false
+        0u16, 0u16, childSp, BTN_STATE_UP, 0u64, 0u64, 0u8, Buf<SwfFilter>(), "", false, true, false, false
       ))
       val cur0 = sprites[0u64].share()
       sprites[0u64] = cur0.copy(nodes = nodes)
@@ -2469,6 +2497,7 @@ fun stepPlayerFrameEx(
   var editOverrides = st0.editOverrides.share()
   var previewInited = st0.previewInited
   var previewMat = st0.previewMat
+  var audioFracSamples = st0.audioFracSamples
   // Drop `st0`'s refs so buffers have unique RC=1 (in-place mutation!)
   st0 = PlayerState(
     0u32, 0.0f32, false, lruBudgetNew(0u64),
@@ -2476,7 +2505,7 @@ fun stepPlayerFrameEx(
     -1000.0f32, -1000.0f32, 0u8, 0u32,
     Buf<ActiveAudioChannel>(), 1.0f32, 1u32, 0xFFFFFFFFu32,
     Buf<ChildSwfSlot>(), 0xFFFFFFFFu32, 0u16, Buf<SwfEditTextOverride>(),
-    false, affineIdentity()
+    false, affineIdentity(), 0.0f32
   )
 
   if ((ctrlFlags & 0x01u8) != 0u8) { playing = !playing }
@@ -2514,10 +2543,12 @@ fun stepPlayerFrameEx(
         }
       }
       val tf0 = sprites[0u64].totalFrames
-      sprites[0u64] = SpriteInstance(true, 0u16, 0u32, tf0, true, false, 0xFFFFFFFFu32, Buf<DisplayNode>())
+      val nextRootUid = nextArenaSpriteUid(sprites)
+      sprites[0u64] = SpriteInstance(true, 0u16, 0u32, tf0, true, false, 0xFFFFFFFFu32, Buf<DisplayNode>(), nextRootUid)
     }
     seekRootFrame(movie, swfBody, sprites, 0u32)
     accumMs = 0.0f32
+    audioFracSamples = 0.0f32
     vmBytesIn = Bytes()
     prevMouseButtons = 0u8
     prevKeysMask = 0u32
@@ -2605,7 +2636,7 @@ fun stepPlayerFrameEx(
 
   // Apply ActionScript Sound commands + render DefineSound mixer + mix SoundStreamBlock!
   applyVmAudioCmds(metaBytes, movie, vmOut.audioCmds, audioChannels, audioMasterVol, nextAudioChanId)
-  var audioOut = renderFrameAudio(movie, swfBody, dtMs, audioChannels, audioMasterVol)
+  var audioOut = renderFrameAudio(movie, swfBody, dtMs, audioChannels, audioMasterVol, audioFracSamples)
   mixStreamBlockIntoPcm(movie, swfBody, curRootFPre, streamLastFrame, audioMasterVol, audioOut)
 
   // Stage3D composites behind the 2D Flash DisplayList (per Adobe Flash Stage3D spec)
@@ -2699,7 +2730,7 @@ fun stepPlayerFrameEx(
     vmOut.nextVmBytes.share(), mouseX, mouseY, mouseButtons, keysMask,
     audioChannels, audioMasterVol, nextAudioChanId, lastSoundFrame,
     childSwfs, streamLastFrame, focusedEditCharId, editOverrides,
-    previewInited, previewMat
+    previewInited, previewMat, audioFracSamples
   )
   val nextStateBytes = encodePlayerState(nextState)
   val tel = FrameTelemetry(
