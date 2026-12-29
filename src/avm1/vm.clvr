@@ -185,7 +185,7 @@ fun avm1RegisterClip(
     vmIntern(vm.heap, "MovieClip")
   }
   val oid = vmAllocObj(vm.heap, objKind, proto, clsName, NO_HANDLE)
-  if (clipKind == AVM1_CLIP_TEXTFIELD) {
+  if (clipKind == AVM1_CLIP_TEXTFIELD && charId == 0u16) {
     val tfId = vmAllocTextField(vm.heap, oid, 160.0f32, 24.0f32)
     vmObjSetNativeHandle(vm.heap, oid, tfId)
   }
@@ -1999,17 +1999,28 @@ fun avm1FireMouseEvent(
   var clipIds = Buf<U32>.withCapacity(vm.clips.len)
   for (i in 0u64 until vm.clips.len) {
     val c = vm.clips[i].share()
-    if (c.objId != NO_OBJ && c.visible) {
+    if (c.objId != NO_OBJ) {
       if (!isHitEvent) {
         clipIds.push(c.objId)
-      } else {
-        // Hit-test clip bounds against (x, y)
-        val m = avm1ClipWorldAffine(vm, c.objId)
-        val bx = m.tx; val by = m.ty
-        val bw = if (c.width > 0.0f32) { c.width } else { 100.0f32 }
-        val bh = if (c.height > 0.0f32) { c.height } else { 100.0f32 }
-        if (x >= bx && x <= bx + bw && y >= by && y <= by + bh) {
-          clipIds.push(c.objId)
+      } else if (c.visible) {
+        // Check ancestor visibility so hidden subtrees never consume clicks
+        var worldVis = true
+        var anc = c.parentObj
+        var vGuard = 32u32
+        while (anc != NO_OBJ && vGuard > 0u32) decreases (vGuard) {
+          vGuard = vGuard - 1u32
+          val aci = avm1FindClipIdxByObj(vm, anc)
+          if (aci >= vm.clips.len || !vm.clips[aci].visible) { worldVis = false; break }
+          anc = vm.clips[aci].parentObj
+        }
+        if (worldVis) {
+          val m = avm1ClipWorldAffine(vm, c.objId)
+          val bx = m.tx; val by = m.ty
+          val bw = if (c.width > 0.0f32) { c.width } else if (c.gfxId != NO_HANDLE) { 100.0f32 } else { 0.0f32 }
+          val bh = if (c.height > 0.0f32) { c.height } else if (c.gfxId != NO_HANDLE) { 100.0f32 } else { 0.0f32 }
+          if (bw > 0.0f32 && bh > 0.0f32 && x >= bx && x <= bx + bw && y >= by && y <= by + bh) {
+            clipIds.push(c.objId)
+          }
         }
       }
     }

@@ -60,6 +60,7 @@ data SpriteInstance(
   val totalFrames: U32,
   val playing: Bool,
   val initialized: Bool,
+  val lastScriptFrame: U32,
   val nodes: Buf<DisplayNode>
 )
 
@@ -214,12 +215,12 @@ fun allocSpriteInstance(arena: &mut Buf<SpriteInstance>, charId: U16, totalFrame
   val tf = if (totalFrames == 0u32) { 1u32 } else { totalFrames }
   for (i in 0u64 until arena.len) {
     if (!arena[i].alive) {
-      arena[i] = SpriteInstance(true, charId, 0u32, tf, true, false, Buf<DisplayNode>())
+      arena[i] = SpriteInstance(true, charId, 0u32, tf, true, false, 0xFFFFFFFFu32, Buf<DisplayNode>())
       return i.truncU32()
     }
   }
   val idx = arena.len.truncU32()
-  arena.push(SpriteInstance(true, charId, 0u32, tf, true, false, Buf<DisplayNode>()))
+  arena.push(SpriteInstance(true, charId, 0u32, tf, true, false, 0xFFFFFFFFu32, Buf<DisplayNode>()))
   idx
 }
 
@@ -228,12 +229,12 @@ fun allocSpriteInstance(arena: &mut Buf<SpriteInstance>, charId: U16, totalFrame
 fun allocEmptySpriteInstance(arena: &mut Buf<SpriteInstance>): U32 {
   for (i in 0u64 until arena.len) {
     if (!arena[i].alive) {
-      arena[i] = SpriteInstance(true, 0u16, 0u32, 1u32, false, true, Buf<DisplayNode>())
+      arena[i] = SpriteInstance(true, 0u16, 0u32, 1u32, false, true, 0u32, Buf<DisplayNode>())
       return i.truncU32()
     }
   }
   val idx = arena.len.truncU32()
-  arena.push(SpriteInstance(true, 0u16, 0u32, 1u32, false, true, Buf<DisplayNode>()))
+  arena.push(SpriteInstance(true, 0u16, 0u32, 1u32, false, true, 0u32, Buf<DisplayNode>()))
   idx
 }
 
@@ -257,7 +258,7 @@ private fun freeSpriteSubtree(arena: &mut Buf<SpriteInstance>, rootIdx: U32) {
         val cIdx = inst.nodes[ni].childSpriteIdx
         if (cIdx != NO_SPRITE) { stack.push(cIdx) }
       }
-      arena[u] = SpriteInstance(false, 0u16, 0u32, 1u32, false, false, Buf<DisplayNode>())
+      arena[u] = SpriteInstance(false, 0u16, 0u32, 1u32, false, false, 0xFFFFFFFFu32, Buf<DisplayNode>())
     }
   }
 }
@@ -528,7 +529,8 @@ fun applyTimelineFrame(
   // Release arena's reference to nodes while mutating so nodes stays RC=1 when possible
   val tf0 = arena[su].totalFrames
   val pl0 = arena[su].playing
-  arena[su] = SpriteInstance(true, charId, targetFrame, tf0, pl0, true, Buf<DisplayNode>())
+  val lsf0 = arena[su].lastScriptFrame
+  arena[su] = SpriteInstance(true, charId, targetFrame, tf0, pl0, true, lsf0, Buf<DisplayNode>())
 
   if (clearFirst) {
     for (i in 0u64 until nodes.len) {
@@ -560,7 +562,7 @@ fun applyTimelineFrame(
   }
 
   val cur = arena[su].share()
-  arena[su] = SpriteInstance(true, cur.charId, targetFrame, cur.totalFrames, cur.playing, true, nodes)
+  arena[su] = SpriteInstance(true, cur.charId, targetFrame, cur.totalFrames, cur.playing, true, cur.lastScriptFrame, nodes)
 }
 
 // Advances all live, playing timelines by one Flash frame (depth-first, bounded).
@@ -599,5 +601,37 @@ fun seekRootFrame(
   applyTimelineFrame(movie, swfBody, arena, 0u32, 0u32, true, 32u32)
   for (f in 1u32 until clamped + 1u32) {
     applyTimelineFrame(movie, swfBody, arena, 0u32, f, false, 32u32)
+  }
+}
+
+// Seek ANY live sprite (root or nested MovieClip) to `targetFrame`, preserving
+// persistent objects placed on earlier frames and no-oping when already on `targetFrame`!
+fun seekSpriteFrame(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  arena: &mut Buf<SpriteInstance>,
+  spriteIdx: U32,
+  targetFrame: U32
+) {
+  val su = spriteIdx.toU64()
+  if (su >= arena.len || !arena[su].alive) { return }
+  val tf = arena[su].totalFrames
+  val clamped = if (tf == 0u32) { 0u32 } else { targetFrame % tf }
+  if (arena[su].initialized && arena[su].curFrame == clamped) { return }
+  if (spriteIdx == 0u32) {
+    seekRootFrame(movie, swfBody, arena, clamped)
+    return
+  }
+  if (arena[su].charId == 0u16) { return }
+  if (arena[su].initialized && clamped > arena[su].curFrame) {
+    val startF = arena[su].curFrame + 1u32
+    for (f in startF until clamped + 1u32) {
+      applyTimelineFrame(movie, swfBody, arena, spriteIdx, f, false, 32u32)
+    }
+  } else {
+    applyTimelineFrame(movie, swfBody, arena, spriteIdx, 0u32, true, 32u32)
+    for (f in 1u32 until clamped + 1u32) {
+      applyTimelineFrame(movie, swfBody, arena, spriteIdx, f, false, 32u32)
+    }
   }
 }

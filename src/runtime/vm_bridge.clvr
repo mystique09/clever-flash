@@ -8,6 +8,7 @@ import self.stage3d.*
 import self.avm1.*
 import self.avm2.*
 import self.net.*
+import std.math.*
 import std.strings.*
 
 // ============================================================================
@@ -1515,28 +1516,337 @@ private fun avm1ClipWorldCxform(vm: &Avm1Vm, clipObj: U32): SwfCxform {
   cx
 }
 
-private fun avm1SyncPlacedRootClips(vm: &mut Avm1Vm, movie: &SwfMovie, sprites: &Buf<SpriteInstance>) {
-  if (sprites.len == 0u64 || !sprites[0u64].alive) { return }
-  val rootNodes = sprites[0u64].nodes.share()
-  for (ni in 0u64 until rootNodes.len) {
-    val nd = rootNodes[ni].share()
-    val hasSp = nd.childSpriteIdx != NO_SPRITE && nd.childSpriteIdx.toU64() < sprites.len
-    if (hasSp || nd.name.utf8.len > 0u64) {
-      val existing = if (hasSp) { avm1FindClipBySpriteIdx(vm, nd.childSpriteIdx) } else { NO_OBJ }
+private data Avm1PendingClipAct(
+  val targetObj: U32,
+  val clipActStart: U64,
+  val clipActLen: U64
+)
+
+private data Avm1DecompMat(
+  val sx: F32,
+  val sy: F32,
+  val rot: F32
+)
+
+private data Avm1Size2D(
+  val w: F32,
+  val h: F32
+)
+
+private fun avm1DecomposeAffine(m: &Affine2D): Avm1DecompMat {
+  if (m.b == 0.0f32 && m.c == 0.0f32) {
+    return Avm1DecompMat(m.a * 100.0f32, m.d * 100.0f32, 0.0f32)
+  }
+  val sxMag = (m.a * m.a + m.b * m.b).sqrt()
+  val syMag = (m.c * m.c + m.d * m.d).sqrt()
+  val det = m.a * m.d - m.b * m.c
+  val rotDeg = (m.b.toF64().atan2(m.a.toF64()) * 57.29577951308232f64).toF32()
+  val sySigned = if (det < 0.0f32) { 0.0f32 - syMag } else { syMag }
+  Avm1DecompMat(sxMag * 100.0f32, sySigned * 100.0f32, rotDeg)
+}
+
+private fun avm1ExpandRectPts(
+  hasBox: &mut Bool,
+  minX: &mut F32, minY: &mut F32, maxX: &mut F32, maxY: &mut F32,
+  mat: &Affine2D,
+  rx0: F32, ry0: F32, rx1: F32, ry1: F32
+) {
+  if (rx1 <= rx0 && ry1 <= ry0) { return }
+  val x0 = mat.a * rx0 + mat.c * ry0 + mat.tx
+  val y0 = mat.b * rx0 + mat.d * ry0 + mat.ty
+  val x1 = mat.a * rx1 + mat.c * ry0 + mat.tx
+  val y1 = mat.b * rx1 + mat.d * ry0 + mat.ty
+  val x2 = mat.a * rx1 + mat.c * ry1 + mat.tx
+  val y2 = mat.b * rx1 + mat.d * ry1 + mat.ty
+  val x3 = mat.a * rx0 + mat.c * ry1 + mat.tx
+  val y3 = mat.b * rx0 + mat.d * ry1 + mat.ty
+  var loX = x0; var hiX = x0
+  if (x1 < loX) { loX = x1 }; if (x1 > hiX) { hiX = x1 }
+  if (x2 < loX) { loX = x2 }; if (x2 > hiX) { hiX = x2 }
+  if (x3 < loX) { loX = x3 }; if (x3 > hiX) { hiX = x3 }
+  var loY = y0; var hiY = y0
+  if (y1 < loY) { loY = y1 }; if (y1 > hiY) { hiY = y1 }
+  if (y2 < loY) { loY = y2 }; if (y2 > hiY) { hiY = y2 }
+  if (y3 < loY) { loY = y3 }; if (y3 > hiY) { hiY = y3 }
+  if (!hasBox) {
+    minX = loX; maxX = hiX; minY = loY; maxY = hiY; hasBox = true
+  } else {
+    if (loX < minX) { minX = loX }
+    if (hiX > maxX) { maxX = hiX }
+    if (loY < minY) { minY = loY }
+    if (hiY > maxY) { maxY = hiY }
+  }
+}
+
+private fun avm1MeasureCharLocalBox(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  charId: U16,
+  mat: &Affine2D,
+  hasBox: &mut Bool,
+  minX: &mut F32, minY: &mut F32, maxX: &mut F32, maxY: &mut F32
+) {
+  val shIdx = findShapeTagIdx(movie, charId)
+  if (shIdx < movie.shapes.len) {
+    val st = movie.shapes[shIdx]
+    var br = bitReaderAt(st.tagStart + 2u64)
+    val rect = brReadRect(swfBody, br)
+    avm1ExpandRectPts(
+      hasBox, minX, minY, maxX, maxY, mat,
+      rect.xMin.toF32() / 20.0f32, rect.yMin.toF32() / 20.0f32,
+      rect.xMax.toF32() / 20.0f32, rect.yMax.toF32() / 20.0f32
+    )
+    return
+  }
+  val etIdx = findEditTextTagIdx(movie, charId)
+  if (etIdx < movie.editTexts.len) {
+    val et = movie.editTexts[etIdx]
+    var br = bitReaderAt(et.tagStart + 2u64)
+    val rect = brReadRect(swfBody, br)
+    avm1ExpandRectPts(
+      hasBox, minX, minY, maxX, maxY, mat,
+      rect.xMin.toF32() / 20.0f32, rect.yMin.toF32() / 20.0f32,
+      rect.xMax.toF32() / 20.0f32, rect.yMax.toF32() / 20.0f32
+    )
+    return
+  }
+  val txIdx = findTextTagIdx(movie, charId)
+  if (txIdx < movie.texts.len) {
+    val tx = movie.texts[txIdx]
+    var br = bitReaderAt(tx.tagStart + 2u64)
+    val rect = brReadRect(swfBody, br)
+    avm1ExpandRectPts(
+      hasBox, minX, minY, maxX, maxY, mat,
+      rect.xMin.toF32() / 20.0f32, rect.yMin.toF32() / 20.0f32,
+      rect.xMax.toF32() / 20.0f32, rect.yMax.toF32() / 20.0f32
+    )
+    return
+  }
+  val bIdx = findButtonDefIdx(movie, charId)
+  if (bIdx < movie.buttons.len) {
+    val bTag = movie.buttons[bIdx]
+    val btn = parseDefineButton(swfBody, bTag.tagStart, bTag.tagLen, bTag.isBtn2 != 0u8)
+    for (ri in 0u64 until btn.records.len) {
+      val rec = btn.records[ri]
+      if ((rec.stateMask & (BTN_STATE_HIT | BTN_STATE_UP)) != 0u8) {
+        val rm = affineMul(mat, rec.matrix)
+        val rSh = findShapeTagIdx(movie, rec.charId)
+        if (rSh < movie.shapes.len) {
+          val st = movie.shapes[rSh]
+          var br = bitReaderAt(st.tagStart + 2u64)
+          val rect = brReadRect(swfBody, br)
+          avm1ExpandRectPts(
+            hasBox, minX, minY, maxX, maxY, rm,
+            rect.xMin.toF32() / 20.0f32, rect.yMin.toF32() / 20.0f32,
+            rect.xMax.toF32() / 20.0f32, rect.yMax.toF32() / 20.0f32
+          )
+        }
+      }
+    }
+  }
+}
+
+private fun avm1MeasureSpriteBoxRec(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  sprites: &Buf<SpriteInstance>,
+  spIdx: U32,
+  mat: &Affine2D,
+  hasBox: &mut Bool,
+  minX: &mut F32, minY: &mut F32, maxX: &mut F32, maxY: &mut F32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || spIdx.toU64() >= sprites.len || !sprites[spIdx.toU64()].alive) { return }
+  val nodes = sprites[spIdx.toU64()].nodes.share()
+  for (ni in 0u64 until nodes.len) {
+    val nd = nodes[ni].share()
+    val nm = affineMul(mat, nd.matrix)
+    if (nd.childSpriteIdx != NO_SPRITE && nd.childSpriteIdx.toU64() < sprites.len) {
+      avm1MeasureSpriteBoxRec(movie, swfBody, sprites, nd.childSpriteIdx, nm, hasBox, minX, minY, maxX, maxY, depthLimit - 1u32)
+    } else if (nd.charId > 0u16) {
+      avm1MeasureCharLocalBox(movie, swfBody, nd.charId, nm, hasBox, minX, minY, maxX, maxY)
+    }
+  }
+}
+
+private fun avm1MeasureNodeSize(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  sprites: &Buf<SpriteInstance>,
+  charId: U16,
+  childSpriteIdx: U32,
+  sxPct: F32,
+  syPct: F32
+): Avm1Size2D {
+  var hasBox = false
+  var minX = 0.0f32; var minY = 0.0f32; var maxX = 0.0f32; var maxY = 0.0f32
+  if (childSpriteIdx != NO_SPRITE && childSpriteIdx.toU64() < sprites.len && sprites[childSpriteIdx.toU64()].alive) {
+    avm1MeasureSpriteBoxRec(movie, swfBody, sprites, childSpriteIdx, affineIdentity(), hasBox, minX, minY, maxX, maxY, 6u32)
+  } else if (charId > 0u16) {
+    avm1MeasureCharLocalBox(movie, swfBody, charId, affineIdentity(), hasBox, minX, minY, maxX, maxY)
+  }
+  if (!hasBox) { return Avm1Size2D(0.0f32, 0.0f32) }
+  val ax = if (sxPct < 0.0f32) { (0.0f32 - sxPct) * 0.01f32 } else { sxPct * 0.01f32 }
+  val ay = if (syPct < 0.0f32) { (0.0f32 - syPct) * 0.01f32 } else { syPct * 0.01f32 }
+  Avm1Size2D((maxX - minX) * ax, (maxY - minY) * ay)
+}
+
+private fun avm1FindNonSpriteClip(vm: &Avm1Vm, parentObj: U32, depth: U16, charId: U16): U32 {
+  for (i in 0u64 until vm.clips.len) {
+    if (vm.clips[i].objId != NO_OBJ && vm.clips[i].spriteIdx == NO_SPRITE && vm.clips[i].parentObj == parentObj && vm.clips[i].depth == depth && vm.clips[i].charId == charId) {
+      return vm.clips[i].objId
+    }
+  }
+  NO_OBJ
+}
+
+private fun avm1PruneDeadClips(vm: &mut Avm1Vm, sprites: &Buf<SpriteInstance>) {
+  val ci = avm1CaseInsensitive(vm)
+  for (i in 0u64 until vm.clips.len) {
+    val c = vm.clips[i].share()
+    if (c.objId != NO_OBJ && c.objId != vm.rootObj) {
+      var dead = false
+      if (c.spriteIdx != NO_SPRITE) {
+        if (c.spriteIdx.toU64() >= sprites.len || !sprites[c.spriteIdx.toU64()].alive) {
+          dead = true
+        }
+      } else if (c.charId > 0u16 && c.parentObj != NO_OBJ) {
+        val pci = avm1FindClipIdxByObj(vm, c.parentObj)
+        if (pci >= vm.clips.len) {
+          dead = true
+        } else {
+          val pSp = vm.clips[pci].spriteIdx
+          if (pSp != NO_SPRITE && pSp.toU64() < sprites.len && sprites[pSp.toU64()].alive) {
+            val pNodes = sprites[pSp.toU64()].nodes.share()
+            var stillPresent = false
+            for (ni in 0u64 until pNodes.len) {
+              if (pNodes[ni].depth == c.depth && pNodes[ni].charId == c.charId) {
+                stillPresent = true
+                break
+              }
+            }
+            if (!stillPresent) { dead = true }
+          } else if (pSp != NO_SPRITE) {
+            dead = true
+          }
+        }
+      }
+      if (dead) {
+        if (c.parentObj != NO_OBJ && c.name.utf8.len > 0u64 && vmObjValid(vm.heap, c.parentObj)) {
+          val curProp = vmGetPropByName(vm.heap, c.parentObj, c.name, ci)
+          if (curProp == valObj(c.objId)) {
+            val k = vmIntern(vm.heap, c.name)
+            val _d = vmDeleteProp(vm.heap, c.parentObj, k, ci)
+          }
+        }
+        vm.clips[i] = c.copy(objId = NO_OBJ, visible = false)
+      }
+    }
+  }
+}
+
+private fun avm1SyncSpriteTreeRec(
+  vm: &mut Avm1Vm,
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  sprites: &Buf<SpriteInstance>,
+  spIdx: U32,
+  parentObj: U32,
+  newLoadActs: &mut Buf<Avm1PendingClipAct>,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || spIdx.toU64() >= sprites.len || !sprites[spIdx.toU64()].alive) { return }
+  val sp = sprites[spIdx.toU64()].share()
+  if (parentObj != NO_OBJ) {
+    avm1SyncClipFromHost(vm, parentObj, sp.curFrame, sp.totalFrames, sp.playing)
+  }
+  val ci = avm1CaseInsensitive(vm)
+  val nodes = sp.nodes.share()
+  for (ni in 0u64 until nodes.len) {
+    val nd = nodes[ni].share()
+    val hasSp = nd.childSpriteIdx != NO_SPRITE && nd.childSpriteIdx.toU64() < sprites.len && sprites[nd.childSpriteIdx.toU64()].alive
+    val needMirror = hasSp || nd.name.utf8.len > 0u64 || nd.clipActLen > 0u64
+    if (needMirror) {
+      val existing = if (hasSp) {
+        avm1FindClipBySpriteIdx(vm, nd.childSpriteIdx)
+      } else {
+        avm1FindNonSpriteClip(vm, parentObj, nd.depth, nd.charId)
+      }
+      var childObj = existing
       if (existing == NO_OBJ) {
         val kind = classifyCharId(movie, nd.charId)
         val clipKind = if (kind == CHAR_EDIT_TEXT) { AVM1_CLIP_TEXTFIELD }
                        else if (kind == CHAR_BUTTON) { AVM1_CLIP_BUTTON }
                        else { AVM1_CLIP_MOVIECLIP }
         val tf = if (hasSp) { sprites[nd.childSpriteIdx.toU64()].totalFrames } else { 1u32 }
+        val dm = avm1DecomposeAffine(nd.matrix)
         val alphaPct = (nd.cxform.aMul.toF32() / 2.56f32)
-        val _cid = avm1RegisterClip(
-          vm, nd.childSpriteIdx, nd.charId, nd.depth, nd.name, vm.rootObj, clipKind,
-          nd.matrix.tx, nd.matrix.ty, 100.0f32, 100.0f32, 0.0f32, alphaPct, tf
+        childObj = avm1RegisterClip(
+          vm, nd.childSpriteIdx, nd.charId, nd.depth, nd.name, parentObj, clipKind,
+          nd.matrix.tx, nd.matrix.ty, dm.sx, dm.sy, dm.rot, alphaPct, tf
         )
+        val newCi = avm1FindClipIdxByObj(vm, childObj)
+        if (newCi < vm.clips.len) {
+          val sz = avm1MeasureNodeSize(movie, swfBody, sprites, nd.charId, nd.childSpriteIdx, dm.sx, dm.sy)
+          var initTxt = ""
+          if (clipKind == AVM1_CLIP_TEXTFIELD) {
+            val eIdx = findEditTextTagIdx(movie, nd.charId)
+            if (eIdx < movie.editTexts.len) {
+              initTxt = parseEditTextMeta(swfBody, movie.editTexts[eIdx]).initialText.share()
+            }
+          }
+          val cf = if (hasSp) { sprites[nd.childSpriteIdx.toU64()].curFrame } else { 0u32 }
+          val pl = if (hasSp) { sprites[nd.childSpriteIdx.toU64()].playing } else { false }
+          val upd = vm.clips[newCi].share().copy(
+            visible = nd.visible, width = sz.w, height = sz.h,
+            curFrame = cf, playing = pl, text = initTxt
+          )
+          vm.clips[newCi] = upd
+        }
+        if (nd.clipActLen > 0u64) {
+          newLoadActs.push(Avm1PendingClipAct(childObj, nd.clipActStart, nd.clipActLen))
+        }
+      } else {
+        if (parentObj != NO_OBJ && nd.name.utf8.len > 0u64) {
+          val curP = vmGetPropByName(vm.heap, parentObj, nd.name, ci)
+          if (curP != valObj(childObj)) {
+            vmSetPropStr(vm.heap, parentObj, nd.name, valObj(childObj), ci)
+          }
+        }
+        if (hasSp) {
+          val eCi = avm1FindClipIdxByObj(vm, childObj)
+          if (eCi < vm.clips.len) {
+            val csp = sprites[nd.childSpriteIdx.toU64()].share()
+            val curCl = vm.clips[eCi].share()
+            if (curCl.curFrame != csp.curFrame || curCl.playing != csp.playing || curCl.totalFrames != csp.totalFrames) {
+              val sz = avm1MeasureNodeSize(movie, swfBody, sprites, nd.charId, nd.childSpriteIdx, curCl.scaleX, curCl.scaleY)
+              val upd = curCl.copy(
+                curFrame = csp.curFrame, totalFrames = csp.totalFrames, playing = csp.playing,
+                width = if (sz.w > 0.0f32) { sz.w } else { curCl.width },
+                height = if (sz.h > 0.0f32) { sz.h } else { curCl.height }
+              )
+              vm.clips[eCi] = upd
+            }
+          }
+        }
+      }
+      if (hasSp) {
+        avm1SyncSpriteTreeRec(vm, movie, swfBody, sprites, nd.childSpriteIdx, childObj, newLoadActs, depthLimit - 1u32)
       }
     }
   }
+}
+
+private fun avm1SyncSpriteTreeClips(
+  vm: &mut Avm1Vm,
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  sprites: &Buf<SpriteInstance>,
+  newLoadActs: &mut Buf<Avm1PendingClipAct>
+) {
+  if (sprites.len == 0u64 || !sprites[0u64].alive) { return }
+  avm1PruneDeadClips(vm, sprites)
+  avm1SyncSpriteTreeRec(vm, movie, swfBody, sprites, 0u32, vm.rootObj, newLoadActs, 16u32)
 }
 
 private fun avm1StrEqCI(a: &String, b: &String): Bool {
@@ -1563,20 +1873,24 @@ private fun avm1FindSymbolCharId(syms: &Buf<SwfSymbolEntry>, name: &String): U16
   0u16
 }
 
-private fun avm1ExecSpriteFrame0Actions(
+private fun avm1ExecSpriteFrameActions(
   vm: &mut Avm1Vm,
   spans: &Buf<SwfAvm1Span>,
   swfBody: &Bytes,
-  charId: U16,
+  ownerCharId: U16,
+  frameIdx: U32,
   clipObj: U32
-) {
-  if (charId == 0u16 || clipObj == NO_OBJ) { return }
+): U32 {
+  if (clipObj == NO_OBJ) { return 0u32 }
+  var ran = 0u32
   for (i in 0u64 until spans.len) {
     val sp = spans[i]
-    if (sp.tagType == 12u8 && sp.ownerCharId == charId && sp.frameIdx == 0u32) {
+    if (sp.tagType == 12u8 && sp.ownerCharId == ownerCharId && sp.frameIdx == frameIdx) {
       val _r = avm1ExecBytes(vm, swfBody, sp.offset, sp.length, clipObj)
+      ran = ran + 1u32
     }
   }
+  ran
 }
 
 private fun avm1ApplyHostCmds(
@@ -1584,11 +1898,11 @@ private fun avm1ApplyHostCmds(
   metaBytes: &Bytes,
   movie: &SwfMovie,
   swfBody: &Bytes,
-  spans: &Buf<SwfAvm1Span>,
   sprites: &mut Buf<SpriteInstance>,
   audioCmds: &mut Buf<VmAudioCmd>
-) {
+): U32 {
   val cmds = avm1DrainCmds(vm)
+  if (cmds.len == 0u64) { return 0u32 }
   var symsLoaded = false
   var syms = Buf<SwfSymbolEntry>()
   for (i in 0u64 until cmds.len) {
@@ -1651,16 +1965,16 @@ private fun avm1ApplyHostCmds(
           mat = avm1ClipToAffine2D(cl)
           vis = cl.visible
           cx = if (vis) { avm1ClipToCxform(cl) } else { SwfCxform(256i16, 256i16, 256i16, 0i16, 0i16, 0i16, 0i16, 0i16) }
-          vm.clips[childCi] = cl.copy(spriteIdx = newSpIdx, charId = cid, totalFrames = tf, dirtyTransform = false)
+          val sz = avm1MeasureNodeSize(movie, swfBody, sprites, cid, newSpIdx, cl.scaleX, cl.scaleY)
+          val w = if (cl.width > 0.0f32) { cl.width } else { sz.w }
+          val h = if (cl.height > 0.0f32) { cl.height } else { sz.h }
+          vm.clips[childCi] = cl.copy(spriteIdx = newSpIdx, charId = cid, totalFrames = tf, width = w, height = h, dirtyTransform = false)
         }
         val nd = DisplayNode(
           depthU, cid, mat, cx, 0u16, 0u16, newSpIdx, BTN_STATE_UP,
           0u64, 0u64, 0u8, Buf<SwfFilter>(), c.argStr2.share(), false, vis
         )
         dlAttachDynamicNode(sprites, parentSp, nd)
-        if (newSpIdx != NO_SPRITE) {
-          avm1ExecSpriteFrame0Actions(vm, spans, swfBody, cid, childObj)
-        }
       }
     } else if (c.kind == AVM1_CMD_CREATE_EMPTY_MC) {
       val parentSp = if (spIdx != NO_SPRITE && spIdx.toU64() < sprites.len && sprites[spIdx.toU64()].alive) { spIdx } else { 0u32 }
@@ -1737,29 +2051,104 @@ private fun avm1ApplyHostCmds(
       val su = spIdx.toU64()
       if (c.kind == AVM1_CMD_PLAY) {
         { val _u = sprites[su].share().copy(playing = true); sprites[su] = _u }
+        avm1SyncClipFromHost(vm, c.targetObj, sprites[su].curFrame, sprites[su].totalFrames, true)
       } else if (c.kind == AVM1_CMD_STOP) {
         { val _u = sprites[su].share().copy(playing = false); sprites[su] = _u }
+        avm1SyncClipFromHost(vm, c.targetObj, sprites[su].curFrame, sprites[su].totalFrames, false)
       } else if (c.kind == AVM1_CMD_GOTO_PLAY || c.kind == AVM1_CMD_GOTO_STOP ||
                  c.kind == AVM1_CMD_NEXT_FRAME || c.kind == AVM1_CMD_PREV_FRAME) {
         val targetF = if (c.argI32 < 0i32) { 0u32 } else { c.argI32.truncU32() }
         val play = c.kind == AVM1_CMD_GOTO_PLAY
-        if (spIdx == 0u32) {
-          seekRootFrame(movie, swfBody, sprites, targetF)
-        } else {
-          applyTimelineFrame(movie, swfBody, sprites, spIdx, targetF, true, 16u32)
-        }
+        seekSpriteFrame(movie, swfBody, sprites, spIdx, targetF)
         { val _u = sprites[su].share().copy(playing = play); sprites[su] = _u }
-      } else if (c.kind == AVM1_CMD_GOTO_LABEL && spIdx == 0u32) {
+        avm1SyncClipFromHost(vm, c.targetObj, sprites[su].curFrame, sprites[su].totalFrames, play)
+      } else if (c.kind == AVM1_CMD_GOTO_LABEL) {
         val play = c.argI32 != 0i32
-        for (li in 0u64 until movie.rootTimeline.labels.len) {
-          if (avm1StrEqCI(movie.rootTimeline.labels[li].name, c.argStr)) {
-            seekRootFrame(movie, swfBody, sprites, movie.rootTimeline.labels[li].frameIdx)
-            { val _u = sprites[0u64].share().copy(playing = play); sprites[0u64] = _u }
-            break
+        var foundF = -1i32
+        if (spIdx == 0u32) {
+          for (li in 0u64 until movie.rootTimeline.labels.len) {
+            if (avm1StrEqCI(movie.rootTimeline.labels[li].name, c.argStr)) {
+              foundF = movie.rootTimeline.labels[li].frameIdx.truncI32()
+              break
+            }
           }
+        } else if (sprites[su].charId > 0u16) {
+          val sdIdx = findSpriteDefIdx(movie, sprites[su].charId)
+          if (sdIdx < movie.sprites.len) {
+            val entry = movie.sprites[sdIdx]
+            foundF = findSpriteFrameLabelAt(swfBody, entry.off, entry.len, c.argStr)
+          }
+        }
+        if (foundF >= 0i32) {
+          seekSpriteFrame(movie, swfBody, sprites, spIdx, foundF.truncU32())
+          { val _u = sprites[su].share().copy(playing = play); sprites[su] = _u }
+          avm1SyncClipFromHost(vm, c.targetObj, sprites[su].curFrame, sprites[su].totalFrames, play)
         }
       }
     }
+  }
+  cmds.len.truncU32()
+}
+
+private fun avm1RunPendingSpriteScriptsRec(
+  vm: &mut Avm1Vm,
+  spans: &Buf<SwfAvm1Span>,
+  swfBody: &Bytes,
+  sprites: &mut Buf<SpriteInstance>,
+  spIdx: U32,
+  depthLimit: U32
+): U32 decreases (depthLimit) {
+  if (depthLimit == 0u32 || spIdx.toU64() >= sprites.len || !sprites[spIdx.toU64()].alive) { return 0u32 }
+  val su = spIdx.toU64()
+  var ran = 0u32
+  val sp = sprites[su].share()
+  if (sp.initialized && sp.curFrame != sp.lastScriptFrame && (spIdx == 0u32 || sp.charId > 0u16)) {
+    val ownerCid = if (spIdx == 0u32) { 0u16 } else { sp.charId }
+    val rf = sp.curFrame
+    { val _u = sprites[su].share().copy(lastScriptFrame = rf); sprites[su] = _u }
+    val clipObj = if (spIdx == 0u32) { vm.rootObj } else { avm1FindClipBySpriteIdx(vm, spIdx) }
+    if (clipObj != NO_OBJ) {
+      avm1SyncClipFromHost(vm, clipObj, rf, sp.totalFrames, sp.playing)
+      ran = ran + avm1ExecSpriteFrameActions(vm, spans, swfBody, ownerCid, rf, clipObj)
+    }
+  }
+  val nodes = sprites[su].nodes.share()
+  for (ni in 0u64 until nodes.len) {
+    val cSp = nodes[ni].childSpriteIdx
+    if (cSp != NO_SPRITE && cSp.toU64() < sprites.len && sprites[cSp.toU64()].alive) {
+      ran = ran + avm1RunPendingSpriteScriptsRec(vm, spans, swfBody, sprites, cSp, depthLimit - 1u32)
+    }
+  }
+  ran
+}
+
+private fun avm1SettleSpritesAndCmds(
+  vm: &mut Avm1Vm,
+  metaBytes: &Bytes,
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  spans: &Buf<SwfAvm1Span>,
+  sprites: &mut Buf<SpriteInstance>,
+  audioCmds: &mut Buf<VmAudioCmd>
+) {
+  var iter = 0u32
+  while (iter < 8u32) decreases (8u32 - iter) {
+    iter = iter + 1u32
+    val applied = avm1ApplyHostCmds(vm, metaBytes, movie, swfBody, sprites, audioCmds)
+    var newLoadActs = Buf<Avm1PendingClipAct>()
+    avm1SyncSpriteTreeClips(vm, movie, swfBody, sprites, newLoadActs)
+    for (li in 0u64 until newLoadActs.len) {
+      val la = newLoadActs[li]
+      val _r = avm1ExecClipActions(vm, swfBody, la.clipActStart, la.clipActLen, AVM1_CLIP_EVT_LOAD, la.targetObj)
+    }
+    val ranScripts = avm1RunPendingSpriteScriptsRec(vm, spans, swfBody, sprites, 0u32, 16u32)
+    if (applied == 0u32 && newLoadActs.len == 0u64 && ranScripts == 0u32 && vm.cmds.len == 0u64) {
+      break
+    }
+  }
+  // Drain any trailing host commands from the final pass (e.g. stop() / gotoAndStop())
+  if (vm.cmds.len > 0u64) {
+    val _tail = avm1ApplyHostCmds(vm, metaBytes, movie, swfBody, sprites, audioCmds)
   }
 }
 
@@ -1767,24 +2156,129 @@ private fun avm1SyncDirtyTransformsToDisplayList(vm: &mut Avm1Vm, sprites: &mut 
   if (sprites.len == 0u64 || !sprites[0u64].alive) { return }
   for (ci in 0u64 until vm.clips.len) {
     val cl = vm.clips[ci].share()
-    if (cl.objId != NO_OBJ && cl.dirtyTransform && cl.spriteIdx != NO_SPRITE && cl.objId != vm.rootObj) {
+    if (cl.objId != NO_OBJ && cl.dirtyTransform && cl.objId != vm.rootObj) {
       val pCi = avm1FindClipIdxByObj(vm, cl.parentObj)
       val parentSp = if (pCi < vm.clips.len && vm.clips[pCi].spriteIdx != NO_SPRITE) { vm.clips[pCi].spriteIdx } else { 0u32 }
       val pu = parentSp.toU64()
       if (pu < sprites.len && sprites[pu].alive) {
         val pNodes = sprites[pu].nodes.share()
-        for (ni in 0u64 until pNodes.len) {
-          if (pNodes[ni].childSpriteIdx == cl.spriteIdx) {
-            val mat = avm1ClipToAffine2D(cl)
-            val cx = if (cl.visible) { avm1ClipToCxform(cl) } else { SwfCxform(256i16, 256i16, 256i16, 0i16, 0i16, 0i16, 0i16, 0i16) }
-            { val _u = sprites[pu].nodes[ni].share().copy(matrix = mat, cxform = cx, visible = cl.visible); sprites[pu].nodes[ni] = _u }
-            break
+        var matchNi = pNodes.len
+        if (cl.spriteIdx != NO_SPRITE) {
+          for (ni in 0u64 until pNodes.len) {
+            if (pNodes[ni].childSpriteIdx == cl.spriteIdx) { matchNi = ni; break }
           }
+        } else {
+          for (ni in 0u64 until pNodes.len) {
+            if (pNodes[ni].depth == cl.depth && (cl.charId == 0u16 || pNodes[ni].charId == cl.charId)) {
+              matchNi = ni; break
+            }
+          }
+        }
+        if (matchNi < pNodes.len) {
+          val mat = avm1ClipToAffine2D(cl)
+          val cx = if (cl.visible) { avm1ClipToCxform(cl) } else { SwfCxform(256i16, 256i16, 256i16, 0i16, 0i16, 0i16, 0i16, 0i16) }
+          { val _u = sprites[pu].nodes[matchNi].share().copy(matrix = mat, cxform = cx, visible = cl.visible); sprites[pu].nodes[matchNi] = _u }
         }
       }
       avm1ClearClipDirty(vm, ci)
     }
   }
+}
+
+private fun avm1UpsertEditOverride(overrides: &mut Buf<SwfEditTextOverride>, charId: U16, text: &String) {
+  for (i in 0u64 until overrides.len) {
+    if (overrides[i].charId == charId) {
+      if (!avm2StrEq(overrides[i].text, text)) {
+        overrides[i] = SwfEditTextOverride(charId, text.share(), 0u32)
+      }
+      return
+    }
+  }
+  overrides.push(SwfEditTextOverride(charId, text.share(), 0u32))
+}
+
+private fun avm1ResolveEditVar(vm: &mut Avm1Vm, parentObj: U32, varName: &String): U64 {
+  val b = varName.utf8
+  if (b.len == 0u64) { return valUndefined() }
+  var sepPos = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == 46u8 || b[i] == 58u8) { sepPos = i }
+  }
+  if (sepPos < b.len) {
+    val pathPart = if (sepPos == 0u64) { "" } else { fromUtf8Lossy(b.sub(0u64, sepPos)) }
+    val propPart = fromUtf8Lossy(b.sub(sepPos + 1u64, b.len - sepPos - 1u64))
+    val tgt = if (pathPart.utf8.len == 0u64) { vm.rootObj } else { avm1ResolveTarget(vm, parentObj, pathPart) }
+    if (tgt != NO_OBJ) {
+      return avm1GetMember(vm, valObj(tgt), propPart)
+    }
+    return valUndefined()
+  }
+  val localV = avm1GetMember(vm, valObj(parentObj), varName)
+  if (valTag(localV) != VAL_TAG_UNDEF) { return localV }
+  if (parentObj != vm.rootObj) {
+    return avm1GetMember(vm, valObj(vm.rootObj), varName)
+  }
+  valUndefined()
+}
+
+private fun avm1SyncEditTextOverridesRec(
+  vm: &mut Avm1Vm,
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  sprites: &Buf<SpriteInstance>,
+  spIdx: U32,
+  parentObj: U32,
+  editOverrides: &mut Buf<SwfEditTextOverride>,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || spIdx.toU64() >= sprites.len || !sprites[spIdx.toU64()].alive) { return }
+  val ver = avm1EffVer(vm)
+  val nodes = sprites[spIdx.toU64()].nodes.share()
+  for (ni in 0u64 until nodes.len) {
+    val nd = nodes[ni].share()
+    if (nd.childSpriteIdx != NO_SPRITE && nd.childSpriteIdx.toU64() < sprites.len && sprites[nd.childSpriteIdx.toU64()].alive) {
+      val cObj = avm1FindClipBySpriteIdx(vm, nd.childSpriteIdx)
+      avm1SyncEditTextOverridesRec(
+        vm, movie, swfBody, sprites, nd.childSpriteIdx,
+        if (cObj != NO_OBJ) { cObj } else { parentObj },
+        editOverrides, depthLimit - 1u32
+      )
+    } else if (nd.charId > 0u16) {
+      val eIdx = findEditTextTagIdx(movie, nd.charId)
+      if (eIdx < movie.editTexts.len) {
+        var appliedClipText = false
+        val cObj = avm1FindNonSpriteClip(vm, parentObj, nd.depth, nd.charId)
+        if (cObj != NO_OBJ) {
+          val ci = avm1FindClipIdxByObj(vm, cObj)
+          if (ci < vm.clips.len && vm.clips[ci].dirtyText) {
+            avm1UpsertEditOverride(editOverrides, nd.charId, vm.clips[ci].text)
+            appliedClipText = true
+          }
+        }
+        if (!appliedClipText) {
+          val meta = parseEditTextMeta(swfBody, movie.editTexts[eIdx])
+          if (meta.variableName.utf8.len > 0u64) {
+            val v = avm1ResolveEditVar(vm, parentObj, meta.variableName)
+            if (valTag(v) != VAL_TAG_UNDEF) {
+              val s = vmValToStrEx(vm.heap, v, ver)
+              avm1UpsertEditOverride(editOverrides, nd.charId, s)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun avm1SyncEditTextOverrides(
+  vm: &mut Avm1Vm,
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  sprites: &Buf<SpriteInstance>,
+  editOverrides: &mut Buf<SwfEditTextOverride>
+) {
+  if (movie.editTexts.len == 0u64 || sprites.len == 0u64 || !sprites[0u64].alive) { return }
+  avm1SyncEditTextOverridesRec(vm, movie, swfBody, sprites, 0u32, vm.rootObj, editOverrides, 16u32)
 }
 
 private fun avm1InvokeCallbackProp(vm: &mut Avm1Vm, objId: U32, propName: &String, args: &Buf<U64>) {
@@ -2059,13 +2553,17 @@ private fun avm1HitTestBtnQuick(
   val inv = affineInvert(worldMat)
   val lx = inv.a * mouseX + inv.c * mouseY + inv.tx
   val ly = inv.b * mouseX + inv.d * mouseY + inv.ty
+  var hasExplicitHit = false
+  for (ri in 0u64 until btn.records.len) {
+    if ((btn.records[ri].stateMask & BTN_STATE_HIT) != 0u8) { hasExplicitHit = true; break }
+  }
+  val testMask = if (hasExplicitHit) { BTN_STATE_HIT } else { BTN_STATE_UP }
   for (ri in 0u64 until btn.records.len) {
     val rec = btn.records[ri]
-    if ((rec.stateMask & (BTN_STATE_HIT | BTN_STATE_UP)) != 0u8) {
+    if ((rec.stateMask & testMask) != 0u8) {
       val rInv = affineInvert(rec.matrix)
       val sx = rInv.a * lx + rInv.c * ly + rInv.tx
       val sy = rInv.b * lx + rInv.d * ly + rInv.ty
-      // Check cached shape bbox first; fallback to compiling shape bounds lazily on demand
       var foundBox = false
       var minX = 0.0f32; var minY = 0.0f32; var maxX = 0.0f32; var maxY = 0.0f32
       for (ci in 0u64 until resources.len) {
@@ -2077,16 +2575,19 @@ private fun avm1HitTestBtnQuick(
         }
       }
       if (!foundBox) {
-        val shIdx = findShapeTagIdx(movie, rec.charId)
-        if (shIdx < movie.shapes.len) {
-          val st = movie.shapes[shIdx]
-          var br = bitReaderAt(st.tagStart + 2u64)
-          val rect = brReadRect(swfBody, br)
-          minX = rect.xMin.toF32() / 20.0f32
-          maxX = rect.xMax.toF32() / 20.0f32
-          minY = rect.yMin.toF32() / 20.0f32
-          maxY = rect.yMax.toF32() / 20.0f32
-          foundBox = true
+        avm1MeasureCharLocalBox(movie, swfBody, rec.charId, affineIdentity(), foundBox, minX, minY, maxX, maxY)
+      }
+      if (!foundBox) {
+        val spDef = findSpriteDefIdx(movie, rec.charId)
+        if (spDef < movie.sprites.len) {
+          val entry = movie.sprites[spDef]
+          val ops = decodeSpriteFrameOpsAt(swfBody, entry.off, entry.len, 0u32)
+          for (oi in 0u64 until ops.len) {
+            val op = ops[oi].share()
+            if (op.kind == OP_PLACE && op.charId > 0u16) {
+              avm1MeasureCharLocalBox(movie, swfBody, op.charId, op.matrix, foundBox, minX, minY, maxX, maxY)
+            }
+          }
         }
       }
       if (foundBox && sx >= minX && sx <= maxX && sy >= minY && sy <= maxY) {
@@ -2095,6 +2596,87 @@ private fun avm1HitTestBtnQuick(
     }
   }
   false
+}
+
+private fun avm1DispatchButtonsAndClipsRec(
+  vm: &mut Avm1Vm,
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  resources: &Buf<CachedResource>,
+  sprites: &mut Buf<SpriteInstance>,
+  spIdx: U32,
+  parentObj: U32,
+  parentWorldMat: &Affine2D,
+  ancestorsVisible: Bool,
+  mouseX: F32,
+  mouseY: F32,
+  mouseDown: Bool,
+  clipEvtMask: U32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || spIdx.toU64() >= sprites.len || !sprites[spIdx.toU64()].alive) { return }
+  val su = spIdx.toU64()
+  val nNodes = sprites[su].nodes.len
+  for (ni in 0u64 until nNodes) {
+    if (ni >= sprites[su].nodes.len) { break }
+    val nd = sprites[su].nodes[ni].share()
+    val nodeWorldMat = affineMul(parentWorldMat, nd.matrix)
+    val nodeVis = ancestorsVisible && nd.visible
+
+    // 1. PlaceObject2/3 CLIPACTIONS dispatch (runs recursively at all depths!)
+    if (nd.clipActLen > 0u64 && clipEvtMask != 0u32) {
+      val tgtObj = if (nd.childSpriteIdx != NO_SPRITE) {
+        val found = avm1FindClipBySpriteIdx(vm, nd.childSpriteIdx)
+        if (found != NO_OBJ) { found } else { parentObj }
+      } else {
+        val found = avm1FindNonSpriteClip(vm, parentObj, nd.depth, nd.charId)
+        if (found != NO_OBJ) { found } else { parentObj }
+      }
+      val _ran = avm1ExecClipActions(vm, swfBody, nd.clipActStart, nd.clipActLen, clipEvtMask, tgtObj)
+    }
+
+    // 2. DefineButton / DefineButton2 BUTTONCONDACTION dispatch (recursive with worldMat & parentObj!)
+    val bIdx = findButtonDefIdx(movie, nd.charId)
+    if (bIdx < movie.buttons.len) {
+      val bTag = movie.buttons[bIdx]
+      if (bTag.actionLen > 0u64) {
+        val isOver = nodeVis && avm1HitTestBtnQuick(movie, swfBody, resources, bTag, nodeWorldMat, mouseX, mouseY)
+        val newState = if (isOver && mouseDown) { BTN_STATE_DOWN }
+                       else if (isOver) { BTN_STATE_OVER }
+                       else { BTN_STATE_UP }
+        val oldState = nd.btnState
+        if (newState != oldState) {
+          if (ni < sprites[su].nodes.len) {
+            val updNode = sprites[su].nodes[ni].share().copy(btnState = newState)
+            sprites[su].nodes[ni] = updNode
+          }
+          if (nodeVis) {
+            var condMask = 0u8
+            if (oldState == BTN_STATE_UP && newState == BTN_STATE_OVER) { condMask = condMask | AVM1_BTN_COND_ROLLOVER }
+            if (oldState == BTN_STATE_OVER && newState == BTN_STATE_UP) { condMask = condMask | AVM1_BTN_COND_ROLLOUT }
+            if (oldState == BTN_STATE_OVER && newState == BTN_STATE_DOWN) { condMask = condMask | AVM1_BTN_COND_PRESS }
+            if (oldState == BTN_STATE_DOWN && newState == BTN_STATE_OVER) { condMask = condMask | AVM1_BTN_COND_RELEASE }
+            if (oldState == BTN_STATE_UP && newState == BTN_STATE_DOWN) { condMask = condMask | AVM1_BTN_COND_ROLLOVER | AVM1_BTN_COND_PRESS }
+            if (condMask != 0u8) {
+              val _ran = avm1ExecButtonActions(
+                vm, swfBody, bTag.isBtn2 != 0u8, bTag.actionStart, bTag.actionLen, condMask, parentObj
+              )
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Recurse into nested child MovieClips
+    if (nd.childSpriteIdx != NO_SPRITE && nd.childSpriteIdx.toU64() < sprites.len && sprites[nd.childSpriteIdx.toU64()].alive) {
+      val childObj = avm1FindClipBySpriteIdx(vm, nd.childSpriteIdx)
+      avm1DispatchButtonsAndClipsRec(
+        vm, movie, swfBody, resources, sprites, nd.childSpriteIdx,
+        if (childObj != NO_OBJ) { childObj } else { parentObj },
+        nodeWorldMat, nodeVis, mouseX, mouseY, mouseDown, clipEvtMask, depthLimit - 1u32
+      )
+    }
+  }
 }
 
 private fun avm1DispatchDisplayButtonsAndClips(
@@ -2109,45 +2691,19 @@ private fun avm1DispatchDisplayButtonsAndClips(
   clipEvtMask: U32
 ) {
   if (sprites.len == 0u64 || !sprites[0u64].alive) { return }
-  val nNodes = sprites[0u64].nodes.len
-  for (ni in 0u64 until nNodes) {
-    val nd = sprites[0u64].nodes[ni].share()
-    // 1. PlaceObject2/3 CLIPACTIONS dispatch
-    if (nd.clipActLen > 0u64 && clipEvtMask != 0u32) {
-      val tgtObj = if (nd.childSpriteIdx != NO_SPRITE) {
-        val found = avm1FindClipBySpriteIdx(vm, nd.childSpriteIdx)
-        if (found != NO_OBJ) { found } else { vm.rootObj }
-      } else { vm.rootObj }
-      val _ran = avm1ExecClipActions(vm, swfBody, nd.clipActStart, nd.clipActLen, clipEvtMask, tgtObj)
-    }
-    // 2. DefineButton / DefineButton2 BUTTONCONDACTION dispatch on mouse transitions
-    val bIdx = findButtonDefIdx(movie, nd.charId)
-    if (bIdx < movie.buttons.len) {
-      val bTag = movie.buttons[bIdx]
-      if (bTag.actionLen > 0u64) {
-        val isOver = avm1HitTestBtnQuick(movie, swfBody, resources, bTag, nd.matrix, mouseX, mouseY)
-        val newState = if (isOver && mouseDown) { BTN_STATE_DOWN }
-                       else if (isOver) { BTN_STATE_OVER }
-                       else { BTN_STATE_UP }
-        val oldState = nd.btnState
-        if (newState != oldState) {
-          val updNode = sprites[0u64].nodes[ni].share().copy(btnState = newState)
-          sprites[0u64].nodes[ni] = updNode
-          var condMask = 0u8
-          if (oldState == BTN_STATE_UP && newState == BTN_STATE_OVER) { condMask = condMask | AVM1_BTN_COND_ROLLOVER }
-          if (oldState == BTN_STATE_OVER && newState == BTN_STATE_UP) { condMask = condMask | AVM1_BTN_COND_ROLLOUT }
-          if (oldState == BTN_STATE_OVER && newState == BTN_STATE_DOWN) { condMask = condMask | AVM1_BTN_COND_PRESS }
-          if (oldState == BTN_STATE_DOWN && newState == BTN_STATE_OVER) { condMask = condMask | AVM1_BTN_COND_RELEASE }
-          if (oldState == BTN_STATE_UP && newState == BTN_STATE_DOWN) { condMask = condMask | AVM1_BTN_COND_ROLLOVER | AVM1_BTN_COND_PRESS }
-          if (condMask != 0u8) {
-            val _ran = avm1ExecButtonActions(
-              vm, swfBody, bTag.isBtn2 != 0u8, bTag.actionStart, bTag.actionLen, condMask, vm.rootObj
-            )
-          }
-        }
-      }
+  avm1DispatchButtonsAndClipsRec(
+    vm, movie, swfBody, resources, sprites, 0u32, vm.rootObj,
+    affineIdentity(), true, mouseX, mouseY, mouseDown, clipEvtMask, 16u32
+  )
+}
+
+private fun avm1AnySpriteNeedsScript(sprites: &Buf<SpriteInstance>): Bool {
+  for (i in 0u64 until sprites.len) {
+    if (sprites[i].alive && sprites[i].initialized && sprites[i].curFrame != sprites[i].lastScriptFrame && (i == 0u64 || sprites[i].charId > 0u16)) {
+      return true
     }
   }
+  false
 }
 
 private fun stepAvm1PreRender(
@@ -2170,6 +2726,7 @@ private fun stepAvm1PreRender(
   lastCharCode: U16,
   ioResps: &Buf<HostIoResp>,
   childSwfs: &mut Buf<ChildSwfSlot>,
+  editOverrides: &mut Buf<SwfEditTextOverride>,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
   sprites: &mut Buf<SpriteInstance>,
@@ -2178,9 +2735,10 @@ private fun stepAvm1PreRender(
   val hasValidPrev = cfvmValidHeader(vmBytesIn, VM_MODE_AVM1)
   val curRootFrame = if (sprites.len > 0u64) { sprites[0u64].curFrame } else { 0u32 }
   val hasBtnOrClip = avm1HasButtonOrClipActs(movie, sprites)
+  val pendingSpScripts = avm1AnySpriteNeedsScript(sprites)
 
-  // Ultra-fast idle skip: if booted and no handlers, no gfx, no input listeners, no IO/TF events
-  if (hasValidPrev && !hasBtnOrClip && ioResps.len == 0u64) {
+  // Ultra-fast idle skip: if booted and no handlers, no gfx, no input listeners, no IO/TF/sprite script events
+  if (hasValidPrev && !hasBtnOrClip && !pendingSpScripts && ioResps.len == 0u64) {
     val fl = vmBytesIn[6]
     val prevOps = u32LeAt(vmBytesIn, 8u64)
     val prevTraces = u32LeAt(vmBytesIn, 12u64)
@@ -2217,8 +2775,7 @@ private fun stepAvm1PreRender(
   val prevMouseDown = (prevMouseButtons & 1u8) != 0u8
 
   if (!hasValidPrev) {
-    // Boot AVM1 on frame 0: register placed clips, run DoInitAction (59) + frame-0 DoAction (12) + ClipEventLoad
-    avm1SyncPlacedRootClips(vm, movie, sprites)
+    // Boot AVM1 on frame 0: set input, run DoInitAction (59), then settle full DisplayList tree + F0 scripts + ClipEventLoad!
     avm1SetMouse(vm, mouseX, mouseY, mouseDown)
     for (b in 0u32 until 14u32) {
       if ((keysMask & (1u32 << b)) != 0u32) {
@@ -2231,34 +2788,14 @@ private fun stepAvm1PreRender(
         val _r = avm1ExecBytes(vm, swfBody, sp.offset, sp.length, vm.rootObj)
       }
     }
-    for (i in 0u64 until spans.len) {
-      val sp = spans[i]
-      if (sp.tagType == 12u8 && sp.ownerCharId == 0u16 && sp.frameIdx == 0u32) {
-        val _r = avm1ExecBytes(vm, swfBody, sp.offset, sp.length, vm.rootObj)
-      }
-    }
+    avm1SettleSpritesAndCmds(vm, metaBytes, movie, swfBody, spans, sprites, audioCmds)
     if (ioResps.len > 0u64) {
       avm1DeliverIoResps(vm, ioResps, childSwfs)
     }
     avm1RouteTextFieldInput(vm, mouseX, mouseY, mouseDown && !prevMouseDown, keysMask, lastKeyCode, lastCharCode)
-    avm1DispatchDisplayButtonsAndClips(vm, movie, swfBody, resources, sprites, mouseX, mouseY, mouseDown, AVM1_CLIP_EVT_LOAD)
-    avm1ApplyHostCmds(vm, metaBytes, movie, swfBody, spans, sprites, audioCmds)
-    // Settle any immediate gotoAndPlay/gotoAndStop frame jumps cleanly on boot
-    var hop0 = 0u32
-    while (hop0 < 4u32 && sprites.len > 0u64 && sprites[0u64].alive && sprites[0u64].curFrame != lastRootFrame) decreases (4u32 - hop0) {
-      hop0 = hop0 + 1u32
-      val rf = sprites[0u64].curFrame
-      lastRootFrame = rf
-      avm1SyncClipFromHost(vm, vm.rootObj, rf, sprites[0u64].totalFrames, sprites[0u64].playing)
-      avm1SyncPlacedRootClips(vm, movie, sprites)
-      for (i in 0u64 until spans.len) {
-        val sp = spans[i]
-        if (sp.tagType == 12u8 && sp.ownerCharId == 0u16 && sp.frameIdx == rf) {
-          val _r = avm1ExecBytes(vm, swfBody, sp.offset, sp.length, vm.rootObj)
-        }
-      }
-      avm1ApplyHostCmds(vm, metaBytes, movie, swfBody, spans, sprites, audioCmds)
-    }
+    avm1DispatchDisplayButtonsAndClips(vm, movie, swfBody, resources, sprites, mouseX, mouseY, mouseDown, 0u32)
+    avm1SettleSpritesAndCmds(vm, metaBytes, movie, swfBody, spans, sprites, audioCmds)
+    lastRootFrame = if (sprites.len > 0u64) { sprites[0u64].curFrame } else { 0u32 }
     totalOps = vm.stepsExecuted
   } else {
     totalOps = u32LeAt(vmBytesIn, 8u64)
@@ -2269,6 +2806,9 @@ private fun stepAvm1PreRender(
     if (ioResps.len > 0u64) {
       avm1DeliverIoResps(vm, ioResps, childSwfs)
     }
+
+    // Settle any newly advanced root or child sprite frames BEFORE firing enterFrame/input
+    avm1SettleSpritesAndCmds(vm, metaBytes, movie, swfBody, spans, sprites, audioCmds)
 
     // Sync active keyboard state & fire key edge events
     var clipEvtMask = 0u32
@@ -2309,22 +2849,6 @@ private fun stepAvm1PreRender(
     // Route mouse click & key/char input into focused AVM1 TextField
     avm1RouteTextFieldInput(vm, mouseX, mouseY, mouseDown && !prevMouseDown, keysMask, lastKeyCode, lastCharCode)
 
-    // Sync root timeline state & execute new frame DoActions if root advanced
-    if (sprites.len > 0u64 && sprites[0u64].alive) {
-      val rf = sprites[0u64].curFrame
-      avm1SyncClipFromHost(vm, vm.rootObj, rf, sprites[0u64].totalFrames, sprites[0u64].playing)
-      if (rf != lastRootFrame) {
-        avm1SyncPlacedRootClips(vm, movie, sprites)
-        for (i in 0u64 until spans.len) {
-          val sp = spans[i]
-          if (sp.tagType == 12u8 && sp.ownerCharId == 0u16 && sp.frameIdx == rf) {
-            val _r = avm1ExecBytes(vm, swfBody, sp.offset, sp.length, vm.rootObj)
-          }
-        }
-        lastRootFrame = rf
-      }
-    }
-
     // Tick onEnterFrame + setInterval/setTimeout
     val dtU32 = if (frameDurMs <= 1.0f32) { 16u32 } else { frameDurMs.truncI32().truncU32() }
     for (ti in 0u32 until vmFrameTicks) {
@@ -2334,27 +2858,13 @@ private fun stepAvm1PreRender(
       clipEvtMask = clipEvtMask | AVM1_CLIP_EVT_ENTER_FRAME
     }
     avm1DispatchDisplayButtonsAndClips(vm, movie, swfBody, resources, sprites, mouseX, mouseY, mouseDown, clipEvtMask)
-    avm1ApplyHostCmds(vm, metaBytes, movie, swfBody, spans, sprites, audioCmds)
-    // Settle any gotoAndPlay/gotoAndStop/gotoLabel triggered by button/clip/enterFrame handlers
-    var hop = 0u32
-    while (hop < 4u32 && sprites.len > 0u64 && sprites[0u64].alive && sprites[0u64].curFrame != lastRootFrame) decreases (4u32 - hop) {
-      hop = hop + 1u32
-      val rf = sprites[0u64].curFrame
-      lastRootFrame = rf
-      avm1SyncClipFromHost(vm, vm.rootObj, rf, sprites[0u64].totalFrames, sprites[0u64].playing)
-      avm1SyncPlacedRootClips(vm, movie, sprites)
-      for (i in 0u64 until spans.len) {
-        val sp = spans[i]
-        if (sp.tagType == 12u8 && sp.ownerCharId == 0u16 && sp.frameIdx == rf) {
-          val _r = avm1ExecBytes(vm, swfBody, sp.offset, sp.length, vm.rootObj)
-        }
-      }
-      avm1ApplyHostCmds(vm, metaBytes, movie, swfBody, spans, sprites, audioCmds)
-    }
+    avm1SettleSpritesAndCmds(vm, metaBytes, movie, swfBody, spans, sprites, audioCmds)
+    lastRootFrame = if (sprites.len > 0u64) { sprites[0u64].curFrame } else { 0u32 }
     totalOps = totalOps +% vm.stepsExecuted
   }
 
   avm1SyncDirtyTransformsToDisplayList(vm, sprites)
+  avm1SyncEditTextOverrides(vm, movie, swfBody, sprites, editOverrides)
   val dynDraws = avm1CollectDynamicDraws(vm, frameTick, lruBudget, resources, cmd)
   val ioReqs = avm1DrainIoReqs(vm)
   val newTraces = extractNewTracesUtf8(vm.heap, startTraceTotal)
@@ -3763,6 +4273,7 @@ fun stepVmPreRender(
   lastCharCode: U16,
   ioResps: &Buf<HostIoResp>,
   childSwfs: &mut Buf<ChildSwfSlot>,
+  editOverrides: &mut Buf<SwfEditTextOverride>,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
   sprites: &mut Buf<SpriteInstance>,
@@ -3774,7 +4285,7 @@ fun stepVmPreRender(
       metaBytes, movie, swfBody, vmBytesIn, frameTick, vmFrameTicks, frameDurMs,
       mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
       keysMask, prevKeysMask, lastKeyCode, lastCharCode, ioResps, childSwfs,
-      lruBudget, resources, sprites, cmd
+      editOverrides, lruBudget, resources, sprites, cmd
     )
   }
   if (mode == VM_MODE_AVM2) {

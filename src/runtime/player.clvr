@@ -204,6 +204,7 @@ fun encodePlayerState(st: &PlayerState): Bytes {
     binPushU32(out, sp.totalFrames)
     binPushU8(out, if (sp.playing) { 1u8 } else { 0u8 })
     binPushU8(out, if (sp.initialized) { 1u8 } else { 0u8 })
+    binPushU32(out, sp.lastScriptFrame)
     binPushU32(out, sp.nodes.len.truncU32())
     for (ni in 0u64 until sp.nodes.len) {
       val nd = sp.nodes[ni].share()
@@ -348,6 +349,7 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
     val tf = curReadU32(raw, cur)
     val pl = curReadU8(raw, cur) != 0u8
     val init = curReadU8(raw, cur) != 0u8
+    val lsf = curReadU32(raw, cur)
     val nCnt = curReadU32(raw, cur).toU64()
     var nodes = Buf<DisplayNode>()
     for (ni in 0u64 until nCnt) {
@@ -406,7 +408,7 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
         ratio, clip, cSp, bSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis
       ))
     }
-    sprites.push(SpriteInstance(alive, cid, cf, tf, pl, init, nodes))
+    sprites.push(SpriteInstance(alive, cid, cf, tf, pl, init, lsf, nodes))
   }
 
   var prevMx = -1000.0f32
@@ -750,7 +752,8 @@ private fun ensureEditTextUploaded(
 ): CachedResource? {
   val hasOv = hasEditOverride(editOverrides, charId)
   val ovText = if (hasOv) { findEditOverrideText(editOverrides, charId) } else { "" }
-  val verKey = if (hasOv) { hashEditTextU16(ovText) } else { 0u16 }
+  val isEmptyOv = hasOv && ovText.utf8.len == 0u64
+  val verKey = if (isEmptyOv) { 0xFFFFu16 } else if (hasOv) { hashEditTextU16(ovText) } else { 0u16 }
   val idx = findResourceIdx(resources, RES_KIND_SHAPE, charId)
   if (idx < resources.len) {
     val cur = resources[idx]
@@ -759,6 +762,11 @@ private fun ensureEditTextUploaded(
         resources[idx] = cur.copy(lastFrame = frameTick)
       }
       return cur
+    }
+    if (isEmptyOv) {
+      val updated = CachedResource(RES_KIND_SHAPE, charId, verKey, 0u32, frameTick, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+      resources[idx] = updated
+      return updated
     }
     val tagIdx = findEditTextTagIdx(movie, charId)
     if (tagIdx >= movie.editTexts.len) { return cur }
@@ -773,6 +781,11 @@ private fun ensureEditTextUploaded(
     )
     resources[idx] = updated
     return updated
+  }
+  if (isEmptyOv) {
+    val rec = CachedResource(RES_KIND_SHAPE, charId, verKey, 0u32, frameTick, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    admitResource(frameTick, lruBudget, resources, rec, cmd)
+    return rec
   }
   val tagIdx = findEditTextTagIdx(movie, charId)
   if (tagIdx >= movie.editTexts.len) { return null }
@@ -2524,20 +2537,23 @@ fun stepPlayerFrameEx(
     seekRootFrame(movie, swfBody, sprites, prevF)
     accumMs = 0.0f32
   } else if (playing && dtMs > 0.0f32) {
-    val clampedDt = if (dtMs > 250.0f32) { 250.0f32 } else { dtMs }
-    accumMs = accumMs + clampedDt
-    var maxSteps = 4u32
-    while (accumMs >= frameDurMs && maxSteps > 0u32) decreases (maxSteps) {
-      accumMs = accumMs - frameDurMs
-      maxSteps = maxSteps - 1u32
-      advanceAllTimelines(movie, swfBody, sprites, true)
-      if ((movie.startSounds.len > 0u64 || movie.startSound2s.len > 0u64) &&
-          sprites.len > 0u64 && sprites[0u64].curFrame != lastSoundFrame) {
-        val steppedF = sprites[0u64].curFrame
-        triggerFrameStartSounds(metaBytes, movie, swfBody, steppedF, audioChannels, nextAudioChanId)
-        lastSoundFrame = steppedF
+    val needInitialVmBoot = vmBytesIn.len == 0u64 && (movie.avm1Count > 0u32 || movie.avm2Count > 0u32)
+    if (!needInitialVmBoot) {
+      val clampedDt = if (dtMs > 250.0f32) { 250.0f32 } else { dtMs }
+      accumMs = accumMs + clampedDt
+      var maxSteps = 4u32
+      while (accumMs >= frameDurMs && maxSteps > 0u32) decreases (maxSteps) {
+        accumMs = accumMs - frameDurMs
+        maxSteps = maxSteps - 1u32
+        advanceAllTimelines(movie, swfBody, sprites, true)
+        if ((movie.startSounds.len > 0u64 || movie.startSound2s.len > 0u64) &&
+            sprites.len > 0u64 && sprites[0u64].curFrame != lastSoundFrame) {
+          val steppedF = sprites[0u64].curFrame
+          triggerFrameStartSounds(metaBytes, movie, swfBody, steppedF, audioChannels, nextAudioChanId)
+          lastSoundFrame = steppedF
+        }
+        vmFrameTicks = vmFrameTicks + 1u32
       }
-      vmFrameTicks = vmFrameTicks + 1u32
     }
   }
 
@@ -2570,7 +2586,7 @@ fun stepPlayerFrameEx(
     metaBytes, movie, swfBody, vmBytesIn, nextTick, vmFrameTicks, frameDurMs,
     mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
     keysMask, prevKeysMask, lastKeyCode, lastCharCode, ioResps, childSwfs,
-    lruBudget, resources, sprites, cmd
+    editOverrides, lruBudget, resources, sprites, cmd
   )
 
   // Apply ActionScript Sound commands + render DefineSound mixer + mix SoundStreamBlock!

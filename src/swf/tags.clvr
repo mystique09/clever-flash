@@ -932,6 +932,58 @@ fun parseSpriteFrameOps(
   ops
 }
 
+private fun swfLabelEqCI(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  if (ba.len != bb.len) { return false }
+  for (i in 0u64 until ba.len) {
+    var ca = ba[i]
+    var cb = bb[i]
+    if (ca >= 65u8 && ca <= 90u8) { ca = ca + 32u8 }
+    if (cb >= 65u8 && cb <= 90u8) { cb = cb + 32u8 }
+    if (ca != cb) { return false }
+  }
+  true
+}
+
+// Fast zero-alloc lookup of a `FrameLabel` (tag 43) inside a `DefineSprite` tag stream.
+// Returns the 0-based frame index if found, or -1 if absent.
+fun findSpriteFrameLabel(
+  src: &Bytes,
+  startPos: U64,
+  endPos: U64,
+  labelName: &String
+): I32 {
+  if (labelName.utf8.len == 0u64) { return -1i32 }
+  val lim = if (endPos <= src.len) { endPos } else { src.len }
+  var curFrame = 0u32
+  var pos = startPos
+  while (pos + 2u64 <= lim) decreases (lim - pos) {
+    val hdr = u16LeAt(src, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > lim) { break }
+      tagLen = u32LeAt(src, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= lim) { pos + tagLen } else { lim }
+    if (tagType == 1u16) {
+      curFrame = curFrame + 1u32
+    } else if (tagType == 43u16) {
+      var br = bitReaderAt(pos)
+      val lbl = brReadCStr(src, br, tagEnd)
+      if (swfLabelEqCI(lbl, labelName)) {
+        return curFrame.truncI32()
+      }
+    }
+    pos = tagEnd
+  }
+  -1i32
+}
+
 // ---- Load-Time Sort Helpers (O(N) on nearly-sorted SWF CharacterIDs) -------
 
 private fun sortShapeTags(arr: &mut Buf<SwfShapeTag>) {
