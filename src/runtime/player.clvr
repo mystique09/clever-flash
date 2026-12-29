@@ -230,7 +230,7 @@ fun encodePlayerState(st: &PlayerState): Bytes {
       val hasCa = nd.clipActLen > 0u64
       val hasBlend = nd.blendMode > 0u8
       val hasFilt = nd.filters.len > 0u64
-      val hasExtraVis = nd.cacheAsBitmap || !nd.visible
+      val hasExtraVis = nd.cacheAsBitmap || !nd.visible || nd.isDynamic
       var packedBtn = nd.btnState & 0x0Fu8
       if (hasExtraVis) { packedBtn = packedBtn | 0x10u8 }
       if (hasBlend) { packedBtn = packedBtn | 0x20u8 }
@@ -238,7 +238,9 @@ fun encodePlayerState(st: &PlayerState): Bytes {
       if (hasCa) { packedBtn = packedBtn | 0x80u8 }
       binPushU8(out, packedBtn)
       if (hasExtraVis) {
-        val ev = (if (nd.cacheAsBitmap) { 1u8 } else { 0u8 }) | (if (!nd.visible) { 2u8 } else { 0u8 })
+        val ev = (if (nd.cacheAsBitmap) { 1u8 } else { 0u8 }) |
+                 (if (!nd.visible) { 2u8 } else { 0u8 }) |
+                 (if (nd.isDynamic) { 4u8 } else { 0u8 })
         binPushU8(out, ev)
       }
       if (hasCa) {
@@ -377,10 +379,12 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
       val bSt = packedBtn & 0x0Fu8
       var cacheBmp = false
       var vis = true
+      var isDyn = false
       if ((packedBtn & 0x10u8) != 0u8) {
         val ev = curReadU8(raw, cur)
         cacheBmp = (ev & 1u8) != 0u8
         vis = (ev & 2u8) == 0u8
+        isDyn = (ev & 4u8) != 0u8
       }
       var caStart = 0u64
       var caLen = 0u64
@@ -405,7 +409,7 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
         depth, ncid,
         Affine2D(ma, mb, mc, md, mtx, mty),
         SwfCxform(rm, gm, bm, am, ra, ga, ba, aa),
-        ratio, clip, cSp, bSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis
+        ratio, clip, cSp, bSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis, isDyn
       ))
     }
     sprites.push(SpriteInstance(alive, cid, cf, tf, pl, init, lsf, nodes))
@@ -2356,7 +2360,7 @@ private fun initPreviewSymbolsAndAutoFit(
       var nodes = sprites[0u64].nodes.share()
       nodes.push(DisplayNode(
         depth, cid, affineIdentity(), cxformIdentity(),
-        0u16, 0u16, childSp, BTN_STATE_UP, 0u64, 0u64, 0u8, Buf<SwfFilter>(), "", false, true
+        0u16, 0u16, childSp, BTN_STATE_UP, 0u64, 0u64, 0u8, Buf<SwfFilter>(), "", false, true, false
       ))
       val cur0 = sprites[0u64].share()
       sprites[0u64] = cur0.copy(nodes = nodes)
@@ -2502,6 +2506,16 @@ fun stepPlayerFrameEx(
   var vmFrameTicks = 0u32
 
   if (didReset) {
+    if (sprites.len > 0u64 && sprites[0u64].alive) {
+      val oldN = sprites[0u64].nodes.share()
+      for (ni in 0u64 until oldN.len) {
+        if (oldN[ni].childSpriteIdx != NO_SPRITE) {
+          freeSpriteSubtree(sprites, oldN[ni].childSpriteIdx)
+        }
+      }
+      val tf0 = sprites[0u64].totalFrames
+      sprites[0u64] = SpriteInstance(true, 0u16, 0u32, tf0, true, false, 0xFFFFFFFFu32, Buf<DisplayNode>())
+    }
     seekRootFrame(movie, swfBody, sprites, 0u32)
     accumMs = 0.0f32
     vmBytesIn = Bytes()
@@ -2541,10 +2555,10 @@ fun stepPlayerFrameEx(
     if (!needInitialVmBoot) {
       val clampedDt = if (dtMs > 250.0f32) { 250.0f32 } else { dtMs }
       accumMs = accumMs + clampedDt
-      var maxSteps = 4u32
-      while (accumMs >= frameDurMs && maxSteps > 0u32) decreases (maxSteps) {
+      // Advance at most 1 Flash frame per VM step so every frame's DoAction / STOP executes in lockstep!
+      if (accumMs >= frameDurMs) {
         accumMs = accumMs - frameDurMs
-        maxSteps = maxSteps - 1u32
+        if (accumMs > frameDurMs) { accumMs = frameDurMs }
         advanceAllTimelines(movie, swfBody, sprites, true)
         if ((movie.startSounds.len > 0u64 || movie.startSound2s.len > 0u64) &&
             sprites.len > 0u64 && sprites[0u64].curFrame != lastSoundFrame) {
@@ -2552,7 +2566,7 @@ fun stepPlayerFrameEx(
           triggerFrameStartSounds(metaBytes, movie, swfBody, steppedF, audioChannels, nextAudioChanId)
           lastSoundFrame = steppedF
         }
-        vmFrameTicks = vmFrameTicks + 1u32
+        vmFrameTicks = 1u32
       }
     }
   }

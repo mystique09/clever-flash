@@ -50,7 +50,8 @@ data DisplayNode(
   val filters: Buf<SwfFilter>,
   val name: String,
   val cacheAsBitmap: Bool,
-  val visible: Bool
+  val visible: Bool,
+  val isDynamic: Bool
 )
 
 data SpriteInstance(
@@ -238,7 +239,7 @@ fun allocEmptySpriteInstance(arena: &mut Buf<SpriteInstance>): U32 {
   idx
 }
 
-private fun freeSpriteSubtree(arena: &mut Buf<SpriteInstance>, rootIdx: U32) {
+fun freeSpriteSubtree(arena: &mut Buf<SpriteInstance>, rootIdx: U32) {
   if (rootIdx == NO_SPRITE || rootIdx.toU64() >= arena.len) { return }
   var stack = Buf<U32>()
   stack.push(rootIdx)
@@ -394,12 +395,12 @@ fun dlSwapNodeDepths(
   if (oldDepth == newDepth) { return }
   val dstIdx = dlFindNodeIdx(nodes, newDepth)
   if (dstIdx < nodes.len && dstIdx != srcIdx) {
-    val a = nodes[srcIdx].share().copy(depth = newDepth)
-    val b = nodes[dstIdx].share().copy(depth = oldDepth)
+    val a = nodes[srcIdx].share().copy(depth = newDepth, isDynamic = true)
+    val b = nodes[dstIdx].share().copy(depth = oldDepth, isDynamic = true)
     nodes[srcIdx] = a
     nodes[dstIdx] = b
   } else {
-    val moved = nodes[srcIdx].share().copy(depth = newDepth)
+    val moved = nodes[srcIdx].share().copy(depth = newDepth, isDynamic = true)
     nodes[srcIdx] = moved
   }
   // Keep nodes strictly sorted by ascending depth
@@ -506,8 +507,48 @@ private fun applySingleOp(
   if (hasVisible) { vis = visibleVal }
 
   if (cid != 0u16) {
-    dlUpsertNode(nodes, DisplayNode(op.depth, cid, mat, cx, ratio, clip, childIdx, btnSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis))
+    val prevDyn = hasPrev && nodes[prevIdx].isDynamic
+    if (!prevDyn) {
+      dlUpsertNode(nodes, DisplayNode(op.depth, cid, mat, cx, ratio, clip, childIdx, btnSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis, false))
+    }
   }
+}
+
+private data PendingRootSlot(
+  val depth: U16,
+  val charId: U16,
+  val matrix: Affine2D,
+  val cxform: SwfCxform,
+  val ratio: U16,
+  val clipDepth: U16,
+  val clipActStart: U64,
+  val clipActLen: U64,
+  val blendMode: U8,
+  val filters: Buf<SwfFilter>,
+  val name: String,
+  val cacheAsBitmap: Bool,
+  val visible: Bool,
+  val birthFrame: U32,
+  val reusedSpriteIdx: U32,
+  val reusedBtnState: U8
+)
+
+private fun findPendingRootSlot(slots: &Buf<PendingRootSlot>, depth: U16): U64 {
+  for (i in 0u64 until slots.len) {
+    if (slots[i].depth == depth) { return i }
+  }
+  slots.len
+}
+
+private fun removePendingRootSlot(slots: &mut Buf<PendingRootSlot>, depth: U16) {
+  val idx = findPendingRootSlot(slots, depth)
+  if (idx >= slots.len) { return }
+  val last = slots.len - 1u64
+  for (i in idx until last) {
+    val nxt = slots[i + 1u64].share()
+    slots[i] = nxt
+  }
+  slots.truncate(last)
 }
 
 // Applies all timeline ops belonging to `targetFrame` on `spriteIdx`.
@@ -533,12 +574,18 @@ fun applyTimelineFrame(
   arena[su] = SpriteInstance(true, charId, targetFrame, tf0, pl0, true, lsf0, Buf<DisplayNode>())
 
   if (clearFirst) {
+    // Preserve script-owned dynamic clips (attachMovie/createEmptyMovieClip/duplicateMovieClip/swapDepths)
+    // across timeline loops & seeks, matching Adobe Flash display-list semantics.
+    var kept = Buf<DisplayNode>()
     for (i in 0u64 until nodes.len) {
-      if (nodes[i].childSpriteIdx != NO_SPRITE) {
-        freeSpriteSubtree(arena, nodes[i].childSpriteIdx)
+      val nd = nodes[i].share()
+      if (nd.isDynamic) {
+        kept.push(nd)
+      } else if (nd.childSpriteIdx != NO_SPRITE) {
+        freeSpriteSubtree(arena, nd.childSpriteIdx)
       }
     }
-    nodes = Buf<DisplayNode>()
+    nodes = kept
   }
 
   if (spriteIdx == 0u32) {
@@ -565,30 +612,56 @@ fun applyTimelineFrame(
   arena[su] = SpriteInstance(true, cur.charId, targetFrame, cur.totalFrames, cur.playing, true, cur.lastScriptFrame, nodes)
 }
 
-// Advances all live, playing timelines by one Flash frame (depth-first, bounded).
+// Advances all pre-existing live, playing timelines by one Flash frame.
+// Snapshots `(idx, charId, curFrame)` before mutating `arena` and skips any AVM1
+// sprite whose frame-0 script (`STOP`, etc.) has not executed yet, so newly born
+// sprites (even in reused arena slots) NEVER skip frame 0!
 fun advanceAllTimelines(
   movie: &SwfMovie,
   swfBody: &Bytes,
   arena: &mut Buf<SpriteInstance>,
   advanceRoot: Bool
 ) {
-  val count = arena.len
-  for (i in 0u64 until count) {
+  val hasAvm1 = movie.avm1Count > 0u32
+  var advIdx = Buf<U32>.withCapacity(arena.len)
+  var advCid = Buf<U16>.withCapacity(arena.len)
+  var advFrm = Buf<U32>.withCapacity(arena.len)
+  for (i in 0u64 until arena.len) {
     if (arena[i].alive && (i != 0u64 || advanceRoot)) {
       val init = arena[i].initialized
       val pl = arena[i].playing
       val tf = arena[i].totalFrames
+      val scriptPending = hasAvm1 && init && arena[i].lastScriptFrame == 0xFFFFFFFFu32
+      if (!init || (pl && tf > 1u32 && !scriptPending)) {
+        advIdx.push(i.truncU32())
+        advCid.push(arena[i].charId)
+        advFrm.push(arena[i].curFrame)
+      }
+    }
+  }
+  for (ti in 0u64 until advIdx.len) {
+    val idx = advIdx[ti]
+    val u = idx.toU64()
+    if (u < arena.len && arena[u].alive && arena[u].charId == advCid[ti] && arena[u].curFrame == advFrm[ti]) {
+      val init = arena[u].initialized
+      val pl = arena[u].playing
+      val tf = arena[u].totalFrames
+      val scriptPending = hasAvm1 && init && arena[u].lastScriptFrame == 0xFFFFFFFFu32
       if (!init) {
-        applyTimelineFrame(movie, swfBody, arena, i.truncU32(), 0u32, false, 32u32)
-      } else if (pl && tf > 1u32) {
-        val nextF = (arena[i].curFrame + 1u32) % tf
-        applyTimelineFrame(movie, swfBody, arena, i.truncU32(), nextF, nextF == 0u32, 32u32)
+        applyTimelineFrame(movie, swfBody, arena, idx, 0u32, false, 32u32)
+      } else if (pl && tf > 1u32 && !scriptPending) {
+        val nextF = (arena[u].curFrame + 1u32) % tf
+        applyTimelineFrame(movie, swfBody, arena, idx, nextF, nextF == 0u32, 32u32)
       }
     }
   }
 }
 
-// Seek root timeline to an exact frame index (replaying 0..targetFrame cleanly).
+// Single-pass O(ops) root timeline seek to `targetFrame`:
+//  - Computes the exact live timeline set for 0..targetFrame in one linear pass without
+//    allocating throwaway intermediate sprites.
+//  - Preserves all script-owned dynamic clips (`isDynamic == true`, e.g. `attachMovie`).
+//  - Preserves continuously-live timeline sprites whose `(depth, charId)` survived unchanged.
 fun seekRootFrame(
   movie: &SwfMovie,
   swfBody: &Bytes,
@@ -598,10 +671,145 @@ fun seekRootFrame(
   if (arena.len == 0u64 || !arena[0u64].alive) { return }
   val tf = arena[0u64].totalFrames
   val clamped = if (tf == 0u32) { 0u32 } else { targetFrame % tf }
-  applyTimelineFrame(movie, swfBody, arena, 0u32, 0u32, true, 32u32)
-  for (f in 1u32 until clamped + 1u32) {
-    applyTimelineFrame(movie, swfBody, arena, 0u32, f, false, 32u32)
+  val oldCurFrame = arena[0u64].curFrame
+  val oldInit = arena[0u64].initialized
+  val oldPl = arena[0u64].playing
+  val oldLsf = arena[0u64].lastScriptFrame
+  val oldNodes = arena[0u64].nodes.share()
+  arena[0u64] = SpriteInstance(true, 0u16, clamped, tf, oldPl, true, oldLsf, Buf<DisplayNode>())
+
+  // 1. Evaluate 0..clamped in a single linear pass over `rootTimeline.ops`
+  var slots = Buf<PendingRootSlot>()
+  val ops = movie.rootTimeline.ops.share()
+  for (oi in 0u64 until ops.len) {
+    val op = ops[oi].share()
+    if (op.frameIdx > clamped) { break }
+    if (op.kind == OP_REMOVE) {
+      removePendingRootSlot(slots, op.depth)
+    } else if (op.kind == OP_PLACE) {
+      val hasMove     = (op.flags & 0x01u8) != 0u8
+      val hasChar     = (op.flags & 0x02u8) != 0u8
+      val hasMat      = (op.flags & 0x04u8) != 0u8
+      val hasCx       = (op.flags & 0x08u8) != 0u8
+      val hasName     = (op.flags & 0x10u8) != 0u8
+      val hasClip     = (op.flags & 0x20u8) != 0u8
+      val hasRatio    = (op.flags & 0x40u8) != 0u8
+      val hasClipAct  = (op.flags & 0x80u8) != 0u8
+      val hasFilters  = (op.flags2 & 0x01u8) != 0u8
+      val hasBlend    = (op.flags2 & 0x02u8) != 0u8
+      val hasCacheBmp = (op.flags2 & 0x04u8) != 0u8
+      val hasVisible  = (op.flags2 & 0x08u8) != 0u8
+      val visibleVal  = (op.flags2 & 0x10u8) != 0u8
+
+      val prevIdx = findPendingRootSlot(slots, op.depth)
+      val hasPrev = prevIdx < slots.len
+
+      var cid      = if (hasPrev && hasMove) { slots[prevIdx].charId } else { 0u16 }
+      var mat      = if (hasPrev && hasMove) { slots[prevIdx].matrix } else { affineIdentity() }
+      var cx       = if (hasPrev && hasMove) { slots[prevIdx].cxform } else { cxformIdentity() }
+      var ratio    = if (hasPrev && hasMove) { slots[prevIdx].ratio } else { 0u16 }
+      var clip     = if (hasPrev && hasMove) { slots[prevIdx].clipDepth } else { 0u16 }
+      var caStart  = if (hasPrev && hasMove) { slots[prevIdx].clipActStart } else { 0u64 }
+      var caLen    = if (hasPrev && hasMove) { slots[prevIdx].clipActLen } else { 0u64 }
+      var blendM   = if (hasPrev && hasMove) { slots[prevIdx].blendMode } else { 0u8 }
+      var filts    = if (hasPrev && hasMove) { slots[prevIdx].filters.share() } else { Buf<SwfFilter>() }
+      var nm       = if (hasPrev && hasMove) { slots[prevIdx].name.share() } else { "" }
+      var cacheBmp = if (hasPrev && hasMove) { slots[prevIdx].cacheAsBitmap } else { false }
+      var vis      = if (hasPrev && hasMove) { slots[prevIdx].visible } else { true }
+      var birthF   = if (hasPrev && hasMove) { slots[prevIdx].birthFrame } else { op.frameIdx }
+
+      if (hasChar) {
+        if (!hasMove || !hasPrev || slots[prevIdx].charId != op.charId) {
+          birthF = op.frameIdx
+        }
+        cid = op.charId
+        if (!hasMove) {
+          mat = affineIdentity()
+          cx = cxformIdentity()
+          ratio = 0u16
+          clip = 0u16
+          caStart = 0u64
+          caLen = 0u64
+          blendM = 0u8
+          filts = Buf<SwfFilter>()
+          nm = ""
+          cacheBmp = false
+          vis = true
+        }
+      }
+      if (hasMat) { mat = op.matrix }
+      if (hasCx) { cx = op.cxform }
+      if (hasRatio) { ratio = op.ratio }
+      if (hasName) { nm = op.name.share() }
+      if (hasClip) { clip = op.clipDepth }
+      if (hasClipAct) { caStart = op.clipActStart; caLen = op.clipActLen }
+      if (hasBlend) { blendM = op.blendMode }
+      if (hasFilters) { filts = op.filters.share() }
+      if (hasCacheBmp) { cacheBmp = true }
+      if (hasVisible) { vis = visibleVal }
+
+      if (cid != 0u16) {
+        val nextSlot = PendingRootSlot(
+          op.depth, cid, mat, cx, ratio, clip, caStart, caLen,
+          blendM, filts, nm, cacheBmp, vis, birthF, NO_SPRITE, BTN_STATE_UP
+        )
+        if (hasPrev) {
+          slots[prevIdx] = nextSlot
+        } else {
+          slots.push(nextSlot)
+        }
+      }
+    }
   }
+
+  // 2. Keep all dynamic nodes; reuse continuously-live timeline sprites; free obsolete ones
+  var newNodes = Buf<DisplayNode>()
+  for (i in 0u64 until oldNodes.len) {
+    val nd = oldNodes[i].share()
+    if (nd.isDynamic) {
+      dlUpsertNode(newNodes, nd)
+    } else {
+      val sIdx = findPendingRootSlot(slots, nd.depth)
+      val canReuse = oldInit && sIdx < slots.len &&
+        slots[sIdx].charId == nd.charId &&
+        slots[sIdx].birthFrame <= oldCurFrame &&
+        slots[sIdx].birthFrame <= clamped &&
+        (clamped >= oldCurFrame || slots[sIdx].birthFrame <= clamped)
+      if (canReuse && nd.childSpriteIdx != NO_SPRITE) {
+        val u = slots[sIdx].share().copy(reusedSpriteIdx = nd.childSpriteIdx, reusedBtnState = nd.btnState)
+        slots[sIdx] = u
+      } else if (nd.childSpriteIdx != NO_SPRITE) {
+        freeSpriteSubtree(arena, nd.childSpriteIdx)
+      }
+    }
+  }
+
+  // 3. Materialize target timeline nodes (allocating only actually-live new sprites!)
+  for (si in 0u64 until slots.len) {
+    val sl = slots[si].share()
+    val dynIdx = dlFindNodeIdx(newNodes, sl.depth)
+    if (dynIdx < newNodes.len && newNodes[dynIdx].isDynamic) {
+      if (sl.reusedSpriteIdx != NO_SPRITE) { freeSpriteSubtree(arena, sl.reusedSpriteIdx) }
+    } else {
+      var childIdx = sl.reusedSpriteIdx
+      if (childIdx == NO_SPRITE) {
+        val sDefIdx = findSpriteDefIdx(movie, sl.charId)
+        if (sDefIdx < movie.sprites.len) {
+          val sfc = movie.sprites[sDefIdx].frameCount.toU32()
+          childIdx = allocSpriteInstance(arena, sl.charId, sfc)
+          applyTimelineFrame(movie, swfBody, arena, childIdx, 0u32, false, 31u32)
+        }
+      }
+      dlUpsertNode(newNodes, DisplayNode(
+        sl.depth, sl.charId, sl.matrix, sl.cxform, sl.ratio, sl.clipDepth,
+        childIdx, sl.reusedBtnState, sl.clipActStart, sl.clipActLen,
+        sl.blendMode, sl.filters.share(), sl.name.share(), sl.cacheAsBitmap, sl.visible, false
+      ))
+    }
+  }
+
+  val cur0 = arena[0u64].share()
+  arena[0u64] = SpriteInstance(true, 0u16, clamped, cur0.totalFrames, cur0.playing, true, cur0.lastScriptFrame, newNodes)
 }
 
 // Seek ANY live sprite (root or nested MovieClip) to `targetFrame`, preserving

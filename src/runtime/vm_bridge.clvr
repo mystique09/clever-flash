@@ -1972,7 +1972,7 @@ private fun avm1ApplyHostCmds(
         }
         val nd = DisplayNode(
           depthU, cid, mat, cx, 0u16, 0u16, newSpIdx, BTN_STATE_UP,
-          0u64, 0u64, 0u8, Buf<SwfFilter>(), c.argStr2.share(), false, vis
+          0u64, 0u64, 0u8, Buf<SwfFilter>(), c.argStr2.share(), false, vis, true
         )
         dlAttachDynamicNode(sprites, parentSp, nd)
       }
@@ -1995,7 +1995,7 @@ private fun avm1ApplyHostCmds(
         }
         val nd = DisplayNode(
           depthU, 0u16, mat, cx, 0u16, 0u16, newSpIdx, BTN_STATE_UP,
-          0u64, 0u64, 0u8, Buf<SwfFilter>(), c.argStr.share(), false, vis
+          0u64, 0u64, 0u8, Buf<SwfFilter>(), c.argStr.share(), false, vis, true
         )
         dlAttachDynamicNode(sprites, parentSp, nd)
       }
@@ -2022,7 +2022,7 @@ private fun avm1ApplyHostCmds(
           vm.clips[dupCi] = cl.copy(spriteIdx = newSpIdx, totalFrames = tf, dirtyTransform = false)
           val nd = DisplayNode(
             depthU, cid, mat, cx, 0u16, 0u16, newSpIdx, BTN_STATE_UP,
-            0u64, 0u64, 0u8, Buf<SwfFilter>(), c.argStr.share(), false, cl.visible
+            0u64, 0u64, 0u8, Buf<SwfFilter>(), c.argStr.share(), false, cl.visible, true
           )
           dlAttachDynamicNode(sprites, parentSp, nd)
         }
@@ -2077,6 +2077,16 @@ private fun avm1ApplyHostCmds(
           if (sdIdx < movie.sprites.len) {
             val entry = movie.sprites[sdIdx]
             foundF = findSpriteFrameLabelAt(swfBody, entry.off, entry.len, c.argStr)
+          }
+        }
+        if (foundF < 0i32) {
+          val parsedNum = vmParseFloat(c.argStr)
+          if (!f64IsNaN(parsedNum) && parsedNum >= 1.0f64) {
+            val tf = if (sprites[su].totalFrames > 0u32) { sprites[su].totalFrames } else { 1u32 }
+            var f0 = (vmF64ToInt32(parsedNum) - 1i32)
+            if (f0 < 0i32) { f0 = 0i32 }
+            if (f0.truncU32() >= tf) { f0 = (tf - 1u32).truncI32() }
+            foundF = f0
           }
         }
         if (foundF >= 0i32) {
@@ -2335,11 +2345,15 @@ private fun avm1DeliverIoResps(
           val tgt = if (valTag(tgtV) == VAL_TAG_OBJ) { tgtV } else { valObj(resp.ownerObjId) }
           var args = Buf<U64>()
           args.push(tgt)
+          var errArgs = Buf<U64>()
+          errArgs.push(tgt)
+          errArgs.push(valStr(vmIntern(vm.heap, "URLNotFound")))
+          errArgs.push(valInt32(0i32))
           if (ok) {
             avm1InvokeCallbackProp(vm, resp.ownerObjId, "onLoadComplete", args)
             avm1InvokeCallbackProp(vm, resp.ownerObjId, "onLoadInit", args)
           } else {
-            avm1InvokeCallbackProp(vm, resp.ownerObjId, "onLoadError", args)
+            avm1InvokeCallbackProp(vm, resp.ownerObjId, "onLoadError", errArgs)
           }
           val lsV = vmGetPropByName(vm.heap, resp.ownerObjId, "_listeners", ci)
           if (valTag(lsV) == VAL_TAG_OBJ) {
@@ -2353,7 +2367,36 @@ private fun avm1DeliverIoResps(
                   avm1InvokeCallbackProp(vm, loid, "onLoadComplete", args)
                   avm1InvokeCallbackProp(vm, loid, "onLoadInit", args)
                 } else {
-                  avm1InvokeCallbackProp(vm, loid, "onLoadError", args)
+                  avm1InvokeCallbackProp(vm, loid, "onLoadError", errArgs)
+                }
+              }
+            }
+          }
+          val mclV = vmGetPropByName(vm.heap, resp.ownerObjId, "__mclLoader", ci)
+          if (valTag(mclV) == VAL_TAG_OBJ) {
+            val mclObj = valPayloadU32(mclV)
+            if (mclObj != resp.ownerObjId && vmObjValid(vm.heap, mclObj)) {
+              if (ok) {
+                avm1InvokeCallbackProp(vm, mclObj, "onLoadComplete", args)
+                avm1InvokeCallbackProp(vm, mclObj, "onLoadInit", args)
+              } else {
+                avm1InvokeCallbackProp(vm, mclObj, "onLoadError", errArgs)
+              }
+              val mlsV = vmGetPropByName(vm.heap, mclObj, "_listeners", ci)
+              if (valTag(mlsV) == VAL_TAG_OBJ) {
+                val mlArr = valPayloadU32(mlsV)
+                val mln = vmArrayLen(vm.heap, mlArr)
+                for (li in 0u32 until mln) {
+                  val lo = vmGetElem(vm.heap, mlArr, li)
+                  if (valTag(lo) == VAL_TAG_OBJ) {
+                    val loid = valPayloadU32(lo)
+                    if (ok) {
+                      avm1InvokeCallbackProp(vm, loid, "onLoadComplete", args)
+                      avm1InvokeCallbackProp(vm, loid, "onLoadInit", args)
+                    } else {
+                      avm1InvokeCallbackProp(vm, loid, "onLoadError", errArgs)
+                    }
+                  }
                 }
               }
             }
@@ -2640,7 +2683,15 @@ private fun avm1DispatchButtonsAndClipsRec(
     if (bIdx < movie.buttons.len) {
       val bTag = movie.buttons[bIdx]
       if (bTag.actionLen > 0u64) {
-        val isOver = nodeVis && avm1HitTestBtnQuick(movie, swfBody, resources, bTag, nodeWorldMat, mouseX, mouseY)
+        var btnEnabled = true
+        val btnObj = avm1FindNonSpriteClip(vm, parentObj, nd.depth, nd.charId)
+        if (btnObj != NO_OBJ) {
+          val enV = vmGetPropByName(vm.heap, btnObj, "enabled", avm1CaseInsensitive(vm))
+          if (valTag(enV) != VAL_TAG_UNDEF && !vmToBoolVer(vm.heap, enV, avm1EffVer(vm))) {
+            btnEnabled = false
+          }
+        }
+        val isOver = nodeVis && btnEnabled && avm1HitTestBtnQuick(movie, swfBody, resources, bTag, nodeWorldMat, mouseX, mouseY)
         val newState = if (isOver && mouseDown) { BTN_STATE_DOWN }
                        else if (isOver) { BTN_STATE_OVER }
                        else { BTN_STATE_UP }
@@ -2765,6 +2816,7 @@ private fun stepAvm1PreRender(
 
   val spans = decodeSwfAvm1Spans(metaBytes)
   var vm = avm1New(movie.version, movie.stageW, movie.stageH, movie.frameCount.toU32())
+  avm1SetSwfTotalBytes(vm, swfBody.len.truncU32())
   val wm = captureWatermark(vm.heap, 0u64)
 
   var totalOps = 0u32

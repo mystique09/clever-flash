@@ -19,7 +19,7 @@ import std.strings.*
 // event dispatch, garbage collection integration, and AVM1 bytecode emitters.
 // ============================================================================
 
-const AVM1_DEFAULT_BUDGET: U32 = 250000u32
+const AVM1_DEFAULT_BUDGET: U32 = 1000000u32
 const AVM1_DEFAULT_DEPTH: U32  = 64u32
 
 // ---- Complete AVM1 Virtual Machine State -----------------------------------
@@ -66,7 +66,8 @@ data Avm1Vm(
   val stepsExecuted: U32,
   val ioReqs: Buf<HostIoReq>,
   val nextIoReqId: U32,
-  val focusObj: U32
+  val focusObj: U32,
+  val swfTotalBytes: U32
 )
 
 // ---- Internal Execution Frame Helper Structs -------------------------------
@@ -139,7 +140,8 @@ fun avm1New(swfVersion: U8, stageW: F32, stageH: F32, totalFrames: U32): Avm1Vm 
     0u32,
     Buf<HostIoReq>(),
     1u32,
-    NO_OBJ
+    NO_OBJ,
+    1024u32
   )
   avm1InitBuiltins(vm)
   val tf = if (totalFrames == 0u32) { 1u32 } else { totalFrames }
@@ -151,6 +153,11 @@ fun avm1New(swfVersion: U8, stageW: F32, stageH: F32, totalFrames: U32): Avm1Vm 
   avm1SetPropForceStr(vm.heap, vm.globalObj, "_root", valObj(rootObj), PROP_DONT_ENUM, false)
   avm1SetPropForceStr(vm.heap, vm.globalObj, "_level0", valObj(rootObj), PROP_DONT_ENUM, false)
   vm
+}
+
+fun avm1SetSwfTotalBytes(vm: &mut Avm1Vm, totalBytes: U32) {
+  val n = if (totalBytes == 0u32) { 1024u32 } else { totalBytes }
+  vm = vm.copy(heap = vm.heap.share(), swfTotalBytes = n)
 }
 
 fun avm1RegisterClip(
@@ -1815,7 +1822,18 @@ fun avm1CallValue(
   var regs = Buf<U64>.withCapacity(regCount)
   for (i in 0u64 until regCount) { regs.push(valUndefined()) }
 
-  val baseClip = if (cl.baseClipObj != NO_OBJ) { cl.baseClipObj } else { vm.rootObj }
+  val thisClip = if (valTag(thisVal) == VAL_TAG_OBJ && avm1FindClipIdxByObj(vm, valPayloadU32(thisVal)) < vm.clips.len) {
+    valPayloadU32(thisVal)
+  } else {
+    NO_OBJ
+  }
+  val baseClip = if (thisClip != NO_OBJ) {
+    thisClip
+  } else if (cl.baseClipObj != NO_OBJ) {
+    cl.baseClipObj
+  } else {
+    vm.rootObj
+  }
   val parentClipVal = {
     val cIdx = avm1FindClipIdxByObj(vm, baseClip)
     if (cIdx < vm.clips.len && vm.clips[cIdx].parentObj != NO_OBJ) {
@@ -2003,23 +2021,27 @@ fun avm1FireMouseEvent(
       if (!isHitEvent) {
         clipIds.push(c.objId)
       } else if (c.visible) {
-        // Check ancestor visibility so hidden subtrees never consume clicks
-        var worldVis = true
-        var anc = c.parentObj
-        var vGuard = 32u32
-        while (anc != NO_OBJ && vGuard > 0u32) decreases (vGuard) {
-          vGuard = vGuard - 1u32
-          val aci = avm1FindClipIdxByObj(vm, anc)
-          if (aci >= vm.clips.len || !vm.clips[aci].visible) { worldVis = false; break }
-          anc = vm.clips[aci].parentObj
-        }
-        if (worldVis) {
-          val m = avm1ClipWorldAffine(vm, c.objId)
-          val bx = m.tx; val by = m.ty
-          val bw = if (c.width > 0.0f32) { c.width } else if (c.gfxId != NO_HANDLE) { 100.0f32 } else { 0.0f32 }
-          val bh = if (c.height > 0.0f32) { c.height } else if (c.gfxId != NO_HANDLE) { 100.0f32 } else { 0.0f32 }
-          if (bw > 0.0f32 && bh > 0.0f32 && x >= bx && x <= bx + bw && y >= by && y <= by + bh) {
-            clipIds.push(c.objId)
+        val enV = vmGetPropByName(vm.heap, c.objId, "enabled", ci)
+        val isEnabled = valTag(enV) == VAL_TAG_UNDEF || vmToBoolVer(vm.heap, enV, avm1EffVer(vm))
+        if (isEnabled) {
+          // Check ancestor visibility so hidden subtrees never consume clicks
+          var worldVis = true
+          var anc = c.parentObj
+          var vGuard = 32u32
+          while (anc != NO_OBJ && vGuard > 0u32) decreases (vGuard) {
+            vGuard = vGuard - 1u32
+            val aci = avm1FindClipIdxByObj(vm, anc)
+            if (aci >= vm.clips.len || !vm.clips[aci].visible) { worldVis = false; break }
+            anc = vm.clips[aci].parentObj
+          }
+          if (worldVis) {
+            val m = avm1ClipWorldAffine(vm, c.objId)
+            val bx = m.tx; val by = m.ty
+            val bw = if (c.width > 0.0f32) { c.width } else if (c.gfxId != NO_HANDLE) { 100.0f32 } else { 0.0f32 }
+            val bh = if (c.height > 0.0f32) { c.height } else if (c.gfxId != NO_HANDLE) { 100.0f32 } else { 0.0f32 }
+            if (bw > 0.0f32 && bh > 0.0f32 && x >= bx && x <= bx + bw && y >= by && y <= by + bh) {
+              clipIds.push(c.objId)
+            }
           }
         }
       }

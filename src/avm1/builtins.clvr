@@ -1516,6 +1516,10 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 28u32, "createTextField")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 29u32, "loadMovie")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 30u32, "unloadMovie")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 31u32, "getBytesLoaded")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 32u32, "getBytesTotal")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 33u32, "setMask")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 34u32, "attachBitmap")
 
   // ---- Button, TextField, TextField.StyleSheet, TextFormat -----------------
   val _btnCtor = avm1BindClass(vm.heap, globalObj, fnProto, btnProto, NAT_BUTTON, "Button")
@@ -1797,6 +1801,40 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, xmlProto, fnProto, NAT_XML, 5u32, "hasChildNodes")
   avm1BindMethod(vm.heap, xmlProto, fnProto, NAT_XML, 6u32, "appendChild")
 
+  // ---- System (security / capabilities) & ContextMenu / ContextMenuItem ----
+  val sysObj = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "System", NO_HANDLE)
+  val sysSec = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "security", NO_HANDLE)
+  avm1BindMethod(vm.heap, sysSec, fnProto, NAT_GLOBAL, 20u32, "allowDomain")
+  avm1BindMethod(vm.heap, sysSec, fnProto, NAT_GLOBAL, 20u32, "allowInsecureDomain")
+  avm1BindMethod(vm.heap, sysSec, fnProto, NAT_GLOBAL, 20u32, "loadPolicyFile")
+  val sysCap = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "capabilities", NO_HANDLE)
+  val capVer = vmIntern(vm.heap, "WIN 8,0,22,0")
+  val capPl = vmIntern(vm.heap, "PlugIn")
+  val capOs = vmIntern(vm.heap, "Windows")
+  val capLang = vmIntern(vm.heap, "en")
+  avm1SetPropForceStr(vm.heap, sysCap, "version", valStr(capVer), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, sysCap, "playerType", valStr(capPl), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, sysCap, "os", valStr(capOs), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, sysCap, "language", valStr(capLang), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, sysCap, "screenResolutionX", valFromF64(1920.0f64), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, sysCap, "screenResolutionY", valFromF64(1080.0f64), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, sysObj, "security", valObj(sysSec), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, sysObj, "capabilities", valObj(sysCap), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "System", valObj(sysObj), PROP_DONT_ENUM, false)
+
+  val cmProto = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "ContextMenu", NO_HANDLE)
+  avm1BindMethod(vm.heap, cmProto, fnProto, NAT_GLOBAL, 20u32, "hideBuiltInItems")
+  avm1BindMethod(vm.heap, cmProto, fnProto, NAT_GLOBAL, 21u32, "copy")
+  val cmCtor = avm1MakeNativeFn(vm.heap, fnProto, NAT_GLOBAL, 21u32, "ContextMenu")
+  avm1SetPropForceStr(vm.heap, cmCtor, "prototype", valObj(cmProto), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "ContextMenu", valObj(cmCtor), PROP_DONT_ENUM, false)
+
+  val cmiProto = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "ContextMenuItem", NO_HANDLE)
+  avm1BindMethod(vm.heap, cmiProto, fnProto, NAT_GLOBAL, 22u32, "copy")
+  val cmiCtor = avm1MakeNativeFn(vm.heap, fnProto, NAT_GLOBAL, 22u32, "ContextMenuItem")
+  avm1SetPropForceStr(vm.heap, cmiCtor, "prototype", valObj(cmiProto), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "ContextMenuItem", valObj(cmiCtor), PROP_DONT_ENUM, false)
+
   val scaleStr = vmIntern(vm.heap, "showAll")
   val alignStr = vmIntern(vm.heap, "")
 
@@ -1979,6 +2017,33 @@ private fun natCallGlobal(
     val win = if (args.len >= 2u64) { vmToString(vm.heap, args[1u64], ver) } else { "" }
     avm1PushIoReq(vm, hostIoReqNavUrl(url, win))
     return valUndefined()
+  }
+  if (methodId == 20u32) {
+    // System.security.allowDomain / allowInsecureDomain / loadPolicyFile / ContextMenu.hideBuiltInItems
+    return valUndefined()
+  }
+  if (methodId == 21u32) {
+    // ContextMenu constructor / copy
+    val oid = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "ContextMenu", NO_HANDLE)
+    val items = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE)
+    val builtIn = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "Object", NO_HANDLE)
+    vmSetPropStr(vm.heap, oid, "customItems", valObj(items), false)
+    vmSetPropStr(vm.heap, oid, "builtInItems", valObj(builtIn), false)
+    if (args.len >= 1u64) { vmSetPropStr(vm.heap, oid, "onSelect", args[0u64], false) }
+    avm1BindMethod(vm.heap, oid, vm.protos.fnProto, NAT_GLOBAL, 20u32, "hideBuiltInItems")
+    avm1BindMethod(vm.heap, oid, vm.protos.fnProto, NAT_GLOBAL, 21u32, "copy")
+    return valObj(oid)
+  }
+  if (methodId == 22u32) {
+    // ContextMenuItem constructor / copy
+    val oid = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "ContextMenuItem", NO_HANDLE)
+    val cap = if (args.len >= 1u64) { args[0u64] } else { valStr(STR_EMPTY) }
+    vmSetPropStr(vm.heap, oid, "caption", cap, false)
+    if (args.len >= 2u64) { vmSetPropStr(vm.heap, oid, "onSelect", args[1u64], false) }
+    vmSetPropStr(vm.heap, oid, "separatorBefore", if (args.len >= 3u64) { args[2u64] } else { valBool(false) }, false)
+    vmSetPropStr(vm.heap, oid, "enabled", if (args.len >= 4u64) { args[3u64] } else { valBool(true) }, false)
+    vmSetPropStr(vm.heap, oid, "visible", if (args.len >= 5u64) { args[4u64] } else { valBool(true) }, false)
+    return valObj(oid)
   }
   valUndefined()
 }
@@ -2528,15 +2593,21 @@ private fun natCallMovieClip(
     return valUndefined()
   }
   if (methodId == 3u32 || methodId == 4u32) {
-    // gotoAndPlay / gotoAndStop
+    // gotoAndPlay / gotoAndStop (undefined / null / NaN is a Flash no-op!)
+    if (args.len == 0u64) { return valUndefined() }
     val play = methodId == 3u32
-    val a0 = natArg(args, 0u64)
-    if (valTag(a0) == VAL_TAG_STR) {
+    val a0 = args[0u64]
+    val a0Tag = valTag(a0)
+    if (a0Tag == VAL_TAG_UNDEF || a0Tag == VAL_TAG_NULL) { return valUndefined() }
+    if (a0Tag == VAL_TAG_STR) {
       val lbl = vmGetStr(vm.heap, valPayloadU32(a0))
+      if (lbl.utf8.len == 0u64) { return valUndefined() }
       { val _u = vm.clips[ci].share().copy(playing = play); vm.clips[ci] = _u }
       avm1PushCmd(vm, AVM1_CMD_GOTO_LABEL, clipObj, spIdx, if (play) { 1i32 } else { 0i32 }, 0u32, lbl, "")
     } else {
-      val f1 = vmToInt32(vm.heap, a0)
+      val fNum = vmToF64(vm.heap, a0, ver)
+      if (f64IsNaN(fNum)) { return valUndefined() }
+      val f1 = vmF64ToInt32(fNum)
       val tf = if (vm.clips[ci].totalFrames > 0u32) { vm.clips[ci].totalFrames } else { 1u32 }
       var f0 = if (f1 <= 1i32) { 0u32 } else { (f1 - 1i32).truncU32() }
       if (f0 >= tf) { f0 = tf - 1u32 }
@@ -2894,6 +2965,20 @@ private fun natCallMovieClip(
   }
   if (methodId == 30u32) {
     // MovieClip.unloadMovie()
+    return valUndefined()
+  }
+  if (methodId == 31u32 || methodId == 32u32) {
+    // MovieClip.getBytesLoaded() / getBytesTotal()
+    return valFromF64(vm.swfTotalBytes.toF64())
+  }
+  if (methodId == 33u32) {
+    // MovieClip.setMask(maskClip)
+    vmSetPropStr(vm.heap, clipObj, "__maskClip", natArg(args, 0u64), false)
+    return valUndefined()
+  }
+  if (methodId == 34u32) {
+    // MovieClip.attachBitmap(bmp, depth, pixelSnapping?, smoothing?)
+    vmSetPropStr(vm.heap, clipObj, "__attachedBmp", natArg(args, 0u64), false)
     return valUndefined()
   }
   valUndefined()
