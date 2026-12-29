@@ -1,0 +1,575 @@
+package clever_flash
+
+import self.core.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — Pure-Data Host I/O Wire Protocol (`CFIO` v1)
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Decouples Flash networking, sockets, SharedObject `.sol` persistence,
+// ExternalInterface JS/Host calls, and navigateToURL from platform hosts
+// (C11 WinHTTP/WinSock desktop host & WASM/Browser JS fetch/WebSocket/Storage)
+// via a compact, deterministic, bounds-checked little-endian binary envelope.
+//
+// Container header (10 bytes):
+//   magic(u32 LE = "CFIO") | version(u8 = 1) | dir(u8: 1=req, 2=resp) | count(u32 LE)
+// ============================================================================
+
+const CFIO_MAGIC: U32   = 0x4F494643u32 // "CFIO" LE
+const CFIO_VERSION: U8  = 1u8
+
+const CFIO_DIR_REQ: U8  = 1u8
+const CFIO_DIR_RESP: U8 = 2u8
+
+// ---- HTTP Method & Owner Kinds ---------------------------------------------
+
+const IO_HTTP_GET: U8             = 0u8
+const IO_HTTP_POST: U8            = 1u8
+
+const IO_OWNER_URL_LOADER: U8     = 1u8
+const IO_OWNER_URL_STREAM: U8     = 2u8
+const IO_OWNER_LOADER: U8         = 3u8
+const IO_OWNER_AVM1_LOADMOVIE: U8 = 4u8
+const IO_OWNER_AVM1_LOADVARS: U8  = 5u8
+const IO_OWNER_NET_CONN: U8       = 6u8
+
+// ---- Socket Event Kinds ----------------------------------------------------
+
+const IO_SOCK_EV_CONNECT: U8 = 1u8
+const IO_SOCK_EV_DATA: U8    = 2u8
+const IO_SOCK_EV_CLOSE: U8   = 3u8
+const IO_SOCK_EV_ERROR: U8   = 4u8
+
+// ---- Request Opcodes (Core -> Host) ----------------------------------------
+
+const IO_REQ_HTTP: U8         = 1u8
+const IO_REQ_SOCK_CONNECT: U8 = 2u8
+const IO_REQ_SOCK_SEND: U8    = 3u8
+const IO_REQ_SOCK_CLOSE: U8   = 4u8
+const IO_REQ_LSO_LOAD: U8     = 5u8
+const IO_REQ_LSO_SAVE: U8     = 6u8
+const IO_REQ_EXT_CALL: U8     = 7u8
+const IO_REQ_NAV_URL: U8      = 8u8
+
+// ---- Response Opcodes (Host -> Core) ---------------------------------------
+
+const IO_RESP_HTTP: U8       = 1u8
+const IO_RESP_SOCK_EVENT: U8 = 2u8
+const IO_RESP_LSO_DATA: U8   = 3u8
+const IO_RESP_EXT_RESULT: U8 = 4u8
+
+// ---- Pure BV-Provable Validators -------------------------------------------
+
+fun cfioIsValidReqKind(kind: U8): Bool =
+  kind >= IO_REQ_HTTP && kind <= IO_REQ_NAV_URL
+
+fun cfioIsValidRespKind(kind: U8): Bool =
+  kind >= IO_RESP_HTTP && kind <= IO_RESP_EXT_RESULT
+
+fun cfioIsValidOwnerKind(ownerKind: U8): Bool =
+  ownerKind >= IO_OWNER_URL_LOADER && ownerKind <= IO_OWNER_NET_CONN
+
+fun cfioIsValidSockEvKind(evKind: U8): Bool =
+  evKind >= IO_SOCK_EV_CONNECT && evKind <= IO_SOCK_EV_ERROR
+
+// ---- Request & Response Records --------------------------------------------
+
+// Unified flat record for all 8 `Core -> Host` I/O request kinds:
+//   1 HTTP:         reqId, flags=method, ownerKind, ownerObjId, strA=url, strB=contentType, payload=body
+//   2 SOCK_CONNECT: reqId, flags=isXml, ownerObjId, strA=host, port
+//   3 SOCK_SEND:    reqId, flags=isXml, ownerObjId, payload=payload
+//   4 SOCK_CLOSE:   reqId, flags=isXml, ownerObjId
+//   5 LSO_LOAD:     reqId, ownerObjId, strA=name, strB=localPath
+//   6 LSO_SAVE:     reqId, strA=name, strB=localPath, payload=solBytes
+//   7 EXT_CALL:     reqId, strA=fnName, strB=argsJson
+//   8 NAV_URL:      strA=url, strB=window
+data HostIoReq(
+  val kind: U8,
+  val reqId: U32,
+  val flags: U8,
+  val ownerKind: U8,
+  val ownerObjId: U32,
+  val port: U16,
+  val strA: String,
+  val strB: String,
+  val payload: Bytes
+)
+
+// Unified flat record for all 4 `Host -> Core` I/O response kinds:
+//   1 HTTP:       reqId, ownerKind, ownerObjId, statusCode, flag=ok, text=finalUrl, payload=body
+//   2 SOCK_EVENT: reqId, ownerKind=isXml, ownerObjId, flag=evKind, payload=payload
+//   3 LSO_DATA:   reqId, ownerObjId, flag=found, payload=solBytes
+//   4 EXT_RESULT: reqId, flag=ok, text=resultStr
+data HostIoResp(
+  val kind: U8,
+  val reqId: U32,
+  val ownerKind: U8,
+  val ownerObjId: U32,
+  val statusCode: U16,
+  val flag: U8,
+  val text: String,
+  val payload: Bytes
+)
+
+// ---- Typed Request Constructors --------------------------------------------
+
+private fun cfioCopyBytes(src: &Bytes): Bytes {
+  var out = Bytes.withCapacity(src.len)
+  out.append(src)
+  out
+}
+
+fun hostIoReqHttp(
+  reqId: U32,
+  method: U8,
+  ownerKind: U8,
+  ownerObjId: U32,
+  url: &String,
+  contentType: &String,
+  body: &Bytes
+): HostIoReq =
+  HostIoReq(IO_REQ_HTTP, reqId, method, ownerKind, ownerObjId, 0u16, url.share(), contentType.share(), cfioCopyBytes(body))
+
+fun hostIoReqSockConnect(
+  reqId: U32,
+  isXml: U8,
+  ownerObjId: U32,
+  host: &String,
+  port: U16
+): HostIoReq =
+  HostIoReq(IO_REQ_SOCK_CONNECT, reqId, isXml, 0u8, ownerObjId, port, host.share(), "", Bytes())
+
+fun hostIoReqSockSend(
+  reqId: U32,
+  isXml: U8,
+  ownerObjId: U32,
+  payload: &Bytes
+): HostIoReq =
+  HostIoReq(IO_REQ_SOCK_SEND, reqId, isXml, 0u8, ownerObjId, 0u16, "", "", cfioCopyBytes(payload))
+
+fun hostIoReqSockClose(
+  reqId: U32,
+  isXml: U8,
+  ownerObjId: U32
+): HostIoReq =
+  HostIoReq(IO_REQ_SOCK_CLOSE, reqId, isXml, 0u8, ownerObjId, 0u16, "", "", Bytes())
+
+fun hostIoReqLsoLoad(
+  reqId: U32,
+  ownerObjId: U32,
+  name: &String,
+  localPath: &String
+): HostIoReq =
+  HostIoReq(IO_REQ_LSO_LOAD, reqId, 0u8, 0u8, ownerObjId, 0u16, name.share(), localPath.share(), Bytes())
+
+fun hostIoReqLsoSave(
+  reqId: U32,
+  name: &String,
+  localPath: &String,
+  solBytes: &Bytes
+): HostIoReq =
+  HostIoReq(IO_REQ_LSO_SAVE, reqId, 0u8, 0u8, 0u32, 0u16, name.share(), localPath.share(), cfioCopyBytes(solBytes))
+
+fun hostIoReqExtCall(
+  reqId: U32,
+  fnName: &String,
+  argsJson: &String
+): HostIoReq =
+  HostIoReq(IO_REQ_EXT_CALL, reqId, 0u8, 0u8, 0u32, 0u16, fnName.share(), argsJson.share(), Bytes())
+
+fun hostIoReqNavUrl(
+  url: &String,
+  window: &String
+): HostIoReq =
+  HostIoReq(IO_REQ_NAV_URL, 0u32, 0u8, 0u8, 0u32, 0u16, url.share(), window.share(), Bytes())
+
+// ---- Typed Response Constructors -------------------------------------------
+
+fun hostIoRespHttp(
+  reqId: U32,
+  ownerKind: U8,
+  ownerObjId: U32,
+  statusCode: U16,
+  ok: U8,
+  finalUrl: &String,
+  body: &Bytes
+): HostIoResp =
+  HostIoResp(IO_RESP_HTTP, reqId, ownerKind, ownerObjId, statusCode, ok, finalUrl.share(), cfioCopyBytes(body))
+
+fun hostIoRespSockEvent(
+  reqId: U32,
+  isXml: U8,
+  ownerObjId: U32,
+  evKind: U8,
+  payload: &Bytes
+): HostIoResp =
+  HostIoResp(IO_RESP_SOCK_EVENT, reqId, isXml, ownerObjId, 0u16, evKind, "", cfioCopyBytes(payload))
+
+fun hostIoRespLsoData(
+  reqId: U32,
+  ownerObjId: U32,
+  found: U8,
+  solBytes: &Bytes
+): HostIoResp =
+  HostIoResp(IO_RESP_LSO_DATA, reqId, 0u8, ownerObjId, 0u16, found, "", cfioCopyBytes(solBytes))
+
+fun hostIoRespExtResult(
+  reqId: U32,
+  ok: U8,
+  resultStr: &String
+): HostIoResp =
+  HostIoResp(IO_RESP_EXT_RESULT, reqId, 0u8, 0u32, 0u16, ok, resultStr.share(), Bytes())
+
+// ---- Local Little-Endian Binary Helpers ------------------------------------
+
+private data CfioCursor(val pos: U64, val ok: Bool)
+
+private fun cfioPushU8(out: &mut Buf<U8>, v: U8) {
+  out.push(v)
+}
+
+private fun cfioPushU16Le(out: &mut Buf<U8>, v: U16) {
+  out.push((v & 0xFFu16).truncU8())
+  out.push(((v >> 8u16) & 0xFFu16).truncU8())
+}
+
+private fun cfioPushU32Le(out: &mut Buf<U8>, v: U32) {
+  out.push((v & 0xFFu32).truncU8())
+  out.push(((v >> 8u32) & 0xFFu32).truncU8())
+  out.push(((v >> 16u32) & 0xFFu32).truncU8())
+  out.push(((v >> 24u32) & 0xFFu32).truncU8())
+}
+
+private fun cfioPushStr32(out: &mut Buf<U8>, s: &String) {
+  val b = s.utf8
+  cfioPushU32Le(out, b.len.truncU32())
+  out.append(b)
+}
+
+private fun cfioPushBytes32(out: &mut Buf<U8>, b: &Bytes) {
+  cfioPushU32Le(out, b.len.truncU32())
+  out.append(b)
+}
+
+private fun cfioReadU8(src: &Bytes, cur: &mut CfioCursor): U8 {
+  if (!cur.ok || cur.pos >= src.len) {
+    cur = CfioCursor(src.len, false)
+    return 0u8
+  }
+  val v = src[cur.pos]
+  cur = CfioCursor(cur.pos + 1u64, true)
+  v
+}
+
+private fun cfioReadU16Le(src: &Bytes, cur: &mut CfioCursor): U16 {
+  val p = cur.pos
+  if (!cur.ok || p + 2u64 > src.len) {
+    cur = CfioCursor(src.len, false)
+    return 0u16
+  }
+  val v = src[p].toU16() | (src[p + 1u64].toU16() << 8u16)
+  cur = CfioCursor(p + 2u64, true)
+  v
+}
+
+private fun cfioReadU32Le(src: &Bytes, cur: &mut CfioCursor): U32 {
+  val p = cur.pos
+  if (!cur.ok || p + 4u64 > src.len) {
+    cur = CfioCursor(src.len, false)
+    return 0u32
+  }
+  val v = src[p].toU32() |
+    (src[p + 1u64].toU32() << 8u32) |
+    (src[p + 2u64].toU32() << 16u32) |
+    (src[p + 3u64].toU32() << 24u32)
+  cur = CfioCursor(p + 4u64, true)
+  v
+}
+
+private fun cfioReadStr32(src: &Bytes, cur: &mut CfioCursor): String {
+  val n = cfioReadU32Le(src, cur).toU64()
+  if (!cur.ok) { return "" }
+  val p = cur.pos
+  if (n > src.len - p) {
+    cur = CfioCursor(src.len, false)
+    return ""
+  }
+  cur = CfioCursor(p + n, true)
+  if (n == 0u64) { "" } else { fromUtf8Lossy(src.sub(p, n)) }
+}
+
+private fun cfioReadBytes32(src: &Bytes, cur: &mut CfioCursor): Bytes {
+  val n = cfioReadU32Le(src, cur).toU64()
+  if (!cur.ok) { return Bytes() }
+  val p = cur.pos
+  if (n > src.len - p) {
+    cur = CfioCursor(src.len, false)
+    return Bytes()
+  }
+  cur = CfioCursor(p + n, true)
+  if (n == 0u64) { return Bytes() }
+  var out = Bytes.withCapacity(n)
+  out.append(src.sub(p, n))
+  out
+}
+
+// ---- Request Stream Encoder & Decoder --------------------------------------
+
+fun cfioEncodeReqItem(out: &mut Buf<U8>, req: &HostIoReq) {
+  val k = req.kind
+  if (!cfioIsValidReqKind(k)) { return }
+  cfioPushU8(out, k)
+  if (k == IO_REQ_HTTP) {
+    cfioPushU32Le(out, req.reqId)
+    cfioPushU8(out, req.flags)
+    cfioPushU8(out, req.ownerKind)
+    cfioPushU32Le(out, req.ownerObjId)
+    cfioPushStr32(out, req.strA)
+    cfioPushStr32(out, req.strB)
+    cfioPushBytes32(out, req.payload)
+  } else if (k == IO_REQ_SOCK_CONNECT) {
+    cfioPushU32Le(out, req.reqId)
+    cfioPushU8(out, req.flags)
+    cfioPushU32Le(out, req.ownerObjId)
+    cfioPushStr32(out, req.strA)
+    cfioPushU16Le(out, req.port)
+  } else if (k == IO_REQ_SOCK_SEND) {
+    cfioPushU32Le(out, req.reqId)
+    cfioPushU8(out, req.flags)
+    cfioPushU32Le(out, req.ownerObjId)
+    cfioPushBytes32(out, req.payload)
+  } else if (k == IO_REQ_SOCK_CLOSE) {
+    cfioPushU32Le(out, req.reqId)
+    cfioPushU8(out, req.flags)
+    cfioPushU32Le(out, req.ownerObjId)
+  } else if (k == IO_REQ_LSO_LOAD) {
+    cfioPushU32Le(out, req.reqId)
+    cfioPushU32Le(out, req.ownerObjId)
+    cfioPushStr32(out, req.strA)
+    cfioPushStr32(out, req.strB)
+  } else if (k == IO_REQ_LSO_SAVE) {
+    cfioPushU32Le(out, req.reqId)
+    cfioPushStr32(out, req.strA)
+    cfioPushStr32(out, req.strB)
+    cfioPushBytes32(out, req.payload)
+  } else if (k == IO_REQ_EXT_CALL) {
+    cfioPushU32Le(out, req.reqId)
+    cfioPushStr32(out, req.strA)
+    cfioPushStr32(out, req.strB)
+  } else if (k == IO_REQ_NAV_URL) {
+    cfioPushStr32(out, req.strA)
+    cfioPushStr32(out, req.strB)
+  }
+}
+
+fun cfioEncodeReqs(reqs: &Buf<HostIoReq>): Bytes {
+  var validCount = 0u32
+  for (i in 0u64 until reqs.len) {
+    if (cfioIsValidReqKind(reqs[i].kind)) {
+      validCount = validCount +% 1u32
+    }
+  }
+  var out = Bytes.withCapacity(10u64 + reqs.len * 32u64)
+  cfioPushU32Le(out, CFIO_MAGIC)
+  cfioPushU8(out, CFIO_VERSION)
+  cfioPushU8(out, CFIO_DIR_REQ)
+  cfioPushU32Le(out, validCount)
+  for (i in 0u64 until reqs.len) {
+    cfioEncodeReqItem(out, reqs[i])
+  }
+  out
+}
+
+fun cfioDecodeReqs(src: &Bytes): Buf<HostIoReq> {
+  var out = Buf<HostIoReq>()
+  if (src.len < 10u64) { return out }
+  var cur = CfioCursor(0u64, true)
+  val magic = cfioReadU32Le(src, cur)
+  val ver = cfioReadU8(src, cur)
+  val dir = cfioReadU8(src, cur)
+  val count = cfioReadU32Le(src, cur)
+  if (!cur.ok || magic != CFIO_MAGIC || ver != CFIO_VERSION || dir != CFIO_DIR_REQ) {
+    return out
+  }
+
+  var idx = 0u32
+  while (idx < count && cur.ok && cur.pos < src.len) decreases (count - idx) {
+    idx = idx + 1u32
+    val k = cfioReadU8(src, cur)
+    if (!cur.ok || !cfioIsValidReqKind(k)) { break }
+    if (k == IO_REQ_HTTP) {
+      val reqId = cfioReadU32Le(src, cur)
+      val method = cfioReadU8(src, cur)
+      val ownerKind = cfioReadU8(src, cur)
+      val ownerObjId = cfioReadU32Le(src, cur)
+      val url = cfioReadStr32(src, cur)
+      val contentType = cfioReadStr32(src, cur)
+      val body = cfioReadBytes32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoReq(k, reqId, method, ownerKind, ownerObjId, 0u16, url, contentType, body))
+      }
+    } else if (k == IO_REQ_SOCK_CONNECT) {
+      val reqId = cfioReadU32Le(src, cur)
+      val isXml = cfioReadU8(src, cur)
+      val ownerObjId = cfioReadU32Le(src, cur)
+      val host = cfioReadStr32(src, cur)
+      val port = cfioReadU16Le(src, cur)
+      if (cur.ok) {
+        out.push(HostIoReq(k, reqId, isXml, 0u8, ownerObjId, port, host, "", Bytes()))
+      }
+    } else if (k == IO_REQ_SOCK_SEND) {
+      val reqId = cfioReadU32Le(src, cur)
+      val isXml = cfioReadU8(src, cur)
+      val ownerObjId = cfioReadU32Le(src, cur)
+      val payload = cfioReadBytes32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoReq(k, reqId, isXml, 0u8, ownerObjId, 0u16, "", "", payload))
+      }
+    } else if (k == IO_REQ_SOCK_CLOSE) {
+      val reqId = cfioReadU32Le(src, cur)
+      val isXml = cfioReadU8(src, cur)
+      val ownerObjId = cfioReadU32Le(src, cur)
+      if (cur.ok) {
+        out.push(HostIoReq(k, reqId, isXml, 0u8, ownerObjId, 0u16, "", "", Bytes()))
+      }
+    } else if (k == IO_REQ_LSO_LOAD) {
+      val reqId = cfioReadU32Le(src, cur)
+      val ownerObjId = cfioReadU32Le(src, cur)
+      val name = cfioReadStr32(src, cur)
+      val localPath = cfioReadStr32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoReq(k, reqId, 0u8, 0u8, ownerObjId, 0u16, name, localPath, Bytes()))
+      }
+    } else if (k == IO_REQ_LSO_SAVE) {
+      val reqId = cfioReadU32Le(src, cur)
+      val name = cfioReadStr32(src, cur)
+      val localPath = cfioReadStr32(src, cur)
+      val solBytes = cfioReadBytes32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoReq(k, reqId, 0u8, 0u8, 0u32, 0u16, name, localPath, solBytes))
+      }
+    } else if (k == IO_REQ_EXT_CALL) {
+      val reqId = cfioReadU32Le(src, cur)
+      val fnName = cfioReadStr32(src, cur)
+      val argsJson = cfioReadStr32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoReq(k, reqId, 0u8, 0u8, 0u32, 0u16, fnName, argsJson, Bytes()))
+      }
+    } else if (k == IO_REQ_NAV_URL) {
+      val url = cfioReadStr32(src, cur)
+      val window = cfioReadStr32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoReq(k, 0u32, 0u8, 0u8, 0u32, 0u16, url, window, Bytes()))
+      }
+    }
+  }
+  out
+}
+
+// ---- Response Stream Encoder & Decoder -------------------------------------
+
+fun cfioEncodeRespItem(out: &mut Buf<U8>, resp: &HostIoResp) {
+  val k = resp.kind
+  if (!cfioIsValidRespKind(k)) { return }
+  cfioPushU8(out, k)
+  if (k == IO_RESP_HTTP) {
+    cfioPushU32Le(out, resp.reqId)
+    cfioPushU8(out, resp.ownerKind)
+    cfioPushU32Le(out, resp.ownerObjId)
+    cfioPushU16Le(out, resp.statusCode)
+    cfioPushU8(out, resp.flag)
+    cfioPushStr32(out, resp.text)
+    cfioPushBytes32(out, resp.payload)
+  } else if (k == IO_RESP_SOCK_EVENT) {
+    cfioPushU32Le(out, resp.reqId)
+    cfioPushU8(out, resp.ownerKind)
+    cfioPushU32Le(out, resp.ownerObjId)
+    cfioPushU8(out, resp.flag)
+    cfioPushBytes32(out, resp.payload)
+  } else if (k == IO_RESP_LSO_DATA) {
+    cfioPushU32Le(out, resp.reqId)
+    cfioPushU32Le(out, resp.ownerObjId)
+    cfioPushU8(out, resp.flag)
+    cfioPushBytes32(out, resp.payload)
+  } else if (k == IO_RESP_EXT_RESULT) {
+    cfioPushU32Le(out, resp.reqId)
+    cfioPushU8(out, resp.flag)
+    cfioPushStr32(out, resp.text)
+  }
+}
+
+fun cfioEncodeResps(resps: &Buf<HostIoResp>): Bytes {
+  var validCount = 0u32
+  for (i in 0u64 until resps.len) {
+    if (cfioIsValidRespKind(resps[i].kind)) {
+      validCount = validCount +% 1u32
+    }
+  }
+  var out = Bytes.withCapacity(10u64 + resps.len * 32u64)
+  cfioPushU32Le(out, CFIO_MAGIC)
+  cfioPushU8(out, CFIO_VERSION)
+  cfioPushU8(out, CFIO_DIR_RESP)
+  cfioPushU32Le(out, validCount)
+  for (i in 0u64 until resps.len) {
+    cfioEncodeRespItem(out, resps[i])
+  }
+  out
+}
+
+fun cfioDecodeResps(src: &Bytes): Buf<HostIoResp> {
+  var out = Buf<HostIoResp>()
+  if (src.len < 10u64) { return out }
+  var cur = CfioCursor(0u64, true)
+  val magic = cfioReadU32Le(src, cur)
+  val ver = cfioReadU8(src, cur)
+  val dir = cfioReadU8(src, cur)
+  val count = cfioReadU32Le(src, cur)
+  if (!cur.ok || magic != CFIO_MAGIC || ver != CFIO_VERSION || dir != CFIO_DIR_RESP) {
+    return out
+  }
+
+  var idx = 0u32
+  while (idx < count && cur.ok && cur.pos < src.len) decreases (count - idx) {
+    idx = idx + 1u32
+    val k = cfioReadU8(src, cur)
+    if (!cur.ok || !cfioIsValidRespKind(k)) { break }
+    if (k == IO_RESP_HTTP) {
+      val reqId = cfioReadU32Le(src, cur)
+      val ownerKind = cfioReadU8(src, cur)
+      val ownerObjId = cfioReadU32Le(src, cur)
+      val statusCode = cfioReadU16Le(src, cur)
+      val okFlag = cfioReadU8(src, cur)
+      val finalUrl = cfioReadStr32(src, cur)
+      val body = cfioReadBytes32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoResp(k, reqId, ownerKind, ownerObjId, statusCode, okFlag, finalUrl, body))
+      }
+    } else if (k == IO_RESP_SOCK_EVENT) {
+      val reqId = cfioReadU32Le(src, cur)
+      val isXml = cfioReadU8(src, cur)
+      val ownerObjId = cfioReadU32Le(src, cur)
+      val evKind = cfioReadU8(src, cur)
+      val payload = cfioReadBytes32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoResp(k, reqId, isXml, ownerObjId, 0u16, evKind, "", payload))
+      }
+    } else if (k == IO_RESP_LSO_DATA) {
+      val reqId = cfioReadU32Le(src, cur)
+      val ownerObjId = cfioReadU32Le(src, cur)
+      val found = cfioReadU8(src, cur)
+      val solBytes = cfioReadBytes32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoResp(k, reqId, 0u8, ownerObjId, 0u16, found, "", solBytes))
+      }
+    } else if (k == IO_RESP_EXT_RESULT) {
+      val reqId = cfioReadU32Le(src, cur)
+      val okFlag = cfioReadU8(src, cur)
+      val resultStr = cfioReadStr32(src, cur)
+      if (cur.ok) {
+        out.push(HostIoResp(k, reqId, 0u8, 0u32, 0u16, okFlag, resultStr, Bytes()))
+      }
+    }
+  }
+  out
+}

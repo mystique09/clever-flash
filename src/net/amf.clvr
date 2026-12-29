@@ -1,0 +1,1679 @@
+package clever_flash
+
+import self.core.*
+import self.vm.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — Complete AMF0, AMF3, ByteArray Object & `.sol` LSO Codec
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Implements Adobe Action Message Format 0 (AMF0), Action Message Format 3
+// (AMF3), Flash Local SharedObject `.sol` ("TCSO") binary storage, ByteArray
+// `writeObject`/`readObject`, and AMF Remoting RPC packet framing directly
+// over CleverFlash's flat-arena `VmHeap` (`Value64` + `VmObject` + `VmXmlStore`).
+// ============================================================================
+
+// ---- Encoding & Limit Constants --------------------------------------------
+
+const AMF_ENCODING_AMF0: U8 = 0u8
+const AMF_ENCODING_AMF3: U8 = 3u8
+
+const AMF_MAX_DEPTH: U32 = 64u32
+
+const AMF3_INT29_MIN: I32 = -268435456i32 // -(1 << 28)
+const AMF3_INT29_MAX: I32 = 268435455i32  //  (1 << 28) - 1
+
+// ---- AMF0 Type Markers (0x00..0x11) ----------------------------------------
+
+const AMF0_NUMBER: U8       = 0x00u8
+const AMF0_BOOLEAN: U8      = 0x01u8
+const AMF0_STRING: U8       = 0x02u8
+const AMF0_OBJECT: U8       = 0x03u8
+const AMF0_MOVIECLIP: U8    = 0x04u8 // reserved
+const AMF0_NULL: U8         = 0x05u8
+const AMF0_UNDEFINED: U8    = 0x06u8
+const AMF0_REFERENCE: U8    = 0x07u8
+const AMF0_ECMA_ARRAY: U8   = 0x08u8
+const AMF0_OBJECT_END: U8   = 0x09u8
+const AMF0_STRICT_ARRAY: U8 = 0x0Au8
+const AMF0_DATE: U8         = 0x0Bu8
+const AMF0_LONG_STRING: U8  = 0x0Cu8
+const AMF0_UNSUPPORTED: U8  = 0x0Du8
+const AMF0_RECORDSET: U8    = 0x0Eu8 // reserved
+const AMF0_XML_DOCUMENT: U8 = 0x0Fu8
+const AMF0_TYPED_OBJECT: U8 = 0x10u8
+const AMF0_AVMPLUS: U8      = 0x11u8
+
+// ---- AMF3 Type Markers (0x00..0x11) ----------------------------------------
+
+const AMF3_UNDEFINED: U8     = 0x00u8
+const AMF3_NULL: U8          = 0x01u8
+const AMF3_FALSE: U8         = 0x02u8
+const AMF3_TRUE: U8          = 0x03u8
+const AMF3_INTEGER: U8       = 0x04u8
+const AMF3_DOUBLE: U8        = 0x05u8
+const AMF3_STRING: U8        = 0x06u8
+const AMF3_XML_DOC: U8       = 0x07u8
+const AMF3_DATE: U8          = 0x08u8
+const AMF3_ARRAY: U8         = 0x09u8
+const AMF3_OBJECT: U8        = 0x0Au8
+const AMF3_XML: U8           = 0x0Bu8
+const AMF3_BYTEARRAY: U8     = 0x0Cu8
+const AMF3_VECTOR_INT: U8    = 0x0Du8
+const AMF3_VECTOR_UINT: U8   = 0x0Eu8
+const AMF3_VECTOR_DOUBLE: U8 = 0x0Fu8
+const AMF3_VECTOR_OBJECT: U8 = 0x10u8
+const AMF3_DICTIONARY: U8    = 0x11u8
+
+// ---- Pure BV-Provable Helpers (Wave 6B Formal Verification) ----------------
+
+fun amf3U29ByteCount(v: U32): U32 =
+  if (v < 0x80u32) { 1u32 }
+  else if (v < 0x4000u32) { 2u32 }
+  else if (v < 0x200000u32) { 3u32 }
+  else { 4u32 }
+
+fun amf3MaskU29(v: U32): U32 = v & 0x1FFFFFFFu32
+
+fun amf0IsValidMarker(m: U8): Bool = m <= 0x11u8
+
+fun amf3IsValidMarker(m: U8): Bool = m <= 0x11u8
+
+// ---- Codec Cursor & Reference Table State ----------------------------------
+
+data AmfCursor(val pos: U64, val ok: Bool)
+
+fun amfCursorNew(pos: U64): AmfCursor = AmfCursor(pos, true)
+
+data Amf3Traits(
+  val className: String,
+  val isDynamic: Bool,
+  val isExternalizable: Bool,
+  val sealedProps: Buf<String>
+)
+
+data Amf3State(
+  val strRefs: Buf<String>,
+  val objRefs: Buf<U32>,
+  val traitRefs: Buf<Amf3Traits>
+)
+
+fun amf3StateNew(): Amf3State =
+  Amf3State(Buf<String>(), Buf<U32>(), Buf<Amf3Traits>())
+
+data Amf0State(
+  val objRefs: Buf<U32>,
+  val st3: Amf3State
+)
+
+fun amf0StateNew(): Amf0State = Amf0State(Buf<U32>(), amf3StateNew())
+
+// ---- AMF Remoting RPC Packet Types -----------------------------------------
+
+data AmfRpcHeader(
+  val name: String,
+  val mustUnderstand: Bool,
+  val value: U64
+)
+
+data AmfRpcMessage(
+  val targetUri: String,
+  val responseUri: String,
+  val value: U64
+)
+
+data AmfRpcPacket(
+  val ok: Bool,
+  val version: U16,
+  val headers: Buf<AmfRpcHeader>,
+  val messages: Buf<AmfRpcMessage>
+)
+
+// ---- Local String & Big-Endian Binary Helpers ------------------------------
+
+private fun amfStrEq(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  if (ba.len != bb.len) { return false }
+  for (i in 0u64 until ba.len) {
+    if (ba[i] != bb[i]) { return false }
+  }
+  true
+}
+
+private fun amfStrEqLit(a: &String, lit: &Bytes): Bool {
+  val ba = a.utf8
+  if (ba.len != lit.len) { return false }
+  for (i in 0u64 until ba.len) {
+    if (ba[i] != lit[i]) { return false }
+  }
+  true
+}
+
+private fun amfTryParseArrayIdx(s: &String): I32 {
+  val b = s.utf8
+  if (b.len == 0u64 || b.len > 9u64) { return -1i32 }
+  if (b.len > 1u64 && b[0u64] == 48u8) { return -1i32 }
+  var acc = 0i32
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8) { return -1i32 }
+    acc = acc * 10i32 + (c - 48u8).toI32()
+  }
+  acc
+}
+
+private fun amfU32ToDecimalStr(v: U32): String {
+  var sb = stringBuilder()
+  sb.addU64(v.toU64())
+  sb.build()
+}
+
+private fun amfEncodeDictKey(heap: &mut VmHeap, keyVal: U64): U32 {
+  if (valTag(keyVal) == VAL_TAG_OBJ) {
+    var sb = stringBuilder()
+    sb.add("__obj_")
+    sb.addU64(valPayloadU32(keyVal).toU64())
+    return vmIntern(heap, sb.build())
+  }
+  vmIntern(heap, vmToString(heap, keyVal, VM_MODE_AS3))
+}
+
+private fun amfDecodeDictKey(heap: &VmHeap, keyStrId: U32): U64 {
+  val s = vmGetStr(heap, keyStrId)
+  val b = s.utf8
+  if (b.len > 6u64 && b[0u64] == 95u8 && b[1u64] == 95u8 && b[2u64] == 111u8 &&
+      b[3u64] == 98u8 && b[4u64] == 106u8 && b[5u64] == 95u8) {
+    var id = 0u32
+    var ok = true
+    for (i in 6u64 until b.len) {
+      if (b[i] < 48u8 || b[i] > 57u8) { ok = false; break }
+      id = id * 10u32 + (b[i] - 48u8).toU32()
+    }
+    if (ok) { return valObj(id) }
+  }
+  valStr(keyStrId)
+}
+
+private fun amfValFromUint32(v: U32): U64 =
+  if (v <= 0x7FFFFFFFu32) { valInt32(v.truncI32()) } else { valFromF64(v.toF64()) }
+
+private fun amfExtractVectorElemType(clsName: &String): String {
+  // Matches `Vector.<ElemType>` -> `ElemType`; falls back to `*`.
+  val b = clsName.utf8
+  if (b.len > 9u64 &&
+      b[0u64] == 86u8 && b[1u64] == 101u8 && b[2u64] == 99u8 &&
+      b[3u64] == 116u8 && b[4u64] == 111u8 && b[5u64] == 114u8 &&
+      b[6u64] == 46u8 && b[7u64] == 60u8 && b[b.len - 1u64] == 62u8) {
+    val inner = fromUtf8Lossy(b.sub(8u64, b.len - 9u64))
+    if (amfStrEqLit(inner, b"Object") || amfStrEqLit(inner, b"*")) { return "*" }
+    return inner
+  }
+  "*"
+}
+
+private fun amfSerializeXmlObj(heap: &VmHeap, oid: U32): String {
+  val h = vmObjNativeHandle(heap, oid)
+  if (h == NO_HANDLE || h == XML_NO_NODE || heap.xmlStoreBuf.len == 0u64) { return "" }
+  xmlToXmlString(heap.xmlStoreBuf[0u64], h)
+}
+
+private fun amfPushU8(out: &mut Buf<U8>, v: U8) {
+  out.push(v)
+}
+
+private fun amfPushU16Be(out: &mut Buf<U8>, v: U16) {
+  out.push(((v >> 8u16) & 0xFFu16).truncU8())
+  out.push((v & 0xFFu16).truncU8())
+}
+
+private fun amfPushU32Be(out: &mut Buf<U8>, v: U32) {
+  out.push(((v >> 24u32) & 0xFFu32).truncU8())
+  out.push(((v >> 16u32) & 0xFFu32).truncU8())
+  out.push(((v >> 8u32) & 0xFFu32).truncU8())
+  out.push((v & 0xFFu32).truncU8())
+}
+
+private fun amfPushI32Be(out: &mut Buf<U8>, v: I32) {
+  amfPushU32Be(out, v.truncU32())
+}
+
+private fun amfPushF64Be(out: &mut Buf<U8>, v: F64) {
+  val bits = v.toBits()
+  out.push(((bits >> 56u64) & 0xFFu64).truncU8())
+  out.push(((bits >> 48u64) & 0xFFu64).truncU8())
+  out.push(((bits >> 40u64) & 0xFFu64).truncU8())
+  out.push(((bits >> 32u64) & 0xFFu64).truncU8())
+  out.push(((bits >> 24u64) & 0xFFu64).truncU8())
+  out.push(((bits >> 16u64) & 0xFFu64).truncU8())
+  out.push(((bits >> 8u64) & 0xFFu64).truncU8())
+  out.push((bits & 0xFFu64).truncU8())
+}
+
+private fun amfPatchU32Be(out: &mut Buf<U8>, offset: U64, v: U32) {
+  if (offset + 4u64 > out.len) { return }
+  out[offset] = ((v >> 24u32) & 0xFFu32).truncU8()
+  out[offset + 1u64] = ((v >> 16u32) & 0xFFu32).truncU8()
+  out[offset + 2u64] = ((v >> 8u32) & 0xFFu32).truncU8()
+  out[offset + 3u64] = (v & 0xFFu32).truncU8()
+}
+
+private fun amfReadU8(src: &Bytes, cur: &mut AmfCursor): U8 {
+  if (!cur.ok || cur.pos >= src.len) {
+    cur = AmfCursor(src.len, false)
+    return 0u8
+  }
+  val v = src[cur.pos]
+  cur = AmfCursor(cur.pos + 1u64, true)
+  v
+}
+
+private fun amfReadU16Be(src: &Bytes, cur: &mut AmfCursor): U16 {
+  val p = cur.pos
+  if (!cur.ok || p + 2u64 > src.len) {
+    cur = AmfCursor(src.len, false)
+    return 0u16
+  }
+  val v = (src[p].toU16() << 8u16) | src[p + 1u64].toU16()
+  cur = AmfCursor(p + 2u64, true)
+  v
+}
+
+private fun amfReadU32Be(src: &Bytes, cur: &mut AmfCursor): U32 {
+  val p = cur.pos
+  if (!cur.ok || p + 4u64 > src.len) {
+    cur = AmfCursor(src.len, false)
+    return 0u32
+  }
+  val v = (src[p].toU32() << 24u32) |
+    (src[p + 1u64].toU32() << 16u32) |
+    (src[p + 2u64].toU32() << 8u32) |
+    src[p + 3u64].toU32()
+  cur = AmfCursor(p + 4u64, true)
+  v
+}
+
+private fun amfReadI32Be(src: &Bytes, cur: &mut AmfCursor): I32 =
+  amfReadU32Be(src, cur).truncI32()
+
+private fun amfReadF64Be(src: &Bytes, cur: &mut AmfCursor): F64 {
+  val p = cur.pos
+  if (!cur.ok || p + 8u64 > src.len) {
+    cur = AmfCursor(src.len, false)
+    return 0.0f64
+  }
+  val bits =
+    (src[p].toU64() << 56u64) |
+    (src[p + 1u64].toU64() << 48u64) |
+    (src[p + 2u64].toU64() << 40u64) |
+    (src[p + 3u64].toU64() << 32u64) |
+    (src[p + 4u64].toU64() << 24u64) |
+    (src[p + 5u64].toU64() << 16u64) |
+    (src[p + 6u64].toU64() << 8u64) |
+    src[p + 7u64].toU64()
+  cur = AmfCursor(p + 8u64, true)
+  F64.fromBits(bits)
+}
+
+private fun amfReadUtf8(src: &Bytes, cur: &mut AmfCursor, byteLen: U64): String {
+  if (!cur.ok) { return "" }
+  val p = cur.pos
+  if (byteLen > src.len - p) {
+    cur = AmfCursor(src.len, false)
+    return ""
+  }
+  cur = AmfCursor(p + byteLen, true)
+  if (byteLen == 0u64) { "" } else { fromUtf8Lossy(src.sub(p, byteLen)) }
+}
+
+// ---- AMF3 U29 Variable-Length Integer Codec --------------------------------
+
+// Encodes a 29-bit unsigned integer per Adobe AMF3 spec §1.3.1 (4th byte uses all 8 bits!).
+fun writeAmf3U29(out: &mut Buf<U8>, vIn: U32) {
+  val v = amf3MaskU29(vIn)
+  if (v < 0x80u32) {
+    out.push(v.truncU8())
+  } else if (v < 0x4000u32) {
+    out.push((((v >> 7u32) & 0x7Fu32) | 0x80u32).truncU8())
+    out.push((v & 0x7Fu32).truncU8())
+  } else if (v < 0x200000u32) {
+    out.push((((v >> 14u32) & 0x7Fu32) | 0x80u32).truncU8())
+    out.push((((v >> 7u32) & 0x7Fu32) | 0x80u32).truncU8())
+    out.push((v & 0x7Fu32).truncU8())
+  } else {
+    out.push((((v >> 22u32) & 0x7Fu32) | 0x80u32).truncU8())
+    out.push((((v >> 15u32) & 0x7Fu32) | 0x80u32).truncU8())
+    out.push((((v >> 8u32) & 0x7Fu32) | 0x80u32).truncU8())
+    out.push((v & 0xFFu32).truncU8())
+  }
+}
+
+// Decodes a 29-bit unsigned integer per Adobe AMF3 spec §1.3.1 (4th byte uses all 8 bits!).
+fun readAmf3U29(src: &Bytes, cur: &mut AmfCursor): U32 {
+  val b0 = amfReadU8(src, cur).toU32()
+  if (!cur.ok || (b0 & 0x80u32) == 0u32) { return b0 }
+  var acc = b0 & 0x7Fu32
+
+  val b1 = amfReadU8(src, cur).toU32()
+  if (!cur.ok || (b1 & 0x80u32) == 0u32) { return (acc << 7u32) | b1 }
+  acc = (acc << 7u32) | (b1 & 0x7Fu32)
+
+  val b2 = amfReadU8(src, cur).toU32()
+  if (!cur.ok || (b2 & 0x80u32) == 0u32) { return (acc << 7u32) | b2 }
+  acc = (acc << 7u32) | (b2 & 0x7Fu32)
+
+  val b3 = amfReadU8(src, cur).toU32()
+  (acc << 8u32) | b3
+}
+
+// ---- AMF3 Reference Table Lookups ------------------------------------------
+
+private fun amf3FindStrRef(st: &Amf3State, s: &String): I32 {
+  for (i in 0u64 until st.strRefs.len) {
+    if (amfStrEq(st.strRefs[i], s)) { return i.truncI32() }
+  }
+  -1i32
+}
+
+private fun amf3FindObjRef(st: &Amf3State, oid: U32): I32 {
+  for (i in 0u64 until st.objRefs.len) {
+    if (st.objRefs[i] == oid) { return i.truncI32() }
+  }
+  -1i32
+}
+
+private fun amf3FindDynamicTraitRef(st: &Amf3State, clsName: &String): I32 {
+  for (i in 0u64 until st.traitRefs.len) {
+    val t = st.traitRefs[i].share()
+    if (t.isDynamic && !t.isExternalizable && t.sealedProps.len == 0u64 && amfStrEq(t.className, clsName)) {
+      return i.truncI32()
+    }
+  }
+  -1i32
+}
+
+private fun amf0FindObjRef(st: &Amf0State, oid: U32): I32 {
+  for (i in 0u64 until st.objRefs.len) {
+    if (st.objRefs[i] == oid) { return i.truncI32() }
+  }
+  -1i32
+}
+
+// ---- AMF3 String Codec (UTF-8-vr with Reference Table) ---------------------
+
+fun writeAmf3String(out: &mut Buf<U8>, s: &String, st: &mut Amf3State) {
+  val b = s.utf8
+  if (b.len == 0u64) {
+    // Empty string is NEVER added to the AMF3 string reference table!
+    writeAmf3U29(out, 1u32)
+    return
+  }
+  val refIdx = amf3FindStrRef(st, s)
+  if (refIdx >= 0i32) {
+    writeAmf3U29(out, refIdx.truncU32() << 1u32)
+    return
+  }
+  st.strRefs.push(s.share())
+  val hdr = (b.len.truncU32() << 1u32) | 1u32
+  writeAmf3U29(out, hdr)
+  out.append(b)
+}
+
+fun readAmf3String(src: &Bytes, cur: &mut AmfCursor, st: &mut Amf3State): String {
+  val hdr = readAmf3U29(src, cur)
+  if (!cur.ok) { return "" }
+  if ((hdr & 1u32) == 0u32) {
+    val idx = (hdr >> 1u32).toU64()
+    if (idx < st.strRefs.len) { return st.strRefs[idx].share() }
+    cur = AmfCursor(cur.pos, false)
+    return ""
+  }
+  val byteLen = (hdr >> 1u32).toU64()
+  if (byteLen == 0u64) { return "" }
+  val s = amfReadUtf8(src, cur, byteLen)
+  if (cur.ok) {
+    st.strRefs.push(s.share())
+  }
+  s
+}
+
+// ============================================================================
+// AMF3 Encoder & Decoder
+// ============================================================================
+
+fun amf3WriteValueWithState(
+  heap: &VmHeap,
+  v: U64,
+  out: &mut Buf<U8>,
+  st: &mut Amf3State,
+  depthLimit: U32
+) decreases (depthLimit) {
+  val tag = valTag(v)
+  if (tag == VAL_TAG_UNDEF) {
+    amfPushU8(out, AMF3_UNDEFINED)
+    return
+  }
+  if (tag == VAL_TAG_NULL) {
+    amfPushU8(out, AMF3_NULL)
+    return
+  }
+  if (tag == VAL_TAG_BOOL) {
+    amfPushU8(out, if (valPayloadBool(v)) { AMF3_TRUE } else { AMF3_FALSE })
+    return
+  }
+  if (tag == VAL_TAG_INT32) {
+    val iv = valPayloadI32(v)
+    if (iv >= AMF3_INT29_MIN && iv <= AMF3_INT29_MAX) {
+      amfPushU8(out, AMF3_INTEGER)
+      writeAmf3U29(out, amf3MaskU29(iv.truncU32()))
+    } else {
+      amfPushU8(out, AMF3_DOUBLE)
+      amfPushF64Be(out, iv.toF64())
+    }
+    return
+  }
+  if (tag == VAL_TAG_NUM) {
+    amfPushU8(out, AMF3_DOUBLE)
+    amfPushF64Be(out, valAsF64(v))
+    return
+  }
+  if (tag == VAL_TAG_STR) {
+    val s = vmGetStr(heap, valPayloadU32(v))
+    amfPushU8(out, AMF3_STRING)
+    writeAmf3String(out, s, st)
+    return
+  }
+  if (tag != VAL_TAG_OBJ || depthLimit == 0u32) {
+    amfPushU8(out, AMF3_UNDEFINED)
+    return
+  }
+
+  val oid = valPayloadU32(v)
+  if (!vmObjValid(heap, oid)) {
+    amfPushU8(out, AMF3_NULL)
+    return
+  }
+  val kind = vmObjKind(heap, oid)
+  if (kind == OBJ_FUNCTION) {
+    amfPushU8(out, AMF3_UNDEFINED)
+    return
+  }
+
+  val refIdx = amf3FindObjRef(st, oid)
+
+  // Date (0x08)
+  if (kind == OBJ_DATE) {
+    amfPushU8(out, AMF3_DATE)
+    if (refIdx >= 0i32) {
+      writeAmf3U29(out, refIdx.truncU32() << 1u32)
+      return
+    }
+    st.objRefs.push(oid)
+    writeAmf3U29(out, 1u32)
+    val tv = vmGetPropByName(heap, oid, "__time", false)
+    val ms = if (valTag(tv) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, tv, VM_MODE_AS3) }
+    amfPushF64Be(out, ms)
+    return
+  }
+
+  // XML (0x0B) & XMLDocument (0x07)
+  if (kind == OBJ_XML) {
+    val clsId = vmObjClassName(heap, oid)
+    val isDoc = clsId != NO_STR && amfStrEqLit(vmGetStr(heap, clsId), b"XMLDocument")
+    amfPushU8(out, if (isDoc) { AMF3_XML_DOC } else { AMF3_XML })
+    if (refIdx >= 0i32) {
+      writeAmf3U29(out, refIdx.truncU32() << 1u32)
+      return
+    }
+    st.objRefs.push(oid)
+    val xmlStr = amfSerializeXmlObj(heap, oid)
+    val xb = xmlStr.utf8
+    writeAmf3U29(out, (xb.len.truncU32() << 1u32) | 1u32)
+    out.append(xb)
+    return
+  }
+
+  // ByteArray (0x0C)
+  if (kind == OBJ_BYTEARRAY) {
+    amfPushU8(out, AMF3_BYTEARRAY)
+    if (refIdx >= 0i32) {
+      writeAmf3U29(out, refIdx.truncU32() << 1u32)
+      return
+    }
+    st.objRefs.push(oid)
+    val raw = vmBaToBytes(heap, vmObjNativeHandle(heap, oid))
+    writeAmf3U29(out, (raw.len.truncU32() << 1u32) | 1u32)
+    out.append(raw)
+    return
+  }
+
+  // Vector.<int | uint | Number | Object> (0x0D..0x10)
+  if (kind == OBJ_VECTOR) {
+    val clsId = vmObjClassName(heap, oid)
+    val clsName = if (clsId != NO_STR) { vmGetStr(heap, clsId) } else { "Vector.<*>" }
+    val marker = if (amfStrEqLit(clsName, b"Vector.<int>")) {
+      AMF3_VECTOR_INT
+    } else if (amfStrEqLit(clsName, b"Vector.<uint>")) {
+      AMF3_VECTOR_UINT
+    } else if (amfStrEqLit(clsName, b"Vector.<Number>")) {
+      AMF3_VECTOR_DOUBLE
+    } else {
+      AMF3_VECTOR_OBJECT
+    }
+    amfPushU8(out, marker)
+    if (refIdx >= 0i32) {
+      writeAmf3U29(out, refIdx.truncU32() << 1u32)
+      return
+    }
+    st.objRefs.push(oid)
+    val count = vmArrayLen(heap, oid)
+    writeAmf3U29(out, (count << 1u32) | 1u32)
+    val fixedVal = vmGetPropByName(heap, oid, "__fixed", false)
+    val fixedByte = if (valTag(fixedVal) == VAL_TAG_BOOL && valPayloadBool(fixedVal)) { 1u8 } else { 0u8 }
+    amfPushU8(out, fixedByte)
+    if (marker == AMF3_VECTOR_INT) {
+      for (i in 0u32 until count) {
+        amfPushI32Be(out, vmToInt32(heap, vmGetElem(heap, oid, i)))
+      }
+    } else if (marker == AMF3_VECTOR_UINT) {
+      for (i in 0u32 until count) {
+        amfPushU32Be(out, vmToUint32(heap, vmGetElem(heap, oid, i)))
+      }
+    } else if (marker == AMF3_VECTOR_DOUBLE) {
+      for (i in 0u32 until count) {
+        amfPushF64Be(out, vmToF64(heap, vmGetElem(heap, oid, i), VM_MODE_AS3))
+      }
+    } else {
+      val elemType = amfExtractVectorElemType(clsName)
+      writeAmf3String(out, elemType, st)
+      for (i in 0u32 until count) {
+        amf3WriteValueWithState(heap, vmGetElem(heap, oid, i), out, st, depthLimit - 1u32)
+      }
+    }
+    return
+  }
+
+  // Dictionary (0x11)
+  if (kind == OBJ_DICTIONARY) {
+    amfPushU8(out, AMF3_DICTIONARY)
+    if (refIdx >= 0i32) {
+      writeAmf3U29(out, refIdx.truncU32() << 1u32)
+      return
+    }
+    st.objRefs.push(oid)
+    val keys = vmEnumPropKeys(heap, oid, false)
+    writeAmf3U29(out, (keys.len.truncU32() << 1u32) | 1u32)
+    val wkVal = vmGetPropByName(heap, oid, "__weakKeys", false)
+    val wkByte = if (valTag(wkVal) == VAL_TAG_BOOL && valPayloadBool(wkVal)) { 1u8 } else { 0u8 }
+    amfPushU8(out, wkByte)
+    for (i in 0u64 until keys.len) {
+      val kStrId = keys[i]
+      val dk = amfDecodeDictKey(heap, kStrId)
+      val dv = vmGetPropOwn(heap, oid, kStrId, false)
+      amf3WriteValueWithState(heap, dk, out, st, depthLimit - 1u32)
+      amf3WriteValueWithState(heap, dv, out, st, depthLimit - 1u32)
+    }
+    return
+  }
+
+  // Array (0x09): dense + associative
+  if (kind == OBJ_ARRAY) {
+    amfPushU8(out, AMF3_ARRAY)
+    if (refIdx >= 0i32) {
+      writeAmf3U29(out, refIdx.truncU32() << 1u32)
+      return
+    }
+    st.objRefs.push(oid)
+    val denseLen = vmArrayLen(heap, oid)
+    writeAmf3U29(out, (denseLen << 1u32) | 1u32)
+    val assocKeys = vmEnumPropKeys(heap, oid, false)
+    for (i in 0u64 until assocKeys.len) {
+      val kStrId = assocKeys[i]
+      val kName = vmGetStr(heap, kStrId)
+      if (kName.utf8.len > 0u64) {
+        writeAmf3String(out, kName, st)
+        amf3WriteValueWithState(heap, vmGetPropOwn(heap, oid, kStrId, false), out, st, depthLimit - 1u32)
+      }
+    }
+    // Empty string terminates associative portion
+    writeAmf3String(out, "", st)
+    for (i in 0u32 until denseLen) {
+      amf3WriteValueWithState(heap, vmGetElem(heap, oid, i), out, st, depthLimit - 1u32)
+    }
+    return
+  }
+
+  // Object (0x0A): dynamic + class alias traits
+  amfPushU8(out, AMF3_OBJECT)
+  if (refIdx >= 0i32) {
+    writeAmf3U29(out, refIdx.truncU32() << 1u32)
+    return
+  }
+  st.objRefs.push(oid)
+
+  val clsId = vmObjClassName(heap, oid)
+  val rawCls = if (clsId != NO_STR) { vmGetStr(heap, clsId) } else { "" }
+  val aliasName = if (amfStrEqLit(rawCls, b"Object")) { "" } else { rawCls }
+
+  val tRefIdx = amf3FindDynamicTraitRef(st, aliasName)
+  if (tRefIdx >= 0i32) {
+    writeAmf3U29(out, (tRefIdx.truncU32() << 2u32) | 1u32)
+  } else {
+    st.traitRefs.push(Amf3Traits(aliasName.share(), true, false, Buf<String>()))
+    // 0x0B = bit0(1: inline obj) | bit1(1: inline traits) | bit2(0: not ext) | bit3(1: dynamic) | sealed=0
+    writeAmf3U29(out, 0x0Bu32)
+    writeAmf3String(out, aliasName, st)
+  }
+
+  val propKeys = vmEnumPropKeys(heap, oid, false)
+  for (i in 0u64 until propKeys.len) {
+    val kStrId = propKeys[i]
+    val kName = vmGetStr(heap, kStrId)
+    if (kName.utf8.len > 0u64) {
+      writeAmf3String(out, kName, st)
+      amf3WriteValueWithState(heap, vmGetPropOwn(heap, oid, kStrId, false), out, st, depthLimit - 1u32)
+    }
+  }
+  // Empty string terminates dynamic members
+  writeAmf3String(out, "", st)
+}
+
+fun amf3WriteValue(heap: &VmHeap, v: U64, out: &mut Buf<U8>) {
+  var st = amf3StateNew()
+  amf3WriteValueWithState(heap, v, out, st, AMF_MAX_DEPTH)
+}
+
+private fun amf3LookupObjRef(st: &Amf3State, cur: &mut AmfCursor, hdr: U32): U64 {
+  val idx = (hdr >> 1u32).toU64()
+  if (idx < st.objRefs.len) { return valObj(st.objRefs[idx]) }
+  cur = AmfCursor(cur.pos, false)
+  valUndefined()
+}
+
+fun amf3ReadValueWithState(
+  heap: &mut VmHeap,
+  src: &Bytes,
+  cur: &mut AmfCursor,
+  st: &mut Amf3State,
+  depthLimit: U32
+): U64 decreases (depthLimit) {
+  if (!cur.ok || cur.pos >= src.len || depthLimit == 0u32) {
+    cur = AmfCursor(cur.pos, false)
+    return valUndefined()
+  }
+  val marker = amfReadU8(src, cur)
+  if (!cur.ok) { return valUndefined() }
+
+  if (marker == AMF3_UNDEFINED) { return valUndefined() }
+  if (marker == AMF3_NULL) { return valNull() }
+  if (marker == AMF3_FALSE) { return valBool(false) }
+  if (marker == AMF3_TRUE) { return valBool(true) }
+
+  if (marker == AMF3_INTEGER) {
+    val raw = readAmf3U29(src, cur)
+    return valInt32(signExtendU32(amf3MaskU29(raw), 29u32))
+  }
+
+  if (marker == AMF3_DOUBLE) {
+    return valFromF64(amfReadF64Be(src, cur))
+  }
+
+  if (marker == AMF3_STRING) {
+    val s = readAmf3String(src, cur, st)
+    val sid = vmIntern(heap, s)
+    return valStr(sid)
+  }
+
+  // XMLDocument (0x07) & XML (0x0B)
+  if (marker == AMF3_XML_DOC || marker == AMF3_XML) {
+    val hdr = readAmf3U29(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    if ((hdr & 1u32) == 0u32) {
+      return amf3LookupObjRef(st, cur, hdr)
+    }
+    val byteLen = (hdr >> 1u32).toU64()
+    val xmlStr = amfReadUtf8(src, cur, byteLen)
+    if (!cur.ok) { return valUndefined() }
+    val nid = vmXmlParseOrText(heap, xmlStr, true)
+    val clsName = if (marker == AMF3_XML_DOC) { "XMLDocument" } else { "XML" }
+    val clsId = vmIntern(heap, clsName)
+    val oid = vmAllocObj(heap, OBJ_XML, NO_OBJ, clsId, nid)
+    st.objRefs.push(oid)
+    return valObj(oid)
+  }
+
+  // Date (0x08)
+  if (marker == AMF3_DATE) {
+    val hdr = readAmf3U29(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    if ((hdr & 1u32) == 0u32) {
+      return amf3LookupObjRef(st, cur, hdr)
+    }
+    val ms = amfReadF64Be(src, cur)
+    val clsId = vmIntern(heap, "Date")
+    val oid = vmAllocObj(heap, OBJ_DATE, NO_OBJ, clsId, NO_HANDLE)
+    vmSetPropStr(heap, oid, "__time", valFromF64(ms), false)
+    st.objRefs.push(oid)
+    return valObj(oid)
+  }
+
+  // Array (0x09): associative pairs + dense elements
+  if (marker == AMF3_ARRAY) {
+    val hdr = readAmf3U29(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    if ((hdr & 1u32) == 0u32) {
+      return amf3LookupObjRef(st, cur, hdr)
+    }
+    val denseCount = hdr >> 1u32
+    val clsId = vmIntern(heap, "Array")
+    val oid = vmAllocObj(heap, OBJ_ARRAY, NO_OBJ, clsId, NO_HANDLE)
+    st.objRefs.push(oid)
+
+    // Associative portion terminated by empty string ""
+    while (cur.ok && cur.pos < src.len) decreases (src.len - cur.pos) {
+      val loopStart = cur.pos
+      val k = readAmf3String(src, cur, st)
+      if (!cur.ok || k.utf8.len == 0u64) { break }
+      val pv = amf3ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      if (!cur.ok) { break }
+      vmSetPropStr(heap, oid, k, pv, false)
+      if (cur.pos <= loopStart) { cur = AmfCursor(cur.pos, false); break }
+    }
+
+    // Dense portion
+    var di = 0u32
+    while (di < denseCount && cur.ok && cur.pos < src.len) decreases (denseCount - di) {
+      di = di + 1u32
+      val ev = amf3ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      if (!cur.ok) { break }
+      val _n = vmArrayPush(heap, oid, ev)
+    }
+    return valObj(oid)
+  }
+
+  // Object (0x0A): sealed traits + dynamic members + externalizable
+  if (marker == AMF3_OBJECT) {
+    val hdr = readAmf3U29(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    if ((hdr & 1u32) == 0u32) {
+      return amf3LookupObjRef(st, cur, hdr)
+    }
+
+    var traits = Amf3Traits("", true, false, Buf<String>())
+    if ((hdr & 3u32) == 1u32) {
+      // Traits reference
+      val tIdx = (hdr >> 2u32).toU64()
+      if (tIdx < st.traitRefs.len) {
+        traits = st.traitRefs[tIdx].share()
+      } else {
+        cur = AmfCursor(cur.pos, false)
+        return valUndefined()
+      }
+    } else {
+      // Inline traits (hdr & 3 == 3)
+      val isExt = (hdr & 4u32) != 0u32
+      val isDyn = (hdr & 8u32) != 0u32
+      val sealedCount = hdr >> 4u32
+      val clsName = readAmf3String(src, cur, st)
+      var sealedProps = Buf<String>()
+      if (!isExt) {
+        var si = 0u32
+        while (si < sealedCount && cur.ok && cur.pos < src.len) decreases (sealedCount - si) {
+          si = si + 1u32
+          val pname = readAmf3String(src, cur, st)
+          if (!cur.ok) { break }
+          sealedProps.push(pname)
+        }
+      }
+      traits = Amf3Traits(clsName, isDyn, isExt, sealedProps)
+      st.traitRefs.push(traits.share())
+    }
+
+    val clsId = if (traits.className.utf8.len > 0u64) {
+      vmIntern(heap, traits.className)
+    } else {
+      vmIntern(heap, "Object")
+    }
+    val oid = vmAllocObj(heap, OBJ_PLAIN, NO_OBJ, clsId, NO_HANDLE)
+    st.objRefs.push(oid)
+
+    if (traits.isExternalizable) {
+      if (cur.ok && cur.pos < src.len) {
+        val extVal = amf3ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+        vmSetPropStr(heap, oid, "__external", extVal, false)
+      }
+      return valObj(oid)
+    }
+
+    // Sealed properties
+    for (i in 0u64 until traits.sealedProps.len) {
+      if (!cur.ok) { break }
+      val pv = amf3ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      if (!cur.ok) { break }
+      vmSetPropStr(heap, oid, traits.sealedProps[i], pv, false)
+    }
+
+    // Dynamic properties
+    if (traits.isDynamic) {
+      while (cur.ok && cur.pos < src.len) decreases (src.len - cur.pos) {
+        val loopStart = cur.pos
+        val k = readAmf3String(src, cur, st)
+        if (!cur.ok || k.utf8.len == 0u64) { break }
+        val pv = amf3ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+        if (!cur.ok) { break }
+        vmSetPropStr(heap, oid, k, pv, false)
+        if (cur.pos <= loopStart) { cur = AmfCursor(cur.pos, false); break }
+      }
+    }
+    return valObj(oid)
+  }
+
+  // ByteArray (0x0C)
+  if (marker == AMF3_BYTEARRAY) {
+    val hdr = readAmf3U29(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    if ((hdr & 1u32) == 0u32) {
+      return amf3LookupObjRef(st, cur, hdr)
+    }
+    val byteLen = (hdr >> 1u32).toU64()
+    if (byteLen > src.len - cur.pos) {
+      cur = AmfCursor(src.len, false)
+      return valUndefined()
+    }
+    var raw = Bytes.withCapacity(byteLen)
+    raw.append(src.sub(cur.pos, byteLen))
+    cur = AmfCursor(cur.pos + byteLen, true)
+    val baId = vmAllocByteArray(heap)
+    vmBaLoadBytes(heap, baId, raw)
+    val clsId = vmIntern(heap, "ByteArray")
+    val oid = vmAllocObj(heap, OBJ_BYTEARRAY, NO_OBJ, clsId, baId)
+    st.objRefs.push(oid)
+    return valObj(oid)
+  }
+
+  // VectorInt (0x0D), VectorUint (0x0E), VectorDouble (0x0F), VectorObject (0x10)
+  if (marker == AMF3_VECTOR_INT || marker == AMF3_VECTOR_UINT ||
+      marker == AMF3_VECTOR_DOUBLE || marker == AMF3_VECTOR_OBJECT) {
+    val hdr = readAmf3U29(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    if ((hdr & 1u32) == 0u32) {
+      return amf3LookupObjRef(st, cur, hdr)
+    }
+    val count = hdr >> 1u32
+    val fixed = amfReadU8(src, cur)
+    if (!cur.ok) { return valUndefined() }
+
+    val clsName = if (marker == AMF3_VECTOR_INT) {
+      "Vector.<int>"
+    } else if (marker == AMF3_VECTOR_UINT) {
+      "Vector.<uint>"
+    } else if (marker == AMF3_VECTOR_DOUBLE) {
+      "Vector.<Number>"
+    } else {
+      val tName = readAmf3String(src, cur, st)
+      if (tName.utf8.len == 0u64 || amfStrEqLit(tName, b"*")) {
+        "Vector.<*>"
+      } else {
+        var sb = stringBuilder()
+        sb.add("Vector.<")
+        sb.add(tName)
+        sb.add(">")
+        sb.build()
+      }
+    }
+    if (!cur.ok) { return valUndefined() }
+
+    val clsId = vmIntern(heap, clsName)
+    val oid = vmAllocObj(heap, OBJ_VECTOR, NO_OBJ, clsId, NO_HANDLE)
+    if (fixed != 0u8) {
+      val fk = vmIntern(heap, "__fixed")
+      vmSetPropForce(heap, oid, fk, valBool(true), PROP_DONT_ENUM, false)
+    }
+    st.objRefs.push(oid)
+
+    var vi = 0u32
+    while (vi < count && cur.ok && cur.pos < src.len) decreases (count - vi) {
+      vi = vi + 1u32
+      val ev = if (marker == AMF3_VECTOR_INT) {
+        valInt32(amfReadI32Be(src, cur))
+      } else if (marker == AMF3_VECTOR_UINT) {
+        amfValFromUint32(amfReadU32Be(src, cur))
+      } else if (marker == AMF3_VECTOR_DOUBLE) {
+        valFromF64(amfReadF64Be(src, cur))
+      } else {
+        amf3ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      }
+      if (!cur.ok) { break }
+      val _n = vmArrayPush(heap, oid, ev)
+    }
+    return valObj(oid)
+  }
+
+  // Dictionary (0x11)
+  if (marker == AMF3_DICTIONARY) {
+    val hdr = readAmf3U29(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    if ((hdr & 1u32) == 0u32) {
+      return amf3LookupObjRef(st, cur, hdr)
+    }
+    val entryCount = hdr >> 1u32
+    val weakKeys = amfReadU8(src, cur)
+    if (!cur.ok) { return valUndefined() }
+
+    val clsId = vmIntern(heap, "Dictionary")
+    val oid = vmAllocObj(heap, OBJ_DICTIONARY, NO_OBJ, clsId, NO_HANDLE)
+    if (weakKeys != 0u8) {
+      val wk = vmIntern(heap, "__weakKeys")
+      vmSetPropForce(heap, oid, wk, valBool(true), PROP_DONT_ENUM, false)
+    }
+    st.objRefs.push(oid)
+
+    var di = 0u32
+    while (di < entryCount && cur.ok && cur.pos < src.len) decreases (entryCount - di) {
+      di = di + 1u32
+      val kVal = amf3ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      if (!cur.ok) { break }
+      val vVal = amf3ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      if (!cur.ok) { break }
+      val dkId = amfEncodeDictKey(heap, kVal)
+      vmSetProp(heap, oid, dkId, vVal, false)
+    }
+    return valObj(oid)
+  }
+
+  // Unknown AMF3 marker
+  cur = AmfCursor(cur.pos, false)
+  valUndefined()
+}
+
+fun amf3ReadValue(heap: &mut VmHeap, src: &Bytes, cur: &mut AmfCursor): U64 {
+  var st = amf3StateNew()
+  amf3ReadValueWithState(heap, src, cur, st, AMF_MAX_DEPTH)
+}
+
+// ============================================================================
+// AMF0 Encoder & Decoder
+// ============================================================================
+
+private fun amf0WritePropKey(out: &mut Buf<U8>, k: &String) {
+  val b = k.utf8
+  val take = if (b.len > 65535u64) { 65535u64 } else { b.len }
+  amfPushU16Be(out, take.truncU16())
+  if (take > 0u64) {
+    out.append(b.sub(0u64, take))
+  }
+}
+
+private fun amf0WriteObjEnd(out: &mut Buf<U8>) {
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, AMF0_OBJECT_END)
+}
+
+fun amf0WriteValueWithState(
+  heap: &VmHeap,
+  v: U64,
+  out: &mut Buf<U8>,
+  st: &mut Amf0State,
+  depthLimit: U32
+) decreases (depthLimit) {
+  val tag = valTag(v)
+  if (tag == VAL_TAG_UNDEF) {
+    amfPushU8(out, AMF0_UNDEFINED)
+    return
+  }
+  if (tag == VAL_TAG_NULL) {
+    amfPushU8(out, AMF0_NULL)
+    return
+  }
+  if (tag == VAL_TAG_BOOL) {
+    amfPushU8(out, AMF0_BOOLEAN)
+    amfPushU8(out, if (valPayloadBool(v)) { 1u8 } else { 0u8 })
+    return
+  }
+  if (tag == VAL_TAG_INT32) {
+    amfPushU8(out, AMF0_NUMBER)
+    amfPushF64Be(out, valPayloadI32(v).toF64())
+    return
+  }
+  if (tag == VAL_TAG_NUM) {
+    amfPushU8(out, AMF0_NUMBER)
+    amfPushF64Be(out, valAsF64(v))
+    return
+  }
+  if (tag == VAL_TAG_STR) {
+    val s = vmGetStr(heap, valPayloadU32(v))
+    val b = s.utf8
+    if (b.len <= 65535u64) {
+      amfPushU8(out, AMF0_STRING)
+      amfPushU16Be(out, b.len.truncU16())
+      out.append(b)
+    } else {
+      amfPushU8(out, AMF0_LONG_STRING)
+      amfPushU32Be(out, b.len.truncU32())
+      out.append(b)
+    }
+    return
+  }
+  if (tag != VAL_TAG_OBJ || depthLimit == 0u32) {
+    amfPushU8(out, AMF0_UNDEFINED)
+    return
+  }
+
+  val oid = valPayloadU32(v)
+  if (!vmObjValid(heap, oid)) {
+    amfPushU8(out, AMF0_NULL)
+    return
+  }
+  val kind = vmObjKind(heap, oid)
+  if (kind == OBJ_FUNCTION) {
+    amfPushU8(out, AMF0_UNDEFINED)
+    return
+  }
+
+  // Date (0x0B) — not part of AMF0 object reference table
+  if (kind == OBJ_DATE) {
+    val tv = vmGetPropByName(heap, oid, "__time", false)
+    val ms = if (valTag(tv) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, tv, VM_MODE_AS3) }
+    amfPushU8(out, AMF0_DATE)
+    amfPushF64Be(out, ms)
+    amfPushU16Be(out, 0u16) // timezone offset (0 per Adobe spec)
+    return
+  }
+
+  // XMLDocument (0x0F) — not part of AMF0 object reference table
+  if (kind == OBJ_XML) {
+    val xmlStr = amfSerializeXmlObj(heap, oid)
+    val xb = xmlStr.utf8
+    amfPushU8(out, AMF0_XML_DOCUMENT)
+    amfPushU32Be(out, xb.len.truncU32())
+    out.append(xb)
+    return
+  }
+
+  // ByteArray -> embed cleanly via AMF0_AVMPLUS (0x11) switch to AMF3
+  if (kind == OBJ_BYTEARRAY) {
+    amfPushU8(out, AMF0_AVMPLUS)
+    amf3WriteValueWithState(heap, v, out, st.st3, depthLimit - 1u32)
+    return
+  }
+
+  // Complex object reference check (Object, TypedObject, EcmaArray, StrictArray)
+  val refIdx = amf0FindObjRef(st, oid)
+  if (refIdx >= 0i32 && refIdx <= 65535i32) {
+    amfPushU8(out, AMF0_REFERENCE)
+    amfPushU16Be(out, refIdx.truncU16())
+    return
+  }
+  st.objRefs.push(oid)
+
+  // Array / Vector
+  if (kind == OBJ_ARRAY || kind == OBJ_VECTOR) {
+    val denseLen = vmArrayLen(heap, oid)
+    val assocKeys = vmEnumPropKeys(heap, oid, false)
+    if (assocKeys.len == 0u64) {
+      // Strict Array (0x0A)
+      amfPushU8(out, AMF0_STRICT_ARRAY)
+      amfPushU32Be(out, denseLen)
+      for (i in 0u32 until denseLen) {
+        amf0WriteValueWithState(heap, vmGetElem(heap, oid, i), out, st, depthLimit - 1u32)
+      }
+    } else {
+      // ECMA Array (0x08)
+      amfPushU8(out, AMF0_ECMA_ARRAY)
+      amfPushU32Be(out, denseLen)
+      for (i in 0u32 until denseLen) {
+        val kStr = amfU32ToDecimalStr(i)
+        amf0WritePropKey(out, kStr)
+        amf0WriteValueWithState(heap, vmGetElem(heap, oid, i), out, st, depthLimit - 1u32)
+      }
+      for (i in 0u64 until assocKeys.len) {
+        val kStrId = assocKeys[i]
+        val kName = vmGetStr(heap, kStrId)
+        if (kName.utf8.len > 0u64) {
+          amf0WritePropKey(out, kName)
+          amf0WriteValueWithState(heap, vmGetPropOwn(heap, oid, kStrId, false), out, st, depthLimit - 1u32)
+        }
+      }
+      amf0WriteObjEnd(out)
+    }
+    return
+  }
+
+  // Plain Object (0x03) or TypedObject (0x10)
+  val clsId = vmObjClassName(heap, oid)
+  val rawCls = if (clsId != NO_STR) { vmGetStr(heap, clsId) } else { "" }
+  val isTyped = rawCls.utf8.len > 0u64 && !amfStrEqLit(rawCls, b"Object") && kind == OBJ_PLAIN
+  if (isTyped) {
+    amfPushU8(out, AMF0_TYPED_OBJECT)
+    amf0WritePropKey(out, rawCls)
+  } else {
+    amfPushU8(out, AMF0_OBJECT)
+  }
+
+  val propKeys = vmEnumPropKeys(heap, oid, false)
+  for (i in 0u64 until propKeys.len) {
+    val kStrId = propKeys[i]
+    val kName = vmGetStr(heap, kStrId)
+    if (kName.utf8.len > 0u64) {
+      amf0WritePropKey(out, kName)
+      amf0WriteValueWithState(heap, vmGetPropOwn(heap, oid, kStrId, false), out, st, depthLimit - 1u32)
+    }
+  }
+  amf0WriteObjEnd(out)
+}
+
+fun amf0WriteValue(heap: &VmHeap, v: U64, out: &mut Buf<U8>) {
+  var st = amf0StateNew()
+  amf0WriteValueWithState(heap, v, out, st, AMF_MAX_DEPTH)
+}
+
+fun amf0ReadValueWithState(
+  heap: &mut VmHeap,
+  src: &Bytes,
+  cur: &mut AmfCursor,
+  st: &mut Amf0State,
+  depthLimit: U32
+): U64 decreases (depthLimit) {
+  if (!cur.ok || cur.pos >= src.len || depthLimit == 0u32) {
+    cur = AmfCursor(cur.pos, false)
+    return valUndefined()
+  }
+  val marker = amfReadU8(src, cur)
+  if (!cur.ok) { return valUndefined() }
+
+  if (marker == AMF0_NUMBER) {
+    return valFromF64(amfReadF64Be(src, cur))
+  }
+  if (marker == AMF0_BOOLEAN) {
+    return valBool(amfReadU8(src, cur) != 0u8)
+  }
+  if (marker == AMF0_STRING) {
+    val n = amfReadU16Be(src, cur).toU64()
+    val s = amfReadUtf8(src, cur, n)
+    return valStr(vmIntern(heap, s))
+  }
+  if (marker == AMF0_LONG_STRING) {
+    val n = amfReadU32Be(src, cur).toU64()
+    val s = amfReadUtf8(src, cur, n)
+    return valStr(vmIntern(heap, s))
+  }
+  if (marker == AMF0_NULL) {
+    return valNull()
+  }
+  if (marker == AMF0_UNDEFINED || marker == AMF0_UNSUPPORTED) {
+    return valUndefined()
+  }
+  if (marker == AMF0_REFERENCE) {
+    val idx = amfReadU16Be(src, cur).toU64()
+    if (idx < st.objRefs.len) { return valObj(st.objRefs[idx]) }
+    cur = AmfCursor(cur.pos, false)
+    return valUndefined()
+  }
+
+  // Object (0x03) & TypedObject (0x10)
+  if (marker == AMF0_OBJECT || marker == AMF0_TYPED_OBJECT) {
+    val clsName = if (marker == AMF0_TYPED_OBJECT) {
+      val cnLen = amfReadU16Be(src, cur).toU64()
+      amfReadUtf8(src, cur, cnLen)
+    } else {
+      "Object"
+    }
+    if (!cur.ok) { return valUndefined() }
+    val clsId = vmIntern(heap, clsName)
+    val oid = vmAllocObj(heap, OBJ_PLAIN, NO_OBJ, clsId, NO_HANDLE)
+    st.objRefs.push(oid)
+
+    while (cur.ok && cur.pos < src.len) decreases (src.len - cur.pos) {
+      val loopStart = cur.pos
+      val kLen = amfReadU16Be(src, cur).toU64()
+      if (!cur.ok) { break }
+      if (kLen == 0u64 && cur.pos < src.len && src[cur.pos] == AMF0_OBJECT_END) {
+        val _end = amfReadU8(src, cur)
+        break
+      }
+      val key = amfReadUtf8(src, cur, kLen)
+      if (!cur.ok) { break }
+      val pv = amf0ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      if (!cur.ok) { break }
+      vmSetPropStr(heap, oid, key, pv, false)
+      if (cur.pos <= loopStart) { cur = AmfCursor(cur.pos, false); break }
+    }
+    return valObj(oid)
+  }
+
+  // ECMA Array (0x08)
+  if (marker == AMF0_ECMA_ARRAY) {
+    val _assocCount = amfReadU32Be(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    val clsId = vmIntern(heap, "Array")
+    val oid = vmAllocObj(heap, OBJ_ARRAY, NO_OBJ, clsId, NO_HANDLE)
+    st.objRefs.push(oid)
+
+    while (cur.ok && cur.pos < src.len) decreases (src.len - cur.pos) {
+      val loopStart = cur.pos
+      val kLen = amfReadU16Be(src, cur).toU64()
+      if (!cur.ok) { break }
+      if (kLen == 0u64 && cur.pos < src.len && src[cur.pos] == AMF0_OBJECT_END) {
+        val _end = amfReadU8(src, cur)
+        break
+      }
+      val key = amfReadUtf8(src, cur, kLen)
+      if (!cur.ok) { break }
+      val pv = amf0ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      if (!cur.ok) { break }
+      val arrIdx = amfTryParseArrayIdx(key)
+      if (arrIdx >= 0i32 && arrIdx.truncU32() < VM_MAX_ARRAY_LEN) {
+        vmSetElem(heap, oid, arrIdx.truncU32(), pv)
+      } else {
+        vmSetPropStr(heap, oid, key, pv, false)
+      }
+      if (cur.pos <= loopStart) { cur = AmfCursor(cur.pos, false); break }
+    }
+    return valObj(oid)
+  }
+
+  // Strict Array (0x0A)
+  if (marker == AMF0_STRICT_ARRAY) {
+    val count = amfReadU32Be(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    val clsId = vmIntern(heap, "Array")
+    val oid = vmAllocObj(heap, OBJ_ARRAY, NO_OBJ, clsId, NO_HANDLE)
+    st.objRefs.push(oid)
+
+    var i = 0u32
+    while (i < count && cur.ok && cur.pos < src.len) decreases (count - i) {
+      i = i + 1u32
+      val ev = amf0ReadValueWithState(heap, src, cur, st, depthLimit - 1u32)
+      if (!cur.ok) { break }
+      val _n = vmArrayPush(heap, oid, ev)
+    }
+    return valObj(oid)
+  }
+
+  // Date (0x0B)
+  if (marker == AMF0_DATE) {
+    val ms = amfReadF64Be(src, cur)
+    val _tz = amfReadU16Be(src, cur)
+    if (!cur.ok) { return valUndefined() }
+    val clsId = vmIntern(heap, "Date")
+    val oid = vmAllocObj(heap, OBJ_DATE, NO_OBJ, clsId, NO_HANDLE)
+    vmSetPropStr(heap, oid, "__time", valFromF64(ms), false)
+    return valObj(oid)
+  }
+
+  // XMLDocument (0x0F)
+  if (marker == AMF0_XML_DOCUMENT) {
+    val n = amfReadU32Be(src, cur).toU64()
+    val xmlStr = amfReadUtf8(src, cur, n)
+    if (!cur.ok) { return valUndefined() }
+    val nid = vmXmlParseOrText(heap, xmlStr, true)
+    val clsId = vmIntern(heap, "XMLDocument")
+    val oid = vmAllocObj(heap, OBJ_XML, NO_OBJ, clsId, nid)
+    return valObj(oid)
+  }
+
+  // AVMPlus Object (0x11) -> switches cleanly into AMF3 (sharing message-scoped AMF3 ref tables)!
+  if (marker == AMF0_AVMPLUS) {
+    return amf3ReadValueWithState(heap, src, cur, st.st3, depthLimit - 1u32)
+  }
+
+  cur = AmfCursor(cur.pos, false)
+  valUndefined()
+}
+
+fun amf0ReadValue(heap: &mut VmHeap, src: &Bytes, cur: &mut AmfCursor): U64 {
+  var st = amf0StateNew()
+  amf0ReadValueWithState(heap, src, cur, st, AMF_MAX_DEPTH)
+}
+
+// ============================================================================
+// ByteArray AMF Helpers (`writeObject` / `readObject`)
+// ============================================================================
+
+fun vmBaWriteObjectAmf(heap: &mut VmHeap, baId: U32, v: U64, objectEncoding: U8) {
+  val u = baId.toU64()
+  if (u >= heap.byteArrays.len || !heap.byteArrays[u].alive) { return }
+  var encoded = Bytes.withCapacity(64u64)
+  if (objectEncoding == AMF_ENCODING_AMF0) {
+    amf0WriteValue(heap, v, encoded)
+  } else {
+    amf3WriteValue(heap, v, encoded)
+  }
+  val p = heap.byteArrays[u].pos.toU64()
+  val endPos = p + encoded.len
+  if (endPos > VM_MAX_BYTEARRAY_LEN.toU64()) { return }
+  val curLen = heap.byteArrays[u].buf.len
+  if (endPos > curLen) {
+    for (i in curLen until endPos) {
+      heap.byteArrays[u].buf.push(0u8)
+    }
+  }
+  for (i in 0u64 until encoded.len) {
+    heap.byteArrays[u].buf[p + i] = encoded[i]
+  }
+  vmBaSetPosition(heap, baId, endPos.truncU32())
+}
+
+fun vmBaReadObjectAmf(heap: &mut VmHeap, baId: U32, objectEncoding: U8): U64 {
+  val u = baId.toU64()
+  if (u >= heap.byteArrays.len || !heap.byteArrays[u].alive) { return valUndefined() }
+  val startPos = heap.byteArrays[u].pos.toU64()
+  val src = vmBaToBytes(heap, baId)
+  if (startPos >= src.len) { return valUndefined() }
+  var cur = AmfCursor(startPos, true)
+  val res = if (objectEncoding == AMF_ENCODING_AMF0) {
+    amf0ReadValue(heap, src, cur)
+  } else {
+    amf3ReadValue(heap, src, cur)
+  }
+  vmBaSetPosition(heap, baId, cur.pos.truncU32())
+  res
+}
+
+// ============================================================================
+// Flash SharedObject `.sol` (LSO) Binary Codec
+//
+// Adobe `.sol` wire format:
+//   [0..1]   0x00, 0xBF
+//   [2..5]   payloadLen (U32 BE = totalLen - 6)
+//   [6..9]   "TCSO" (0x54, 0x43, 0x53, 0x4F)
+//   [10..15] 0x00, 0x04, 0x00, 0x00, 0x00, 0x00
+//   [16..17] nameLen (U16 BE)
+//   [18..]   name (UTF-8)
+//   [+4]     0x00, 0x00, 0x00, amfVersion (0 = AMF0, 3 = AMF3)
+//   [body]   Repeated entries until end:
+//              AMF0: key(u16 BE + utf8) + amf0Value + 0x00
+//              AMF3: key(amf3String)    + amf3Value + 0x00
+// ============================================================================
+
+fun lsoEncodeSol(heap: &VmHeap, name: &String, dataObj: U32, amfVersion: U8): Bytes {
+  val ver = if (amfVersion == AMF_ENCODING_AMF0) { AMF_ENCODING_AMF0 } else { AMF_ENCODING_AMF3 }
+  val nameBytes = name.utf8
+  val nameLen = if (nameBytes.len > 65535u64) { 65535u64 } else { nameBytes.len }
+
+  var out = Bytes.withCapacity(32u64 + nameLen + 128u64)
+  // Header magic + placeholder length
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, 0xBFu8)
+  amfPushU32Be(out, 0u32) // patched at offset 2
+
+  // "TCSO" + 6-byte signature
+  amfPushU8(out, 0x54u8) // 'T'
+  amfPushU8(out, 0x43u8) // 'C'
+  amfPushU8(out, 0x53u8) // 'S'
+  amfPushU8(out, 0x4Fu8) // 'O'
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, 0x04u8)
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, 0x00u8)
+
+  // SharedObject name + 4-byte AMF version block
+  amfPushU16Be(out, nameLen.truncU16())
+  if (nameLen > 0u64) {
+    out.append(nameBytes.sub(0u64, nameLen))
+  }
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, 0x00u8)
+  amfPushU8(out, ver)
+
+  // Body properties from SharedObject.data
+  if (vmObjValid(heap, dataObj)) {
+    val keys = vmEnumPropKeys(heap, dataObj, false)
+    if (ver == AMF_ENCODING_AMF0) {
+      var st0 = amf0StateNew()
+      for (i in 0u64 until keys.len) {
+        val kStrId = keys[i]
+        val kName = vmGetStr(heap, kStrId)
+        if (kName.utf8.len > 0u64) {
+          amf0WritePropKey(out, kName)
+          amf0WriteValueWithState(heap, vmGetPropOwn(heap, dataObj, kStrId, false), out, st0, AMF_MAX_DEPTH)
+          amfPushU8(out, 0x00u8)
+        }
+      }
+    } else {
+      var st3 = amf3StateNew()
+      for (i in 0u64 until keys.len) {
+        val kStrId = keys[i]
+        val kName = vmGetStr(heap, kStrId)
+        if (kName.utf8.len > 0u64) {
+          writeAmf3String(out, kName, st3)
+          amf3WriteValueWithState(heap, vmGetPropOwn(heap, dataObj, kStrId, false), out, st3, AMF_MAX_DEPTH)
+          amfPushU8(out, 0x00u8)
+        }
+      }
+    }
+  }
+
+  val payloadLen = if (out.len >= 6u64) { (out.len - 6u64).truncU32() } else { 0u32 }
+  amfPatchU32Be(out, 2u64, payloadLen)
+  out
+}
+
+fun lsoDecodeSol(heap: &mut VmHeap, solBytes: &Bytes, targetDataObj: U32): Bool {
+  if (!vmObjValid(heap, targetDataObj)) { return false }
+  if (solBytes.len < 22u64) { return false }
+
+  // Verify 0x00 0xBF header and "TCSO" tag
+  if (solBytes[0u64] != 0x00u8 || solBytes[1u64] != 0xBFu8) { return false }
+  if (solBytes[6u64] != 0x54u8 || solBytes[7u64] != 0x43u8 ||
+      solBytes[8u64] != 0x53u8 || solBytes[9u64] != 0x4Fu8) {
+    return false
+  }
+
+  var cur = AmfCursor(2u64, true)
+  val payloadLen = amfReadU32Be(solBytes, cur).toU64()
+  val endPos = 6u64 + payloadLen
+  if (endPos > solBytes.len || endPos < 22u64) { return false }
+
+  // Skip "TCSO" (4B) + 6-byte signature -> offset 16
+  cur = AmfCursor(16u64, true)
+  val nameLen = amfReadU16Be(solBytes, cur).toU64()
+  if (!cur.ok || cur.pos + nameLen + 4u64 > endPos) { return false }
+  val _soName = amfReadUtf8(solBytes, cur, nameLen)
+
+  // 4-byte AMF version marker (`00 00 00 00` or `00 00 00 03`)
+  val _p0 = amfReadU8(solBytes, cur)
+  val _p1 = amfReadU8(solBytes, cur)
+  val _p2 = amfReadU8(solBytes, cur)
+  val amfVer = amfReadU8(solBytes, cur)
+  if (!cur.ok || (amfVer != AMF_ENCODING_AMF0 && amfVer != AMF_ENCODING_AMF3)) {
+    return false
+  }
+
+  if (amfVer == AMF_ENCODING_AMF0) {
+    var st0 = amf0StateNew()
+    while (cur.pos < endPos && cur.ok) decreases (endPos - cur.pos) {
+      val loopStart = cur.pos
+      val kLen = amfReadU16Be(solBytes, cur).toU64()
+      if (!cur.ok) { return false }
+      val key = amfReadUtf8(solBytes, cur, kLen)
+      if (!cur.ok) { return false }
+      val v = amf0ReadValueWithState(heap, solBytes, cur, st0, AMF_MAX_DEPTH)
+      if (!cur.ok) { return false }
+      vmSetPropStr(heap, targetDataObj, key, v, false)
+      if (cur.pos < endPos) {
+        val _pad = amfReadU8(solBytes, cur)
+      }
+      if (cur.pos <= loopStart) { return false }
+    }
+  } else {
+    var st3 = amf3StateNew()
+    while (cur.pos < endPos && cur.ok) decreases (endPos - cur.pos) {
+      val loopStart = cur.pos
+      val key = readAmf3String(solBytes, cur, st3)
+      if (!cur.ok) { return false }
+      val v = amf3ReadValueWithState(heap, solBytes, cur, st3, AMF_MAX_DEPTH)
+      if (!cur.ok) { return false }
+      vmSetPropStr(heap, targetDataObj, key, v, false)
+      if (cur.pos < endPos) {
+        val _pad = amfReadU8(solBytes, cur)
+      }
+      if (cur.pos <= loopStart) { return false }
+    }
+  }
+  cur.ok
+}
+
+fun lsoReadSolName(solBytes: &Bytes): String {
+  if (solBytes.len < 22u64) { return "" }
+  if (solBytes[0u64] != 0x00u8 || solBytes[1u64] != 0xBFu8) { return "" }
+  if (solBytes[6u64] != 0x54u8 || solBytes[7u64] != 0x43u8 ||
+      solBytes[8u64] != 0x53u8 || solBytes[9u64] != 0x4Fu8) {
+    return ""
+  }
+  var cur = AmfCursor(16u64, true)
+  val nameLen = amfReadU16Be(solBytes, cur).toU64()
+  if (cur.pos + nameLen > solBytes.len) { return "" }
+  amfReadUtf8(solBytes, cur, nameLen)
+}
+
+fun lsoReadSolVersion(solBytes: &Bytes): U8 {
+  if (solBytes.len < 22u64) { return 0xFFu8 }
+  if (solBytes[0u64] != 0x00u8 || solBytes[1u64] != 0xBFu8) { return 0xFFu8 }
+  if (solBytes[6u64] != 0x54u8 || solBytes[7u64] != 0x43u8 ||
+      solBytes[8u64] != 0x53u8 || solBytes[9u64] != 0x4Fu8) {
+    return 0xFFu8
+  }
+  var cur = AmfCursor(16u64, true)
+  val nameLen = amfReadU16Be(solBytes, cur).toU64()
+  val verOff = 18u64 + nameLen + 3u64
+  if (verOff >= solBytes.len) { return 0xFFu8 }
+  solBytes[verOff]
+}
+
+// ============================================================================
+// AMF Remoting Packet Builder & Parser (`NetConnection.call`)
+// ============================================================================
+
+// Builds a standard Adobe AMF Remoting RPC request packet for `NetConnection.call(targetUri, responder, ...args)`.
+fun amfBuildRpcBody(
+  heap: &VmHeap,
+  targetUri: &String,
+  responseUri: &String,
+  args: &Buf<U64>,
+  objectEncoding: U8
+): Bytes {
+  val ver = if (objectEncoding == AMF_ENCODING_AMF0) { 0u16 } else { 3u16 }
+
+  var body = Bytes.withCapacity(64u64)
+  amfPushU8(body, AMF0_STRICT_ARRAY)
+  amfPushU32Be(body, args.len.truncU32())
+  if (objectEncoding == AMF_ENCODING_AMF0) {
+    var st0 = amf0StateNew()
+    for (i in 0u64 until args.len) {
+      amf0WriteValueWithState(heap, args[i], body, st0, AMF_MAX_DEPTH)
+    }
+  } else {
+    var st3 = amf3StateNew()
+    for (i in 0u64 until args.len) {
+      amfPushU8(body, AMF0_AVMPLUS)
+      amf3WriteValueWithState(heap, args[i], body, st3, AMF_MAX_DEPTH)
+    }
+  }
+
+  val tBytes = targetUri.utf8
+  val rBytes = responseUri.utf8
+  var out = Bytes.withCapacity(16u64 + tBytes.len + rBytes.len + body.len)
+  amfPushU16Be(out, ver)
+  amfPushU16Be(out, 0u16) // headerCount = 0
+  amfPushU16Be(out, 1u16) // messageCount = 1
+  amf0WritePropKey(out, targetUri)
+  amf0WritePropKey(out, responseUri)
+  amfPushU32Be(out, body.len.truncU32())
+  out.append(body)
+  out
+}
+
+// Builds a single-value AMF Remoting RPC response packet (e.g. `"/1/onResult"`).
+fun amfBuildRpcResponse(
+  heap: &VmHeap,
+  targetUri: &String,
+  responseUri: &String,
+  resultVal: U64,
+  objectEncoding: U8
+): Bytes {
+  val ver = if (objectEncoding == AMF_ENCODING_AMF0) { 0u16 } else { 3u16 }
+
+  var body = Bytes.withCapacity(64u64)
+  if (objectEncoding == AMF_ENCODING_AMF0) {
+    amf0WriteValue(heap, resultVal, body)
+  } else {
+    amfPushU8(body, AMF0_AVMPLUS)
+    amf3WriteValue(heap, resultVal, body)
+  }
+
+  var out = Bytes.withCapacity(16u64 + targetUri.utf8.len + responseUri.utf8.len + body.len)
+  amfPushU16Be(out, ver)
+  amfPushU16Be(out, 0u16) // headerCount = 0
+  amfPushU16Be(out, 1u16) // messageCount = 1
+  amf0WritePropKey(out, targetUri)
+  amf0WritePropKey(out, responseUri)
+  amfPushU32Be(out, body.len.truncU32())
+  out.append(body)
+  out
+}
+
+// Parses an Adobe AMF0/AMF3 Remoting RPC packet (headers + messages).
+fun amfParseRpcBody(heap: &mut VmHeap, packetBytes: &Bytes): AmfRpcPacket {
+  var headers = Buf<AmfRpcHeader>()
+  var messages = Buf<AmfRpcMessage>()
+  if (packetBytes.len < 6u64) {
+    return AmfRpcPacket(false, 0u16, headers, messages)
+  }
+  var cur = AmfCursor(0u64, true)
+  val version = amfReadU16Be(packetBytes, cur)
+  val headerCount = amfReadU16Be(packetBytes, cur)
+  if (!cur.ok) {
+    return AmfRpcPacket(false, version, headers, messages)
+  }
+
+  var hi = 0u16
+  while (hi < headerCount && cur.ok && cur.pos < packetBytes.len) decreases (headerCount - hi) {
+    hi = hi + 1u16
+    val nameLen = amfReadU16Be(packetBytes, cur).toU64()
+    val hName = amfReadUtf8(packetBytes, cur, nameLen)
+    val mustUnd = amfReadU8(packetBytes, cur) != 0u8
+    val hdrLen = amfReadU32Be(packetBytes, cur)
+    if (!cur.ok) { break }
+    val bodyStart = cur.pos
+    val hVal = amf0ReadValue(heap, packetBytes, cur)
+    if (!cur.ok) { break }
+    if (hdrLen != 0xFFFFFFFFu32 && bodyStart + hdrLen.toU64() <= packetBytes.len) {
+      cur = AmfCursor(bodyStart + hdrLen.toU64(), true)
+    }
+    headers.push(AmfRpcHeader(hName, mustUnd, hVal))
+  }
+  if (!cur.ok) {
+    return AmfRpcPacket(false, version, headers, messages)
+  }
+
+  val msgCount = amfReadU16Be(packetBytes, cur)
+  if (!cur.ok) {
+    return AmfRpcPacket(false, version, headers, messages)
+  }
+
+  var mi = 0u16
+  while (mi < msgCount && cur.ok && cur.pos < packetBytes.len) decreases (msgCount - mi) {
+    mi = mi + 1u16
+    val tLen = amfReadU16Be(packetBytes, cur).toU64()
+    val targetUri = amfReadUtf8(packetBytes, cur, tLen)
+    val rLen = amfReadU16Be(packetBytes, cur).toU64()
+    val responseUri = amfReadUtf8(packetBytes, cur, rLen)
+    val msgLen = amfReadU32Be(packetBytes, cur)
+    if (!cur.ok) { break }
+    val bodyStart = cur.pos
+    val mVal = amf0ReadValue(heap, packetBytes, cur)
+    if (!cur.ok) { break }
+    if (msgLen != 0xFFFFFFFFu32 && bodyStart + msgLen.toU64() <= packetBytes.len) {
+      cur = AmfCursor(bodyStart + msgLen.toU64(), true)
+    }
+    messages.push(AmfRpcMessage(targetUri, responseUri, mVal))
+  }
+
+  AmfRpcPacket(cur.ok, version, headers, messages)
+}
