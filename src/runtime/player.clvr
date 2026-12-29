@@ -70,7 +70,9 @@ private data AudioRenderOut(
 data SwfEditTextOverride(
   val charId: U16,
   val text: String,
-  val caret: U32
+  val caret: U32,
+  val parentSpriteUid: U32,
+  val depth: U16
 )
 
 data PlayerState(
@@ -301,6 +303,8 @@ fun encodePlayerState(st: &PlayerState): Bytes {
     binPushU16(out, eo.charId)
     binPushStr(out, eo.text)
     binPushU32(out, eo.caret)
+    binPushU32(out, eo.parentSpriteUid)
+    binPushU16(out, eo.depth)
   }
   binPushU16(out, st.childSwfs.len.truncU16())
   for (ci in 0u64 until st.childSwfs.len) {
@@ -484,7 +488,9 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
       val ecid = curReadU16(raw, cur)
       val etxt = curReadStr(raw, cur)
       val ecar = curReadU32(raw, cur)
-      editOverrides.push(SwfEditTextOverride(ecid, etxt, ecar))
+      val epUid = curReadU32(raw, cur)
+      val eDep = curReadU16(raw, cur)
+      editOverrides.push(SwfEditTextOverride(ecid, etxt, ecar, epUid, eDep))
     }
     if (cur.pos + 2u64 <= raw.len) {
       val csCnt = curReadU16(raw, cur).toU64()
@@ -733,18 +739,25 @@ private fun ensureTextUploaded(
   rec
 }
 
-private fun findEditOverrideText(overrides: &Buf<SwfEditTextOverride>, charId: U16): String {
-  for (i in 0u64 until overrides.len) {
-    if (overrides[i].charId == charId) { return overrides[i].text.share() }
+private fun findEditOverrideIdx(
+  overrides: &Buf<SwfEditTextOverride>,
+  parentSpriteUid: U32,
+  nodeDepth: U16,
+  charId: U16
+): U64 {
+  if (parentSpriteUid != 0u32) {
+    for (i in 0u64 until overrides.len) {
+      if (overrides[i].parentSpriteUid == parentSpriteUid && overrides[i].depth == nodeDepth && overrides[i].charId == charId) {
+        return i
+      }
+    }
   }
-  ""
-}
-
-private fun hasEditOverride(overrides: &Buf<SwfEditTextOverride>, charId: U16): Bool {
   for (i in 0u64 until overrides.len) {
-    if (overrides[i].charId == charId) { return true }
+    if (overrides[i].parentSpriteUid == 0u32 && overrides[i].charId == charId) {
+      return i
+    }
   }
-  false
+  overrides.len
 }
 
 private fun hashEditTextU16(s: &String): U16 {
@@ -764,14 +777,23 @@ private fun ensureEditTextUploaded(
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
   charId: U16,
+  parentSpriteUid: U32,
+  nodeDepth: U16,
   editOverrides: &Buf<SwfEditTextOverride>,
   cmd: &mut Buf<U8>
 ): CachedResource? {
-  val hasOv = hasEditOverride(editOverrides, charId)
-  val ovText = if (hasOv) { findEditOverrideText(editOverrides, charId) } else { "" }
+  val ovIdx = findEditOverrideIdx(editOverrides, parentSpriteUid, nodeDepth, charId)
+  val hasOv = ovIdx < editOverrides.len
+  val ovText = if (hasOv) { editOverrides[ovIdx].text.share() } else { "" }
+  val isPerInstance = hasOv && editOverrides[ovIdx].parentSpriteUid != 0u32
+  val gpuCharId = if (isPerInstance) {
+    (0xFC00u32 + (ovIdx & 0x03FFu64).truncU32()).truncU16()
+  } else {
+    charId
+  }
   val isEmptyOv = hasOv && ovText.utf8.len == 0u64
   val verKey = if (isEmptyOv) { 0xFFFFu16 } else if (hasOv) { hashEditTextU16(ovText) } else { 0u16 }
-  val idx = findResourceIdx(resources, RES_KIND_SHAPE, charId)
+  val idx = findResourceIdx(resources, RES_KIND_SHAPE, gpuCharId)
   if (idx < resources.len) {
     val cur = resources[idx]
     if (cur.ratio == verKey) {
@@ -781,7 +803,7 @@ private fun ensureEditTextUploaded(
       return cur
     }
     if (isEmptyOv) {
-      val updated = CachedResource(RES_KIND_SHAPE, charId, verKey, 0u32, frameTick, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+      val updated = CachedResource(RES_KIND_SHAPE, gpuCharId, verKey, 0u32, frameTick, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
       resources[idx] = updated
       return updated
     }
@@ -789,10 +811,11 @@ private fun ensureEditTextUploaded(
     if (tagIdx >= movie.editTexts.len) { return cur }
     val tag = movie.editTexts[tagIdx]
     val meta = parseEditTextMeta(swfBody, tag)
-    val compiled = compileEditTextShapeWithInfos(swfBody, meta, ovText, movie.fonts, movie.fontInfos)
+    val compiledRaw = compileEditTextShapeWithInfos(swfBody, meta, ovText, movie.fonts, movie.fontInfos)
+    val compiled = if (gpuCharId != charId) { compiledRaw.copy(charId = gpuCharId) } else { compiledRaw }
     cmdUploadShape(cmd, compiled)
     val updated = CachedResource(
-      RES_KIND_SHAPE, charId, verKey, compiled.memBytes.truncU32(), frameTick,
+      RES_KIND_SHAPE, gpuCharId, verKey, compiled.memBytes.truncU32(), frameTick,
       compiled.totalTris, compiled.totalCurves,
       compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY
     )
@@ -800,7 +823,7 @@ private fun ensureEditTextUploaded(
     return updated
   }
   if (isEmptyOv) {
-    val rec = CachedResource(RES_KIND_SHAPE, charId, verKey, 0u32, frameTick, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    val rec = CachedResource(RES_KIND_SHAPE, gpuCharId, verKey, 0u32, frameTick, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     admitResource(frameTick, lruBudget, resources, rec, cmd)
     return rec
   }
@@ -808,11 +831,12 @@ private fun ensureEditTextUploaded(
   if (tagIdx >= movie.editTexts.len) { return null }
   val tag = movie.editTexts[tagIdx]
   val meta = parseEditTextMeta(swfBody, tag)
-  val compiled = compileEditTextShapeWithInfos(swfBody, meta, ovText, movie.fonts, movie.fontInfos)
+  val compiledRaw = compileEditTextShapeWithInfos(swfBody, meta, ovText, movie.fonts, movie.fontInfos)
+  val compiled = if (gpuCharId != charId) { compiledRaw.copy(charId = gpuCharId) } else { compiledRaw }
   cmdUploadShape(cmd, compiled)
   val rec = CachedResource(
     RES_KIND_SHAPE,
-    charId,
+    gpuCharId,
     verKey,
     compiled.memBytes.truncU32(),
     frameTick,
@@ -951,6 +975,8 @@ private fun ensureDrawableUploaded(
   kind: U8,
   charId: U16,
   ratio: U16,
+  parentSpriteUid: U32,
+  nodeDepth: U16,
   editOverrides: &Buf<SwfEditTextOverride>,
   cmd: &mut Buf<U8>
 ): CachedResource? {
@@ -961,7 +987,7 @@ private fun ensureDrawableUploaded(
     return ensureTextUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, cmd)
   }
   if (kind == CHAR_EDIT_TEXT) {
-    return ensureEditTextUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, editOverrides, cmd)
+    return ensureEditTextUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, parentSpriteUid, nodeDepth, editOverrides, cmd)
   }
   if (kind == CHAR_MORPH) {
     return ensureMorphUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, ratio, cmd)
@@ -1357,6 +1383,7 @@ private fun renderFrameAudio(
   var slotInFrame = Buf<U64>()
   var slotOutFrame = Buf<U64>()
   var slotWrapLen = Buf<U64>()
+  var slotDidWrap = Buf<Bool>()
   var slotNextHintByte = Buf<U64>()
   var slotNextHintSamp = Buf<U64>()
   var slotIdx = 0u64
@@ -1414,6 +1441,7 @@ private fun renderFrameAudio(
       var nextHintB = sl.nextHintByteOff
       var nextHintS = sl.nextHintSampleFrame
       var wrapAtLocal = 0u64
+      var didWrap = false
 
       // Seamless loop stitch if the window hits `outFrame` and more loops remain
       if (usableBeforeOut < neededSrc && loopsLeft > 1u32) {
@@ -1422,6 +1450,7 @@ private fun renderFrameAudio(
         val lpPcm = slLoop.pcmStereo.share()
         if (lpPcm.len >= 2u64) {
           wrapAtLocal = usableBeforeOut
+          didWrap = true
           for (k in 0u64 until lpPcm.len) { pcmWin.push(lpPcm[k]) }
           nextHintB = slLoop.nextHintByteOff
           nextHintS = slLoop.nextHintSampleFrame
@@ -1442,6 +1471,7 @@ private fun renderFrameAudio(
         slotInFrame.push(inFrame)
         slotOutFrame.push(outFrame)
         slotWrapLen.push(wrapAtLocal)
+        slotDidWrap.push(didWrap)
         slotNextHintByte.push(nextHintB)
         slotNextHintSamp.push(nextHintS)
         slotIdx = slotIdx + 1u64
@@ -1464,10 +1494,11 @@ private fun renderFrameAudio(
     val inF = slotInFrame[si]
     val outF = slotOutFrame[si]
     val wrapAt = slotWrapLen[si]
+    val wrapped = slotDidWrap[si]
     val loopsLeft = if (meta.loopRemaining == 0u32) { 1u32 } else { meta.loopRemaining }
 
-    if (wrapAt > 0u64 && (mch.posFixed >> 16u64) >= wrapAt) {
-      // Crossed loop boundary seamlessly inside this frame
+    if (wrapped && (mch.posFixed >> 16u64) >= wrapAt) {
+      // Crossed loop boundary seamlessly inside this frame (including wrapAt == 0!)
       val pastWrapFixed = mch.posFixed - (wrapAt << 16u64)
       val nextAbsFixed = (inF << 16u64) + pastWrapFixed
       val nextLoops = loopsLeft - 1u32
@@ -1616,7 +1647,7 @@ private fun pointInButtonHit(
     val checkState = (rec.stateMask & BTN_STATE_HIT) != 0u8 || (rec.stateMask & BTN_STATE_UP) != 0u8
     if (checkState) {
       val rKind = classifyCharId(movie, rec.charId)
-      val shRes = ensureDrawableUploaded(movie, swfBody, frameTick, lruBudget, resources, rKind, rec.charId, 0u16, editOverrides, cmd)
+      val shRes = ensureDrawableUploaded(movie, swfBody, frameTick, lruBudget, resources, rKind, rec.charId, 0u16, 0u32, 0u16, editOverrides, cmd)
       if (shRes != null) {
         val rInv = affineInvert(rec.matrix)
         val sx = rInv.a * lx + rInv.c * ly + rInv.tx
@@ -1656,6 +1687,8 @@ private fun renderCharRec(
   charId: U16,
   ratio: U16,
   childSpriteIdx: U32,
+  parentSpriteUid: U32,
+  nodeDepth: U16,
   worldMat: &Affine2D,
   worldCx: &SwfCxform,
   clipLevel: U8,
@@ -1739,9 +1772,9 @@ private fun renderCharRec(
   }
 
   if (kind == CHAR_TEXT || kind == CHAR_EDIT_TEXT || kind == CHAR_MORPH) {
-    val shOpt = ensureDrawableUploaded(movie, swfBody, frameTick, lruBudget, resources, kind, charId, ratio, editOverrides, cmd)
+    val shOpt = ensureDrawableUploaded(movie, swfBody, frameTick, lruBudget, resources, kind, charId, ratio, parentSpriteUid, nodeDepth, editOverrides, cmd)
     if (shOpt != null && shOpt.tris > 0u32) {
-      cmdDrawShape(cmd, charId, clipLevel, isMaskPush, worldMat, worldCx)
+      cmdDrawShape(cmd, shOpt.charId, clipLevel, isMaskPush, worldMat, worldCx)
       drawCalls = drawCalls + 1u32
       visTris = visTris + shOpt.tris
       visCurves = visCurves + shOpt.curves
@@ -1770,7 +1803,7 @@ private fun renderCharRec(
           activeNodes = activeNodes + 1u32
           renderCharRec(
             movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
-            op.charId, op.ratio, NO_SPRITE, cm, ccx, clipLevel, isMaskPush,
+            op.charId, op.ratio, NO_SPRITE, 0u32, op.depth, cm, ccx, clipLevel, isMaskPush,
             mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
             audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
             curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
@@ -1814,7 +1847,7 @@ private fun renderCharRec(
         activeNodes = activeNodes + 1u32
         renderCharRec(
           movie, swfBody, frameTick, curTimelineFrame, lruBudget, resources, sprites, rec.charId, 0u16, NO_SPRITE,
-          rm, rcx, clipLevel, isMaskPush,
+          0u32, 0u16, rm, rcx, clipLevel, isMaskPush,
           mouseX, mouseY, mouseDown, hasInheritedS9, inheritedS9, editOverrides,
           audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
           curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
@@ -1929,7 +1962,7 @@ private fun renderSpriteList(
       if (isMaskNode) {
         renderCharRec(
           movie, swfBody, frameTick, sp.curFrame, lruBudget, resources, sprites,
-          ndCharId, ndRatio, ndChildSp, worldMat, worldCx,
+          ndCharId, ndRatio, ndChildSp, sp.uid, ndDepth, worldMat, worldCx,
           curClip, true, mouseX, mouseY, mouseDown, hasInheritedS9, inheritedS9,
           editOverrides, audioChannels, nextAudioChanId, depthLimit - 1u32,
           cmd, curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
@@ -1939,7 +1972,7 @@ private fun renderSpriteList(
       } else {
         renderCharRec(
           movie, swfBody, frameTick, sp.curFrame, lruBudget, resources, sprites,
-          ndCharId, ndRatio, ndChildSp, worldMat, worldCx,
+          ndCharId, ndRatio, ndChildSp, sp.uid, ndDepth, worldMat, worldCx,
           curClip, forceMaskPush, mouseX, mouseY, mouseDown, hasInheritedS9, inheritedS9,
           editOverrides, audioChannels, nextAudioChanId, depthLimit - 1u32,
           cmd, curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
@@ -2243,7 +2276,7 @@ private fun handleSwfEditTextInput(
     if (meta.hasReadOnly) { return }
     var ovIdx = editOverrides.len
     for (i in 0u64 until editOverrides.len) {
-      if (editOverrides[i].charId == focusedEditCharId) { ovIdx = i; break }
+      if (editOverrides[i].parentSpriteUid == 0u32 && editOverrides[i].charId == focusedEditCharId) { ovIdx = i; break }
     }
     var curTxt = if (ovIdx < editOverrides.len) { editOverrides[ovIdx].text.share() } else { meta.initialText.share() }
     val b = curTxt.utf8
@@ -2263,7 +2296,7 @@ private fun handleSwfEditTextInput(
       }
     }
     if (changed) {
-      val entry = SwfEditTextOverride(focusedEditCharId, curTxt.share(), curTxt.utf8.len.truncU32())
+      val entry = SwfEditTextOverride(focusedEditCharId, curTxt.share(), curTxt.utf8.len.truncU32(), 0u32, 0u16)
       if (ovIdx < editOverrides.len) {
         editOverrides[ovIdx] = entry
       } else {
@@ -2685,7 +2718,7 @@ fun stepPlayerFrameEx(
       val ovS9 = SwfScalingGridTag(dd.charId, dd.s9MinX, dd.s9MinY, dd.s9MaxX, dd.s9MaxY)
       renderCharRec(
         movie, swfBody, nextTick, curRootFPre, lruBudget, resources, sprites,
-        dd.charId, 0u16, NO_SPRITE, dd.worldMat, dd.worldCx, 0u8, false,
+        dd.charId, 0u16, NO_SPRITE, 0u32, 0u16, dd.worldMat, dd.worldCx, 0u8, false,
         mouseX, mouseY, mouseDown, dd.hasScale9, ovS9, editOverrides,
         audioChannels, nextAudioChanId, 8u32, cmd,
         curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves

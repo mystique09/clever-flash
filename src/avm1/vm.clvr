@@ -202,7 +202,7 @@ fun avm1RegisterClip(
     x, y, scaleX, scaleY, rotation, alpha,
     true, 0.0f32, 0.0f32, 0u32, tf, true,
     NO_HANDLE, "", false, false, false,
-    0u32, 0.0f32, 0.0f32
+    0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32
   )
   var reuseIdx = vm.clips.len
   for (i in 0u64 until vm.clips.len) {
@@ -485,6 +485,16 @@ private fun avm1IsInstanceOf(vm: &Avm1Vm, objVal: U64, ctorVal: U64): Bool {
 
 // ---- Variable & Scope Chain Resolution -------------------------------------
 
+private fun avm1WithObjHasProp(vm: &Avm1Vm, wObj: U32, keyId: U32, name: &String, ci: Bool): Bool {
+  if (vmHasProp(vm.heap, wObj, keyId, ci)) { return true }
+  if (avm1FindClipIdxByObj(vm, wObj) < vm.clips.len) {
+    if (avm1ClipPropNameToIndex(name) >= 0i32) { return true }
+    if (avm1StrEqCIVm(name, b"_parent") || avm1StrEqCIVm(name, b"text")) { return true }
+    if (avm1FindChildClipByName(vm, wObj, name) != NO_OBJ) { return true }
+  }
+  false
+}
+
 private fun avm1GetVar(
   vm: &mut Avm1Vm,
   name: &String,
@@ -499,13 +509,6 @@ private fun avm1GetVar(
   if (avm1StrEqCIVm(name, b"_root") || avm1StrEqCIVm(name, b"_level0")) { return valObj(vm.rootObj) }
   if (avm1StrEqCIVm(name, b"_global")) { return valObj(vm.globalObj) }
   if (avm1StrEqCIVm(name, b"super")) { return superVal }
-  if (avm1StrEqCIVm(name, b"_parent")) {
-    val cIdx = avm1FindClipIdxByObj(vm, targetObj)
-    if (cIdx < vm.clips.len && vm.clips[cIdx].parentObj != NO_OBJ) {
-      return valObj(vm.clips[cIdx].parentObj)
-    }
-    return valUndefined()
-  }
 
   // Flash 4 slash/colon variable path (`/:x`, `mc:score`)
   val colonPos = avm1FindColon(name)
@@ -524,17 +527,25 @@ private fun avm1GetVar(
 
   val keyId = vmIntern(vm.heap, name)
 
-  // 1. Active `With` blocks (top-down)
+  // 1. Active `With` blocks (top-down — incl. MovieClip built-in `_x`/`_y`/etc. & children!)
   var wi = withStack.len
   while (wi > 0u64) decreases (wi) {
     wi = wi - 1u64
     val wv = withStack[wi].objVal
     if (valTag(wv) == VAL_TAG_OBJ) {
       val wObj = valPayloadU32(wv)
-      if (vmHasProp(vm.heap, wObj, keyId, ci)) {
+      if (avm1WithObjHasProp(vm, wObj, keyId, name, ci)) {
         return avm1GetMember(vm, wv, name)
       }
     }
+  }
+
+  if (avm1StrEqCIVm(name, b"_parent")) {
+    val cIdx = avm1FindClipIdxByObj(vm, targetObj)
+    if (cIdx < vm.clips.len && vm.clips[cIdx].parentObj != NO_OBJ) {
+      return valObj(vm.clips[cIdx].parentObj)
+    }
+    return valUndefined()
   }
 
   // 2. Lexical closure / local activation scope chain (top-down)
@@ -576,7 +587,7 @@ private fun avm1ResolveCallTarget(
   while (wi > 0u64) decreases (wi) {
     wi = wi - 1u64
     val wv = withStack[wi].objVal
-    if (valTag(wv) == VAL_TAG_OBJ && vmHasProp(vm.heap, valPayloadU32(wv), keyId, ci)) {
+    if (valTag(wv) == VAL_TAG_OBJ && avm1WithObjHasProp(vm, valPayloadU32(wv), keyId, name, ci)) {
       outThis = wv
       return avm1GetMember(vm, wv, name)
     }
@@ -625,12 +636,12 @@ private fun avm1SetVar(
 
   val keyId = vmIntern(vm.heap, name)
 
-  // 1. Update in active `With` block if already exists
+  // 1. Update in active `With` block if already exists (incl. MovieClip built-in `_x`/`_y`/etc.!)
   var wi = withStack.len
   while (wi > 0u64) decreases (wi) {
     wi = wi - 1u64
     val wv = withStack[wi].objVal
-    if (valTag(wv) == VAL_TAG_OBJ && vmHasProp(vm.heap, valPayloadU32(wv), keyId, ci)) {
+    if (valTag(wv) == VAL_TAG_OBJ && avm1WithObjHasProp(vm, valPayloadU32(wv), keyId, name, ci)) {
       avm1SetMember(vm, wv, name, v)
       return
     }
