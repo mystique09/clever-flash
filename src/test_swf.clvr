@@ -1,0 +1,2410 @@
+package clever_flash
+
+import std.math.*
+import self.core.*
+import self.swf.*
+import self.avm1.*
+import self.avm2.*
+import self.media.*
+import self.stage3d.*
+
+// ============================================================================
+// Pure-CleverLang Real SWF v10 Binary Generator (Self-Contained Showcase SWFs)
+//
+// Emits 100% spec-compliant SWF v10 binary files (`FWS` header, bit-packed
+// `RECT`/`MATRIX`/`CXFORM`, `DefineShape3` with quadratic Beziers, holes,
+// linear/radial/focal gradients, bitmap fills, `DefineBitsLossless2` with
+// valid stored-DEFLATE zlib + Adler32, nested `DefineSprite`, interactive
+// `DefineButton2`, `PlaceObject2`/`PlaceObject3` with `clipDepth` masks, plus
+// `DoAction` and `DoABCDefine` metadata markers).
+// ============================================================================
+
+data BitWriter(val buf: Bytes, val curByte: U8, val bitPos: U32)
+
+private fun bwNew(): BitWriter = BitWriter(Bytes.withCapacity(256u64), 0u8, 0u32)
+
+private fun bwWriteUB(bw: &mut BitWriter, valU: U32, nBits: U32) {
+  if (nBits == 0u32) { return }
+  var b = bw.buf.share()
+  var cur = bw.curByte
+  var bp = bw.bitPos
+  var i = nBits
+  while (i > 0u32) decreases (i) {
+    i = i - 1u32
+    val bit = ((valU >> i) & 1u32).truncU8()
+    cur = (cur << 1) | bit
+    bp = bp + 1u32
+    if (bp == 8u32) {
+      b.push(cur)
+      cur = 0u8
+      bp = 0u32
+    }
+  }
+  bw = BitWriter(b, cur, bp)
+}
+
+private fun bwWriteSB(bw: &mut BitWriter, valS: I32, nBits: U32) {
+  if (nBits == 0u32) { return }
+  val mask = if (nBits >= 32u32) { 0xFFFFFFFFu32 } else { (1u32 << nBits) - 1u32 }
+  bwWriteUB(bw, valS.truncU32() & mask, nBits)
+}
+
+private fun bwFlush(bw: &mut BitWriter) {
+  if (bw.bitPos > 0u32) {
+    var b = bw.buf.share()
+    val shift = (8u32 - bw.bitPos).truncU8()
+    b.push(bw.curByte << shift)
+    bw = BitWriter(b, 0u8, 0u32)
+  }
+}
+
+private fun bwPushU8(bw: &mut BitWriter, v: U8) {
+  bwFlush(bw)
+  var b = bw.buf.share()
+  b.push(v)
+  bw = BitWriter(b, 0u8, 0u32)
+}
+
+private fun bwPushU16(bw: &mut BitWriter, v: U16) {
+  bwFlush(bw)
+  var b = bw.buf.share()
+  binPushU16(b, v)
+  bw = BitWriter(b, 0u8, 0u32)
+}
+
+private fun bwPushU32(bw: &mut BitWriter, v: U32) {
+  bwFlush(bw)
+  var b = bw.buf.share()
+  binPushU32(b, v)
+  bw = BitWriter(b, 0u8, 0u32)
+}
+
+private fun bwAppendBytes(bw: &mut BitWriter, src: &Bytes) {
+  bwFlush(bw)
+  var b = bw.buf.share()
+  b.append(src)
+  bw = BitWriter(b, 0u8, 0u32)
+}
+
+private fun bitsNeededSB(v: I32): U32 {
+  if (v == 0i32) { return 1u32 }
+  val mag = if (v < 0i32) { (0i32 - v - 1i32).truncU32() } else { v.truncU32() }
+  var n = 1u32
+  var x = mag
+  while (x > 0u32 && n < 31u32) decreases (31u32 - n) {
+    x = x >> 1
+    n = n + 1u32
+  }
+  n
+}
+
+private fun maxU32(a: U32, b: U32): U32 = if (a > b) { a } else { b }
+
+private fun bwWriteRect(bw: &mut BitWriter, xMin: I32, xMax: I32, yMin: I32, yMax: I32) {
+  bwFlush(bw)
+  val nb = maxU32(maxU32(bitsNeededSB(xMin), bitsNeededSB(xMax)), maxU32(bitsNeededSB(yMin), bitsNeededSB(yMax)))
+  bwWriteUB(bw, nb, 5u32)
+  bwWriteSB(bw, xMin, nb)
+  bwWriteSB(bw, xMax, nb)
+  bwWriteSB(bw, yMin, nb)
+  bwWriteSB(bw, yMax, nb)
+  bwFlush(bw)
+}
+
+private fun bwWriteMatrix(bw: &mut BitWriter, a: F32, b: F32, c: F32, d: F32, txPx: F32, tyPx: F32) {
+  bwFlush(bw)
+  val hasScale = a != 1.0f32 || d != 1.0f32
+  if (hasScale) {
+    val fa = (a * 65536.0f32).truncI32()
+    val fd = (d * 65536.0f32).truncI32()
+    val nb = maxU32(bitsNeededSB(fa), bitsNeededSB(fd))
+    bwWriteUB(bw, 1u32, 1u32)
+    bwWriteUB(bw, nb, 5u32)
+    bwWriteSB(bw, fa, nb)
+    bwWriteSB(bw, fd, nb)
+  } else {
+    bwWriteUB(bw, 0u32, 1u32)
+  }
+  val hasRot = b != 0.0f32 || c != 0.0f32
+  if (hasRot) {
+    val fb = (b * 65536.0f32).truncI32()
+    val fc = (c * 65536.0f32).truncI32()
+    val nb = maxU32(bitsNeededSB(fb), bitsNeededSB(fc))
+    bwWriteUB(bw, 1u32, 1u32)
+    bwWriteUB(bw, nb, 5u32)
+    bwWriteSB(bw, fb, nb)
+    bwWriteSB(bw, fc, nb)
+  } else {
+    bwWriteUB(bw, 0u32, 1u32)
+  }
+  val tx = (txPx * 20.0f32).truncI32()
+  val ty = (tyPx * 20.0f32).truncI32()
+  val nt = if (tx == 0i32 && ty == 0i32) { 0u32 } else { maxU32(bitsNeededSB(tx), bitsNeededSB(ty)) }
+  bwWriteUB(bw, nt, 5u32)
+  if (nt > 0u32) {
+    bwWriteSB(bw, tx, nt)
+    bwWriteSB(bw, ty, nt)
+  }
+  bwFlush(bw)
+}
+
+private fun bwWriteCxformAlpha(bw: &mut BitWriter, rm: I32, gm: I32, bm: I32, am: I32, ra: I32, ga: I32, ba: I32, aa: I32) {
+  bwFlush(bw)
+  val nb = maxU32(
+    maxU32(maxU32(bitsNeededSB(rm), bitsNeededSB(gm)), maxU32(bitsNeededSB(bm), bitsNeededSB(am))),
+    maxU32(maxU32(bitsNeededSB(ra), bitsNeededSB(ga)), maxU32(bitsNeededSB(ba), bitsNeededSB(aa)))
+  )
+  bwWriteUB(bw, 1u32, 1u32) // hasAdd
+  bwWriteUB(bw, 1u32, 1u32) // hasMul
+  bwWriteUB(bw, nb, 4u32)
+  bwWriteSB(bw, rm, nb)
+  bwWriteSB(bw, gm, nb)
+  bwWriteSB(bw, bm, nb)
+  bwWriteSB(bw, am, nb)
+  bwWriteSB(bw, ra, nb)
+  bwWriteSB(bw, ga, nb)
+  bwWriteSB(bw, ba, nb)
+  bwWriteSB(bw, aa, nb)
+  bwFlush(bw)
+}
+
+private fun writeSwfTag(out: &mut Buf<U8>, tagType: U16, payload: &Bytes) {
+  val len = payload.len
+  if (len < 63u64) {
+    val hdr = (tagType << 6) | len.truncU16()
+    binPushU16(out, hdr)
+  } else {
+    val hdr = (tagType << 6) | 0x3Fu16
+    binPushU16(out, hdr)
+    binPushU32(out, len.truncU32())
+  }
+  out.append(payload)
+}
+
+// ---- Shape Edge Builders (twips = px * 20) ---------------------------------
+
+private fun bwStyleMoveFillLine(bw: &mut BitWriter, xTw: I32, yTw: I32, fill1: U32, line: U32) {
+  bwWriteUB(bw, 0u32, 1u32) // non-edge
+  bwWriteUB(bw, 0u32, 1u32) // newStyles
+  bwWriteUB(bw, 1u32, 1u32) // lineStyle
+  bwWriteUB(bw, 1u32, 1u32) // fill1
+  bwWriteUB(bw, 0u32, 1u32) // fill0
+  bwWriteUB(bw, 1u32, 1u32) // moveTo
+  val nb = maxU32(bitsNeededSB(xTw), bitsNeededSB(yTw))
+  bwWriteUB(bw, nb, 5u32)
+  bwWriteSB(bw, xTw, nb)
+  bwWriteSB(bw, yTw, nb)
+  bwWriteUB(bw, fill1, 2u32)
+  bwWriteUB(bw, line, 2u32)
+}
+
+private fun bwMoveTo(bw: &mut BitWriter, xTw: I32, yTw: I32) {
+  bwWriteUB(bw, 0u32, 1u32)
+  bwWriteUB(bw, 0u32, 4u32)
+  bwWriteUB(bw, 1u32, 1u32) // moveTo only
+  val nb = maxU32(bitsNeededSB(xTw), bitsNeededSB(yTw))
+  bwWriteUB(bw, nb, 5u32)
+  bwWriteSB(bw, xTw, nb)
+  bwWriteSB(bw, yTw, nb)
+}
+
+private fun bwLineDelta(bw: &mut BitWriter, dx: I32, dy: I32) {
+  val nb = maxU32(2u32, maxU32(bitsNeededSB(dx), bitsNeededSB(dy)))
+  bwWriteUB(bw, 1u32, 1u32) // edge
+  bwWriteUB(bw, 1u32, 1u32) // straight
+  bwWriteUB(bw, nb - 2u32, 4u32)
+  bwWriteUB(bw, 1u32, 1u32) // general line
+  bwWriteSB(bw, dx, nb)
+  bwWriteSB(bw, dy, nb)
+}
+
+private fun bwCurveDelta(bw: &mut BitWriter, cdx: I32, cdy: I32, adx: I32, ady: I32) {
+  val nb = maxU32(2u32, maxU32(maxU32(bitsNeededSB(cdx), bitsNeededSB(cdy)), maxU32(bitsNeededSB(adx), bitsNeededSB(ady))))
+  bwWriteUB(bw, 1u32, 1u32) // edge
+  bwWriteUB(bw, 0u32, 1u32) // curved quadratic Bezier!
+  bwWriteUB(bw, nb - 2u32, 4u32)
+  bwWriteSB(bw, cdx, nb)
+  bwWriteSB(bw, cdy, nb)
+  bwWriteSB(bw, adx, nb)
+  bwWriteSB(bw, ady, nb)
+}
+
+private fun bwEndShape(bw: &mut BitWriter) {
+  bwWriteUB(bw, 0u32, 6u32)
+  bwFlush(bw)
+}
+
+// Emits an exact 8-arc quadratic Bezier circle of radius `rPx` centered at `(cxPx, cyPx)`.
+private fun bwEmitQuadCircle(bw: &mut BitWriter, cxPx: F32, cyPx: F32, rPx: F32, clockwise: Bool) {
+  val k = 0.41421356f32 // tan(pi/8) -> exact 8-segment quadratic Bezier circle!
+  val pi4 = 0.78539816f32
+  val sign = if (clockwise) { 1.0f32 } else { -1.0f32 }
+  var curX = ((cxPx + rPx) * 20.0f32).truncI32()
+  var curY = (cyPx * 20.0f32).truncI32()
+  bwMoveTo(bw, curX, curY)
+  for (i in 0u32 until 8u32) {
+    val a0 = i.toF32() * pi4 * sign
+    val a1 = (i + 1u32).toF32() * pi4 * sign
+    val midA = (a0 + a1) * 0.5f32
+    val cR = rPx / (0.39269908f32).cos() // r / cos(pi/8)
+    val ctrlX = ((cxPx + midA.cos() * cR) * 20.0f32).truncI32()
+    val ctrlY = ((cyPx + midA.sin() * cR) * 20.0f32).truncI32()
+    val endX = ((cxPx + a1.cos() * rPx) * 20.0f32).truncI32()
+    val endY = ((cyPx + a1.sin() * rPx) * 20.0f32).truncI32()
+    val _unusedK = k
+    bwCurveDelta(bw, ctrlX - curX, ctrlY - curY, endX - ctrlX, endY - ctrlY)
+    curX = endX
+    curY = endY
+  }
+}
+
+private fun bwEmitRoundedRect(bw: &mut BitWriter, x: F32, y: F32, w: F32, h: F32, r: F32) {
+  val x0 = (x * 20.0f32).truncI32()
+  val y0 = (y * 20.0f32).truncI32()
+  val x1 = ((x + w) * 20.0f32).truncI32()
+  val y1 = ((y + h) * 20.0f32).truncI32()
+  val rt = (r * 20.0f32).truncI32()
+  bwMoveTo(bw, x0 + rt, y0)
+  bwLineDelta(bw, (x1 - rt) - (x0 + rt), 0i32)
+  bwCurveDelta(bw, rt, 0i32, 0i32, rt)
+  bwLineDelta(bw, 0i32, (y1 - rt) - (y0 + rt))
+  bwCurveDelta(bw, 0i32, rt, 0i32 - rt, 0i32)
+  bwLineDelta(bw, (x0 + rt) - (x1 - rt), 0i32)
+  bwCurveDelta(bw, 0i32 - rt, 0i32, 0i32, 0i32 - rt)
+  bwLineDelta(bw, 0i32, (y0 + rt) - (y1 - rt))
+  bwCurveDelta(bw, 0i32, 0i32 - rt, rt, 0i32)
+}
+
+// ---- Stored-DEFLATE Zlib Helper for DefineBitsLossless2 --------------------
+
+private fun adler32Raw(src: &Bytes): U32 {
+  var s1 = 1u32
+  var s2 = 0u32
+  var pos = 0u64
+  while (pos < src.len) decreases (src.len - pos) {
+    val rem = src.len - pos
+    val take = if (rem > 2048u64) { 2048u64 } else { rem }
+    for (i in pos until pos + take) {
+      s1 = s1 + src[i].toU32()
+      s2 = s2 + s1
+    }
+    s1 = s1 % 65521u32
+    s2 = s2 % 65521u32
+    pos = pos + take
+  }
+  (s2 << 16) | s1
+}
+
+private fun zlibStoreBytes(raw: &Bytes): Bytes {
+  val n = raw.len
+  var out = Bytes.withCapacity(n + 64u64)
+  out.push(0x78u8); out.push(0x01u8)
+  var off = 0u64
+  while (off < n) decreases (n - off) {
+    val rem = n - off
+    val take = if (rem > 65535u64) { 65535u64 } else { rem }
+    val isLast = off + take >= n
+    out.push(if (isLast) { 0x01u8 } else { 0x00u8 })
+    val l16 = take.truncU16()
+    binPushU16(out, l16)
+    binPushU16(out, 0xFFFFu16 - l16)
+    out.append(raw.sub(off, take))
+    off = off + take
+  }
+  val ad = adler32Raw(raw)
+  out.push(((ad >> 24) & 0xFFu32).truncU8())
+  out.push(((ad >> 16) & 0xFFu32).truncU8())
+  out.push(((ad >> 8) & 0xFFu32).truncU8())
+  out.push((ad & 0xFFu32).truncU8())
+  out
+}
+
+private fun buildLossless2CheckerTag(charId: U16, size: U32): Bytes {
+  var argb = Bytes.withCapacity(size.toU64() * size.toU64() * 4u64)
+  for (y in 0u32 until size) {
+    for (x in 0u32 until size) {
+      val cell = ((x / 8u32) + (y / 8u32)) & 1u32
+      val gradX = ((x * 255u32) / size).truncU8()
+      val gradY = ((y * 255u32) / size).truncU8()
+      argb.push(255u8) // A (premul)
+      if (cell == 0u32) {
+        argb.push((30u32 + gradX.toU32() / 2u32).truncU8())
+        argb.push((175u32 + gradY.toU32() / 4u32).truncU8())
+        argb.push(240u8)
+      } else {
+        argb.push(24u8)
+        argb.push((44u32 + gradY.toU32() / 3u32).truncU8())
+        argb.push((96u32 + gradX.toU32() / 2u32).truncU8())
+      }
+    }
+  }
+  val z = zlibStoreBytes(argb)
+  var p = Bytes.withCapacity(7u64 + z.len)
+  binPushU16(p, charId)
+  p.push(5u8) // ARGB32
+  binPushU16(p, size.truncU16())
+  binPushU16(p, size.truncU16())
+  p.append(z)
+  p
+}
+
+// ---- PlaceObject2 Builder --------------------------------------------------
+
+private fun buildPlace2(
+  depth: U16,
+  charId: U16,
+  isMove: Bool,
+  hasChar: Bool,
+  hasMat: Bool,
+  a: F32, b: F32, c: F32, d: F32, tx: F32, ty: F32,
+  hasCx: Bool,
+  rm: I32, gm: I32, bm: I32, am: I32,
+  clipDepth: U16
+): Bytes {
+  var bw = bwNew()
+  var flags = 0u8
+  if (isMove) { flags = flags | 0x01u8 }
+  if (hasChar) { flags = flags | 0x02u8 }
+  if (hasMat) { flags = flags | 0x04u8 }
+  if (hasCx) { flags = flags | 0x08u8 }
+  if (clipDepth > 0u16) { flags = flags | 0x40u8 }
+  bwPushU8(bw, flags)
+  bwPushU16(bw, depth)
+  if (hasChar) { bwPushU16(bw, charId) }
+  if (hasMat) { bwWriteMatrix(bw, a, b, c, d, tx, ty) }
+  if (hasCx) { bwWriteCxformAlpha(bw, rm, gm, bm, am, 0i32, 0i32, 0i32, 0i32) }
+  if (clipDepth > 0u16) { bwPushU16(bw, clipDepth) }
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+// ---- Showcase SWF #0: Full Phase-1 Feature Showcase ------------------------
+// Tests: Linear & Radial Gradients, Loop-Blinn Quadratic Bezier Circles,
+// Even-Odd Stencil Cutout Holes, Curved Strokes, `DefineBitsLossless2` Bitmap
+// Fill, `clipDepth` Moving Spotlight Mask, Nested `DefineSprite` MovieClip,
+// `CXFORM` Alpha/Tint Animation, Interactive `DefineButton2`, plus AVM1+AVM2 tags!
+
+private fun buildBackdropShape(charId: U16): Bytes {
+  var bw = bwNew()
+  bwPushU16(bw, charId)
+  bwWriteRect(bw, 0i32, 16000i32, 0i32, 10000i32)
+  // 1 fill style: vertical linear gradient across 800x500 stage
+  bwPushU8(bw, 1u8)
+  bwPushU8(bw, 0x10u8) // linear gradient
+  // rotate 90deg so x in [-819.2, 819.2] maps vertically across y in [0, 500]
+  bwWriteMatrix(bw, 0.0f32, 0.305f32, -0.488f32, 0.0f32, 400.0f32, 250.0f32)
+  bwPushU8(bw, 3u8) // 3 stops, spread pad
+  bwPushU8(bw, 0u8);   bwPushU8(bw, 10u8); bwPushU8(bw, 14u8); bwPushU8(bw, 28u8); bwPushU8(bw, 255u8)
+  bwPushU8(bw, 145u8); bwPushU8(bw, 18u8); bwPushU8(bw, 34u8); bwPushU8(bw, 68u8); bwPushU8(bw, 255u8)
+  bwPushU8(bw, 255u8); bwPushU8(bw, 14u8); bwPushU8(bw, 56u8); bwPushU8(bw, 82u8); bwPushU8(bw, 255u8)
+  bwPushU8(bw, 0u8) // 0 line styles
+  bwWriteUB(bw, 2u32, 4u32) // nFillBits
+  bwWriteUB(bw, 2u32, 4u32) // nLineBits
+  bwStyleMoveFillLine(bw, 0i32, 0i32, 1u32, 0u32)
+  bwLineDelta(bw, 16000i32, 0i32)
+  bwLineDelta(bw, 0i32, 10000i32)
+  bwLineDelta(bw, -16000i32, 0i32)
+  bwLineDelta(bw, 0i32, -10000i32)
+  bwEndShape(bw)
+  bw.buf.share()
+}
+
+private fun buildRadialOrbShape(charId: U16, rPx: F32, r0: U8, g0: U8, b0: U8, r1: U8, g1: U8, b1: U8): Bytes {
+  var bw = bwNew()
+  val rt = (rPx * 20.0f32).truncI32()
+  bwPushU16(bw, charId)
+  bwWriteRect(bw, 0i32 - rt, rt, 0i32 - rt, rt)
+  bwPushU8(bw, 1u8)
+  bwPushU8(bw, 0x12u8) // radial gradient
+  val sc = rPx / 819.2f32
+  bwWriteMatrix(bw, sc, 0.0f32, 0.0f32, sc, 0.0f32, 0.0f32)
+  bwPushU8(bw, 3u8)
+  bwPushU8(bw, 0u8);   bwPushU8(bw, 255u8); bwPushU8(bw, 255u8); bwPushU8(bw, 240u8); bwPushU8(bw, 255u8)
+  bwPushU8(bw, 130u8); bwPushU8(bw, r0);    bwPushU8(bw, g0);    bwPushU8(bw, b0);    bwPushU8(bw, 240u8)
+  bwPushU8(bw, 255u8); bwPushU8(bw, r1);    bwPushU8(bw, g1);    bwPushU8(bw, b1);    bwPushU8(bw, 0u8)
+  bwPushU8(bw, 0u8)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwStyleMoveFillLine(bw, rt, 0i32, 1u32, 0u32)
+  bwEmitQuadCircle(bw, 0.0f32, 0.0f32, rPx, true)
+  bwEndShape(bw)
+  bw.buf.share()
+}
+
+// Curved quadratic Bezier torus ring (outer circle + inner cutout hole -> proves even-odd stencil!)
+private fun buildRingWithHoleShape(charId: U16, outerR: F32, innerR: F32, fillCol: SwfRgba, strokeCol: SwfRgba): Bytes {
+  var bw = bwNew()
+  val rt = (outerR * 20.0f32).truncI32()
+  bwPushU16(bw, charId)
+  bwWriteRect(bw, 0i32 - rt, rt, 0i32 - rt, rt)
+  bwPushU8(bw, 1u8)
+  bwPushU8(bw, 0x00u8) // solid
+  bwPushU8(bw, fillCol.r); bwPushU8(bw, fillCol.g); bwPushU8(bw, fillCol.b); bwPushU8(bw, fillCol.a)
+  bwPushU8(bw, 1u8) // 1 stroke
+  bwPushU16(bw, 55u16) // 2.75 px stroke
+  bwPushU8(bw, strokeCol.r); bwPushU8(bw, strokeCol.g); bwPushU8(bw, strokeCol.b); bwPushU8(bw, strokeCol.a)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwStyleMoveFillLine(bw, rt, 0i32, 1u32, 1u32)
+  bwEmitQuadCircle(bw, 0.0f32, 0.0f32, outerR, true)
+  bwEmitQuadCircle(bw, 0.0f32, 0.0f32, innerR, false)
+  bwEndShape(bw)
+  bw.buf.share()
+}
+
+// Textured quad filled with a repeating `DefineBitsLossless2` bitmap!
+private fun buildBitmapPanelShape(charId: U16, bitmapId: U16, w: F32, h: F32): Bytes {
+  var bw = bwNew()
+  val wt = (w * 20.0f32).truncI32()
+  val ht = (h * 20.0f32).truncI32()
+  bwPushU16(bw, charId)
+  bwWriteRect(bw, 0i32, wt, 0i32, ht)
+  bwPushU8(bw, 1u8)
+  bwPushU8(bw, 0x40u8) // repeating smoothed bitmap fill
+  bwPushU16(bw, bitmapId)
+  // 20.0 scale = 1:1 bitmap pixel to stage pixel (40.0 = 2x crisp pixel zoom!)
+  bwWriteMatrix(bw, 36.0f32, 0.0f32, 0.0f32, 36.0f32, 0.0f32, 0.0f32)
+  bwPushU8(bw, 0u8)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwStyleMoveFillLine(bw, 0i32, 0i32, 1u32, 0u32)
+  bwLineDelta(bw, wt, 0i32)
+  bwLineDelta(bw, 0i32, ht)
+  bwLineDelta(bw, 0i32 - wt, 0i32)
+  bwLineDelta(bw, 0i32, 0i32 - ht)
+  bwEndShape(bw)
+  bw.buf.share()
+}
+
+// Rounded button pill shape
+private fun buildPillShape(charId: U16, w: F32, h: F32, r: F32, fillCol: SwfRgba, strokeCol: SwfRgba): Bytes {
+  var bw = bwNew()
+  val hw = w * 0.5f32
+  val hh = h * 0.5f32
+  bwPushU16(bw, charId)
+  bwWriteRect(bw, (0.0f32 - hw * 20.0f32).truncI32(), (hw * 20.0f32).truncI32(), (0.0f32 - hh * 20.0f32).truncI32(), (hh * 20.0f32).truncI32())
+  bwPushU8(bw, 1u8)
+  bwPushU8(bw, 0x00u8)
+  bwPushU8(bw, fillCol.r); bwPushU8(bw, fillCol.g); bwPushU8(bw, fillCol.b); bwPushU8(bw, fillCol.a)
+  bwPushU8(bw, 1u8)
+  bwPushU16(bw, 48u16)
+  bwPushU8(bw, strokeCol.r); bwPushU8(bw, strokeCol.g); bwPushU8(bw, strokeCol.b); bwPushU8(bw, strokeCol.a)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwStyleMoveFillLine(bw, 0i32, 0i32, 1u32, 1u32)
+  bwEmitRoundedRect(bw, 0.0f32 - hw, 0.0f32 - hh, w, h, r)
+  bwEndShape(bw)
+  bw.buf.share()
+}
+
+// 4-point curved quadratic Bezier star shape (tests concave curves!)
+private fun buildCurvedStarShape(charId: U16, rOuter: F32, col: SwfRgba, strokeCol: SwfRgba): Bytes {
+  var bw = bwNew()
+  val rt = (rOuter * 20.0f32).truncI32()
+  bwPushU16(bw, charId)
+  bwWriteRect(bw, 0i32 - rt, rt, 0i32 - rt, rt)
+  bwPushU8(bw, 1u8)
+  bwPushU8(bw, 0x00u8)
+  bwPushU8(bw, col.r); bwPushU8(bw, col.g); bwPushU8(bw, col.b); bwPushU8(bw, col.a)
+  bwPushU8(bw, 1u8)
+  bwPushU16(bw, 40u16)
+  bwPushU8(bw, strokeCol.r); bwPushU8(bw, strokeCol.g); bwPushU8(bw, strokeCol.b); bwPushU8(bw, strokeCol.a)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwWriteUB(bw, 2u32, 4u32)
+  bwStyleMoveFillLine(bw, 0i32, 0i32 - rt, 1u32, 1u32)
+  // 4 concave quadratic Bezier arcs curving inward toward (0,0) -> iconic Flash star!
+  bwCurveDelta(bw, 0i32, rt, rt, 0i32)
+  bwCurveDelta(bw, 0i32 - rt, 0i32, 0i32, rt)
+  bwCurveDelta(bw, 0i32, 0i32 - rt, 0i32 - rt, 0i32)
+  bwCurveDelta(bw, rt, 0i32, 0i32, 0i32 - rt)
+  bwEndShape(bw)
+  bw.buf.share()
+}
+
+private fun buildNestedOrbitSprite(spriteId: U16, starCharId: U16, orbCharId: U16): Bytes {
+  var p = Bytes.withCapacity(1024u64)
+  binPushU16(p, spriteId)
+  binPushU16(p, 60u16) // 60-frame looping nested MovieClip
+  val tau = 6.2831853f32
+  for (f in 0u32 until 60u32) {
+    val ang = (f.toF32() / 60.0f32) * tau
+    val ca = ang.cos()
+    val sa = ang.sin()
+    val pulse = 0.82f32 + 0.24f32 * (ang * 2.0f32).sin()
+    val ox = ca * 128.0f32
+    val oy = sa * 84.0f32
+    val isFirst = f == 0u32
+
+    // Depth 1: spinning star with CXFORM pulse
+    val sPl = buildPlace2(
+      1u16, starCharId, !isFirst, isFirst, true,
+      ca * pulse, sa * pulse, (0.0f32 - sa) * pulse, ca * pulse, ox, oy,
+      true, 256i32, 220i32 + (35.0f32 * sa).truncI32(), 256i32, 210i32 + (45.0f32 * ca).truncI32(),
+      0u16
+    )
+    writeSwfTag(p, 26u16, sPl)
+
+    // Depth 2: counter-orbiting glowing orb
+    val oPl = buildPlace2(
+      2u16, orbCharId, !isFirst, isFirst, true,
+      0.55f32, 0.0f32, 0.0f32, 0.55f32, 0.0f32 - ox * 0.85f32, 0.0f32 - oy * 0.85f32,
+      false, 256i32, 256i32, 256i32, 256i32,
+      0u16
+    )
+    writeSwfTag(p, 26u16, oPl)
+    writeSwfTag(p, 1u16, Bytes()) // ShowFrame
+  }
+  writeSwfTag(p, 0u16, Bytes()) // End
+  p
+}
+
+private fun buildInteractiveButton2(btnId: U16, upId: U16, overId: U16, downId: U16): Bytes {
+  var bw = bwNew()
+  bwPushU16(bw, btnId)
+  bwPushU8(bw, 0u8)  // trackAsMenu = false
+  bwPushU16(bw, 0u16) // actionOffset = 0 (no button actions)
+
+  // Up + Hit record
+  bwPushU8(bw, BTN_STATE_UP | BTN_STATE_HIT)
+  bwPushU16(bw, upId)
+  bwPushU16(bw, 1u16)
+  bwWriteMatrix(bw, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+  bwWriteCxformAlpha(bw, 256i32, 256i32, 256i32, 256i32, 0i32, 0i32, 0i32, 0i32)
+
+  // Over record (slight hover scale + bright amber pill)
+  bwPushU8(bw, BTN_STATE_OVER)
+  bwPushU16(bw, overId)
+  bwPushU16(bw, 2u16)
+  bwWriteMatrix(bw, 1.06f32, 0.0f32, 0.0f32, 1.06f32, 0.0f32, 0.0f32)
+  bwWriteCxformAlpha(bw, 256i32, 256i32, 256i32, 256i32, 0i32, 0i32, 0i32, 0i32)
+
+  // Down record (pressed scale + crimson pill)
+  bwPushU8(bw, BTN_STATE_DOWN)
+  bwPushU16(bw, downId)
+  bwPushU16(bw, 3u16)
+  bwWriteMatrix(bw, 0.94f32, 0.0f32, 0.0f32, 0.94f32, 0.0f32, 2.0f32)
+  bwWriteCxformAlpha(bw, 256i32, 256i32, 256i32, 256i32, 0i32, 0i32, 0i32, 0i32)
+
+  bwPushU8(bw, 0u8) // End button records
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+private fun finalizeFwsSwf(version: U8, wPx: I32, hPx: I32, fps: U16, frameCount: U16, tags: &Bytes): Bytes {
+  var hdrBw = bwNew()
+  bwWriteRect(hdrBw, 0i32, wPx * 20i32, 0i32, hPx * 20i32)
+  bwPushU16(hdrBw, fps << 8)
+  bwPushU16(hdrBw, frameCount)
+  bwFlush(hdrBw)
+
+  val bodyLen = hdrBw.buf.len + tags.len
+  val fileLen = 8u64 + bodyLen
+  var swf = Bytes.withCapacity(fileLen)
+  swf.push(70u8); swf.push(87u8); swf.push(83u8) // "FWS"
+  swf.push(version)
+  binPushU32(swf, fileLen.truncU32())
+  swf.append(hdrBw.buf)
+  swf.append(tags)
+  swf
+}
+
+// ---- Showcase SWF #2: Live AVM1 Scripted Showcase (SWF v8, 800x500 @ 60fps) -
+// Embeds `avm1EmitDemoBytecode()` + companion interactive badge/keyboard/mouse
+// `DoAction` tag so `onEnterFrame`, `Math.sin/cos`, `Key.isDown`, `onMouseDown`,
+// `trace()`, and procedural `MovieClip` Loop-Blinn vector drawing run LIVE!
+
+private fun buildAvm1CompanionBytecode(): Bytes {
+  var code = Bytes.withCapacity(512u64)
+  var pool = Buf<String>()
+  //  0: "badge"     1: "createEmptyMovieClip"  2: "beginFill"  3: "lineStyle"
+  //  4: "moveTo"    5: "curveTo"               6: "endFill"    7: "_x"
+  //  8: "_y"        9: "onKeyDown"            10: "onMouseDown" 11: "Key"
+  // 12: "getCode"  13: "userX"                14: "_xmouse"    15: "AVM1 key="
+  // 16: "AVM1 click"
+  pool.push("badge"); pool.push("createEmptyMovieClip"); pool.push("beginFill"); pool.push("lineStyle")
+  pool.push("moveTo"); pool.push("curveTo"); pool.push("endFill"); pool.push("_x")
+  pool.push("_y"); pool.push("onKeyDown"); pool.push("onMouseDown"); pool.push("Key")
+  pool.push("getCode"); pool.push("userX"); pool.push("_xmouse"); pool.push("AVM1 key=")
+  pool.push("AVM1 click")
+  avm1AsmConstPool(code, pool)
+
+  // this.createEmptyMovieClip("badge", 15)
+  avm1AsmPushI32(code, 15i32); avm1AsmPushConst8(code, 0u8); avm1AsmPushI32(code, 2i32)
+  avm1AsmPushStr(code, "this"); avm1AsmOp(code, 0x1Cu8)
+  avm1AsmPushConst8(code, 1u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+
+  // badge._x = 635; badge._y = 240
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 7u8); avm1AsmPushI32(code, 635i32); avm1AsmOp(code, 0x4Fu8)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 8u8); avm1AsmPushI32(code, 240i32); avm1AsmOp(code, 0x4Fu8)
+
+  // Draw curved 4-point cyan/magenta Loop-Blinn star inside `badge`
+  avm1AsmPushI32(code, 90i32); avm1AsmPushI32(code, 0x38D9FFi32); avm1AsmPushI32(code, 2i32)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 2u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+  avm1AsmPushI32(code, 100i32); avm1AsmPushI32(code, 0xFF5CA8i32); avm1AsmPushI32(code, 3i32); avm1AsmPushI32(code, 3i32)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 3u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+  avm1AsmPushI32(code, -64i32); avm1AsmPushI32(code, 0i32); avm1AsmPushI32(code, 2i32)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 4u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+  avm1AsmPushI32(code, 0i32); avm1AsmPushI32(code, 64i32); avm1AsmPushI32(code, -14i32); avm1AsmPushI32(code, 14i32); avm1AsmPushI32(code, 4i32)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 5u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+  avm1AsmPushI32(code, 64i32); avm1AsmPushI32(code, 0i32); avm1AsmPushI32(code, 14i32); avm1AsmPushI32(code, 14i32); avm1AsmPushI32(code, 4i32)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 5u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+  avm1AsmPushI32(code, 0i32); avm1AsmPushI32(code, -64i32); avm1AsmPushI32(code, 14i32); avm1AsmPushI32(code, -14i32); avm1AsmPushI32(code, 4i32)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 5u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+  avm1AsmPushI32(code, -64i32); avm1AsmPushI32(code, 0i32); avm1AsmPushI32(code, -14i32); avm1AsmPushI32(code, -14i32); avm1AsmPushI32(code, 4i32)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 5u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+  avm1AsmPushI32(code, 0i32)
+  avm1AsmPushConst8(code, 0u8); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 6u8); avm1AsmOp(code, 0x52u8); avm1AsmOp(code, 0x17u8)
+
+  // onKeyDown: if (Key.getCode() == 37) this.userX -= 12; trace("AVM1 key=" + Key.getCode())
+  var kdBody = Bytes.withCapacity(96u64)
+  avm1AsmPushI32(kdBody, 0i32); avm1AsmPushConst8(kdBody, 11u8); avm1AsmOp(kdBody, 0x1Cu8); avm1AsmPushConst8(kdBody, 12u8); avm1AsmOp(kdBody, 0x52u8)
+  avm1AsmStoreReg(kdBody, 2u8)
+  avm1AsmPushI32(kdBody, 37i32); avm1AsmOp(kdBody, 0x49u8) // Equals2
+  avm1AsmOp(kdBody, 0x12u8) // Not
+  var leftBlk = Bytes.withCapacity(32u64)
+  avm1AsmPushReg(leftBlk, 1u8); avm1AsmPushConst8(leftBlk, 13u8)
+  avm1AsmPushReg(leftBlk, 1u8); avm1AsmPushConst8(leftBlk, 13u8); avm1AsmOp(leftBlk, 0x4Eu8)
+  avm1AsmPushI32(leftBlk, 12i32); avm1AsmOp(leftBlk, 0x0Bu8) // Subtract
+  avm1AsmOp(leftBlk, 0x4Fu8)
+  avm1AsmIf(kdBody, leftBlk.len.truncI16())
+  kdBody.append(leftBlk)
+  avm1AsmPushConst8(kdBody, 15u8); avm1AsmPushReg(kdBody, 2u8); avm1AsmOp(kdBody, 0x47u8); avm1AsmOp(kdBody, 0x26u8)
+  avm1AsmEnd(kdBody)
+
+  avm1AsmPushStr(code, "this"); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 9u8)
+  avm1AsmDefineFunction2(code, "", 3u8, 0x0001u16, Buf<U8>(), Buf<String>(), kdBody)
+  avm1AsmOp(code, 0x4Fu8)
+
+  // onMouseDown: this.userX = this._xmouse - 275; trace("AVM1 click")
+  var mdBody = Bytes.withCapacity(64u64)
+  avm1AsmPushReg(mdBody, 1u8); avm1AsmPushConst8(mdBody, 13u8)
+  avm1AsmPushReg(mdBody, 1u8); avm1AsmPushConst8(mdBody, 14u8); avm1AsmOp(mdBody, 0x4Eu8)
+  avm1AsmPushI32(mdBody, 275i32); avm1AsmOp(mdBody, 0x0Bu8)
+  avm1AsmOp(mdBody, 0x4Fu8)
+  avm1AsmPushConst8(mdBody, 16u8); avm1AsmOp(mdBody, 0x26u8)
+  avm1AsmEnd(mdBody)
+
+  avm1AsmPushStr(code, "this"); avm1AsmOp(code, 0x1Cu8); avm1AsmPushConst8(code, 10u8)
+  avm1AsmDefineFunction2(code, "", 2u8, 0x0001u16, Buf<U8>(), Buf<String>(), mdBody)
+  avm1AsmOp(code, 0x4Fu8)
+
+  avm1AsmPushStr(code, "AVM1 interactive controls: Left/Right arrows + Click")
+  avm1AsmOp(code, 0x26u8)
+  avm1AsmEnd(code)
+  code
+}
+
+private fun generateAvm1ShowcaseSwf(): Bytes {
+  var tags = Bytes.withCapacity(4096u64)
+  // FileAttributes (tag 69): ActionScript 1/2 (bit 3 = 0)
+  var fa = Bytes.withCapacity(4u64)
+  binPushU32(fa, 0x00u32)
+  writeSwfTag(tags, 69u16, fa)
+
+  // SetBackgroundColor (tag 9)
+  var bg = Bytes.withCapacity(3u64)
+  bg.push(10u8); bg.push(14u8); bg.push(28u8)
+  writeSwfTag(tags, 9u16, bg)
+
+  // Char 1: Stage gradient backdrop + subtle radial aura (Char 2)
+  writeSwfTag(tags, 32u16, buildBackdropShape(1u16))
+  writeSwfTag(tags, 32u16, buildRadialOrbShape(2u16, 130.0f32, 42u8, 170u8, 255u8, 12u8, 42u8, 110u8))
+  writeSwfTag(tags, 26u16, buildPlace2(1u16, 1u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+  writeSwfTag(tags, 26u16, buildPlace2(2u16, 2u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 635.0f32, 240.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+
+  // Real compiled AVM1 DoAction (tag 12) bytecode!
+  writeSwfTag(tags, 12u16, avm1EmitDemoBytecode())
+  writeSwfTag(tags, 12u16, buildAvm1CompanionBytecode())
+
+  writeSwfTag(tags, 1u16, Bytes()) // ShowFrame
+  writeSwfTag(tags, 0u16, Bytes()) // End
+  finalizeFwsSwf(8u8, 800i32, 500i32, 60u16, 1u16, tags)
+}
+
+// ---- Showcase SWF #3: Live AVM2 / AS3 Scripted Showcase (SWF v10, 800x500) -
+// Embeds real compiled ABC 46.16 `DoABCDefine` (tag 82) + `SymbolClass` (tag 76,
+// binding charId 0 -> `DemoMain`) via `avm2BuildDemoAbc()`, compositing crisp
+// SWF v10 timeline backdrop & accents with live AS3 `Sprite.graphics` + `ENTER_FRAME`!
+
+private fun generateAvm2ShowcaseSwf(): Bytes {
+  var tags = Bytes.withCapacity(4096u64)
+  // FileAttributes (tag 69): ActionScript 3 bit (0x08)
+  var fa = Bytes.withCapacity(4u64)
+  binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+
+  // SetBackgroundColor (tag 9)
+  var bg = Bytes.withCapacity(3u64)
+  bg.push(12u8); bg.push(16u8); bg.push(30u8)
+  writeSwfTag(tags, 9u16, bg)
+
+  // Char 1: Linear gradient backdrop; Char 2: Radial glow; Char 3: Golden Bezier torus
+  writeSwfTag(tags, 32u16, buildBackdropShape(1u16))
+  writeSwfTag(tags, 32u16, buildRadialOrbShape(2u16, 115.0f32, 64u8, 224u8, 255u8, 16u8, 72u8, 180u8))
+  writeSwfTag(tags, 32u16, buildRingWithHoleShape(3u16, 86.0f32, 52.0f32, SwfRgba(62u8, 198u8, 255u8, 200u8), SwfRgba(210u8, 245u8, 255u8, 240u8)))
+
+  // DoABCDefine (tag 82): real compiled ABC 46.16 from `avm2BuildDemoAbc()`!
+  val demoAbc = avm2BuildDemoAbc()
+  var abcTag = Bytes.withCapacity(16u64 + demoAbc.len)
+  binPushU32(abcTag, 1u32) // kDoAbcLazyInitializeFlag
+  abcTag.append("DemoMain".utf8)
+  abcTag.push(0u8)
+  abcTag.append(demoAbc)
+  writeSwfTag(tags, 82u16, abcTag)
+
+  // SymbolClass (tag 76): charId 0 -> "DemoMain" document class!
+  var symTag = Bytes.withCapacity(24u64)
+  binPushU16(symTag, 1u16)
+  binPushU16(symTag, 0u16)
+  symTag.append("DemoMain".utf8)
+  symTag.push(0u8)
+  writeSwfTag(tags, 76u16, symTag)
+
+  // 120-frame timeline animating decorative lower-right backdrop accents behind live AS3 Sprite.graphics
+  val totalFrames = 120u32
+  val tau = 6.2831853f32
+  for (f in 0u32 until totalFrames) {
+    val ang = (f.toF32() / totalFrames.toF32()) * tau
+    val ca = ang.cos()
+    val sa = ang.sin()
+    val isFirst = f == 0u32
+    if (isFirst) {
+      writeSwfTag(tags, 26u16, buildPlace2(1u16, 1u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+    }
+    val pulse = 0.92f32 + 0.10f32 * (ang * 2.0f32).sin()
+    writeSwfTag(tags, 26u16, buildPlace2(2u16, 2u16, !isFirst, isFirst, true, pulse, 0.0f32, 0.0f32, pulse, 610.0f32, 345.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+    writeSwfTag(tags, 26u16, buildPlace2(3u16, 3u16, !isFirst, isFirst, true, ca, sa, 0.0f32 - sa, ca, 610.0f32, 345.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+    writeSwfTag(tags, 1u16, Bytes()) // ShowFrame
+  }
+
+  writeSwfTag(tags, 0u16, Bytes()) // End
+  finalizeFwsSwf(10u8, 800i32, 500i32, 60u16, totalFrames.truncU16(), tags)
+}
+
+// ---- Showcase SWF #4: Phase 4-5 Full Feature Showcase (SWF v10, 800x500) ---
+// Combines ALL v0.3.0 subsystems in one real spec-compliant SWF v10 binary:
+//  - Real `PlaceObject3` (tag 70) GPU `GlowFilter`, `DropShadowFilter`,
+//    `BlurFilter`, `ColorMatrixFilter` + `BlendMode` (`add`, `screen`, `multiply`)
+//  - Real `DefineSound` (tag 14, 4-bit IMA-ADPCM 44100 Hz stereo chord chime)
+//    + `StartSound` (tag 15) continuous multi-frame audio playback
+//  - Real `DefineBinaryData` (tag 87) embedded AGAL v1 cube shaders + mesh
+//  - Real `DoABCDefine` (tag 82) + `SymbolClass` (tag 76) script exercising:
+//      1. E4X `XML` (`@attr`, child query, `..descendants`)
+//      2. `RegExp` (`test`, `String.replace` with `$1`/`$2` backrefs)
+//      3. Live rotating **Stage3D AGAL 3D Cube** (`Context3D` -> `CF3D` -> `CFGR` v2!)
+
+private fun d4EmitU30(out: &mut Buf<U8>, v: U32) {
+  var x = v
+  var first = true
+  while (first || x > 0u32) decreases (x.toU64() + (if (first) { 1u64 } else { 0u64 })) {
+    first = false
+    var b = (x & 0x7Fu32).truncU8()
+    x = x >> 7u32
+    if (x > 0u32) { b = b | 0x80u8 }
+    out.push(b)
+  }
+}
+
+private fun d4EmitStr(out: &mut Buf<U8>, s: &String) {
+  val b = s.utf8
+  d4EmitU30(out, b.len.truncU32())
+  for (i in 0u64 until b.len) { out.push(b[i]) }
+}
+
+private fun d4EmitS24(out: &mut Buf<U8>, v: I32) {
+  val u = v.truncU32()
+  out.push((u & 0xFFu32).truncU8())
+  out.push(((u >> 8u32) & 0xFFu32).truncU8())
+  out.push(((u >> 16u32) & 0xFFu32).truncU8())
+}
+
+private fun d4PatchS24(out: &mut Buf<U8>, pos: U64, v: I32) {
+  val u = v.truncU32()
+  out[pos] = (u & 0xFFu32).truncU8()
+  out[pos + 1u64] = ((u >> 8u32) & 0xFFu32).truncU8()
+  out[pos + 2u64] = ((u >> 16u32) & 0xFFu32).truncU8()
+}
+
+private fun d4AddStr(pool: &mut Buf<String>, s: &String): U32 {
+  pool.push(s.share())
+  pool.len.truncU32()
+}
+
+private fun d4AddF64(pool: &mut Buf<F64>, v: F64): U32 {
+  pool.push(v)
+  pool.len.truncU32()
+}
+
+private fun d4AddMnQ(buf: &mut Buf<U8>, cnt: &mut U32, kind: U8, nsIdx: U32, nameIdx: U32): U32 {
+  buf.push(kind)
+  d4EmitU30(buf, nsIdx)
+  d4EmitU30(buf, nameIdx)
+  cnt = cnt + 1u32
+  cnt
+}
+
+private fun d4AddMnL(buf: &mut Buf<U8>, cnt: &mut U32, nsSetIdx: U32): U32 {
+  buf.push(ABC_CONST_MULTINAME_L)
+  d4EmitU30(buf, nsSetIdx)
+  cnt = cnt + 1u32
+  cnt
+}
+
+private fun bwPushFixed16_16(bw: &mut BitWriter, v: F32) {
+  bwPushU32(bw, (v * 65536.0f32).truncI32().truncU32())
+}
+
+private fun bwPushFixed8_8(bw: &mut BitWriter, v: F32) {
+  bwPushU16(bw, (v * 256.0f32).truncI16().truncU16())
+}
+
+private fun buildFilterListGlow(col: SwfRgba, bx: F32, by: F32, str: F32, passes: U8): Bytes {
+  var bw = bwNew()
+  bwPushU8(bw, 1u8) // filterCount = 1
+  bwPushU8(bw, 2u8) // GlowFilter
+  bwPushU8(bw, col.r); bwPushU8(bw, col.g); bwPushU8(bw, col.b); bwPushU8(bw, col.a)
+  bwPushFixed16_16(bw, bx)
+  bwPushFixed16_16(bw, by)
+  bwPushFixed8_8(bw, str)
+  bwPushU8(bw, (passes & 0x1Fu8) | 0x20u8) // compositeSource + passes
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+private fun buildFilterListDropShadow(col: SwfRgba, bx: F32, by: F32, ang: F32, dist: F32, str: F32, passes: U8): Bytes {
+  var bw = bwNew()
+  bwPushU8(bw, 1u8) // filterCount = 1
+  bwPushU8(bw, 0u8) // DropShadowFilter
+  bwPushU8(bw, col.r); bwPushU8(bw, col.g); bwPushU8(bw, col.b); bwPushU8(bw, col.a)
+  bwPushFixed16_16(bw, bx)
+  bwPushFixed16_16(bw, by)
+  bwPushFixed16_16(bw, ang)
+  bwPushFixed16_16(bw, dist)
+  bwPushFixed8_8(bw, str)
+  bwPushU8(bw, (passes & 0x1Fu8) | 0x20u8) // compositeSource + passes
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+private fun buildFilterListBlur(bx: F32, by: F32, passes: U8): Bytes {
+  var bw = bwNew()
+  bwPushU8(bw, 1u8) // filterCount = 1
+  bwPushU8(bw, 1u8) // BlurFilter
+  bwPushFixed16_16(bw, bx)
+  bwPushFixed16_16(bw, by)
+  bwPushU8(bw, (passes & 0x1Fu8) << 3u8)
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+private fun buildFilterListColorMatrix(): Bytes {
+  var bw = bwNew()
+  bwPushU8(bw, 1u8) // filterCount = 1
+  bwPushU8(bw, 6u8) // ColorMatrixFilter (20 LE F32s: warm golden-cyan contrast boost)
+  var m = Buf<F32>.withCapacity(20u64)
+  m.push(1.18f32); m.push(0.08f32); m.push(0.00f32); m.push(0.00f32); m.push(12.0f32)
+  m.push(0.04f32); m.push(1.12f32); m.push(0.05f32); m.push(0.00f32); m.push(6.0f32)
+  m.push(0.00f32); m.push(0.10f32); m.push(1.25f32); m.push(0.00f32); m.push(14.0f32)
+  m.push(0.00f32); m.push(0.00f32); m.push(0.00f32); m.push(1.00f32); m.push(0.0f32)
+  for (i in 0u64 until 20u64) { bwPushU32(bw, m[i].toBits()) }
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+private fun buildPlace3(
+  depth: U16,
+  charId: U16,
+  isMove: Bool,
+  hasChar: Bool,
+  hasMat: Bool,
+  a: F32, b: F32, c: F32, d: F32, tx: F32, ty: F32,
+  blendMode: U8,
+  filterListBytes: &Bytes
+): Bytes {
+  var bw = bwNew()
+  var flags1 = 0u8
+  if (isMove) { flags1 = flags1 | 0x01u8 }
+  if (hasChar) { flags1 = flags1 | 0x02u8 }
+  if (hasMat) { flags1 = flags1 | 0x04u8 }
+  var flags2 = 0u8
+  if (filterListBytes.len > 0u64) { flags2 = flags2 | 0x01u8 }
+  if (blendMode > 0u8) { flags2 = flags2 | 0x02u8 }
+  bwPushU8(bw, flags1)
+  bwPushU8(bw, flags2)
+  bwPushU16(bw, depth)
+  if (hasChar) { bwPushU16(bw, charId) }
+  if (hasMat) { bwWriteMatrix(bw, a, b, c, d, tx, ty) }
+  if (filterListBytes.len > 0u64) { bwAppendBytes(bw, filterListBytes) }
+  if (blendMode > 0u8) { bwPushU8(bw, blendMode) }
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+private fun buildDefineSoundAdpcmTag(charId: U16): Bytes {
+  // Synthesize a clean 1.2s musical chord chime at 44100 Hz and encode with 4-bit IMA-ADPCM
+  val mono = synthChimePcm(523.25f32, 1200u32, 44100u32, 0.72f32)
+  val sampleCount = mono.len.truncU32()
+  val stereo = pcmToStereo(mono, false)
+  val adpcm = adpcmEncodeStereo4Bit(stereo)
+  var p = Bytes.withCapacity(7u64 + adpcm.len)
+  binPushU16(p, charId)
+  // format=ADPCM(1) << 4 | rateCode=44100(3) << 2 | 16bit(1) << 1 | stereo(1) = 0x1F
+  p.push(0x1Fu8)
+  binPushU32(p, sampleCount)
+  p.append(adpcm)
+  p
+}
+
+private fun buildStartSoundTag(charId: U16, loopCount: U16): Bytes {
+  var p = Bytes.withCapacity(5u64)
+  binPushU16(p, charId)
+  p.push(0x04u8) // SOUNDINFO_HAS_LOOPS
+  binPushU16(p, loopCount)
+  p
+}
+
+private fun buildDefineBinaryDataTag(charId: U16, raw: &Bytes): Bytes {
+  var p = Bytes.withCapacity(6u64 + raw.len)
+  binPushU16(p, charId)
+  binPushU32(p, 0u32) // reserved
+  p.append(raw)
+  p
+}
+
+private fun buildDemo4CubeVertsBytes(): Bytes {
+  var floats = Buf<F32>.withCapacity(48u64)
+  // 8 vertices * (x, y, z, r, g, b): vibrant neon-lit 3D cube
+  floats.push(-1.0f32); floats.push(-1.0f32); floats.push(-1.0f32); floats.push(1.00f32); floats.push(0.25f32); floats.push(0.45f32)
+  floats.push( 1.0f32); floats.push(-1.0f32); floats.push(-1.0f32); floats.push(0.20f32); floats.push(0.95f32); floats.push(0.55f32)
+  floats.push( 1.0f32); floats.push( 1.0f32); floats.push(-1.0f32); floats.push(0.22f32); floats.push(0.60f32); floats.push(1.00f32)
+  floats.push(-1.0f32); floats.push( 1.0f32); floats.push(-1.0f32); floats.push(1.00f32); floats.push(0.82f32); floats.push(0.22f32)
+  floats.push(-1.0f32); floats.push(-1.0f32); floats.push( 1.0f32); floats.push(0.95f32); floats.push(0.28f32); floats.push(0.92f32)
+  floats.push( 1.0f32); floats.push(-1.0f32); floats.push( 1.0f32); floats.push(0.18f32); floats.push(0.90f32); floats.push(1.00f32)
+  floats.push( 1.0f32); floats.push( 1.0f32); floats.push( 1.0f32); floats.push(0.96f32); floats.push(0.98f32); floats.push(1.00f32)
+  floats.push(-1.0f32); floats.push( 1.0f32); floats.push( 1.0f32); floats.push(1.00f32); floats.push(0.55f32); floats.push(0.18f32)
+  var out = Bytes.withCapacity(192u64)
+  for (i in 0u64 until floats.len) { binPushU32(out, floats[i].toBits()) }
+  out
+}
+
+private fun buildDemo4CubeIndicesBytes(): Bytes {
+  var inds = Buf<U16>.withCapacity(36u64)
+  // Back (-Z)
+  inds.push(0u16); inds.push(2u16); inds.push(1u16)
+  inds.push(0u16); inds.push(3u16); inds.push(2u16)
+  // Front (+Z)
+  inds.push(4u16); inds.push(5u16); inds.push(6u16)
+  inds.push(4u16); inds.push(6u16); inds.push(7u16)
+  // Left (-X)
+  inds.push(0u16); inds.push(4u16); inds.push(7u16)
+  inds.push(0u16); inds.push(7u16); inds.push(3u16)
+  // Right (+X)
+  inds.push(1u16); inds.push(2u16); inds.push(6u16)
+  inds.push(1u16); inds.push(6u16); inds.push(5u16)
+  // Bottom (-Y)
+  inds.push(0u16); inds.push(1u16); inds.push(5u16)
+  inds.push(0u16); inds.push(5u16); inds.push(4u16)
+  // Top (+Y)
+  inds.push(3u16); inds.push(7u16); inds.push(6u16)
+  inds.push(3u16); inds.push(6u16); inds.push(2u16)
+  var out = Bytes.withCapacity(72u64)
+  for (i in 0u64 until inds.len) { binPushU16(out, inds[i]) }
+  out
+}
+
+private fun buildDemo4Abc(): Bytes {
+  var out = Buf<U8>()
+  // ABC version 46.16
+  out.push(16u8); out.push(0u8); out.push(46u8); out.push(0u8)
+
+  // Constant pool: ints (0), uints (0)
+  d4EmitU30(out, 0u32)
+  d4EmitU30(out, 0u32)
+
+  // Doubles (1-based)
+  var f64s = Buf<F64>()
+  val dAngleInit = d4AddF64(f64s, 18.0f64)
+  val dAngleStep = d4AddF64(f64s, 2.5f64)
+  val dRotXMul   = d4AddF64(f64s, 0.6f64)
+  val dZero      = d4AddF64(f64s, 0.0f64)
+  val dTransZ    = d4AddF64(f64s, 4.2f64)
+  val dFov       = d4AddF64(f64s, 0.85f64)
+  val dAspect    = d4AddF64(f64s, 1.6f64)
+  val dNear      = d4AddF64(f64s, 0.1f64)
+  val dFar       = d4AddF64(f64s, 100.0f64)
+  val dClrR      = d4AddF64(f64s, 0.05f64)
+  val dClrG      = d4AddF64(f64s, 0.07f64)
+  val dClrB      = d4AddF64(f64s, 0.13f64)
+  val dClrA      = d4AddF64(f64s, 1.0f64)
+
+  d4EmitU30(out, (f64s.len + 1u64).truncU32())
+  for (i in 0u64 until f64s.len) { binPushU64(out, f64s[i].toBits()) }
+
+  // Strings (1-based)
+  var strs = Buf<String>()
+  val sEmpty       = d4AddStr(strs, "")
+  val sPkgDisp     = d4AddStr(strs, "flash.display")
+  val sPkgEvt      = d4AddStr(strs, "flash.events")
+  val sPkgGeom     = d4AddStr(strs, "flash.geom")
+  val sPkgUtil     = d4AddStr(strs, "flash.utils")
+  val sMain        = d4AddStr(strs, "Showcase4Main")
+  val sMovieClip   = d4AddStr(strs, "MovieClip")
+  val sByteArray   = d4AddStr(strs, "ByteArray")
+  val sCubeVs      = d4AddStr(strs, "CubeVsAgal")
+  val sCubeFs      = d4AddStr(strs, "CubeFsAgal")
+  val sCubeVb      = d4AddStr(strs, "CubeVertsBin")
+  val sCubeIb      = d4AddStr(strs, "CubeIndicesBin")
+  val sEvent       = d4AddStr(strs, "Event")
+  val sMatrix3D    = d4AddStr(strs, "Matrix3D")
+  val sVector3D    = d4AddStr(strs, "Vector3D")
+  val sXML         = d4AddStr(strs, "XML")
+  val sRegExp      = d4AddStr(strs, "RegExp")
+  val sTrace       = d4AddStr(strs, "trace")
+  val sStage       = d4AddStr(strs, "stage")
+  val sStage3Ds    = d4AddStr(strs, "stage3Ds")
+  val sAddEvt      = d4AddStr(strs, "addEventListener")
+  val sCtxEvt      = d4AddStr(strs, "CONTEXT3D_CREATE")
+  val sEnterFrame  = d4AddStr(strs, "ENTER_FRAME")
+  val sReqCtx      = d4AddStr(strs, "requestContext3D")
+  val sContext3D   = d4AddStr(strs, "context3D")
+  val sCfgBB       = d4AddStr(strs, "configureBackBuffer")
+  val sSetDepth    = d4AddStr(strs, "setDepthTest")
+  val sSetCull     = d4AddStr(strs, "setCulling")
+  val sSetBlend    = d4AddStr(strs, "setBlendFactors")
+  val sCreateVb    = d4AddStr(strs, "createVertexBuffer")
+  val sCreateIb    = d4AddStr(strs, "createIndexBuffer")
+  val sCreateProg  = d4AddStr(strs, "createProgram")
+  val sUploadBa    = d4AddStr(strs, "uploadFromByteArray")
+  val sUpload      = d4AddStr(strs, "upload")
+  val sSetProg     = d4AddStr(strs, "setProgram")
+  val sSetVbAt     = d4AddStr(strs, "setVertexBufferAt")
+  val sSetConstMat = d4AddStr(strs, "setProgramConstantsFromMatrix")
+  val sClear       = d4AddStr(strs, "clear")
+  val sDrawTris    = d4AddStr(strs, "drawTriangles")
+  val sPresent     = d4AddStr(strs, "present")
+  val sDriverInfo  = d4AddStr(strs, "driverInfo")
+  val sAppRot      = d4AddStr(strs, "appendRotation")
+  val sAppTrans    = d4AddStr(strs, "appendTranslation")
+  val sPerspLH     = d4AddStr(strs, "perspectiveFieldOfViewLH")
+  val sAppend      = d4AddStr(strs, "append")
+  val sXAxis       = d4AddStr(strs, "X_AXIS")
+  val sYAxis       = d4AddStr(strs, "Y_AXIS")
+  val sCtxSlot     = d4AddStr(strs, "ctx")
+  val sIbSlot      = d4AddStr(strs, "ib")
+  val sAngleSlot   = d4AddStr(strs, "angle")
+  val sOnCtx       = d4AddStr(strs, "onContext3D")
+  val sOnEF        = d4AddStr(strs, "onEnterFrame")
+  val sRenderCube  = d4AddStr(strs, "renderCube")
+  val sEngine      = d4AddStr(strs, "engine")
+  val sShader      = d4AddStr(strs, "shader")
+  val sAudio       = d4AddStr(strs, "audio")
+  val sCodec       = d4AddStr(strs, "codec")
+  val sTest        = d4AddStr(strs, "test")
+  val sReplace     = d4AddStr(strs, "replace")
+  val sNumber      = d4AddStr(strs, "Number")
+  val sObject      = d4AddStr(strs, "Object")
+  // Literal payloads
+  val sXmlDoc      = d4AddStr(strs, "<scene engine='CleverFlash' ver='0.3'><shader kind='AGAL'>m44</shader><audio codec='ADPCM'>44100</audio></scene>")
+  val sE4xPrefix   = d4AddStr(strs, "E4X: engine=")
+  val sE4xMid1     = d4AddStr(strs, " shader=")
+  val sE4xMid2     = d4AddStr(strs, " audio=")
+  val sRxPat       = d4AddStr(strs, "([A-Z]+)-([0-9]+)")
+  val sRxFlags     = d4AddStr(strs, "gi")
+  val sRxSample    = d4AddStr(strs, "AGAL-2026")
+  val sRxInput     = d4AddStr(strs, "CF-030 -> AGAL-2026")
+  val sRxRepl      = d4AddStr(strs, "\$1#\$2")
+  val sRxPrefix    = d4AddStr(strs, "RegExp: test=")
+  val sRxMid       = d4AddStr(strs, " replace=")
+  val sS3dPrefix   = d4AddStr(strs, "Stage3D: ")
+  val sLess        = d4AddStr(strs, "less")
+  val sBack        = d4AddStr(strs, "back")
+  val sSrcAlpha    = d4AddStr(strs, "sourceAlpha")
+  val sOneMinusSA  = d4AddStr(strs, "oneMinusSourceAlpha")
+  val sFloat3      = d4AddStr(strs, "float3")
+  val sVertex      = d4AddStr(strs, "vertex")
+
+  d4EmitU30(out, (strs.len + 1u64).truncU32())
+  for (i in 0u64 until strs.len) { d4EmitStr(out, strs[i]) }
+
+  // Namespaces (1-based):
+  // 1: Package("")  2: Package("flash.display")  3: Package("flash.events")
+  // 4: Package("flash.geom")  5: Package("flash.utils")
+  val nsRoot = 1u32
+  val nsDisp = 2u32
+  val nsEvt  = 3u32
+  val nsGeom = 4u32
+  val nsUtil = 5u32
+  d4EmitU30(out, 6u32)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sEmpty)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgDisp)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgEvt)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgGeom)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgUtil)
+
+  // ns_sets (1-based): 1 = [nsRoot]
+  d4EmitU30(out, 2u32)
+  d4EmitU30(out, 1u32); d4EmitU30(out, nsRoot)
+
+  // Multinames (1-based)
+  var mnBuf = Buf<U8>()
+  var mnCnt = 0u32
+  val mnMain        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sMain)
+  val mnMovieClip   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sMovieClip)
+  val mnByteArray   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsUtil, sByteArray)
+  val mnCubeVs      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCubeVs)
+  val mnCubeFs      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCubeFs)
+  val mnCubeVb      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCubeVb)
+  val mnCubeIb      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCubeIb)
+  val mnEvent       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsEvt, sEvent)
+  val mnMatrix3D    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsGeom, sMatrix3D)
+  val mnVector3D    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsGeom, sVector3D)
+  val mnXML         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sXML)
+  val mnRegExp      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sRegExp)
+  val mnTrace       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sTrace)
+  val mnStage       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sStage)
+  val mnStage3Ds    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sStage3Ds)
+  val mnAddEvt      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAddEvt)
+  val mnCtxEvt      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCtxEvt)
+  val mnEnterFrame  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sEnterFrame)
+  val mnReqCtx      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sReqCtx)
+  val mnContext3D   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sContext3D)
+  val mnCfgBB       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCfgBB)
+  val mnSetDepth    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetDepth)
+  val mnSetCull     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetCull)
+  val mnSetBlend    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetBlend)
+  val mnCreateVb    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCreateVb)
+  val mnCreateIb    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCreateIb)
+  val mnCreateProg  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCreateProg)
+  val mnUploadBa    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sUploadBa)
+  val mnUpload      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sUpload)
+  val mnSetProg     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetProg)
+  val mnSetVbAt     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetVbAt)
+  val mnSetConstMat = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetConstMat)
+  val mnClear       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sClear)
+  val mnDrawTris    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sDrawTris)
+  val mnPresent     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sPresent)
+  val mnDriverInfo  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sDriverInfo)
+  val mnAppRot      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAppRot)
+  val mnAppTrans    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAppTrans)
+  val mnPerspLH     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sPerspLH)
+  val mnAppend      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAppend)
+  val mnXAxis       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sXAxis)
+  val mnYAxis       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sYAxis)
+  val mnCtxSlot     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCtxSlot)
+  val mnIbSlot      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sIbSlot)
+  val mnAngleSlot   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAngleSlot)
+  val mnOnCtx       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sOnCtx)
+  val mnOnEF        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sOnEF)
+  val mnRenderCube  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sRenderCube)
+  val mnAttrEngine  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME_A, nsRoot, sEngine)
+  val mnElemShader  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sShader)
+  val mnElemAudio   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAudio)
+  val mnAttrCodec   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME_A, nsRoot, sCodec)
+  val mnTest        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sTest)
+  val mnReplace     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sReplace)
+  val mnNumber      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sNumber)
+  val mnObject      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sObject)
+  val mnIndexL      = d4AddMnL(mnBuf, mnCnt, 1u32)
+
+  d4EmitU30(out, mnCnt + 1u32)
+  for (i in 0u64 until mnBuf.len) { out.push(mnBuf[i]) }
+
+  // Methods (14):
+  //  0: sinit
+  //  1..8: cinit/iinit for CubeVsAgal(1,2), CubeFsAgal(3,4), CubeVertsBin(5,6), CubeIndicesBin(7,8)
+  //  9: Showcase4Main cinit
+  // 10: Showcase4Main iinit
+  // 11: Showcase4Main.onContext3D(e:Event)
+  // 12: Showcase4Main.renderCube()
+  // 13: Showcase4Main.onEnterFrame(e:Event)
+  d4EmitU30(out, 14u32)
+  for (mi in 0u32 until 11u32) {
+    d4EmitU30(out, 0u32); d4EmitU30(out, 0u32); d4EmitU30(out, 0u32); out.push(0u8)
+  }
+  // 11: onContext3D(e:Event)
+  d4EmitU30(out, 1u32); d4EmitU30(out, 0u32); d4EmitU30(out, mnEvent); d4EmitU30(out, sOnCtx); out.push(0u8)
+  // 12: renderCube()
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32); d4EmitU30(out, sRenderCube); out.push(0u8)
+  // 13: onEnterFrame(e:Event)
+  d4EmitU30(out, 1u32); d4EmitU30(out, 0u32); d4EmitU30(out, mnEvent); d4EmitU30(out, sOnEF); out.push(0u8)
+
+  // Metadata (0)
+  d4EmitU30(out, 0u32)
+
+  // Instances (5): 0..3 ByteArray subclasses, 4 Showcase4Main extends MovieClip
+  d4EmitU30(out, 5u32)
+  var baNames = Buf<U32>()
+  baNames.push(mnCubeVs); baNames.push(mnCubeFs); baNames.push(mnCubeVb); baNames.push(mnCubeIb)
+  for (bi in 0u32 until 4u32) {
+    d4EmitU30(out, baNames[bi.toU64()])
+    d4EmitU30(out, mnByteArray)
+    out.push(0u8)
+    d4EmitU30(out, 0u32) // 0 interfaces
+    d4EmitU30(out, 2u32 + bi * 2u32) // iinit
+    d4EmitU30(out, 0u32) // 0 traits
+  }
+  // Instance 4: Showcase4Main extends MovieClip
+  d4EmitU30(out, mnMain)
+  d4EmitU30(out, mnMovieClip)
+  out.push(0u8)
+  d4EmitU30(out, 0u32) // 0 interfaces
+  d4EmitU30(out, 10u32) // iinit
+  d4EmitU30(out, 6u32) // 3 slots + 3 methods
+  d4EmitU30(out, mnCtxSlot);    out.push(ABC_TRAIT_SLOT);   d4EmitU30(out, 1u32); d4EmitU30(out, mnObject); d4EmitU30(out, 0u32)
+  d4EmitU30(out, mnIbSlot);     out.push(ABC_TRAIT_SLOT);   d4EmitU30(out, 2u32); d4EmitU30(out, mnObject); d4EmitU30(out, 0u32)
+  d4EmitU30(out, mnAngleSlot);  out.push(ABC_TRAIT_SLOT);   d4EmitU30(out, 3u32); d4EmitU30(out, mnNumber); d4EmitU30(out, 0u32)
+  d4EmitU30(out, mnOnCtx);      out.push(ABC_TRAIT_METHOD); d4EmitU30(out, 0u32); d4EmitU30(out, 11u32)
+  d4EmitU30(out, mnRenderCube); out.push(ABC_TRAIT_METHOD); d4EmitU30(out, 0u32); d4EmitU30(out, 12u32)
+  d4EmitU30(out, mnOnEF);       out.push(ABC_TRAIT_METHOD); d4EmitU30(out, 0u32); d4EmitU30(out, 13u32)
+
+  // Classes (5)
+  for (bi in 0u32 until 4u32) {
+    d4EmitU30(out, 1u32 + bi * 2u32) // cinit
+    d4EmitU30(out, 0u32)
+  }
+  d4EmitU30(out, 9u32) // Showcase4Main cinit
+  d4EmitU30(out, 0u32)
+
+  // Scripts (1): defines all 5 classes on global scope
+  d4EmitU30(out, 1u32)
+  d4EmitU30(out, 0u32) // init = method 0
+  d4EmitU30(out, 5u32) // 5 class traits
+  for (ci in 0u32 until 4u32) {
+    d4EmitU30(out, baNames[ci.toU64()]); out.push(ABC_TRAIT_CLASS); d4EmitU30(out, ci + 1u32); d4EmitU30(out, ci)
+  }
+  d4EmitU30(out, mnMain); out.push(ABC_TRAIT_CLASS); d4EmitU30(out, 5u32); d4EmitU30(out, 4u32)
+
+  // Method Bodies (14)
+  d4EmitU30(out, 14u32)
+
+  // Body 0: sinit -> initialize all 5 classes
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8)
+  for (ci in 0u32 until 4u32) {
+    b0.push(0x65u8); b0.push(0u8)
+    b0.push(0x60u8); d4EmitU30(b0, mnByteArray); b0.push(0x30u8)
+    b0.push(0x60u8); d4EmitU30(b0, mnByteArray)
+    b0.push(0x58u8); d4EmitU30(b0, ci)
+    b0.push(0x1Du8)
+    b0.push(0x68u8); d4EmitU30(b0, baNames[ci.toU64()])
+  }
+  b0.push(0x65u8); b0.push(0u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip)
+  b0.push(0x58u8); d4EmitU30(b0, 4u32)
+  b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnMain)
+  b0.push(0x47u8)
+  d4EmitU30(out, 0u32); d4EmitU30(out, 4u32); d4EmitU30(out, 1u32); d4EmitU30(out, 1u32); d4EmitU30(out, 3u32)
+  d4EmitU30(out, b0.len.truncU32()); for (i in 0u64 until b0.len) { out.push(b0[i]) }
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Bodies 1..8: cinit & iinit for the 4 ByteArray subclasses
+  for (bi in 0u32 until 4u32) {
+    val cM = 1u32 + bi * 2u32
+    val iM = 2u32 + bi * 2u32
+    // cinit
+    d4EmitU30(out, cM); d4EmitU30(out, 2u32); d4EmitU30(out, 1u32); d4EmitU30(out, 2u32); d4EmitU30(out, 3u32)
+    d4EmitU30(out, 3u32); out.push(0xD0u8); out.push(0x30u8); out.push(0x47u8)
+    d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+    // iinit: getlocal_0; pushscope; getlocal_0; constructsuper 0; returnvoid
+    d4EmitU30(out, iM); d4EmitU30(out, 2u32); d4EmitU30(out, 1u32); d4EmitU30(out, 2u32); d4EmitU30(out, 3u32)
+    d4EmitU30(out, 6u32); out.push(0xD0u8); out.push(0x30u8); out.push(0xD0u8); out.push(0x49u8); out.push(0u8); out.push(0x47u8)
+    d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+  }
+
+  // Body 9: Showcase4Main cinit
+  d4EmitU30(out, 9u32); d4EmitU30(out, 2u32); d4EmitU30(out, 1u32); d4EmitU30(out, 2u32); d4EmitU30(out, 3u32)
+  d4EmitU30(out, 3u32); out.push(0xD0u8); out.push(0x30u8); out.push(0x47u8)
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 10: Showcase4Main iinit()
+  //   1) E4X XML parse + @attr + child + ..descendants + trace
+  //   2) RegExp test + String.replace with backreferences + trace
+  //   3) Stage3D requestContext3D + ENTER_FRAME listener
+  var b10 = Buf<U8>()
+  b10.push(0xD0u8); b10.push(0x30u8); b10.push(0xD0u8); b10.push(0x49u8); d4EmitU30(b10, 0u32)
+  // local1 = new XML(sXmlDoc)
+  b10.push(0x5Du8); d4EmitU30(b10, mnXML)
+  b10.push(0x2Cu8); d4EmitU30(b10, sXmlDoc)
+  b10.push(0x4Au8); d4EmitU30(b10, mnXML); d4EmitU30(b10, 1u32); b10.push(0xD5u8)
+  // trace("E4X: engine=" + local1.@engine + " shader=" + local1.shader + " audio=" + local1..audio.@codec)
+  b10.push(0x5Du8); d4EmitU30(b10, mnTrace)
+  b10.push(0x2Cu8); d4EmitU30(b10, sE4xPrefix)
+  b10.push(0xD1u8); b10.push(0x66u8); d4EmitU30(b10, mnAttrEngine); b10.push(0xA0u8)
+  b10.push(0x2Cu8); d4EmitU30(b10, sE4xMid1); b10.push(0xA0u8)
+  b10.push(0xD1u8); b10.push(0x66u8); d4EmitU30(b10, mnElemShader); b10.push(0xA0u8)
+  b10.push(0x2Cu8); d4EmitU30(b10, sE4xMid2); b10.push(0xA0u8)
+  b10.push(0xD1u8); b10.push(0x59u8); d4EmitU30(b10, mnElemAudio)
+  b10.push(0x66u8); d4EmitU30(b10, mnAttrCodec); b10.push(0xA0u8)
+  b10.push(0x4Fu8); d4EmitU30(b10, mnTrace); d4EmitU30(b10, 1u32)
+
+  // local2 = new RegExp("([A-Z]+)-([0-9]+)", "gi")
+  b10.push(0x5Du8); d4EmitU30(b10, mnRegExp)
+  b10.push(0x2Cu8); d4EmitU30(b10, sRxPat)
+  b10.push(0x2Cu8); d4EmitU30(b10, sRxFlags)
+  b10.push(0x4Au8); d4EmitU30(b10, mnRegExp); d4EmitU30(b10, 2u32); b10.push(0xD6u8)
+  // trace("RegExp: test=" + local2.test("AGAL-2026") + " replace=" + "CF-030 -> AGAL-2026".replace(local2, "$1#$2"))
+  b10.push(0x5Du8); d4EmitU30(b10, mnTrace)
+  b10.push(0x2Cu8); d4EmitU30(b10, sRxPrefix)
+  b10.push(0xD2u8); b10.push(0x2Cu8); d4EmitU30(b10, sRxSample)
+  b10.push(0x46u8); d4EmitU30(b10, mnTest); d4EmitU30(b10, 1u32); b10.push(0xA0u8)
+  b10.push(0x2Cu8); d4EmitU30(b10, sRxMid); b10.push(0xA0u8)
+  b10.push(0x2Cu8); d4EmitU30(b10, sRxInput); b10.push(0xD2u8); b10.push(0x2Cu8); d4EmitU30(b10, sRxRepl)
+  b10.push(0x46u8); d4EmitU30(b10, mnReplace); d4EmitU30(b10, 2u32); b10.push(0xA0u8)
+  b10.push(0x4Fu8); d4EmitU30(b10, mnTrace); d4EmitU30(b10, 1u32)
+
+  // this.angle = 18.0
+  b10.push(0xD0u8); b10.push(0x2Fu8); d4EmitU30(b10, dAngleInit); b10.push(0x61u8); d4EmitU30(b10, mnAngleSlot)
+  // local3 = this.stage.stage3Ds[0]
+  b10.push(0xD0u8); b10.push(0x66u8); d4EmitU30(b10, mnStage)
+  b10.push(0x66u8); d4EmitU30(b10, mnStage3Ds)
+  b10.push(0x24u8); b10.push(0u8)
+  b10.push(0x66u8); d4EmitU30(b10, mnIndexL); b10.push(0xD7u8)
+  // local3.addEventListener(Event.CONTEXT3D_CREATE, this.onContext3D)
+  b10.push(0xD3u8); b10.push(0x60u8); d4EmitU30(b10, mnEvent); b10.push(0x66u8); d4EmitU30(b10, mnCtxEvt)
+  b10.push(0xD0u8); b10.push(0x66u8); d4EmitU30(b10, mnOnCtx)
+  b10.push(0x4Fu8); d4EmitU30(b10, mnAddEvt); d4EmitU30(b10, 2u32)
+  // local3.requestContext3D()
+  b10.push(0xD3u8); b10.push(0x4Fu8); d4EmitU30(b10, mnReqCtx); d4EmitU30(b10, 0u32)
+  // this.addEventListener(Event.ENTER_FRAME, this.onEnterFrame)
+  b10.push(0xD0u8); b10.push(0x60u8); d4EmitU30(b10, mnEvent); b10.push(0x66u8); d4EmitU30(b10, mnEnterFrame)
+  b10.push(0xD0u8); b10.push(0x66u8); d4EmitU30(b10, mnOnEF)
+  b10.push(0x4Fu8); d4EmitU30(b10, mnAddEvt); d4EmitU30(b10, 2u32)
+  b10.push(0x47u8)
+
+  d4EmitU30(out, 10u32); d4EmitU30(out, 10u32); d4EmitU30(out, 5u32); d4EmitU30(out, 2u32); d4EmitU30(out, 4u32)
+  d4EmitU30(out, b10.len.truncU32()); for (i in 0u64 until b10.len) { out.push(b10[i]) }
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 11: onContext3D(e:Event)
+  //   local2 = c (Context3D), local3 = vb, local4 = ib, local5 = prog
+  var b11 = Buf<U8>()
+  b11.push(0xD0u8); b11.push(0x30u8)
+  // local2 = this.stage.stage3Ds[0].context3D; this.ctx = local2
+  b11.push(0xD0u8); b11.push(0x66u8); d4EmitU30(b11, mnStage)
+  b11.push(0x66u8); d4EmitU30(b11, mnStage3Ds)
+  b11.push(0x24u8); b11.push(0u8); b11.push(0x66u8); d4EmitU30(b11, mnIndexL)
+  b11.push(0x66u8); d4EmitU30(b11, mnContext3D); b11.push(0xD6u8)
+  b11.push(0xD0u8); b11.push(0xD2u8); b11.push(0x61u8); d4EmitU30(b11, mnCtxSlot)
+  // c.configureBackBuffer(800, 500, 4, true)
+  b11.push(0xD2u8)
+  b11.push(0x25u8); d4EmitU30(b11, 800u32)
+  b11.push(0x25u8); d4EmitU30(b11, 500u32)
+  b11.push(0x24u8); b11.push(4u8)
+  b11.push(0x26u8) // pushtrue
+  b11.push(0x4Fu8); d4EmitU30(b11, mnCfgBB); d4EmitU30(b11, 4u32)
+  // c.setDepthTest(true, "less")
+  b11.push(0xD2u8); b11.push(0x26u8); b11.push(0x2Cu8); d4EmitU30(b11, sLess)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnSetDepth); d4EmitU30(b11, 2u32)
+  // c.setCulling("back")
+  b11.push(0xD2u8); b11.push(0x2Cu8); d4EmitU30(b11, sBack)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnSetCull); d4EmitU30(b11, 1u32)
+  // c.setBlendFactors("sourceAlpha", "oneMinusSourceAlpha")
+  b11.push(0xD2u8); b11.push(0x2Cu8); d4EmitU30(b11, sSrcAlpha); b11.push(0x2Cu8); d4EmitU30(b11, sOneMinusSA)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnSetBlend); d4EmitU30(b11, 2u32)
+  // local3 = c.createVertexBuffer(8, 6); local3.uploadFromByteArray(new CubeVertsBin(), 0, 0, 8)
+  b11.push(0xD2u8); b11.push(0x24u8); b11.push(8u8); b11.push(0x24u8); b11.push(6u8)
+  b11.push(0x46u8); d4EmitU30(b11, mnCreateVb); d4EmitU30(b11, 2u32); b11.push(0xD7u8)
+  b11.push(0xD3u8)
+  b11.push(0x5Du8); d4EmitU30(b11, mnCubeVb); b11.push(0x4Au8); d4EmitU30(b11, mnCubeVb); d4EmitU30(b11, 0u32)
+  b11.push(0x24u8); b11.push(0u8); b11.push(0x24u8); b11.push(0u8); b11.push(0x24u8); b11.push(8u8)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnUploadBa); d4EmitU30(b11, 4u32)
+  // local4 = c.createIndexBuffer(36); local4.uploadFromByteArray(new CubeIndicesBin(), 0, 0, 36); this.ib = local4
+  b11.push(0xD2u8); b11.push(0x24u8); b11.push(36u8)
+  b11.push(0x46u8); d4EmitU30(b11, mnCreateIb); d4EmitU30(b11, 1u32); b11.push(0x63u8); d4EmitU30(b11, 4u32)
+  b11.push(0x62u8); d4EmitU30(b11, 4u32)
+  b11.push(0x5Du8); d4EmitU30(b11, mnCubeIb); b11.push(0x4Au8); d4EmitU30(b11, mnCubeIb); d4EmitU30(b11, 0u32)
+  b11.push(0x24u8); b11.push(0u8); b11.push(0x24u8); b11.push(0u8); b11.push(0x24u8); b11.push(36u8)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnUploadBa); d4EmitU30(b11, 4u32)
+  b11.push(0xD0u8); b11.push(0x62u8); d4EmitU30(b11, 4u32); b11.push(0x61u8); d4EmitU30(b11, mnIbSlot)
+  // local5 = c.createProgram(); local5.upload(new CubeVsAgal(), new CubeFsAgal())
+  b11.push(0xD2u8); b11.push(0x46u8); d4EmitU30(b11, mnCreateProg); d4EmitU30(b11, 0u32)
+  b11.push(0x63u8); d4EmitU30(b11, 5u32)
+  b11.push(0x62u8); d4EmitU30(b11, 5u32)
+  b11.push(0x5Du8); d4EmitU30(b11, mnCubeVs); b11.push(0x4Au8); d4EmitU30(b11, mnCubeVs); d4EmitU30(b11, 0u32)
+  b11.push(0x5Du8); d4EmitU30(b11, mnCubeFs); b11.push(0x4Au8); d4EmitU30(b11, mnCubeFs); d4EmitU30(b11, 0u32)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnUpload); d4EmitU30(b11, 2u32)
+  // c.setProgram(local5)
+  b11.push(0xD2u8); b11.push(0x62u8); d4EmitU30(b11, 5u32)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnSetProg); d4EmitU30(b11, 1u32)
+  // c.setVertexBufferAt(0, vb, 0, "float3"); c.setVertexBufferAt(1, vb, 3, "float3")
+  b11.push(0xD2u8); b11.push(0x24u8); b11.push(0u8); b11.push(0xD3u8); b11.push(0x24u8); b11.push(0u8); b11.push(0x2Cu8); d4EmitU30(b11, sFloat3)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnSetVbAt); d4EmitU30(b11, 4u32)
+  b11.push(0xD2u8); b11.push(0x24u8); b11.push(1u8); b11.push(0xD3u8); b11.push(0x24u8); b11.push(3u8); b11.push(0x2Cu8); d4EmitU30(b11, sFloat3)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnSetVbAt); d4EmitU30(b11, 4u32)
+  // trace("Stage3D: " + c.driverInfo)
+  b11.push(0x5Du8); d4EmitU30(b11, mnTrace)
+  b11.push(0x2Cu8); d4EmitU30(b11, sS3dPrefix)
+  b11.push(0xD2u8); b11.push(0x66u8); d4EmitU30(b11, mnDriverInfo); b11.push(0xA0u8)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnTrace); d4EmitU30(b11, 1u32)
+  // this.renderCube()
+  b11.push(0xD0u8); b11.push(0x4Fu8); d4EmitU30(b11, mnRenderCube); d4EmitU30(b11, 0u32)
+  b11.push(0x47u8)
+
+  d4EmitU30(out, 11u32); d4EmitU30(out, 10u32); d4EmitU30(out, 7u32); d4EmitU30(out, 2u32); d4EmitU30(out, 4u32)
+  d4EmitU30(out, b11.len.truncU32()); for (i in 0u64 until b11.len) { out.push(b11[i]) }
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 12: renderCube()
+  //   local1 = c, local2 = mvp, local3 = proj
+  var b12 = Buf<U8>()
+  b12.push(0xD0u8); b12.push(0x30u8)
+  b12.push(0xD0u8); b12.push(0x66u8); d4EmitU30(b12, mnCtxSlot); b12.push(0xD5u8)
+  b12.push(0xD1u8); b12.push(0x12u8); val jmpNoCtx = b12.len; d4EmitS24(b12, 0i32) // iffalse -> return
+  // local2 = new Matrix3D()
+  b12.push(0x5Du8); d4EmitU30(b12, mnMatrix3D); b12.push(0x4Au8); d4EmitU30(b12, mnMatrix3D); d4EmitU30(b12, 0u32); b12.push(0xD6u8)
+  // mvp.appendRotation(this.angle, Vector3D.Y_AXIS)
+  b12.push(0xD2u8); b12.push(0xD0u8); b12.push(0x66u8); d4EmitU30(b12, mnAngleSlot)
+  b12.push(0x60u8); d4EmitU30(b12, mnVector3D); b12.push(0x66u8); d4EmitU30(b12, mnYAxis)
+  b12.push(0x4Fu8); d4EmitU30(b12, mnAppRot); d4EmitU30(b12, 2u32)
+  // mvp.appendRotation(this.angle * 0.6, Vector3D.X_AXIS)
+  b12.push(0xD2u8); b12.push(0xD0u8); b12.push(0x66u8); d4EmitU30(b12, mnAngleSlot)
+  b12.push(0x2Fu8); d4EmitU30(b12, dRotXMul); b12.push(0xA2u8)
+  b12.push(0x60u8); d4EmitU30(b12, mnVector3D); b12.push(0x66u8); d4EmitU30(b12, mnXAxis)
+  b12.push(0x4Fu8); d4EmitU30(b12, mnAppRot); d4EmitU30(b12, 2u32)
+  // mvp.appendTranslation(0.0, 0.0, 4.2)
+  b12.push(0xD2u8); b12.push(0x2Fu8); d4EmitU30(b12, dZero); b12.push(0x2Fu8); d4EmitU30(b12, dZero); b12.push(0x2Fu8); d4EmitU30(b12, dTransZ)
+  b12.push(0x4Fu8); d4EmitU30(b12, mnAppTrans); d4EmitU30(b12, 3u32)
+  // local3 = new Matrix3D(); local3.perspectiveFieldOfViewLH(0.85, 1.6, 0.1, 100.0); mvp.append(local3)
+  b12.push(0x5Du8); d4EmitU30(b12, mnMatrix3D); b12.push(0x4Au8); d4EmitU30(b12, mnMatrix3D); d4EmitU30(b12, 0u32); b12.push(0xD7u8)
+  b12.push(0xD3u8); b12.push(0x2Fu8); d4EmitU30(b12, dFov); b12.push(0x2Fu8); d4EmitU30(b12, dAspect)
+  b12.push(0x2Fu8); d4EmitU30(b12, dNear); b12.push(0x2Fu8); d4EmitU30(b12, dFar)
+  b12.push(0x4Fu8); d4EmitU30(b12, mnPerspLH); d4EmitU30(b12, 4u32)
+  b12.push(0xD2u8); b12.push(0xD3u8); b12.push(0x4Fu8); d4EmitU30(b12, mnAppend); d4EmitU30(b12, 1u32)
+  // c.setProgramConstantsFromMatrix("vertex", 0, mvp, true)
+  b12.push(0xD1u8); b12.push(0x2Cu8); d4EmitU30(b12, sVertex); b12.push(0x24u8); b12.push(0u8); b12.push(0xD2u8); b12.push(0x26u8)
+  b12.push(0x4Fu8); d4EmitU30(b12, mnSetConstMat); d4EmitU30(b12, 4u32)
+  // c.clear(0.05, 0.07, 0.13, 1.0)
+  b12.push(0xD1u8); b12.push(0x2Fu8); d4EmitU30(b12, dClrR); b12.push(0x2Fu8); d4EmitU30(b12, dClrG)
+  b12.push(0x2Fu8); d4EmitU30(b12, dClrB); b12.push(0x2Fu8); d4EmitU30(b12, dClrA)
+  b12.push(0x4Fu8); d4EmitU30(b12, mnClear); d4EmitU30(b12, 4u32)
+  // c.drawTriangles(this.ib, 0, 12)
+  b12.push(0xD1u8); b12.push(0xD0u8); b12.push(0x66u8); d4EmitU30(b12, mnIbSlot); b12.push(0x24u8); b12.push(0u8); b12.push(0x24u8); b12.push(12u8)
+  b12.push(0x4Fu8); d4EmitU30(b12, mnDrawTris); d4EmitU30(b12, 3u32)
+  // c.present()
+  b12.push(0xD1u8); b12.push(0x4Fu8); d4EmitU30(b12, mnPresent); d4EmitU30(b12, 0u32)
+  val lblRet = b12.len
+  b12.push(0x47u8)
+  d4PatchS24(b12, jmpNoCtx, (lblRet - (jmpNoCtx + 3u64)).truncI32())
+
+  d4EmitU30(out, 12u32); d4EmitU30(out, 10u32); d4EmitU30(out, 5u32); d4EmitU30(out, 2u32); d4EmitU30(out, 4u32)
+  d4EmitU30(out, b12.len.truncU32()); for (i in 0u64 until b12.len) { out.push(b12[i]) }
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 13: onEnterFrame(e:Event) -> this.angle = this.angle + 2.5; this.renderCube()
+  var b13 = Buf<U8>()
+  b13.push(0xD0u8); b13.push(0x30u8)
+  b13.push(0xD0u8); b13.push(0xD0u8); b13.push(0x66u8); d4EmitU30(b13, mnAngleSlot)
+  b13.push(0x2Fu8); d4EmitU30(b13, dAngleStep); b13.push(0xA0u8)
+  b13.push(0x61u8); d4EmitU30(b13, mnAngleSlot)
+  b13.push(0xD0u8); b13.push(0x4Fu8); d4EmitU30(b13, mnRenderCube); d4EmitU30(b13, 0u32)
+  b13.push(0x47u8)
+
+  d4EmitU30(out, 13u32); d4EmitU30(out, 6u32); d4EmitU30(out, 3u32); d4EmitU30(out, 2u32); d4EmitU30(out, 4u32)
+  d4EmitU30(out, b13.len.truncU32()); for (i in 0u64 until b13.len) { out.push(b13[i]) }
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  var bytes = Bytes.withCapacity(out.len)
+  for (i in 0u64 until out.len) { bytes.push(out[i]) }
+  bytes
+}
+
+private fun generatePhase45ShowcaseSwf(): Bytes {
+  var tags = Bytes.withCapacity(16384u64)
+  // FileAttributes (tag 69): ActionScript 3 bit (0x08)
+  var fa = Bytes.withCapacity(4u64)
+  binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+
+  // SetBackgroundColor (tag 9): deep slate navy (Stage3D renders right behind 2D overlays!)
+  var bg = Bytes.withCapacity(3u64)
+  bg.push(10u8); bg.push(14u8); bg.push(28u8)
+  writeSwfTag(tags, 9u16, bg)
+
+  // 2D vector characters framing the live Stage3D AGAL 3D Cube:
+  // Char 5: glowing radial orb (BlurFilter + BlendMode ADD)
+  writeSwfTag(tags, 32u16, buildRadialOrbShape(5u16, 72.0f32, 56u8, 224u8, 255u8, 16u8, 92u8, 220u8))
+  // Char 6: golden torus ring with even-odd hole (DropShadowFilter + BlendMode SCREEN)
+  writeSwfTag(tags, 32u16, buildRingWithHoleShape(6u16, 68.0f32, 38.0f32, SwfRgba(248u8, 184u8, 48u8, 235u8), SwfRgba(255u8, 248u8, 212u8, 255u8)))
+  // Char 7: concave 4-point Bezier star (GlowFilter + BlendMode ADD)
+  writeSwfTag(tags, 32u16, buildCurvedStarShape(7u16, 52.0f32, SwfRgba(255u8, 86u8, 152u8, 245u8), SwfRgba(255u8, 238u8, 248u8, 255u8)))
+  // Char 10: rounded badge pill (ColorMatrixFilter + BlendMode MULTIPLY)
+  writeSwfTag(tags, 32u16, buildPillShape(10u16, 168.0f32, 44.0f32, 20.0f32, SwfRgba(120u8, 226u8, 255u8, 235u8), SwfRgba(235u8, 250u8, 255u8, 255u8)))
+
+  // Char 20: Real 4-bit IMA-ADPCM 44100 Hz stereo synthesized chime (DefineSound tag 14)
+  writeSwfTag(tags, 14u16, buildDefineSoundAdpcmTag(20u16))
+
+  // Chars 30..33: Real embedded Stage3D AGAL v1 cube shaders + cube vertex/index buffers (DefineBinaryData tag 87)
+  val agalPair = agalBuildDemoCubeShaders()
+  writeSwfTag(tags, 87u16, buildDefineBinaryDataTag(30u16, agalPair.vertexAgal))
+  writeSwfTag(tags, 87u16, buildDefineBinaryDataTag(31u16, agalPair.fragmentAgal))
+  writeSwfTag(tags, 87u16, buildDefineBinaryDataTag(32u16, buildDemo4CubeVertsBytes()))
+  writeSwfTag(tags, 87u16, buildDefineBinaryDataTag(33u16, buildDemo4CubeIndicesBytes()))
+
+  // DoABCDefine (tag 82): real compiled ABC 46.16 running E4X + RegExp + rotating Stage3D AGAL cube
+  val demo4Abc = buildDemo4Abc()
+  var abcTag = Bytes.withCapacity(24u64 + demo4Abc.len)
+  binPushU32(abcTag, 1u32) // kDoAbcLazyInitializeFlag
+  abcTag.append("Showcase4Main".utf8)
+  abcTag.push(0u8)
+  abcTag.append(demo4Abc)
+  writeSwfTag(tags, 82u16, abcTag)
+
+  // SymbolClass (tag 76): link document root + 4 DefineBinaryData ByteArray subclasses
+  var symTag = Bytes.withCapacity(96u64)
+  binPushU16(symTag, 5u16)
+  binPushU16(symTag, 0u16);  symTag.append("Showcase4Main".utf8);  symTag.push(0u8)
+  binPushU16(symTag, 30u16); symTag.append("CubeVsAgal".utf8);     symTag.push(0u8)
+  binPushU16(symTag, 31u16); symTag.append("CubeFsAgal".utf8);     symTag.push(0u8)
+  binPushU16(symTag, 32u16); symTag.append("CubeVertsBin".utf8);   symTag.push(0u8)
+  binPushU16(symTag, 33u16); symTag.append("CubeIndicesBin".utf8); symTag.push(0u8)
+  writeSwfTag(tags, 76u16, symTag)
+
+  // Pre-build PlaceObject3 binary filter lists
+  val fBlur       = buildFilterListBlur(10.0f32, 10.0f32, 2u8)
+  val fDropShadow = buildFilterListDropShadow(SwfRgba(0u8, 0u8, 0u8, 210u8), 8.0f32, 8.0f32, 0.7854f32, 6.0f32, 1.2f32, 2u8)
+  val fGlow       = buildFilterListGlow(SwfRgba(56u8, 217u8, 255u8, 240u8), 14.0f32, 14.0f32, 1.8f32, 2u8)
+  val fColorMat   = buildFilterListColorMatrix()
+  val emptyFilt   = Bytes()
+
+  val totalFrames = 120u32
+  val tau = 6.2831853f32
+  for (f in 0u32 until totalFrames) {
+    val ang = (f.toF32() / totalFrames.toF32()) * tau
+    val ca = ang.cos()
+    val sa = ang.sin()
+    val isFirst = f == 0u32
+    val pulse = 0.92f32 + 0.10f32 * (ang * 2.0f32).sin()
+
+    if (isFirst) {
+      // Trigger embedded IMA-ADPCM musical chime on frame 0 (loops x2 for continuous audio!)
+      writeSwfTag(tags, 15u16, buildStartSoundTag(20u16, 2u16))
+      // Depth 2: BlurFilter + BlendMode ADD (8)
+      writeSwfTag(tags, 70u16, buildPlace3(2u16, 5u16, false, true, true, pulse, 0.0f32, 0.0f32, pulse, 132.0f32, 122.0f32, 8u8, fBlur))
+      // Depth 3: DropShadowFilter + BlendMode SCREEN (4)
+      writeSwfTag(tags, 70u16, buildPlace3(3u16, 6u16, false, true, true, ca, sa, 0.0f32 - sa, ca, 145.0f32, 372.0f32, 4u8, fDropShadow))
+      // Depth 4: GlowFilter + BlendMode ADD (8)
+      writeSwfTag(tags, 70u16, buildPlace3(4u16, 7u16, false, true, true, ca, 0.0f32 - sa, sa, ca, 665.0f32, 130.0f32, 8u8, fGlow))
+      // Depth 5: ColorMatrixFilter + BlendMode MULTIPLY (3)
+      writeSwfTag(tags, 70u16, buildPlace3(5u16, 10u16, false, true, true, pulse, 0.0f32, 0.0f32, pulse, 645.0f32, 382.0f32, 3u8, fColorMat))
+    } else {
+      writeSwfTag(tags, 70u16, buildPlace3(2u16, 0u16, true, false, true, pulse, 0.0f32, 0.0f32, pulse, 132.0f32, 122.0f32, 0u8, emptyFilt))
+      writeSwfTag(tags, 70u16, buildPlace3(3u16, 0u16, true, false, true, ca, sa, 0.0f32 - sa, ca, 145.0f32, 372.0f32, 0u8, emptyFilt))
+      writeSwfTag(tags, 70u16, buildPlace3(4u16, 0u16, true, false, true, ca, 0.0f32 - sa, sa, ca, 665.0f32, 130.0f32, 0u8, emptyFilt))
+      writeSwfTag(tags, 70u16, buildPlace3(5u16, 0u16, true, false, true, pulse, 0.0f32, 0.0f32, pulse, 645.0f32, 382.0f32, 0u8, emptyFilt))
+    }
+    writeSwfTag(tags, 1u16, Bytes()) // ShowFrame
+  }
+
+  writeSwfTag(tags, 0u16, Bytes()) // End
+  finalizeFwsSwf(10u8, 800i32, 500i32, 60u16, totalFrames.truncU16(), tags)
+}
+
+private fun d5AddI32(pool: &mut Buf<I32>, v: I32): U32 {
+  pool.push(v)
+  pool.len.truncU32()
+}
+
+private fun d5AddU32(pool: &mut Buf<U32>, v: U32): U32 {
+  pool.push(v)
+  pool.len.truncU32()
+}
+
+private fun buildDefineScalingGridTag(charId: U16, xMinPx: F32, yMinPx: F32, xMaxPx: F32, yMaxPx: F32): Bytes {
+  var bw = bwNew()
+  bwPushU16(bw, charId)
+  bwWriteRect(
+    bw,
+    (xMinPx * 20.0f32).truncI32(), (xMaxPx * 20.0f32).truncI32(),
+    (yMinPx * 20.0f32).truncI32(), (yMaxPx * 20.0f32).truncI32()
+  )
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+private fun buildDefineSceneAndFrameLabelTag(sceneName: &String, labelName: &String): Bytes {
+  var out = Bytes.withCapacity(48u64)
+  d4EmitU30(out, 1u32) // 1 scene
+  d4EmitU30(out, 0u32) // frameOffset = 0
+  out.append(sceneName.utf8); out.push(0u8)
+  d4EmitU30(out, 1u32) // 1 frame label
+  d4EmitU30(out, 0u32) // frameNum = 0
+  out.append(labelName.utf8); out.push(0u8)
+  out
+}
+
+private fun buildDefineSoundMp3Tag(charId: U16, baseFreqHz: F32, numFrames: U32): Bytes {
+  val mp3Payload = mp3BuildTestChimeSwfMp3(baseFreqHz, numFrames)
+  val sampleCount = numFrames * 1152u32
+  var p = Bytes.withCapacity(7u64 + mp3Payload.len)
+  binPushU16(p, charId)
+  // format=MP3(2) << 4 | rateCode=44100(3) << 2 | 16bit(1) << 1 | stereo(1) = 0x2F
+  p.push(0x2Fu8)
+  binPushU32(p, sampleCount)
+  p.append(mp3Payload)
+  p
+}
+
+private fun buildFilterListConvolution3x3(): Bytes {
+  var bw = bwNew()
+  bwPushU8(bw, 1u8) // filterCount = 1
+  bwPushU8(bw, 5u8) // ConvolutionFilter (fid=5)
+  bwPushU8(bw, 3u8) // matX = 3
+  bwPushU8(bw, 3u8) // matY = 3
+  bwPushU32(bw, 1.0f32.toBits()) // divisor = 1.0
+  bwPushU32(bw, 0.0f32.toBits()) // bias = 0.0
+  // 3x3 emboss/sharpen kernel
+  var k = Buf<F32>.withCapacity(9u64)
+  k.push(-1.0f32); k.push(-1.0f32); k.push(0.0f32)
+  k.push(-1.0f32); k.push( 5.0f32); k.push(0.0f32)
+  k.push( 0.0f32); k.push( 0.0f32); k.push(1.0f32)
+  for (i in 0u64 until 9u64) { bwPushU32(bw, k[i].toBits()) }
+  // default RGBA
+  bwPushU8(bw, 0u8); bwPushU8(bw, 0u8); bwPushU8(bw, 0u8); bwPushU8(bw, 255u8)
+  bwPushU8(bw, 0x03u8) // clamp | preserveAlpha
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+private fun buildFilterListGradientGlow(): Bytes {
+  var bw = bwNew()
+  bwPushU8(bw, 1u8) // filterCount = 1
+  bwPushU8(bw, 4u8) // GradientGlowFilter (fid=4)
+  bwPushU8(bw, 3u8) // 3 stops
+  // 3 RGBA colors
+  bwPushU8(bw, 0u8);   bwPushU8(bw, 200u8); bwPushU8(bw, 255u8); bwPushU8(bw, 0u8)
+  bwPushU8(bw, 56u8);  bwPushU8(bw, 217u8); bwPushU8(bw, 255u8); bwPushU8(bw, 220u8)
+  bwPushU8(bw, 255u8); bwPushU8(bw, 255u8); bwPushU8(bw, 255u8); bwPushU8(bw, 255u8)
+  // 3 ratios
+  bwPushU8(bw, 0u8); bwPushU8(bw, 128u8); bwPushU8(bw, 255u8)
+  bwPushFixed16_16(bw, 10.0f32)
+  bwPushFixed16_16(bw, 10.0f32)
+  bwPushFixed16_16(bw, 0.7854f32)
+  bwPushFixed16_16(bw, 4.0f32)
+  bwPushFixed8_8(bw, 2.0f32)
+  bwPushU8(bw, 0x22u8) // onTop | passes=2
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+// Self-contained FWS v10 Child SWF loaded live via `Loader.loadBytes()` in Showcase Demo #5!
+private fun buildDemo5ChildSwf(): Bytes {
+  var tags = Bytes.withCapacity(1024u64)
+  var fa = Bytes.withCapacity(4u64)
+  binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+
+  var bg = Bytes.withCapacity(3u64)
+  bg.push(0u8); bg.push(0u8); bg.push(0u8)
+  writeSwfTag(tags, 9u16, bg)
+
+  // Char 1: golden curved star exported as SymbolClass "ChildStar"
+  writeSwfTag(tags, 32u16, buildCurvedStarShape(
+    1u16, 40.0f32,
+    SwfRgba(255u8, 210u8, 45u8, 255u8),
+    SwfRgba(255u8, 252u8, 220u8, 255u8)
+  ))
+
+  // SymbolClass (tag 76): (1, "ChildStar")
+  var sym = Bytes.withCapacity(24u64)
+  binPushU16(sym, 1u16)
+  binPushU16(sym, 1u16); sym.append("ChildStar".utf8); sym.push(0u8)
+  writeSwfTag(tags, 76u16, sym)
+
+  // Place Char 1 on child root timeline at (72, 72)
+  writeSwfTag(tags, 26u16, buildPlace2(
+    1u16, 1u16, false, true, true,
+    1.0f32, 0.0f32, 0.0f32, 1.0f32, 72.0f32, 72.0f32,
+    false, 256i32, 256i32, 256i32, 256i32, 0u16
+  ))
+  writeSwfTag(tags, 1u16, Bytes()) // ShowFrame
+  writeSwfTag(tags, 0u16, Bytes()) // End
+  finalizeFwsSwf(10u8, 160i32, 160i32, 30u16, 1u16, tags)
+}
+
+// Compiled ABC 46.16 for Showcase Demo #5 (`Showcase5Main extends MovieClip`):
+//   1. HTML title TextField + pre-focused interactive input TextField (`stage.focus = inputTf`)
+//   2. Procedural BitmapData (`perlinNoise` + `floodFill` + `draw`) displayed via `new Bitmap(bmd)`
+//   3. `Graphics.drawGraphicsData` vector emblem (`GraphicsSolidFill` + `GraphicsPath` + `GraphicsEndFill`)
+//   4. Live `Loader.loadBytes(new ChildSwfBin())` + `ApplicationDomain.getDefinition("ChildStar")` + `new ChildStar()`
+//   5. AMF3 `ByteArray.writeObject`/`readObject` + `.sol` `SharedObject.getLocal("cf_p6").flush()` +
+//      `URLLoader.load(...)` + `Matrix3D.invert()`/`decompose()` with verified `trace()` lines!
+private fun buildDemo5Abc(): Bytes {
+  var out = Buf<U8>()
+  out.push(16u8); out.push(0u8); out.push(46u8); out.push(0u8) // ABC 46.16
+
+  // Ints (1-based)
+  var i32s = Buf<I32>()
+  val iBgCol     = d5AddI32(i32s, 0x001E2638i32)
+  val iBdrCol    = d5AddI32(i32s, 0x0038D9FFi32)
+  val iWhite     = d5AddI32(i32s, 0x00FFFFFFi32)
+  val iEmblemCol = d5AddI32(i32s, 0x00FF6644i32)
+  val iScore     = d5AddI32(i32s, 9001i32)
+  d4EmitU30(out, (i32s.len + 1u64).truncU32())
+  for (i in 0u64 until i32s.len) { d4EmitU30(out, i32s[i].truncU32()) }
+
+  // Uints (1-based)
+  var u32s = Buf<U32>()
+  val uBmpFill   = d5AddU32(u32s, 0xFF102030u32)
+  val uFloodCol  = d5AddU32(u32s, 0xFF38D9FFu32)
+  d4EmitU30(out, (u32s.len + 1u64).truncU32())
+  for (i in 0u64 until u32s.len) { d4EmitU30(out, u32s[i]) }
+
+  // Doubles (1-based)
+  var f64s = Buf<F64>()
+  val d1_0    = d4AddF64(f64s, 1.0f64)
+  val d4_0    = d4AddF64(f64s, 4.0f64)
+  val d10_0   = d4AddF64(f64s, 10.0f64)
+  val d20_0   = d4AddF64(f64s, 20.0f64)
+  val d30_0   = d4AddF64(f64s, 30.0f64)
+  val d32_0   = d4AddF64(f64s, 32.0f64)
+  val d34_0   = d4AddF64(f64s, 34.0f64)
+  val d40_0   = d4AddF64(f64s, 40.0f64)
+  val d48_0   = d4AddF64(f64s, 48.0f64)
+  val d60_0   = d4AddF64(f64s, 60.0f64)
+  val d86_0   = d4AddF64(f64s, 86.0f64)
+  val d92_0   = d4AddF64(f64s, 92.0f64)
+  val d140_0  = d4AddF64(f64s, 140.0f64)
+  val d180_0  = d4AddF64(f64s, 180.0f64)
+  val d195_0  = d4AddF64(f64s, 195.0f64)
+  val d200_0  = d4AddF64(f64s, 200.0f64)
+  val d225_0  = d4AddF64(f64s, 225.0f64)
+  val d260_0  = d4AddF64(f64s, 260.0f64)
+  val d280_0  = d4AddF64(f64s, 280.0f64)
+  val d320_0  = d4AddF64(f64s, 320.0f64)
+  val d350_0  = d4AddF64(f64s, 350.0f64)
+  val d580_0  = d4AddF64(f64s, 580.0f64)
+  d4EmitU30(out, (f64s.len + 1u64).truncU32())
+  for (i in 0u64 until f64s.len) { binPushU64(out, f64s[i].toBits()) }
+
+  // Strings (1-based)
+  var strs = Buf<String>()
+  val sEmpty          = d4AddStr(strs, "")
+  val sPkgDisp        = d4AddStr(strs, "flash.display")
+  val sPkgEvt         = d4AddStr(strs, "flash.events")
+  val sPkgGeom        = d4AddStr(strs, "flash.geom")
+  val sPkgUtil        = d4AddStr(strs, "flash.utils")
+  val sPkgText        = d4AddStr(strs, "flash.text")
+  val sPkgNet         = d4AddStr(strs, "flash.net")
+  val sMain           = d4AddStr(strs, "Showcase5Main")
+  val sChildSwfBin    = d4AddStr(strs, "ChildSwfBin")
+  val sMovieClip      = d4AddStr(strs, "MovieClip")
+  val sSprite         = d4AddStr(strs, "Sprite")
+  val sByteArray      = d4AddStr(strs, "ByteArray")
+  val sTextField      = d4AddStr(strs, "TextField")
+  val sBitmapData     = d4AddStr(strs, "BitmapData")
+  val sBitmap         = d4AddStr(strs, "Bitmap")
+  val sLoader         = d4AddStr(strs, "Loader")
+  val sGfxSolidFill   = d4AddStr(strs, "GraphicsSolidFill")
+  val sGfxPath        = d4AddStr(strs, "GraphicsPath")
+  val sGfxEndFill     = d4AddStr(strs, "GraphicsEndFill")
+  val sSharedObject   = d4AddStr(strs, "SharedObject")
+  val sURLLoader      = d4AddStr(strs, "URLLoader")
+  val sURLRequest     = d4AddStr(strs, "URLRequest")
+  val sMatrix3D       = d4AddStr(strs, "Matrix3D")
+  val sEvent          = d4AddStr(strs, "Event")
+  val sObject         = d4AddStr(strs, "Object")
+  val sTrace          = d4AddStr(strs, "trace")
+  val sAddChild       = d4AddStr(strs, "addChild")
+  val sAddEvt         = d4AddStr(strs, "addEventListener")
+  val sStage          = d4AddStr(strs, "stage")
+  val sFocus          = d4AddStr(strs, "focus")
+  val sX              = d4AddStr(strs, "x")
+  val sY              = d4AddStr(strs, "y")
+  val sWidth          = d4AddStr(strs, "width")
+  val sHeight         = d4AddStr(strs, "height")
+  val sHtmlText       = d4AddStr(strs, "htmlText")
+  val sText           = d4AddStr(strs, "text")
+  val sType           = d4AddStr(strs, "type")
+  val sBorder         = d4AddStr(strs, "border")
+  val sBackground     = d4AddStr(strs, "background")
+  val sBgColor        = d4AddStr(strs, "backgroundColor")
+  val sBorderColor    = d4AddStr(strs, "borderColor")
+  val sTextColor      = d4AddStr(strs, "textColor")
+  val sSetSelection   = d4AddStr(strs, "setSelection")
+  val sPerlinNoise    = d4AddStr(strs, "perlinNoise")
+  val sFloodFill      = d4AddStr(strs, "floodFill")
+  val sDraw           = d4AddStr(strs, "draw")
+  val sGraphics       = d4AddStr(strs, "graphics")
+  val sDrawGfxData    = d4AddStr(strs, "drawGraphicsData")
+  val sLoadBytes      = d4AddStr(strs, "loadBytes")
+  val sContentLInfo   = d4AddStr(strs, "contentLoaderInfo")
+  val sAppDomain      = d4AddStr(strs, "applicationDomain")
+  val sGetDef         = d4AddStr(strs, "getDefinition")
+  val sObjEncoding    = d4AddStr(strs, "objectEncoding")
+  val sWriteObject    = d4AddStr(strs, "writeObject")
+  val sReadObject     = d4AddStr(strs, "readObject")
+  val sPosition       = d4AddStr(strs, "position")
+  val sGetLocal       = d4AddStr(strs, "getLocal")
+  val sData           = d4AddStr(strs, "data")
+  val sFlush          = d4AddStr(strs, "flush")
+  val sLoad           = d4AddStr(strs, "load")
+  val sAppTrans       = d4AddStr(strs, "appendTranslation")
+  val sInvert         = d4AddStr(strs, "invert")
+  val sDecompose      = d4AddStr(strs, "decompose")
+  val sInputBoxSlot   = d4AddStr(strs, "inputBox")
+  val sOnInputChange  = d4AddStr(strs, "onInputChange")
+  val sTag            = d4AddStr(strs, "tag")
+  val sScore          = d4AddStr(strs, "score")
+  // Literal payloads
+  val sTitleHtml      = d4AddStr(strs, "<font color='#FFFFFF' size='18'><b>CleverFlash v0.4.0</b></font>")
+  val sInputStr       = d4AddStr(strs, "input")
+  val sHero           = d4AddStr(strs, "Hero")
+  val sChangeEvt      = d4AddStr(strs, "change")
+  val sChildStar      = d4AddStr(strs, "ChildStar")
+  val sAmf3Lit        = d4AddStr(strs, "AMF3")
+  val sLsoName        = d4AddStr(strs, "cf_p6")
+  val sHttpUrl        = d4AddStr(strs, "https://example.invalid/p6")
+  val sTrChild        = d4AddStr(strs, "child_star=")
+  val sTrAmf          = d4AddStr(strs, "amf3=")
+  val sTrColon        = d4AddStr(strs, ":")
+  val sTrM3d          = d4AddStr(strs, "m3d=")
+  val sTrTfChg        = d4AddStr(strs, "tf_changed:")
+  d4EmitU30(out, (strs.len + 1u64).truncU32())
+  for (i in 0u64 until strs.len) { d4EmitStr(out, strs[i]) }
+
+  // Namespaces (1-based)
+  val nsRoot = 1u32
+  val nsDisp = 2u32
+  val nsEvt  = 3u32
+  val nsGeom = 4u32
+  val nsUtil = 5u32
+  val nsText = 6u32
+  val nsNet  = 7u32
+  d4EmitU30(out, 8u32)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sEmpty)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgDisp)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgEvt)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgGeom)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgUtil)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgText)
+  out.push(ABC_CONST_PACKAGE_NS); d4EmitU30(out, sPkgNet)
+
+  // ns_sets (1-based): 1 = [nsRoot]
+  d4EmitU30(out, 2u32)
+  d4EmitU30(out, 1u32); d4EmitU30(out, nsRoot)
+
+  // Multinames (1-based)
+  var mnBuf = Buf<U8>()
+  var mnCnt = 0u32
+  val mnMain         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sMain)
+  val mnChildSwfBin  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sChildSwfBin)
+  val mnMovieClip    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sMovieClip)
+  val mnSprite       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sSprite)
+  val mnByteArray    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsUtil, sByteArray)
+  val mnTextField    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsText, sTextField)
+  val mnBitmapData   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sBitmapData)
+  val mnBitmap       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sBitmap)
+  val mnLoader       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sLoader)
+  val mnGfxSolidFill = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sGfxSolidFill)
+  val mnGfxPath      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sGfxPath)
+  val mnGfxEndFill   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sGfxEndFill)
+  val mnSharedObject = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsNet, sSharedObject)
+  val mnURLLoader    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsNet, sURLLoader)
+  val mnURLRequest   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsNet, sURLRequest)
+  val mnMatrix3D     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsGeom, sMatrix3D)
+  val mnEvent        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsEvt, sEvent)
+  val mnObject       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sObject)
+  val mnTrace        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sTrace)
+  val mnAddChild     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAddChild)
+  val mnAddEvt       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAddEvt)
+  val mnStage        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sStage)
+  val mnFocus        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFocus)
+  val mnX            = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sX)
+  val mnY            = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sY)
+  val mnWidth        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sWidth)
+  val mnHeight       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sHeight)
+  val mnHtmlText     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sHtmlText)
+  val mnText         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sText)
+  val mnType         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sType)
+  val mnBorder       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sBorder)
+  val mnBackground   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sBackground)
+  val mnBgColor      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sBgColor)
+  val mnBorderColor  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sBorderColor)
+  val mnTextColor    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sTextColor)
+  val mnSetSelection = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetSelection)
+  val mnPerlinNoise  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sPerlinNoise)
+  val mnFloodFill    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFloodFill)
+  val mnDraw         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sDraw)
+  val mnGraphics     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sGraphics)
+  val mnDrawGfxData  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sDrawGfxData)
+  val mnLoadBytes    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sLoadBytes)
+  val mnContentLInfo = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sContentLInfo)
+  val mnAppDomain    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAppDomain)
+  val mnGetDef       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sGetDef)
+  val mnObjEncoding  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sObjEncoding)
+  val mnWriteObject  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sWriteObject)
+  val mnReadObject   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sReadObject)
+  val mnPosition     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sPosition)
+  val mnGetLocal     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sGetLocal)
+  val mnData         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sData)
+  val mnFlush        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFlush)
+  val mnLoad         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sLoad)
+  val mnAppTrans     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAppTrans)
+  val mnInvert       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sInvert)
+  val mnDecompose    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sDecompose)
+  val mnInputBoxSlot = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sInputBoxSlot)
+  val mnOnInputChg   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sOnInputChange)
+  val mnTag          = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sTag)
+  val mnScore        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sScore)
+  val mnIndexL       = d4AddMnL(mnBuf, mnCnt, 1u32)
+
+  d4EmitU30(out, mnCnt + 1u32)
+  for (i in 0u64 until mnBuf.len) { out.push(mnBuf[i]) }
+
+  // Methods (6): 0=sinit, 1=ChildSwfBin.cinit, 2=ChildSwfBin.iinit, 3=Main.cinit, 4=Main.iinit, 5=onInputChange(e:Event)
+  d4EmitU30(out, 6u32)
+  for (mi in 0u32 until 5u32) {
+    d4EmitU30(out, 0u32); d4EmitU30(out, 0u32); d4EmitU30(out, 0u32); out.push(0u8)
+  }
+  d4EmitU30(out, 1u32); d4EmitU30(out, 0u32); d4EmitU30(out, mnEvent); d4EmitU30(out, sOnInputChange); out.push(0u8)
+
+  // Metadata (0)
+  d4EmitU30(out, 0u32)
+
+  // Instances (2): 0=ChildSwfBin extends ByteArray, 1=Showcase5Main extends MovieClip
+  d4EmitU30(out, 2u32)
+  d4EmitU30(out, mnChildSwfBin); d4EmitU30(out, mnByteArray); out.push(0u8); d4EmitU30(out, 0u32); d4EmitU30(out, 2u32); d4EmitU30(out, 0u32)
+  d4EmitU30(out, mnMain); d4EmitU30(out, mnMovieClip); out.push(0u8); d4EmitU30(out, 0u32); d4EmitU30(out, 4u32); d4EmitU30(out, 2u32)
+  d4EmitU30(out, mnInputBoxSlot); out.push(ABC_TRAIT_SLOT); d4EmitU30(out, 1u32); d4EmitU30(out, mnObject); d4EmitU30(out, 0u32)
+  d4EmitU30(out, mnOnInputChg);   out.push(ABC_TRAIT_METHOD); d4EmitU30(out, 0u32); d4EmitU30(out, 5u32)
+
+  // Classes (2)
+  d4EmitU30(out, 1u32); d4EmitU30(out, 0u32)
+  d4EmitU30(out, 3u32); d4EmitU30(out, 0u32)
+
+  // Scripts (1)
+  d4EmitU30(out, 1u32)
+  d4EmitU30(out, 0u32)
+  d4EmitU30(out, 2u32)
+  d4EmitU30(out, mnChildSwfBin); out.push(ABC_TRAIT_CLASS); d4EmitU30(out, 1u32); d4EmitU30(out, 0u32)
+  d4EmitU30(out, mnMain);        out.push(ABC_TRAIT_CLASS); d4EmitU30(out, 2u32); d4EmitU30(out, 1u32)
+
+  // Method Bodies (6)
+  d4EmitU30(out, 6u32)
+
+  // Body 0: sinit
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnByteArray); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnByteArray); b0.push(0x58u8); d4EmitU30(b0, 0u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnChildSwfBin)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x58u8); d4EmitU30(b0, 1u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnMain)
+  b0.push(0x47u8)
+  d4EmitU30(out, 0u32); d4EmitU30(out, 4u32); d4EmitU30(out, 1u32); d4EmitU30(out, 1u32); d4EmitU30(out, 3u32)
+  d4EmitU30(out, b0.len.truncU32()); for (i in 0u64 until b0.len) { out.push(b0[i]) }
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 1: ChildSwfBin.cinit
+  d4EmitU30(out, 1u32); d4EmitU30(out, 2u32); d4EmitU30(out, 1u32); d4EmitU30(out, 2u32); d4EmitU30(out, 3u32)
+  d4EmitU30(out, 3u32); out.push(0xD0u8); out.push(0x30u8); out.push(0x47u8)
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 2: ChildSwfBin.iinit
+  d4EmitU30(out, 2u32); d4EmitU30(out, 2u32); d4EmitU30(out, 1u32); d4EmitU30(out, 2u32); d4EmitU30(out, 3u32)
+  d4EmitU30(out, 6u32); out.push(0xD0u8); out.push(0x30u8); out.push(0xD0u8); out.push(0x49u8); out.push(0u8); out.push(0x47u8)
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 3: Main.cinit
+  d4EmitU30(out, 3u32); d4EmitU30(out, 2u32); d4EmitU30(out, 1u32); d4EmitU30(out, 2u32); d4EmitU30(out, 3u32)
+  d4EmitU30(out, 3u32); out.push(0xD0u8); out.push(0x30u8); out.push(0x47u8)
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 4: Showcase5Main.iinit()
+  var b4 = Buf<U8>()
+  b4.push(0xD0u8); b4.push(0x30u8); b4.push(0xD0u8); b4.push(0x49u8); d4EmitU30(b4, 0u32)
+
+  // 1a. local1 = titleTf (HTML TextField over 9-slice panel)
+  b4.push(0x5Du8); d4EmitU30(b4, mnTextField); b4.push(0x4Au8); d4EmitU30(b4, mnTextField); d4EmitU30(b4, 0u32); b4.push(0xD5u8)
+  b4.push(0xD1u8); b4.push(0x2Fu8); d4EmitU30(b4, d225_0); b4.push(0x61u8); d4EmitU30(b4, mnX)
+  b4.push(0xD1u8); b4.push(0x2Fu8); d4EmitU30(b4, d48_0);  b4.push(0x61u8); d4EmitU30(b4, mnY)
+  b4.push(0xD1u8); b4.push(0x2Fu8); d4EmitU30(b4, d350_0); b4.push(0x61u8); d4EmitU30(b4, mnWidth)
+  b4.push(0xD1u8); b4.push(0x2Fu8); d4EmitU30(b4, d40_0);  b4.push(0x61u8); d4EmitU30(b4, mnHeight)
+  b4.push(0xD1u8); b4.push(0x2Cu8); d4EmitU30(b4, sTitleHtml); b4.push(0x61u8); d4EmitU30(b4, mnHtmlText)
+  b4.push(0xD0u8); b4.push(0xD1u8); b4.push(0x4Fu8); d4EmitU30(b4, mnAddChild); d4EmitU30(b4, 1u32)
+
+  // 1b. local2 = inputTf (pre-focused interactive input TextField!)
+  b4.push(0x5Du8); d4EmitU30(b4, mnTextField); b4.push(0x4Au8); d4EmitU30(b4, mnTextField); d4EmitU30(b4, 0u32); b4.push(0xD6u8)
+  b4.push(0xD2u8); b4.push(0x2Fu8); d4EmitU30(b4, d60_0);  b4.push(0x61u8); d4EmitU30(b4, mnX)
+  b4.push(0xD2u8); b4.push(0x2Fu8); d4EmitU30(b4, d140_0); b4.push(0x61u8); d4EmitU30(b4, mnY)
+  b4.push(0xD2u8); b4.push(0x2Fu8); d4EmitU30(b4, d280_0); b4.push(0x61u8); d4EmitU30(b4, mnWidth)
+  b4.push(0xD2u8); b4.push(0x2Fu8); d4EmitU30(b4, d34_0);  b4.push(0x61u8); d4EmitU30(b4, mnHeight)
+  b4.push(0xD2u8); b4.push(0x2Cu8); d4EmitU30(b4, sInputStr); b4.push(0x61u8); d4EmitU30(b4, mnType)
+  b4.push(0xD2u8); b4.push(0x26u8); b4.push(0x61u8); d4EmitU30(b4, mnBorder)
+  b4.push(0xD2u8); b4.push(0x26u8); b4.push(0x61u8); d4EmitU30(b4, mnBackground)
+  b4.push(0xD2u8); b4.push(0x2Du8); d4EmitU30(b4, iBgCol);  b4.push(0x61u8); d4EmitU30(b4, mnBgColor)
+  b4.push(0xD2u8); b4.push(0x2Du8); d4EmitU30(b4, iBdrCol); b4.push(0x61u8); d4EmitU30(b4, mnBorderColor)
+  b4.push(0xD2u8); b4.push(0x2Du8); d4EmitU30(b4, iWhite);  b4.push(0x61u8); d4EmitU30(b4, mnTextColor)
+  b4.push(0xD2u8); b4.push(0x2Cu8); d4EmitU30(b4, sHero);   b4.push(0x61u8); d4EmitU30(b4, mnText)
+  b4.push(0xD2u8); b4.push(0x24u8); b4.push(4u8); b4.push(0x24u8); b4.push(4u8)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnSetSelection); d4EmitU30(b4, 2u32)
+  b4.push(0xD0u8); b4.push(0xD2u8); b4.push(0x61u8); d4EmitU30(b4, mnInputBoxSlot)
+  b4.push(0xD0u8); b4.push(0xD2u8); b4.push(0x4Fu8); d4EmitU30(b4, mnAddChild); d4EmitU30(b4, 1u32)
+  // inputTf.addEventListener("change", this.onInputChange)
+  b4.push(0xD2u8); b4.push(0x2Cu8); d4EmitU30(b4, sChangeEvt); b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnOnInputChg)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnAddEvt); d4EmitU30(b4, 2u32)
+  // this.stage.focus = inputTf
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnStage); b4.push(0xD2u8); b4.push(0x61u8); d4EmitU30(b4, mnFocus)
+
+  // 2. local3 = new BitmapData(96, 96, true, 0xFF102030); perlinNoise + floodFill + Bitmap + draw
+  b4.push(0x5Du8); d4EmitU30(b4, mnBitmapData)
+  b4.push(0x24u8); b4.push(96u8); b4.push(0x24u8); b4.push(96u8); b4.push(0x26u8); b4.push(0x2Eu8); d4EmitU30(b4, uBmpFill)
+  b4.push(0x4Au8); d4EmitU30(b4, mnBitmapData); d4EmitU30(b4, 4u32); b4.push(0xD7u8)
+  // bmd.perlinNoise(32, 32, 3, 42, false, true, 7, false)
+  b4.push(0xD3u8); b4.push(0x2Fu8); d4EmitU30(b4, d32_0); b4.push(0x2Fu8); d4EmitU30(b4, d32_0)
+  b4.push(0x24u8); b4.push(3u8); b4.push(0x24u8); b4.push(42u8); b4.push(0x27u8); b4.push(0x26u8)
+  b4.push(0x24u8); b4.push(7u8); b4.push(0x27u8)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnPerlinNoise); d4EmitU30(b4, 8u32)
+  // bmd.floodFill(4, 4, 0xFF38D9FF)
+  b4.push(0xD3u8); b4.push(0x24u8); b4.push(4u8); b4.push(0x24u8); b4.push(4u8); b4.push(0x2Eu8); d4EmitU30(b4, uFloodCol)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnFloodFill); d4EmitU30(b4, 3u32)
+  // local4 = new Bitmap(bmd); bmp.x = 60; bmp.y = 200; addChild(bmp); bmd.draw(bmp)
+  b4.push(0x5Du8); d4EmitU30(b4, mnBitmap); b4.push(0xD3u8)
+  b4.push(0x4Au8); d4EmitU30(b4, mnBitmap); d4EmitU30(b4, 1u32); b4.push(0x63u8); d4EmitU30(b4, 4u32)
+  b4.push(0x62u8); d4EmitU30(b4, 4u32); b4.push(0x2Fu8); d4EmitU30(b4, d60_0);  b4.push(0x61u8); d4EmitU30(b4, mnX)
+  b4.push(0x62u8); d4EmitU30(b4, 4u32); b4.push(0x2Fu8); d4EmitU30(b4, d200_0); b4.push(0x61u8); d4EmitU30(b4, mnY)
+  b4.push(0xD0u8); b4.push(0x62u8); d4EmitU30(b4, 4u32); b4.push(0x4Fu8); d4EmitU30(b4, mnAddChild); d4EmitU30(b4, 1u32)
+  b4.push(0xD3u8); b4.push(0x62u8); d4EmitU30(b4, 4u32); b4.push(0x4Fu8); d4EmitU30(b4, mnDraw); d4EmitU30(b4, 1u32)
+
+  // 3. local5 = new Sprite(); drawGraphicsData([GraphicsSolidFill, GraphicsPath, GraphicsEndFill])
+  b4.push(0x5Du8); d4EmitU30(b4, mnSprite); b4.push(0x4Au8); d4EmitU30(b4, mnSprite); d4EmitU30(b4, 0u32); b4.push(0x63u8); d4EmitU30(b4, 5u32)
+  b4.push(0x62u8); d4EmitU30(b4, 5u32); b4.push(0x2Fu8); d4EmitU30(b4, d195_0); b4.push(0x61u8); d4EmitU30(b4, mnX)
+  b4.push(0x62u8); d4EmitU30(b4, 5u32); b4.push(0x2Fu8); d4EmitU30(b4, d200_0); b4.push(0x61u8); d4EmitU30(b4, mnY)
+  b4.push(0xD0u8); b4.push(0x62u8); d4EmitU30(b4, 5u32); b4.push(0x4Fu8); d4EmitU30(b4, mnAddChild); d4EmitU30(b4, 1u32)
+  // gfxSp.graphics.drawGraphicsData([new GraphicsSolidFill(0xFF6644, 1.0), new GraphicsPath([1,2,2,2], [48,4,92,86,4,86,48,4]), new GraphicsEndFill()])
+  b4.push(0x62u8); d4EmitU30(b4, 5u32); b4.push(0x66u8); d4EmitU30(b4, mnGraphics)
+  // arg0 array element 0: new GraphicsSolidFill(0xFF6644, 1.0)
+  b4.push(0x5Du8); d4EmitU30(b4, mnGfxSolidFill); b4.push(0x2Du8); d4EmitU30(b4, iEmblemCol); b4.push(0x2Fu8); d4EmitU30(b4, d1_0)
+  b4.push(0x4Au8); d4EmitU30(b4, mnGfxSolidFill); d4EmitU30(b4, 2u32)
+  // arg0 array element 1: new GraphicsPath([1,2,2,2], [48,4,92,86,4,86,48,4])
+  b4.push(0x5Du8); d4EmitU30(b4, mnGfxPath)
+  b4.push(0x24u8); b4.push(1u8); b4.push(0x24u8); b4.push(2u8); b4.push(0x24u8); b4.push(2u8); b4.push(0x24u8); b4.push(2u8)
+  b4.push(0x56u8); d4EmitU30(b4, 4u32) // newarray 4
+  b4.push(0x2Fu8); d4EmitU30(b4, d48_0); b4.push(0x2Fu8); d4EmitU30(b4, d4_0)
+  b4.push(0x2Fu8); d4EmitU30(b4, d92_0); b4.push(0x2Fu8); d4EmitU30(b4, d86_0)
+  b4.push(0x2Fu8); d4EmitU30(b4, d4_0);  b4.push(0x2Fu8); d4EmitU30(b4, d86_0)
+  b4.push(0x2Fu8); d4EmitU30(b4, d48_0); b4.push(0x2Fu8); d4EmitU30(b4, d4_0)
+  b4.push(0x56u8); d4EmitU30(b4, 8u32) // newarray 8
+  b4.push(0x4Au8); d4EmitU30(b4, mnGfxPath); d4EmitU30(b4, 2u32)
+  // arg0 array element 2: new GraphicsEndFill()
+  b4.push(0x5Du8); d4EmitU30(b4, mnGfxEndFill); b4.push(0x4Au8); d4EmitU30(b4, mnGfxEndFill); d4EmitU30(b4, 0u32)
+  b4.push(0x56u8); d4EmitU30(b4, 3u32) // newarray 3
+  b4.push(0x4Fu8); d4EmitU30(b4, mnDrawGfxData); d4EmitU30(b4, 1u32)
+
+  // 4. local6 = new Loader(); loadBytes(new ChildSwfBin()); getDefinition("ChildStar"); new ChildStar()
+  b4.push(0x5Du8); d4EmitU30(b4, mnLoader); b4.push(0x4Au8); d4EmitU30(b4, mnLoader); d4EmitU30(b4, 0u32); b4.push(0x63u8); d4EmitU30(b4, 6u32)
+  b4.push(0x62u8); d4EmitU30(b4, 6u32); b4.push(0x2Fu8); d4EmitU30(b4, d320_0); b4.push(0x61u8); d4EmitU30(b4, mnX)
+  b4.push(0x62u8); d4EmitU30(b4, 6u32); b4.push(0x2Fu8); d4EmitU30(b4, d180_0); b4.push(0x61u8); d4EmitU30(b4, mnY)
+  b4.push(0xD0u8); b4.push(0x62u8); d4EmitU30(b4, 6u32); b4.push(0x4Fu8); d4EmitU30(b4, mnAddChild); d4EmitU30(b4, 1u32)
+  // ldr.loadBytes(new ChildSwfBin())
+  b4.push(0x62u8); d4EmitU30(b4, 6u32)
+  b4.push(0x5Du8); d4EmitU30(b4, mnChildSwfBin); b4.push(0x4Au8); d4EmitU30(b4, mnChildSwfBin); d4EmitU30(b4, 0u32)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnLoadBytes); d4EmitU30(b4, 1u32)
+  // local7 = ldr.contentLoaderInfo.applicationDomain.getDefinition("ChildStar")
+  b4.push(0x62u8); d4EmitU30(b4, 6u32)
+  b4.push(0x66u8); d4EmitU30(b4, mnContentLInfo)
+  b4.push(0x66u8); d4EmitU30(b4, mnAppDomain)
+  b4.push(0x2Cu8); d4EmitU30(b4, sChildStar)
+  b4.push(0x46u8); d4EmitU30(b4, mnGetDef); d4EmitU30(b4, 1u32); b4.push(0x63u8); d4EmitU30(b4, 7u32)
+  // local8 = new local7(); local8.x = 580; local8.y = 260; this.addChild(local8)
+  b4.push(0x62u8); d4EmitU30(b4, 7u32); b4.push(0x42u8); d4EmitU30(b4, 0u32); b4.push(0x63u8); d4EmitU30(b4, 8u32)
+  b4.push(0x62u8); d4EmitU30(b4, 8u32); b4.push(0x2Fu8); d4EmitU30(b4, d580_0); b4.push(0x61u8); d4EmitU30(b4, mnX)
+  b4.push(0x62u8); d4EmitU30(b4, 8u32); b4.push(0x2Fu8); d4EmitU30(b4, d260_0); b4.push(0x61u8); d4EmitU30(b4, mnY)
+  b4.push(0xD0u8); b4.push(0x62u8); d4EmitU30(b4, 8u32); b4.push(0x4Fu8); d4EmitU30(b4, mnAddChild); d4EmitU30(b4, 1u32)
+  // trace("child_star=" + (local8 != null))
+  b4.push(0x5Du8); d4EmitU30(b4, mnTrace)
+  b4.push(0x2Cu8); d4EmitU30(b4, sTrChild)
+  b4.push(0x62u8); d4EmitU30(b4, 8u32); b4.push(0x20u8); b4.push(0xABu8); b4.push(0x96u8); b4.push(0xA0u8)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnTrace); d4EmitU30(b4, 1u32)
+
+  // 5a. AMF3 round-trip via ByteArray.writeObject / readObject
+  // local9 = new ByteArray(); local9.objectEncoding = 3;
+  b4.push(0x5Du8); d4EmitU30(b4, mnByteArray); b4.push(0x4Au8); d4EmitU30(b4, mnByteArray); d4EmitU30(b4, 0u32); b4.push(0x63u8); d4EmitU30(b4, 9u32)
+  b4.push(0x62u8); d4EmitU30(b4, 9u32); b4.push(0x24u8); b4.push(3u8); b4.push(0x61u8); d4EmitU30(b4, mnObjEncoding)
+  // local10 = { tag: "AMF3", score: 9001 }
+  b4.push(0x2Cu8); d4EmitU30(b4, sTag); b4.push(0x2Cu8); d4EmitU30(b4, sAmf3Lit)
+  b4.push(0x2Cu8); d4EmitU30(b4, sScore); b4.push(0x2Du8); d4EmitU30(b4, iScore)
+  b4.push(0x55u8); d4EmitU30(b4, 2u32); b4.push(0x63u8); d4EmitU30(b4, 10u32) // newobject 2
+  // local9.writeObject(local10); local9.position = 0; local11 = local9.readObject()
+  b4.push(0x62u8); d4EmitU30(b4, 9u32); b4.push(0x62u8); d4EmitU30(b4, 10u32); b4.push(0x4Fu8); d4EmitU30(b4, mnWriteObject); d4EmitU30(b4, 1u32)
+  b4.push(0x62u8); d4EmitU30(b4, 9u32); b4.push(0x24u8); b4.push(0u8); b4.push(0x61u8); d4EmitU30(b4, mnPosition)
+  b4.push(0x62u8); d4EmitU30(b4, 9u32); b4.push(0x46u8); d4EmitU30(b4, mnReadObject); d4EmitU30(b4, 0u32); b4.push(0x63u8); d4EmitU30(b4, 11u32)
+  // trace("amf3=" + local11.tag + ":" + local11.score)
+  b4.push(0x5Du8); d4EmitU30(b4, mnTrace)
+  b4.push(0x2Cu8); d4EmitU30(b4, sTrAmf)
+  b4.push(0x62u8); d4EmitU30(b4, 11u32); b4.push(0x66u8); d4EmitU30(b4, mnTag); b4.push(0xA0u8)
+  b4.push(0x2Cu8); d4EmitU30(b4, sTrColon); b4.push(0xA0u8)
+  b4.push(0x62u8); d4EmitU30(b4, 11u32); b4.push(0x66u8); d4EmitU30(b4, mnScore); b4.push(0xA0u8)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnTrace); d4EmitU30(b4, 1u32)
+
+  // 5b. SharedObject.getLocal("cf_p6") + .data.score = 9001 + .flush() (emits CFIO LSO_LOAD + LSO_SAVE!)
+  b4.push(0x60u8); d4EmitU30(b4, mnSharedObject); b4.push(0x2Cu8); d4EmitU30(b4, sLsoName)
+  b4.push(0x46u8); d4EmitU30(b4, mnGetLocal); d4EmitU30(b4, 1u32); b4.push(0x63u8); d4EmitU30(b4, 12u32)
+  b4.push(0x62u8); d4EmitU30(b4, 12u32); b4.push(0x66u8); d4EmitU30(b4, mnData); b4.push(0x2Du8); d4EmitU30(b4, iScore); b4.push(0x61u8); d4EmitU30(b4, mnScore)
+  b4.push(0x62u8); d4EmitU30(b4, 12u32); b4.push(0x4Fu8); d4EmitU30(b4, mnFlush); d4EmitU30(b4, 0u32)
+
+  // 5c. URLLoader.load(new URLRequest("https://example.invalid/p6")) (emits CFIO IO_REQ_HTTP!)
+  b4.push(0x5Du8); d4EmitU30(b4, mnURLLoader); b4.push(0x4Au8); d4EmitU30(b4, mnURLLoader); d4EmitU30(b4, 0u32)
+  b4.push(0x5Du8); d4EmitU30(b4, mnURLRequest); b4.push(0x2Cu8); d4EmitU30(b4, sHttpUrl)
+  b4.push(0x4Au8); d4EmitU30(b4, mnURLRequest); d4EmitU30(b4, 1u32)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnLoad); d4EmitU30(b4, 1u32)
+
+  // 5d. Matrix3D.appendTranslation(10, 20, 30) + invert() + decompose() + trace("m3d=" + invOk + ":" + dec[0].x)
+  b4.push(0x5Du8); d4EmitU30(b4, mnMatrix3D); b4.push(0x4Au8); d4EmitU30(b4, mnMatrix3D); d4EmitU30(b4, 0u32); b4.push(0x63u8); d4EmitU30(b4, 13u32)
+  b4.push(0x62u8); d4EmitU30(b4, 13u32); b4.push(0x2Fu8); d4EmitU30(b4, d10_0); b4.push(0x2Fu8); d4EmitU30(b4, d20_0); b4.push(0x2Fu8); d4EmitU30(b4, d30_0)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnAppTrans); d4EmitU30(b4, 3u32)
+  b4.push(0x62u8); d4EmitU30(b4, 13u32); b4.push(0x46u8); d4EmitU30(b4, mnInvert); d4EmitU30(b4, 0u32); b4.push(0x63u8); d4EmitU30(b4, 14u32)
+  b4.push(0x62u8); d4EmitU30(b4, 13u32); b4.push(0x46u8); d4EmitU30(b4, mnDecompose); d4EmitU30(b4, 0u32); b4.push(0x63u8); d4EmitU30(b4, 15u32)
+  b4.push(0x5Du8); d4EmitU30(b4, mnTrace)
+  b4.push(0x2Cu8); d4EmitU30(b4, sTrM3d)
+  b4.push(0x62u8); d4EmitU30(b4, 14u32); b4.push(0xA0u8)
+  b4.push(0x2Cu8); d4EmitU30(b4, sTrColon); b4.push(0xA0u8)
+  b4.push(0x62u8); d4EmitU30(b4, 15u32); b4.push(0x24u8); b4.push(0u8); b4.push(0x66u8); d4EmitU30(b4, mnIndexL); b4.push(0x66u8); d4EmitU30(b4, mnX); b4.push(0xA0u8)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnTrace); d4EmitU30(b4, 1u32)
+
+  b4.push(0x47u8) // returnvoid
+  d4EmitU30(out, 4u32); d4EmitU30(out, 16u32); d4EmitU30(out, 17u32); d4EmitU30(out, 2u32); d4EmitU30(out, 4u32)
+  d4EmitU30(out, b4.len.truncU32()); for (i in 0u64 until b4.len) { out.push(b4[i]) }
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  // Body 5: onInputChange(e:Event) -> trace("tf_changed:" + this.inputBox.text)
+  var b5 = Buf<U8>()
+  b5.push(0xD0u8); b5.push(0x30u8)
+  b5.push(0x5Du8); d4EmitU30(b5, mnTrace)
+  b5.push(0x2Cu8); d4EmitU30(b5, sTrTfChg)
+  b5.push(0xD0u8); b5.push(0x66u8); d4EmitU30(b5, mnInputBoxSlot); b5.push(0x66u8); d4EmitU30(b5, mnText); b5.push(0xA0u8)
+  b5.push(0x4Fu8); d4EmitU30(b5, mnTrace); d4EmitU30(b5, 1u32)
+  b5.push(0x47u8)
+  d4EmitU30(out, 5u32); d4EmitU30(out, 6u32); d4EmitU30(out, 3u32); d4EmitU30(out, 2u32); d4EmitU30(out, 4u32)
+  d4EmitU30(out, b5.len.truncU32()); for (i in 0u64 until b5.len) { out.push(b5[i]) }
+  d4EmitU30(out, 0u32); d4EmitU30(out, 0u32)
+
+  var bytes = Bytes.withCapacity(out.len)
+  for (i in 0u64 until out.len) { bytes.push(out[i]) }
+  bytes
+}
+
+private fun generatePhase6ShowcaseSwf(): Bytes {
+  var tags = Bytes.withCapacity(32768u64)
+
+  // FileAttributes (tag 69): ActionScript 3 (0x08)
+  var fa = Bytes.withCapacity(4u64)
+  binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+
+  // SetBackgroundColor (tag 9): deep slate midnight
+  var bg = Bytes.withCapacity(3u64)
+  bg.push(14u8); bg.push(18u8); bg.push(30u8)
+  writeSwfTag(tags, 9u16, bg)
+
+  // DefineSceneAndFrameLabelData (tag 86)
+  writeSwfTag(tags, 86u16, buildDefineSceneAndFrameLabelTag("Phase6Scene", "start"))
+
+  // Char 1: 9-sliced rounded UI panel (120x64 local, radius 16) + DefineScalingGrid (tag 78)
+  writeSwfTag(tags, 32u16, buildPillShape(
+    1u16, 120.0f32, 64.0f32, 16.0f32,
+    SwfRgba(34u8, 52u8, 86u8, 245u8),
+    SwfRgba(56u8, 217u8, 255u8, 255u8)
+  ))
+  writeSwfTag(tags, 78u16, buildDefineScalingGridTag(1u16, -36.0f32, -12.0f32, 36.0f32, 12.0f32))
+
+  // Char 2: Real MPEG-1 Layer III MP3 chime (`DefineSound` tag 14, format=2 MP3)
+  writeSwfTag(tags, 14u16, buildDefineSoundMp3Tag(2u16, 523.25f32, 24u32))
+
+  // Char 5: Torus ring for 3x3 ConvolutionFilter (sharpen/emboss)
+  writeSwfTag(tags, 32u16, buildRingWithHoleShape(
+    5u16, 48.0f32, 26.0f32,
+    SwfRgba(248u8, 178u8, 52u8, 245u8),
+    SwfRgba(255u8, 245u8, 210u8, 255u8)
+  ))
+  // Char 6: Curved star for GradientGlowFilter
+  writeSwfTag(tags, 32u16, buildCurvedStarShape(
+    6u16, 44.0f32,
+    SwfRgba(255u8, 88u8, 156u8, 245u8),
+    SwfRgba(255u8, 240u8, 248u8, 255u8)
+  ))
+
+  // Char 20: Embedded Child SWF binary for `Loader.loadBytes()`
+  writeSwfTag(tags, 87u16, buildDefineBinaryDataTag(20u16, buildDemo5ChildSwf()))
+
+  // DoABCDefine (tag 82): Showcase5Main AVM2 script
+  val demo5Abc = buildDemo5Abc()
+  var abcTag = Bytes.withCapacity(24u64 + demo5Abc.len)
+  binPushU32(abcTag, 1u32)
+  abcTag.append("Showcase5Main".utf8); abcTag.push(0u8)
+  abcTag.append(demo5Abc)
+  writeSwfTag(tags, 82u16, abcTag)
+
+  // SymbolClass (tag 76): root `Showcase5Main` + `ChildSwfBin`
+  var symTag = Bytes.withCapacity(48u64)
+  binPushU16(symTag, 2u16)
+  binPushU16(symTag, 0u16);  symTag.append("Showcase5Main".utf8); symTag.push(0u8)
+  binPushU16(symTag, 20u16); symTag.append("ChildSwfBin".utf8);   symTag.push(0u8)
+  writeSwfTag(tags, 76u16, symTag)
+
+  val fConv     = buildFilterListConvolution3x3()
+  val fGradGlow = buildFilterListGradientGlow()
+  val emptyFilt = Bytes()
+
+  val totalFrames = 120u32
+  val tau = 6.2831853f32
+  for (f in 0u32 until totalFrames) {
+    val ang = (f.toF32() / totalFrames.toF32()) * tau
+    val ca = ang.cos()
+    val sa = ang.sin()
+    val isFirst = f == 0u32
+    if (isFirst) {
+      // Trigger real MP3 chime on frame 0 (loops x2)
+      writeSwfTag(tags, 15u16, buildStartSoundTag(2u16, 2u16))
+      // Depth 1: 9-sliced UI header panel stretched 3.0x horizontally (crisp 1:1 rounded corners!)
+      writeSwfTag(tags, 26u16, buildPlace2(
+        1u16, 1u16, false, true, true,
+        3.0f32, 0.0f32, 0.0f32, 1.0f32, 400.0f32, 66.0f32,
+        false, 256i32, 256i32, 256i32, 256i32, 0u16
+      ))
+      // Depth 2: 3x3 ConvolutionFilter ring
+      writeSwfTag(tags, 70u16, buildPlace3(
+        2u16, 5u16, false, true, true,
+        ca, sa, 0.0f32 - sa, ca, 125.0f32, 395.0f32, 0u8, fConv
+      ))
+      // Depth 3: GradientGlowFilter star
+      writeSwfTag(tags, 70u16, buildPlace3(
+        3u16, 6u16, false, true, true,
+        ca, 0.0f32 - sa, sa, ca, 675.0f32, 395.0f32, 0u8, fGradGlow
+      ))
+    } else {
+      writeSwfTag(tags, 70u16, buildPlace3(2u16, 0u16, true, false, true, ca, sa, 0.0f32 - sa, ca, 125.0f32, 395.0f32, 0u8, emptyFilt))
+      writeSwfTag(tags, 70u16, buildPlace3(3u16, 0u16, true, false, true, ca, 0.0f32 - sa, sa, ca, 675.0f32, 395.0f32, 0u8, emptyFilt))
+    }
+    writeSwfTag(tags, 1u16, Bytes()) // ShowFrame
+  }
+
+  writeSwfTag(tags, 0u16, Bytes()) // End
+  finalizeFwsSwf(10u8, 800i32, 500i32, 60u16, totalFrames.truncU16(), tags)
+}
+
+fun generateShowcaseSwf(sceneId: U32): Bytes {
+  if (sceneId == 2u32) { return generateAvm1ShowcaseSwf() }
+  if (sceneId == 3u32) { return generateAvm2ShowcaseSwf() }
+  if (sceneId == 4u32) { return generatePhase45ShowcaseSwf() }
+  if (sceneId == 5u32) { return generatePhase6ShowcaseSwf() }
+
+  var tags = Bytes.withCapacity(8192u64)
+
+  // FileAttributes (tag 69): ActionScript3 bit (0x08) for Showcase 0, AVM1 (0x00) for Scene 1
+  var fa = Bytes.withCapacity(4u64)
+  binPushU32(fa, if (sceneId == 0u32) { 0x08u32 } else { 0x00u32 })
+  writeSwfTag(tags, 69u16, fa)
+
+  // SetBackgroundColor (tag 9)
+  var bg = Bytes.withCapacity(3u64)
+  bg.push(12u8); bg.push(16u8); bg.push(30u8)
+  writeSwfTag(tags, 9u16, bg)
+
+  // Char 1: Linear gradient backdrop
+  writeSwfTag(tags, 32u16, buildBackdropShape(1u16))
+  // Char 2: Procedural 64x64 DefineBitsLossless2 ARGB32 bitmap
+  writeSwfTag(tags, 36u16, buildLossless2CheckerTag(2u16, 64u32))
+  // Char 3: Bitmap-filled mosaic panel (320x220)
+  writeSwfTag(tags, 32u16, buildBitmapPanelShape(3u16, 2u16, 320.0f32, 220.0f32))
+  // Char 4: Circular clipDepth spotlight mask (radius 82px)
+  writeSwfTag(tags, 32u16, buildRadialOrbShape(4u16, 82.0f32, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8))
+  // Char 5: Glowing cyan/amber radial sun orb (radius 110px)
+  writeSwfTag(tags, 32u16, buildRadialOrbShape(5u16, 110.0f32, 56u8, 220u8, 255u8, 12u8, 90u8, 220u8))
+  // Char 6: Quadratic Bezier torus ring with even-odd cutout hole!
+  writeSwfTag(tags, 32u16, buildRingWithHoleShape(6u16, 118.0f32, 66.0f32, SwfRgba(245u8, 178u8, 42u8, 235u8), SwfRgba(255u8, 245u8, 210u8, 255u8)))
+  // Char 7: Concave quadratic Bezier 4-point star
+  writeSwfTag(tags, 32u16, buildCurvedStarShape(7u16, 46.0f32, SwfRgba(255u8, 92u8, 148u8, 245u8), SwfRgba(255u8, 232u8, 245u8, 255u8)))
+  // Char 8: Warm golden orb for nested sprite
+  writeSwfTag(tags, 32u16, buildRadialOrbShape(8u16, 54.0f32, 255u8, 210u8, 72u8, 255u8, 90u8, 24u8))
+  // Char 9: Nested 60-frame looping DefineSprite MovieClip
+  writeSwfTag(tags, 39u16, buildNestedOrbitSprite(9u16, 7u16, 8u16))
+  // Chars 10, 11, 12: Button Up / Over / Down rounded pill shapes
+  writeSwfTag(tags, 32u16, buildPillShape(10u16, 196.0f32, 48.0f32, 22.0f32, SwfRgba(28u8, 180u8, 226u8, 240u8), SwfRgba(185u8, 245u8, 255u8, 255u8)))
+  writeSwfTag(tags, 32u16, buildPillShape(11u16, 196.0f32, 48.0f32, 22.0f32, SwfRgba(250u8, 182u8, 45u8, 255u8), SwfRgba(255u8, 250u8, 220u8, 255u8)))
+  writeSwfTag(tags, 32u16, buildPillShape(12u16, 196.0f32, 48.0f32, 22.0f32, SwfRgba(236u8, 66u8, 112u8, 255u8), SwfRgba(255u8, 210u8, 225u8, 255u8)))
+  // Char 13: Interactive DefineButton2
+  writeSwfTag(tags, 34u16, buildInteractiveButton2(13u16, 10u16, 11u16, 12u16))
+
+  // Emit valid AVM1 DoAction (tag 12) or AVM2 DoABCDefine (tag 82) stub for Phase 2/3 verification
+  if (sceneId == 0u32) {
+    var abc = Bytes.withCapacity(24u64)
+    binPushU32(abc, 1u32) // kDoAbcLazyInitializeFlag
+    abc.append("Main".utf8)
+    abc.push(0u8)
+    binPushU16(abc, 16u16); binPushU16(abc, 46u16) // ABC minor 16, major 46
+    writeSwfTag(tags, 82u16, abc)
+  } else {
+    var act = Bytes.withCapacity(4u64)
+    act.push(0x00u8) // ActionEnd
+    writeSwfTag(tags, 12u16, act)
+  }
+
+  val totalFrames = if (sceneId == 0u32) { 120u32 } else { 90u32 }
+  val tau = 6.2831853f32
+
+  for (f in 0u32 until totalFrames) {
+    val t = f.toF32() / totalFrames.toF32()
+    val ang = t * tau
+    val ca = ang.cos()
+    val sa = ang.sin()
+    val isFirst = f == 0u32
+
+    if (isFirst) {
+      // Depth 1: Full-stage linear gradient backdrop
+      writeSwfTag(tags, 26u16, buildPlace2(1u16, 1u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+    }
+
+    if (sceneId == 0u32) {
+      // Depth 2: Pulsing radial sun orb on the left-center
+      val orbScale = 1.0f32 + 0.12f32 * (ang * 2.0f32).sin()
+      writeSwfTag(tags, 26u16, buildPlace2(2u16, 5u16, !isFirst, isFirst, true, orbScale, 0.0f32, 0.0f32, orbScale, 250.0f32, 235.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+
+      // Depth 3: Moving circular clipDepth mask (clips depth 4!)
+      val maskX = 560.0f32 + ca * 62.0f32
+      val maskY = 220.0f32 + sa * 44.0f32
+      writeSwfTag(tags, 26u16, buildPlace2(3u16, 4u16, !isFirst, isFirst, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, maskX, maskY, false, 256i32, 256i32, 256i32, 256i32, 4u16))
+
+      // Depth 4: Procedural RGBA8 bitmap panel revealed ONLY inside moving spotlight mask!
+      if (isFirst) {
+        writeSwfTag(tags, 26u16, buildPlace2(4u16, 3u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 405.0f32, 110.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+      }
+
+      // Depth 5: Rotating golden quadratic-Bezier torus ring (tests even-odd cutout hole!)
+      writeSwfTag(tags, 26u16, buildPlace2(5u16, 6u16, !isFirst, isFirst, true, ca, sa, 0.0f32 - sa, ca, 250.0f32, 235.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+
+      // Depth 6: Nested looping DefineSprite MovieClip orbiting around the ring!
+      if (isFirst) {
+        writeSwfTag(tags, 26u16, buildPlace2(6u16, 9u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 250.0f32, 235.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+      }
+
+      // Depth 7: Interactive DefineButton2 at bottom-right (hover/click changes visual state!)
+      if (isFirst) {
+        writeSwfTag(tags, 26u16, buildPlace2(7u16, 13u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 560.0f32, 412.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+      }
+    } else {
+      // Scene 1: Vector & Loop-Blinn Curve Stress Test (24 orbiting curved rings + stars)
+      for (k in 0u32 until 24u32) {
+        val ka = ang + (k.toF32() / 24.0f32) * tau
+        val rad = 90.0f32 + (k % 3u32).toF32() * 68.0f32
+        val px = 400.0f32 + ka.cos() * rad * 1.35f32
+        val py = 250.0f32 + ka.sin() * rad * 0.85f32
+        val sc = 0.28f32 + (k % 4u32).toF32() * 0.14f32
+        val rot = ka * (if ((k & 1u32) == 0u32) { 2.0f32 } else { -3.0f32 })
+        val rc = rot.cos() * sc
+        val rs = rot.sin() * sc
+        val cid = if ((k & 1u32) == 0u32) { 6u16 } else { 7u16 }
+        val d = (10u32 + k).truncU16()
+        writeSwfTag(tags, 26u16, buildPlace2(d, cid, !isFirst, isFirst, true, rc, rs, 0.0f32 - rs, rc, px, py, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+      }
+    }
+
+    writeSwfTag(tags, 1u16, Bytes()) // ShowFrame
+  }
+
+  writeSwfTag(tags, 0u16, Bytes()) // End
+  finalizeFwsSwf(10u8, 800i32, 500i32, 60u16, totalFrames.truncU16(), tags)
+}

@@ -1,0 +1,292 @@
+package clever_flash
+
+// ============================================================================
+// CleverFlash — High-Performance Pure-CleverLang Flash Emulator (v0.3.0)
+//
+// Zero unsafe, zero extern, caps = [].
+// Compiles identically to:
+//   - Native Desktop (C11 + Direct3D 11 zero-DLL host + waveOut PCM audio)
+//   - WebAssembly (`zig cc --target=wasm32-freestanding` + WebGL2 + WebAudio)
+// ============================================================================
+
+public import self.core.*
+public import self.swf.*
+public import self.render.*
+public import self.vm.*
+public import self.media.*
+public import self.stage3d.*
+public import self.net.*
+public import self.avm1.*
+public import self.avm2.*
+public import self.jit.*
+public import self.runtime.*
+import std.strings.*
+
+const CFJT_MAGIC: U32 = 0x544A4643u32 // "CFJT" LE
+const CFJS_MAGIC: U32 = 0x534A4643u32 // "CFJS" LE
+
+// Returns version packed as `(major << 16) | (minor << 8) | patch` (0.4.0).
+export fun cfVersion(): U32 = 0x00000400u32
+
+// Generates a real spec-compliant SWF showcase binary (`sceneId = 0..5`):
+//   0: Phase-1 Feature Showcase (SWF v10)
+//   1: Loop-Blinn Curve Stress Test (SWF v10)
+//   2: Live AVM1 (AS1/AS2) Scripted Showcase (SWF v8)
+//   3: Live AVM2 (AS3) Scripted Showcase (SWF v10)
+//   4: Phase 4-5 Showcase (GPU Filters + BlendModes + ADPCM Audio + E4X/RegExp + Stage3D AGAL 3D Cube)
+//   5: Phase 6 Showcase (MP3 + 9-Slice + Live TextField + Loader.loadBytes + AMF/LSO + BitmapData + Matrix3D + Convolution)
+export fun cfGenerateDemoSwf(sceneId: U32): Bytes = generateShowcaseSwf(sceneId)
+
+// Parses & decompresses an arbitrary FWS/CWS/ZWS SWF once into a `CFLS` load bundle:
+//   On success: "CFLS" | metaLen(u32) | bodyLen(u32) | initStateLen(u32) | meta | body | initState
+//   On error:   "CERR" | errLen(u32) | utf8 error message
+export fun cfLoadSwf(rawSwf: &Bytes): Bytes {
+  val parsed = parseSwfMovie(rawSwf)
+  when (parsed) {
+    is Ok -> {
+      val bundle = parsed.value.share()
+      val metaBytes = encodeSwfMovieMeta(bundle.movie)
+      val initState = encodePlayerState(createInitialPlayerState(bundle.movie))
+      val body = bundle.body.share()
+      var out = Bytes.withCapacity(16u64 + metaBytes.len + body.len + initState.len)
+      binPushU32(out, CFLS_MAGIC)
+      binPushU32(out, metaBytes.len.truncU32())
+      binPushU32(out, body.len.truncU32())
+      binPushU32(out, initState.len.truncU32())
+      out.append(metaBytes)
+      out.append(body)
+      out.append(initState)
+      out
+    }
+    is Err -> {
+      val eb = parsed.error.share().utf8
+      var out = Bytes.withCapacity(8u64 + eb.len)
+      binPushU32(out, CFERR_MAGIC)
+      binPushU32(out, eb.len.truncU32())
+      out.append(eb)
+      out
+    }
+  }
+}
+
+// Steps one frame using ZERO-COPY borrowed `swfBody` and returns a `CFFR` v3 frame envelope (28B header):
+//   "CFFR" | nextStateLen(u32) | cmdBufLen(u32) | telLen(u32) | traceLen(u32) | audioLen(u32) | ioOutLen(u32) |
+//   nextState | cmdBuf | tel(121B) | traceUtf8 | audioPcmStereoI16 | ioOutBytes
+export fun cfStepFrame(
+  metaBytes: &Bytes,
+  swfBody: &Bytes,
+  stateBytes: &Bytes,
+  dtMs: F32,
+  mouseX: F32,
+  mouseY: F32,
+  mouseButtons: U8,
+  ctrlFlags: U8,
+  keysMask: U32,
+  lastKeyCode: U16
+): Bytes {
+  val movieOpt = decodeSwfMovieMeta(metaBytes)
+  if (movieOpt == null) {
+    val eb = "invalid CFSW metadata".utf8
+    var out = Bytes.withCapacity(8u64 + eb.len)
+    binPushU32(out, CFERR_MAGIC)
+    binPushU32(out, eb.len.truncU32())
+    out.append(eb)
+    return out
+  }
+  stepPlayerFrame(
+    metaBytes, movieOpt, swfBody, stateBytes, dtMs,
+    mouseX, mouseY, mouseButtons, ctrlFlags, keysMask, lastKeyCode
+  )
+}
+
+// Extended v0.4.0 step entry point with live Unicode char typing (`lastCharCode`),
+// bidirectional `CFIO` Host I/O (`ioInBytes`), and `--preview-symbols` (`previewFlags`).
+export fun cfStepFrameEx(
+  metaBytes: &Bytes,
+  swfBody: &Bytes,
+  stateBytes: &Bytes,
+  dtMs: F32,
+  mouseX: F32,
+  mouseY: F32,
+  mouseButtons: U8,
+  ctrlFlags: U8,
+  keysMask: U32,
+  lastKeyCode: U16,
+  lastCharCode: U16,
+  ioInBytes: &Bytes,
+  previewFlags: U8
+): Bytes {
+  val movieOpt = decodeSwfMovieMeta(metaBytes)
+  if (movieOpt == null) {
+    val eb = "invalid CFSW metadata".utf8
+    var out = Bytes.withCapacity(8u64 + eb.len)
+    binPushU32(out, CFERR_MAGIC)
+    binPushU32(out, eb.len.truncU32())
+    out.append(eb)
+    return out
+  }
+  stepPlayerFrameEx(
+    metaBytes, movieOpt, swfBody, stateBytes, dtMs,
+    mouseX, mouseY, mouseButtons, ctrlFlags, keysMask, lastKeyCode,
+    lastCharCode, ioInBytes, previewFlags
+  )
+}
+
+// Inspects exported `SymbolClass` entries from `CFSW` metadata as UTF-8 lines `charId:SymbolName\n`.
+export fun cfInspectSwfSymbols(metaBytes: &Bytes): Bytes {
+  val syms = decodeSwfSymbols(metaBytes)
+  var sb = stringBuilder()
+  for (i in 0u64 until syms.len) {
+    sb.addU64(syms[i].charId.toU64())
+    sb.add(":")
+    sb.add(syms[i].name)
+    sb.add("\n")
+  }
+  val txt = sb.build()
+  var out = Bytes.withCapacity(txt.utf8.len)
+  out.append(txt.utf8)
+  out
+}
+
+// Compiles a built-in ABC 46.16 JIT benchmark method to a validated WebAssembly 1.0 module
+// and computes its exact AVM2 interpreter reference result:
+//   demoId = 0: `fibLoop(30)`
+//   demoId = 1: `fibBitwiseStress(50)`
+//   demoId = 2: `switchBitwiseEval(2, 17, 5)`
+// Wire format (`CFJT`):
+//   "CFJT"(4) | blockCount(u32) | abcOpCount(u32) | paramCount(u32) |
+//   interpRefF64Bits(u64) | wasmLen(u32) | nameLen(u32) | nameUtf8 | wasmBytes
+export fun cfJitCompileDemo(demoId: U32): Bytes {
+  val abcBytes = if (demoId == 2u32) { jitBuildSwitchBitwiseAbc() } else { jitBuildFibLoopAbc() }
+  val methodIdx = if (demoId == 1u32) { 1u32 } else { 0u32 }
+  val parsed = abcParseBytes(abcBytes)
+  when (parsed) {
+    is Err -> {
+      val eb = parsed.error.share().utf8
+      var out = Bytes.withCapacity(8u64 + eb.len)
+      binPushU32(out, CFERR_MAGIC)
+      binPushU32(out, eb.len.truncU32())
+      out.append(eb)
+      out
+    }
+    is Ok -> {
+      val abc = parsed.value.share()
+      val comp = compileAbcMethodToWasm(abcBytes, abc, methodIdx)
+      when (comp) {
+        is Err -> {
+          val eb = comp.error.share().utf8
+          var out = Bytes.withCapacity(8u64 + eb.len)
+          binPushU32(out, CFERR_MAGIC)
+          binPushU32(out, eb.len.truncU32())
+          out.append(eb)
+          out
+        }
+        is Ok -> {
+          val cw = comp.value.share()
+          val vRes = wasmValidateBinary(cw.wasmBytes)
+          when (vRes) {
+            is Err -> {
+              val eb = vRes.error.share().utf8
+              var out = Bytes.withCapacity(8u64 + eb.len)
+              binPushU32(out, CFERR_MAGIC)
+              binPushU32(out, eb.len.truncU32())
+              out.append(eb)
+              out
+            }
+            is Ok -> {
+              // Run AVM2 reference interpreter on identical inputs
+              var vm = avm2VmNew()
+              vm.abcs.push(abc)
+              var args = Buf<U64>()
+              if (demoId == 0u32) {
+                args.push(valInt32(30i32))
+              } else if (demoId == 1u32) {
+                args.push(valInt32(50i32))
+              } else {
+                args.push(valInt32(2i32))
+                args.push(valFromF64(17.0f64))
+                args.push(valFromF64(5.0f64))
+              }
+              val refVal = avm2ExecMethod(vm, abcBytes, 0u32, methodIdx, valUndefined(), args, Buf<U64>(), -1i32, 32u32)
+              val refF64 = vmToF64(vm.heap, refVal, VM_MODE_AS3)
+              val refBits = refF64.toBits()
+              val nameBytes = cw.methodName.utf8
+              var out = Bytes.withCapacity(32u64 + nameBytes.len + cw.wasmBytes.len)
+              binPushU32(out, CFJT_MAGIC)
+              binPushU32(out, cw.blockCount)
+              binPushU32(out, cw.abcOpCount)
+              binPushU32(out, cw.paramCount)
+              binPushU64(out, refBits)
+              binPushU32(out, cw.wasmBytes.len.truncU32())
+              binPushU32(out, nameBytes.len.truncU32())
+              out.append(nameBytes)
+              out.append(cw.wasmBytes)
+              out
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Scans every ABC block in a loaded SWF (`CFSW` meta + zero-copy `swfBody`),
+// compiles every JIT-eligible AVM2 method to validated WebAssembly 1.0, and packs `CFJS`:
+//   "CFJS"(4) | totalMethods(u32) | eligibleMethods(u32) | compiledOk(u32) |
+//   totalWasmBytes(u32) | sampleWasmLen(u32) | sampleWasmBytes
+export fun cfJitScanSwf(metaBytes: &Bytes, swfBody: &Bytes): Bytes {
+  val spans = decodeSwfAvm2Spans(metaBytes)
+  var totalMethods = 0u32
+  var eligibleMethods = 0u32
+  var compiledOk = 0u32
+  var totalWasmBytes = 0u32
+  var sampleWasm = Bytes()
+  var sampleOps = 0u32
+
+  for (si in 0u64 until spans.len) {
+    val parsed = abcParseSpan(swfBody, spans[si])
+    when (parsed) {
+      is Ok -> {
+        val abc = parsed.value.share()
+        for (bi in 0u64 until abc.bodies.len) {
+          totalMethods = totalMethods + 1u32
+          val mIdx = abc.bodies[bi].methodIdx
+          val el = jitAnalyzeMethod(swfBody, abc, mIdx)
+          if (el.eligible) {
+            eligibleMethods = eligibleMethods + 1u32
+            val compRes = compileAbcMethodToWasm(swfBody, abc, mIdx)
+            when (compRes) {
+              is Ok -> {
+                val cw = compRes.value.share()
+                val vRes = wasmValidateBinary(cw.wasmBytes)
+                when (vRes) {
+                  is Ok -> {
+                    compiledOk = compiledOk + 1u32
+                    totalWasmBytes = totalWasmBytes + cw.wasmBytes.len.truncU32()
+                    if (sampleWasm.len == 0u64 || (cw.abcOpCount > sampleOps && sampleOps < 12u32)) {
+                      sampleWasm = cw.wasmBytes.share()
+                      sampleOps = cw.abcOpCount
+                    }
+                  }
+                  is Err -> {}
+                }
+              }
+              is Err -> {}
+            }
+          }
+        }
+      }
+      is Err -> {}
+    }
+  }
+
+  var out = Bytes.withCapacity(24u64 + sampleWasm.len)
+  binPushU32(out, CFJS_MAGIC)
+  binPushU32(out, totalMethods)
+  binPushU32(out, eligibleMethods)
+  binPushU32(out, compiledOk)
+  binPushU32(out, totalWasmBytes)
+  binPushU32(out, sampleWasm.len.truncU32())
+  out.append(sampleWasm)
+  out
+}

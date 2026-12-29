@@ -1,0 +1,491 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+
+// ============================================================================
+// Live DisplayList Tree, O(log N) Dictionary, Lazy Sprite Timelines & Buttons
+//
+// - Flat arena of `SpriteInstance`s referenced by `U32` handle (zero recursion
+//   in data structures, strict CleverLang borrow safety).
+// - O(log N) binary search across sorted SWF dictionary tables (shapes,
+//   bitmaps, fonts, texts, editTexts, morphs, buttons, sprites).
+// - Lazy on-demand single-frame timeline execution (`decodeSpriteFrameOpsAt`)
+//   so ONLY the ~10-20 active, advancing sprites decode their ops each frame!
+// - Tracks `ratio` (for `DefineMorphShape`) and `clipActStart/Len` (for AVM1).
+// ============================================================================
+
+const CHAR_UNKNOWN: U8   = 0u8
+const CHAR_SHAPE: U8     = 1u8
+const CHAR_SPRITE: U8    = 2u8
+const CHAR_BUTTON: U8    = 3u8
+const CHAR_TEXT: U8      = 4u8
+const CHAR_EDIT_TEXT: U8 = 5u8
+const CHAR_MORPH: U8     = 6u8
+const CHAR_VIDEO: U8     = 7u8
+
+const MAX_CHILD_SWFS: U64            = 16u64
+const MAX_CHILD_SWF_TOTAL_BYTES: U64 = 16777216u64 // 16 MiB cap for loaded child SWFs
+
+data ChildSwfSlot(
+  val slotIdx: U8,
+  val url: String,
+  val rawBytes: Bytes,
+  val metaBytes: Bytes,
+  val body: Bytes
+)
+
+data DisplayNode(
+  val depth: U16,
+  val charId: U16,
+  val matrix: Affine2D,
+  val cxform: SwfCxform,
+  val ratio: U16,
+  val clipDepth: U16,
+  val childSpriteIdx: U32, // 0xFFFFFFFF if not a sprite instance
+  val btnState: U8,        // BTN_STATE_UP / OVER / DOWN
+  val clipActStart: U64,
+  val clipActLen: U64,
+  val blendMode: U8,
+  val filters: Buf<SwfFilter>,
+  val name: String,
+  val cacheAsBitmap: Bool,
+  val visible: Bool
+)
+
+data SpriteInstance(
+  val alive: Bool,
+  val charId: U16,         // 0 = root stage
+  val curFrame: U32,
+  val totalFrames: U32,
+  val playing: Bool,
+  val initialized: Bool,
+  val nodes: Buf<DisplayNode>
+)
+
+const NO_SPRITE: U32 = 0xFFFFFFFFu32
+
+// ---- O(log N) Sorted SWF Dictionary Lookups --------------------------------
+
+fun findShapeTagIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.shapes.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.shapes[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findBitmapTagIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.bitmaps.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.bitmaps[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findFontTagIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.fonts.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.fonts[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findTextTagIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.texts.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.texts[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findEditTextTagIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.editTexts.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.editTexts[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findMorphTagIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.morphs.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.morphs[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findSpriteDefIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.sprites.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.sprites[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findButtonDefIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.buttons.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.buttons[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findSoundSpanIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.sounds.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.sounds[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun findVideoStreamIdx(movie: &SwfMovie, charId: U16): U64 {
+  val n = movie.videoStreams.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = movie.videoStreams[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun classifyCharId(movie: &SwfMovie, charId: U16): U8 {
+  if (findShapeTagIdx(movie, charId) < movie.shapes.len) { return CHAR_SHAPE }
+  if (findSpriteDefIdx(movie, charId) < movie.sprites.len) { return CHAR_SPRITE }
+  if (findTextTagIdx(movie, charId) < movie.texts.len) { return CHAR_TEXT }
+  if (findEditTextTagIdx(movie, charId) < movie.editTexts.len) { return CHAR_EDIT_TEXT }
+  if (findButtonDefIdx(movie, charId) < movie.buttons.len) { return CHAR_BUTTON }
+  if (findMorphTagIdx(movie, charId) < movie.morphs.len) { return CHAR_MORPH }
+  if (findVideoStreamIdx(movie, charId) < movie.videoStreams.len) { return CHAR_VIDEO }
+  CHAR_UNKNOWN
+}
+
+// ---- Flat Sprite Arena Helpers ---------------------------------------------
+
+fun allocSpriteInstance(arena: &mut Buf<SpriteInstance>, charId: U16, totalFrames: U32): U32 {
+  val tf = if (totalFrames == 0u32) { 1u32 } else { totalFrames }
+  for (i in 0u64 until arena.len) {
+    if (!arena[i].alive) {
+      arena[i] = SpriteInstance(true, charId, 0u32, tf, true, false, Buf<DisplayNode>())
+      return i.truncU32()
+    }
+  }
+  val idx = arena.len.truncU32()
+  arena.push(SpriteInstance(true, charId, 0u32, tf, true, false, Buf<DisplayNode>()))
+  idx
+}
+
+private fun freeSpriteSubtree(arena: &mut Buf<SpriteInstance>, rootIdx: U32) {
+  if (rootIdx == NO_SPRITE || rootIdx.toU64() >= arena.len) { return }
+  var stack = Buf<U32>()
+  stack.push(rootIdx)
+  var guard = 4096u32
+  while (stack.len > 0u64 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val lastPos = stack.len - 1u64
+    val id = stack[lastPos]
+    var nextStack = Buf<U32>()
+    for (k in 0u64 until lastPos) { nextStack.push(stack[k]) }
+    stack = nextStack
+
+    val u = id.toU64()
+    if (u < arena.len && arena[u].alive) {
+      val inst = arena[u].share()
+      for (ni in 0u64 until inst.nodes.len) {
+        val cIdx = inst.nodes[ni].childSpriteIdx
+        if (cIdx != NO_SPRITE) { stack.push(cIdx) }
+      }
+      arena[u] = SpriteInstance(false, 0u16, 0u32, 1u32, false, false, Buf<DisplayNode>())
+    }
+  }
+}
+
+private fun dlFindNodeIdx(nodes: &Buf<DisplayNode>, depth: U16): U64 {
+  val n = nodes.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val d = nodes[mid].depth
+    if (d == depth) { return mid }
+    if (d < depth) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+private fun dlUpsertNode(nodes: &mut Buf<DisplayNode>, node: DisplayNode) {
+  val existing = dlFindNodeIdx(nodes, node.depth)
+  if (existing < nodes.len) {
+    nodes[existing] = node
+    return
+  }
+  var out = Buf<DisplayNode>()
+  var inserted = false
+  for (i in 0u64 until nodes.len) {
+    val cur = nodes[i].share()
+    if (!inserted && node.depth < cur.depth) {
+      out.push(node.share())
+      inserted = true
+    }
+    out.push(cur)
+  }
+  if (!inserted) {
+    out.push(node)
+  }
+  nodes = out
+}
+
+private fun dlRemoveAtDepth(
+  nodes: &mut Buf<DisplayNode>,
+  depth: U16,
+  arena: &mut Buf<SpriteInstance>
+) {
+  val idx = dlFindNodeIdx(nodes, depth)
+  if (idx >= nodes.len) { return }
+  var out = Buf<DisplayNode>()
+  for (i in 0u64 until nodes.len) {
+    val cur = nodes[i].share()
+    if (i == idx) {
+      if (cur.childSpriteIdx != NO_SPRITE) {
+        freeSpriteSubtree(arena, cur.childSpriteIdx)
+      }
+    } else {
+      out.push(cur)
+    }
+  }
+  nodes = out
+}
+
+private fun applySingleOp(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  arena: &mut Buf<SpriteInstance>,
+  nodes: &mut Buf<DisplayNode>,
+  op: &SwfTimelineOp,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (op.kind == OP_REMOVE) {
+    dlRemoveAtDepth(nodes, op.depth, arena)
+    return
+  }
+  if (op.kind != OP_PLACE) { return }
+
+  val hasMove    = (op.flags & 0x01u8) != 0u8
+  val hasChar    = (op.flags & 0x02u8) != 0u8
+  val hasMat     = (op.flags & 0x04u8) != 0u8
+  val hasCx      = (op.flags & 0x08u8) != 0u8
+  val hasName    = (op.flags & 0x10u8) != 0u8
+  val hasClip    = (op.flags & 0x20u8) != 0u8
+  val hasRatio   = (op.flags & 0x40u8) != 0u8
+  val hasClipAct = (op.flags & 0x80u8) != 0u8
+  val hasFilters  = (op.flags2 & 0x01u8) != 0u8
+  val hasBlend    = (op.flags2 & 0x02u8) != 0u8
+  val hasCacheBmp = (op.flags2 & 0x04u8) != 0u8
+  val hasVisible  = (op.flags2 & 0x08u8) != 0u8
+  val visibleVal  = (op.flags2 & 0x10u8) != 0u8
+
+  val prevIdx = dlFindNodeIdx(nodes, op.depth)
+  val hasPrev = prevIdx < nodes.len
+
+  var cid = if (hasPrev && hasMove) { nodes[prevIdx].charId } else { 0u16 }
+  var mat = if (hasPrev && hasMove) { nodes[prevIdx].matrix } else { affineIdentity() }
+  var cx = if (hasPrev && hasMove) { nodes[prevIdx].cxform } else { cxformIdentity() }
+  var ratio = if (hasPrev && hasMove) { nodes[prevIdx].ratio } else { 0u16 }
+  var clip = if (hasPrev && hasMove) { nodes[prevIdx].clipDepth } else { 0u16 }
+  var childIdx = if (hasPrev && hasMove) { nodes[prevIdx].childSpriteIdx } else { NO_SPRITE }
+  var btnSt = if (hasPrev && hasMove) { nodes[prevIdx].btnState } else { BTN_STATE_UP }
+  var caStart = if (hasPrev && hasMove) { nodes[prevIdx].clipActStart } else { 0u64 }
+  var caLen = if (hasPrev && hasMove) { nodes[prevIdx].clipActLen } else { 0u64 }
+  var blendM = if (hasPrev && hasMove) { nodes[prevIdx].blendMode } else { 0u8 }
+  var filts = if (hasPrev && hasMove) { nodes[prevIdx].filters.share() } else { Buf<SwfFilter>() }
+  var nm = if (hasPrev && hasMove) { nodes[prevIdx].name.share() } else { "" }
+  var cacheBmp = if (hasPrev && hasMove) { nodes[prevIdx].cacheAsBitmap } else { false }
+  var vis = if (hasPrev && hasMove) { nodes[prevIdx].visible } else { true }
+
+  if (hasChar) {
+    if (hasPrev && nodes[prevIdx].childSpriteIdx != NO_SPRITE && (!hasMove || nodes[prevIdx].charId != op.charId)) {
+      freeSpriteSubtree(arena, nodes[prevIdx].childSpriteIdx)
+      childIdx = NO_SPRITE
+    }
+    cid = op.charId
+    if (!hasMove) {
+      mat = affineIdentity()
+      cx = cxformIdentity()
+      ratio = 0u16
+      clip = 0u16
+      btnSt = BTN_STATE_UP
+      caStart = 0u64
+      caLen = 0u64
+      blendM = 0u8
+      filts = Buf<SwfFilter>()
+      nm = ""
+      cacheBmp = false
+      vis = true
+      childIdx = NO_SPRITE
+    }
+    if (childIdx == NO_SPRITE && depthLimit > 1u32) {
+      val sDefIdx = findSpriteDefIdx(movie, cid)
+      if (sDefIdx < movie.sprites.len) {
+        val sfc = movie.sprites[sDefIdx].frameCount.toU32()
+        childIdx = allocSpriteInstance(arena, cid, sfc)
+        // Newly placed sprite immediately executes its own frame 0!
+        applyTimelineFrame(movie, swfBody, arena, childIdx, 0u32, false, depthLimit - 1u32)
+      }
+    }
+  }
+  if (hasMat) { mat = op.matrix }
+  if (hasCx) { cx = op.cxform }
+  if (hasRatio) { ratio = op.ratio }
+  if (hasName) { nm = op.name.share() }
+  if (hasClip) { clip = op.clipDepth }
+  if (hasClipAct) { caStart = op.clipActStart; caLen = op.clipActLen }
+  if (hasBlend) { blendM = op.blendMode }
+  if (hasFilters) { filts = op.filters.share() }
+  if (hasCacheBmp) { cacheBmp = true }
+  if (hasVisible) { vis = visibleVal }
+
+  if (cid != 0u16) {
+    dlUpsertNode(nodes, DisplayNode(op.depth, cid, mat, cx, ratio, clip, childIdx, btnSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis))
+  }
+}
+
+// Applies all timeline ops belonging to `targetFrame` on `spriteIdx`.
+// For child sprites, decodes ONLY `targetFrame`'s ops on-demand from zero-copy `swfBody`.
+fun applyTimelineFrame(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  arena: &mut Buf<SpriteInstance>,
+  spriteIdx: U32,
+  targetFrame: U32,
+  clearFirst: Bool,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32) { return }
+  val su = spriteIdx.toU64()
+  if (su >= arena.len || !arena[su].alive) { return }
+  val charId = arena[su].charId
+  var nodes = arena[su].nodes.share()
+  // Release arena's reference to nodes while mutating so nodes stays RC=1 when possible
+  val tf0 = arena[su].totalFrames
+  val pl0 = arena[su].playing
+  arena[su] = SpriteInstance(true, charId, targetFrame, tf0, pl0, true, Buf<DisplayNode>())
+
+  if (clearFirst) {
+    for (i in 0u64 until nodes.len) {
+      if (nodes[i].childSpriteIdx != NO_SPRITE) {
+        freeSpriteSubtree(arena, nodes[i].childSpriteIdx)
+      }
+    }
+    nodes = Buf<DisplayNode>()
+  }
+
+  if (charId == 0u16) {
+    val ops = movie.rootTimeline.ops.share()
+    for (oi in 0u64 until ops.len) {
+      val op = ops[oi].share()
+      if (op.frameIdx == targetFrame) {
+        applySingleOp(movie, swfBody, arena, nodes, op, depthLimit - 1u32)
+      }
+    }
+  } else {
+    val sIdx = findSpriteDefIdx(movie, charId)
+    if (sIdx < movie.sprites.len) {
+      val entry = movie.sprites[sIdx]
+      val frameOps = decodeSpriteFrameOpsAt(swfBody, entry.off, entry.len, targetFrame)
+      for (oi in 0u64 until frameOps.len) {
+        val op = frameOps[oi].share()
+        applySingleOp(movie, swfBody, arena, nodes, op, depthLimit - 1u32)
+      }
+    }
+  }
+
+  val cur = arena[su].share()
+  arena[su] = SpriteInstance(true, cur.charId, targetFrame, cur.totalFrames, cur.playing, true, nodes)
+}
+
+// Advances all live, playing timelines by one Flash frame (depth-first, bounded).
+fun advanceAllTimelines(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  arena: &mut Buf<SpriteInstance>,
+  advanceRoot: Bool
+) {
+  val count = arena.len
+  for (i in 0u64 until count) {
+    if (arena[i].alive && (i != 0u64 || advanceRoot)) {
+      val init = arena[i].initialized
+      val pl = arena[i].playing
+      val tf = arena[i].totalFrames
+      if (!init) {
+        applyTimelineFrame(movie, swfBody, arena, i.truncU32(), 0u32, false, 32u32)
+      } else if (pl && tf > 1u32) {
+        val nextF = (arena[i].curFrame + 1u32) % tf
+        applyTimelineFrame(movie, swfBody, arena, i.truncU32(), nextF, nextF == 0u32, 32u32)
+      }
+    }
+  }
+}
+
+// Seek root timeline to an exact frame index (replaying 0..targetFrame cleanly).
+fun seekRootFrame(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  arena: &mut Buf<SpriteInstance>,
+  targetFrame: U32
+) {
+  if (arena.len == 0u64 || !arena[0u64].alive) { return }
+  val tf = arena[0u64].totalFrames
+  val clamped = if (tf == 0u32) { 0u32 } else { targetFrame % tf }
+  applyTimelineFrame(movie, swfBody, arena, 0u32, 0u32, true, 32u32)
+  for (f in 1u32 until clamped + 1u32) {
+    applyTimelineFrame(movie, swfBody, arena, 0u32, f, false, 32u32)
+  }
+}
