@@ -1,0 +1,1429 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.media.*
+import self.stage3d.*
+import self.jit.*
+import self.net.*
+
+// ============================================================================
+// CleverFlash — 142 Machine-Checked Formal Safety Laws (`proof by bv`)
+//
+// Verified via CleverLang's SAT/LRAT kernel (`clever prove` + `--verify` +
+// `clever laws --vacuity` + `clever test`). Covers:
+//   1. SWF Bitstream Sign-Extension & Saturated Arithmetic (6 laws)
+//   2. Flash Color Packing & CXFORM Fixed-Point Clamping (5 laws)
+//   3. Flat-Arena Generational Handle Packing (2 laws)
+//   4. Unified AVM1/AVM2 NaN-Boxed `Value64` Type-Tag Soundness (9 laws)
+//   5. Bounded LRU Byte-Budget Invariants (4 laws)
+//   6. Hardware 8-Bit Stencil-Then-Cover + Nested `clipDepth` Protocol (6 laws)
+//   7. LZMA1 Range-Decoder Probability & Normalization Safety (5 laws)
+//   8. ActionScript AVM1 & AVM2 Bitwise / Shift-Masking Semantics (6 laws)
+//   9. ABC LEB128 `s24` / `u30` Bit-Masking & Sign-Extension (4 laws)
+//  10. VM Property Flags, Closure Tags & `Value64` Extended Safety (7 laws)
+//  11. DisplayList Depth, SWF Tag Header & Morph Ratio Safety (6 laws)
+//  12. SWF ADPCM & Audio Mixer Safety (11 laws)
+//  13. Stage3D AGAL v1/v2 24-Byte Instruction Bitfield Bijections (12 laws)
+//  14. WebAssembly 1.0 LEB128 Binary Emitter Bounds & Ordering (9 laws)
+//  15. GPU Filter Stack, BlendMode, RegExp ReDoS & XML Safety (11 laws)
+//  16. MPEG-1/2/2.5 Layer III (MP3) Header & Frame Size Safety (11 laws)
+//  17. AMF0 / AMF3 U29 Varint & `CFIO` Host I/O Protocol Safety (12 laws)
+//  18. 9-Slice `DefineScalingGrid` Monotonicity & Bounds (9 laws)
+//  19. Interactive `TextField` Caret & Selection Invariants (7 laws)
+// ============================================================================
+
+// ---- 1. SWF Sign-Extension & Saturated Arithmetic (6 laws) -----------------
+
+law satSubU32_bounded(a: U32, b: U32):
+  satSubU32(a, b) <= a
+  proof by bv
+
+law satSubU64_bounded(a: U64, b: U64):
+  satSubU64(a, b) <= a
+  proof by bv
+
+law signExtend_zero_width(u: U32):
+  signExtendBitsU32(u, 0u32) == 0u32
+  proof by bv
+
+law signExtend_1bit_values(u: U32):
+  signExtendBitsU32(u, 1u32) == 0u32 || signExtendBitsU32(u, 1u32) == 0xFFFFFFFFu32
+  proof by bv
+
+law signExtend_8bit_sign_fill(u: U32):
+  ((u & 0x80u32) == 0u32 && (signExtendBitsU32(u, 8u32) & 0xFFFFFF00u32) == 0u32) ||
+  ((u & 0x80u32) != 0u32 && (signExtendBitsU32(u, 8u32) & 0xFFFFFF00u32) == 0xFFFFFF00u32)
+  proof by bv
+
+law signExtend_16bit_idempotent(u: U32):
+  signExtendBitsU32(signExtendBitsU32(u, 16u32), 16u32) == signExtendBitsU32(u, 16u32)
+  proof by bv
+
+// ---- 2. Flash Color Packing & CXFORM Fixed-Point Clamping (5 laws) ---------
+
+law clampU8U32_preserves_u8(c: U8):
+  clampU8U32(c.toU32()) == c
+  proof by bv
+
+law clampU8U32_saturates_high(v: U32):
+  v < 255u32 || clampU8U32(v) == 255u8
+  proof by bv
+
+law packRgba8_roundtrip(r: U8, g: U8, b: U8, a: U8):
+  unpackRgbaR(packRgba8(r, g, b, a)) == r &&
+  unpackRgbaG(packRgba8(r, g, b, a)) == g &&
+  unpackRgbaB(packRgba8(r, g, b, a)) == b &&
+  unpackRgbaA(packRgba8(r, g, b, a)) == a
+  proof by bv
+
+law cxform_identity_preserves_channel(c: U8):
+  cxformChannelPos(c, 256u16, 0u16) == c
+  proof by bv
+
+law cxform_zero_mul_adds_clamped(c: U8, add: U16):
+  cxformChannelPos(c, 0u16, add) == clampU8U32(add.toU32())
+  proof by bv
+
+// ---- 3. Flat-Arena Generational Handle Packing (2 laws) --------------------
+
+law handle_pack_roundtrip(idx: U32, gen: U32):
+  handleIndex(packHandle(idx, gen)) == idx &&
+  handleGen(packHandle(idx, gen)) == gen
+  proof by bv
+
+law handle_pack_injective(i1: U32, g1: U32, i2: U32, g2: U32):
+  (i1 == i2 && g1 == g2) || packHandle(i1, g1) != packHandle(i2, g2)
+  proof by bv
+
+// ---- 4. Unified AVM1/AVM2 NaN-Boxed `Value64` Soundness (9 laws) -----------
+
+// CRITICAL VM SECURITY INVARIANT: NO arbitrary 64-bit IEEE-754 float or NaN
+// bit pattern can EVER forge a tagged VM object/string/display handle after
+// canonicalization!
+law val64_canonical_float_never_tagged(bits: U64):
+  valIsNumber(valCanonicalizeF64Bits(bits))
+  proof by bv
+
+law val64_undefined_tag():
+  valTag(valUndefined()) == VAL_TAG_UNDEF && !valIsNumber(valUndefined())
+  proof by bv
+
+law val64_null_tag():
+  valTag(valNull()) == VAL_TAG_NULL && !valIsNumber(valNull())
+  proof by bv
+
+law val64_bool_roundtrip(b: Bool):
+  valTag(valBool(b)) == VAL_TAG_BOOL && valPayloadBool(valBool(b)) == b
+  proof by bv
+
+law val64_int32_roundtrip(bits: U32):
+  valTag(valInt32Bits(bits)) == VAL_TAG_INT32 && valPayloadU32(valInt32Bits(bits)) == bits
+  proof by bv
+
+law val64_str_roundtrip(id: U32):
+  valTag(valStr(id)) == VAL_TAG_STR && valPayloadU32(valStr(id)) == id
+  proof by bv
+
+law val64_obj_roundtrip(id: U32):
+  valTag(valObj(id)) == VAL_TAG_OBJ && valPayloadU32(valObj(id)) == id
+  proof by bv
+
+law val64_display_roundtrip(id: U32):
+  valTag(valDisplay(id)) == VAL_TAG_DISPLAY && valPayloadU32(valDisplay(id)) == id
+  proof by bv
+
+law val64_tags_mutually_disjoint(a: U32, b: U32):
+  valUndefined() != valNull() &&
+  valNull() != valObj(a) &&
+  valStr(a) != valObj(b) &&
+  valObj(a) != valDisplay(b) &&
+  valInt32Bits(a) != valObj(b)
+  proof by bv
+
+// ---- 5. Bounded LRU Byte-Budget Invariants (4 laws) ------------------------
+
+law lru_admit_within_limit(used: U64, limit: U64, add: U64):
+  used > limit || add > limit || lruAdmitUsed(used, limit, add) <= limit
+  proof by bv
+
+law lru_no_eviction_when_fits(used: U64, limit: U64, add: U64):
+  add > limit || used > (limit -% add) || lruBytesToEvict(used, limit, add) == 0u64
+  proof by bv
+
+law lru_exact_eviction_frees_room(used: U64, limit: U64, add: U64):
+  add > limit || satSubU64(used, lruBytesToEvict(used, limit, add)) <= (limit -% add)
+  proof by bv
+
+law lru_admit_retains_new_item(used: U64, limit: U64, add: U64):
+  used > limit || add > limit || lruAdmitUsed(used, limit, add) >= add
+  proof by bv
+
+// ---- 6. Hardware 8-Bit Stencil-Then-Cover + Nested `clipDepth` (6 laws) ----
+
+// Pass 1 (Invert bit 0 iff clip level matches) NEVER alters clip bits 1..7.
+law stencil_pass1_preserves_clip_bits(s: U8, c: U8):
+  c > 126u8 || (stencilPass1Invert(s, c) & 0xFEu8) == (s & 0xFEu8)
+  proof by bv
+
+// Pass 1 is an exact involution (two crossings cancel cleanly -> even-odd fill).
+law stencil_pass1_involution(s: U8, c: U8):
+  c > 126u8 || stencilPass1Invert(stencilPass1Invert(s, c), c) == s
+  proof by bv
+
+// Pass 1 NEVER flips parity outside the active clip level C (zero leaked bits!).
+law stencil_pass1_ignores_other_clips(s: U8, c: U8):
+  c > 126u8 || (s & 0xFEu8) == (c << 1) || stencilPass1Invert(s, c) == s
+  proof by bv
+
+// Pass 2 Cover clears parity bit 0 cleanly and preserves clip level C.
+law stencil_pass2_clears_parity(c: U8):
+  c > 126u8 || stencilPass2Cover((c << 1) | 0x01u8, c) == (c << 1)
+  proof by bv
+
+// Clip Push atomically transitions `(C << 1) | 1 -> (C + 1) << 1` via HW INCR
+// AND leaves already-promoted pixels at `(C + 1) << 1` untouched (multi-shape mask union!).
+law stencil_clip_push_atomic_union(c: U8):
+  c > 125u8 ||
+  (stencilClipPush((c << 1) | 0x01u8, c) == ((c + 1u8) << 1) &&
+   stencilClipPush((c + 1u8) << 1, c) == ((c + 1u8) << 1) &&
+   stencilPass1Invert((c + 1u8) << 1, c) == ((c + 1u8) << 1))
+  proof by bv
+
+// Clip Pop restores `(C + 1) << 1 -> C << 1` while leaving outer levels <= C intact.
+law stencil_clip_pop_restores_level(s: U8, c: U8):
+  c > 125u8 ||
+  (stencilClipPop((c + 1u8) << 1, c) == (c << 1) &&
+   (s > (c << 1) || stencilClipPop(s, c) == s))
+  proof by bv
+
+// ============================================================================
+// Pure Unsigned Helpers for Wave-2 Subsystem BV Proofs
+// ============================================================================
+
+// Surjective map from arbitrary U16 onto valid LZMA1 probabilities `[1, 2047]`.
+fun lzmaClampProb(raw: U16): U16 =
+  if ((raw & 0x07FFu16) == 0u16) { 1u16 } else { raw & 0x07FFu16 }
+
+// Surjective map from arbitrary U32 onto normalization ranges `< LZMA_TOP_VALUE` (`0..0x00FFFFFF`).
+fun lzmaLow24(r: U32): U32 = r & (LZMA_TOP_VALUE -% 1u32)
+
+// ActionScript AVM1/AVM2 ECMA-262 5-bit shift count masking (`s & 31`).
+fun asShiftMask(s: U32): U32 = s & 31u32
+fun asLShift(a: U32, s: U32): U32 = a << asShiftMask(s)
+fun asURShift(a: U32, s: U32): U32 = a >> asShiftMask(s)
+
+// ABC `u30` 30-bit unsigned mask & 3-byte `s24` wire sign-extension (`src/avm2/abc.clvr`).
+const ABC_U30_MASK: U32 = 0x3FFFFFFFu32
+fun abcMaskU30(x: U32): U32 = x & ABC_U30_MASK
+
+fun abcWireRaw24(b0: U8, b1: U8, b2: U8): U32 =
+  b0.toU32() | (b1.toU32() << 8u32) | (b2.toU32() << 16u32)
+
+fun abcWireS24Bits(b0: U8, b1: U8, b2: U8): U32 =
+  if ((abcWireRaw24(b0, b1, b2) & 0x00800000u32) != 0u32) {
+    abcWireRaw24(b0, b1, b2) | 0xFF000000u32
+  } else {
+    abcWireRaw24(b0, b1, b2)
+  }
+
+// Exact property-flag bitmask update from `vmSetPropFlags` (`src/vm/heap.clvr`).
+fun vmApplyPropFlags(flags: U8, setMask: U8, clearMask: U8): U8 =
+  (flags & (~clearMask)) | setMask
+
+// Surjective map onto non-number Value64 tags `1..7` (`VAL_TAG_UNDEF..VAL_TAG_DISPLAY`).
+fun valNonNumTag(raw: U32): U32 =
+  if ((raw & 7u32) == 0u32) { 1u32 } else { raw & 7u32 }
+
+// Fixed-point unsigned 8-bit morph interpolation for Flash `PlaceObject.ratio` (`0..65535`).
+// Single-multiplier difference form: exact at both endpoints (`0 -> a`, `65535 -> b`),
+// diagonal-exact (`a == b -> a`), and bounded in `[min(a, b), max(a, b)]` with zero overflow.
+fun lerpU8Fixed(a: U8, b: U8, ratio: U16): U8 =
+  if (ratio == 65535u16) {
+    b
+  } else if (a <= b) {
+    (a.toU32() +% (((b -% a).toU32() *% ratio.toU32()) >> 16u32)).truncU8()
+  } else {
+    (a.toU32() -% (((a -% b).toU32() *% ratio.toU32()) >> 16u32)).truncU8()
+  }
+
+fun minU8(a: U8, b: U8): U8 = if (a <= b) { a } else { b }
+fun maxU8(a: U8, b: U8): U8 = if (a >= b) { a } else { b }
+
+// SWF RecordHeader 10-bit tagType + 6-bit shortLen packing (`src/swf/tags.clvr`).
+const SWF_TAG_LONG_LEN_MARKER: U16 = 0x003Fu16
+
+fun swfPackTagHeader(tagType: U16, shortLen: U16): U16 =
+  ((tagType & 0x03FFu16) << 6u16) | (shortLen & 0x003Fu16)
+
+fun swfTagHeaderType(hdr: U16): U16 = hdr >> 6u16
+fun swfTagHeaderShortLen(hdr: U16): U16 = hdr & 0x003Fu16
+
+// Overflow-free binary-search midpoint used across DisplayList & SWF dictionary lookups.
+fun dlBsearchMid(lo: U64, hi: U64): U64 = lo +% ((hi -% lo) >> 1u64)
+
+// ---- 7. LZMA1 Range-Decoder Probability & Normalization Safety (5 laws) ----
+
+// For EVERY prob in `[1, 2047]`, decoding bit 0 keeps prob in `[1, 2047]` and increases monotonically.
+law lzma_prob0_bounds_and_monotone(raw: U16):
+  lzmaUpdateProb0(lzmaClampProb(raw)) >= 1u16 &&
+  lzmaUpdateProb0(lzmaClampProb(raw)) <= 2047u16 &&
+  lzmaUpdateProb0(lzmaClampProb(raw)) >= lzmaClampProb(raw)
+  proof by bv
+
+// For EVERY prob in `[1, 2047]`, decoding bit 1 keeps prob in `[1, 2047]` and decreases monotonically.
+law lzma_prob1_bounds_and_monotone(raw: U16):
+  lzmaUpdateProb1(lzmaClampProb(raw)) >= 1u16 &&
+  lzmaUpdateProb1(lzmaClampProb(raw)) <= 2047u16 &&
+  lzmaUpdateProb1(lzmaClampProb(raw)) <= lzmaClampProb(raw)
+  proof by bv
+
+// Exact LZMA1 spec midpoint update from initial neutral probability `1024`: +32 / -32.
+law lzma_midpoint_spec_step():
+  lzmaUpdateProb0(1024u16) == 1056u16 &&
+  lzmaUpdateProb1(1024u16) == 992u16
+  proof by bv
+
+// Normalization (`range < 0x01000000`) shifts left by 8 with ZERO high-byte wrap or bit loss.
+law lzma_normalize_no_wrap(r: U32):
+  lzmaLow24(r) < LZMA_TOP_VALUE &&
+  (lzmaLow24(r) << 8u32) >= lzmaLow24(r) &&
+  ((lzmaLow24(r) << 8u32) >> 8u32) == lzmaLow24(r)
+  proof by bv
+
+// Range split `bound = (range >> 11) * prob` NEVER overflows 32 bits and NEVER exceeds `range`.
+law lzma_range_bound_no_underflow(range: U32, rawProb: U16):
+  ((range >> 11u32) *% lzmaClampProb(rawProb).toU32()) <= range
+  proof by bv
+
+// ---- 8. ActionScript AVM1 & AVM2 Bitwise / Shift-Masking Semantics (6 laws) -
+
+// AS2/AS3 shift count masking (`s & 31`) is strictly `< 32` (shifts NEVER trap!) and idempotent.
+law as_shift_mask_in_bounds(s: U32):
+  asShiftMask(s) < 32u32 &&
+  asShiftMask(asShiftMask(s)) == asShiftMask(s)
+  proof by bv
+
+// Shifting by any multiple of 32 is an exact identity in AS2/AS3; unsigned right-shift never grows `a`.
+law as_shift_zero_identity_and_rshift_bound(a: U32, k: U32):
+  asLShift(a, k << 5u32) == a &&
+  asURShift(a, k << 5u32) == a &&
+  asURShift(a, k) <= a
+  proof by bv
+
+// `bitxor` involution `(a ^ b) ^ b == a`, self-cancellation `a ^ a == 0`, and identity `a ^ 0 == a`.
+law as_bitxor_involution_and_self_zero(a: U32, b: U32):
+  ((a ^ b) ^ b) == a &&
+  (a ^ a) == 0u32 &&
+  (a ^ 0u32) == a
+  proof by bv
+
+// `bitand`/`bitor` lattice absorption laws: `(a | b) & a == a` and `(a & b) | a == a`.
+law as_bitand_bitor_absorption(a: U32, b: U32):
+  ((a | b) & a) == a &&
+  ((a & b) | a) == a
+  proof by bv
+
+// `bitnot` De Morgan laws and double-complement involution.
+law as_bitnot_demorgan_and_involution(a: U32, b: U32):
+  (~(a & b)) == ((~a) | (~b)) &&
+  (~(a | b)) == ((~a) & (~b)) &&
+  (~(~a)) == a
+  proof by bv
+
+// `bitand` lower-bound and `bitor` upper-bound unsigned ordering invariants.
+law as_bitand_bitor_order_bounds(a: U32, b: U32):
+  (a & b) <= a &&
+  (a & b) <= b &&
+  (a | b) >= a &&
+  (a | b) >= b
+  proof by bv
+
+// ---- 9. ABC LEB128 `s24` / `u30` Bit-Masking & Sign-Extension (4 laws) -----
+
+// `u30` mask bounds values to `<= 0x3FFFFFFF`, clears bits 30..31, and is idempotent.
+law abc_u30_mask_bounded_and_idempotent(x: U32):
+  abcMaskU30(x) <= 0x3FFFFFFFu32 &&
+  (abcMaskU30(x) >> 30u32) == 0u32 &&
+  abcMaskU30(abcMaskU30(x)) == abcMaskU30(x)
+  proof by bv
+
+// `s24` non-negative (bit 23 == 0): upper byte is `0x00` and low 24 bits are preserved.
+law abc_s24_nonneg_upper_byte_zero(u: U32):
+  (u & 0x00800000u32) != 0u32 ||
+  ((signExtendBitsU32(u, 24u32) & 0xFF000000u32) == 0u32 &&
+   (signExtendBitsU32(u, 24u32) & 0x00FFFFFFu32) == (u & 0x00FFFFFFu32))
+  proof by bv
+
+// `s24` negative (bit 23 == 1): upper byte is `0xFF` and low 24 bits are preserved.
+law abc_s24_neg_upper_byte_ff(u: U32):
+  (u & 0x00800000u32) == 0u32 ||
+  ((signExtendBitsU32(u, 24u32) & 0xFF000000u32) == 0xFF000000u32 &&
+   (signExtendBitsU32(u, 24u32) & 0x00FFFFFFu32) == (u & 0x00FFFFFFu32))
+  proof by bv
+
+// `s24` sign-extension is idempotent AND bit-exact with `abcReadS24`'s 3-byte wire formula.
+law abc_s24_idempotent_and_wire_equiv(b0: U8, b1: U8, b2: U8, u: U32):
+  signExtendBitsU32(signExtendBitsU32(u, 24u32), 24u32) == signExtendBitsU32(u, 24u32) &&
+  abcWireS24Bits(b0, b1, b2) == signExtendBitsU32(abcWireRaw24(b0, b1, b2), 24u32)
+  proof by bv
+
+// ---- 10. VM Property Flags, Closure Tags & `Value64` Extended Safety (7 laws)
+
+// `PROP_DONT_ENUM`, `PROP_DONT_DELETE`, `PROP_READ_ONLY` are pairwise orthogonal and set/clear independent.
+law vm_prop_flags_orthogonal_and_independent(flags: U8):
+  (PROP_DONT_ENUM & PROP_DONT_DELETE) == 0u8 &&
+  (PROP_DONT_ENUM & PROP_READ_ONLY) == 0u8 &&
+  (PROP_DONT_DELETE & PROP_READ_ONLY) == 0u8 &&
+  (vmApplyPropFlags(flags, PROP_DONT_ENUM, 0u8) & (PROP_DONT_DELETE | PROP_READ_ONLY)) == (flags & (PROP_DONT_DELETE | PROP_READ_ONLY)) &&
+  (vmApplyPropFlags(flags, 0u8, PROP_DONT_ENUM) & (PROP_DONT_DELETE | PROP_READ_ONLY)) == (flags & (PROP_DONT_DELETE | PROP_READ_ONLY)) &&
+  (vmApplyPropFlags(flags, PROP_DONT_DELETE, 0u8) & (PROP_DONT_ENUM | PROP_READ_ONLY)) == (flags & (PROP_DONT_ENUM | PROP_READ_ONLY)) &&
+  (vmApplyPropFlags(flags, 0u8, PROP_DONT_DELETE) & (PROP_DONT_ENUM | PROP_READ_ONLY)) == (flags & (PROP_DONT_ENUM | PROP_READ_ONLY)) &&
+  (vmApplyPropFlags(flags, PROP_READ_ONLY, 0u8) & (PROP_DONT_ENUM | PROP_DONT_DELETE)) == (flags & (PROP_DONT_ENUM | PROP_DONT_DELETE)) &&
+  (vmApplyPropFlags(flags, 0u8, PROP_READ_ONLY) & (PROP_DONT_ENUM | PROP_DONT_DELETE)) == (flags & (PROP_DONT_ENUM | PROP_DONT_DELETE))
+  proof by bv
+
+// Closure kind discriminators (`NATIVE` / `AVM1` / `AVM2`) are pairwise distinct and bounded in `0..2`.
+law vm_closure_kinds_disjoint_and_bounded():
+  CLOSURE_NATIVE != CLOSURE_AVM1 &&
+  CLOSURE_NATIVE != CLOSURE_AVM2 &&
+  CLOSURE_AVM1 != CLOSURE_AVM2 &&
+  CLOSURE_NATIVE <= 2u8 &&
+  CLOSURE_AVM1 <= 2u8 &&
+  CLOSURE_AVM2 <= 2u8
+  proof by bv
+
+// `Value64` IEEE-754 NaN canonicalization is strictly idempotent across all 2^64 bit patterns.
+law val64_canonicalize_idempotent(bits: U64):
+  valCanonicalizeF64Bits(valCanonicalizeF64Bits(bits)) == valCanonicalizeF64Bits(bits)
+  proof by bv
+
+// Every non-NaN IEEE-754 bit pattern (all finite numbers, +-0.0, +Inf, -Inf) is preserved bit-for-bit and stays numeric.
+law val64_non_nan_bits_preserved(bits: U64):
+  valIsFloatNaNBits(bits) ||
+  (valCanonicalizeF64Bits(bits) == bits &&
+   valIsNumber(valCanonicalizeF64Bits(bits)))
+  proof by bv
+
+// `valTag(v)` is strictly bounded to `0..7` for EVERY arbitrary 64-bit word `v`.
+law val64_tag_always_bounded(v: U64):
+  valTag(v) <= 7u32
+  proof by bv
+
+// Tagged-value payload isolation: changing 32-bit payload NEVER alters `valTag` for any tag `1..7`.
+law val64_tagged_payload_isolation(rawTag: U32, p1: U32, p2: U32):
+  valTag(valMakeTagged(valNonNumTag(rawTag), p1)) == valNonNumTag(rawTag) &&
+  valTag(valMakeTagged(valNonNumTag(rawTag), p2)) == valTag(valMakeTagged(valNonNumTag(rawTag), p1)) &&
+  valPayloadU32(valMakeTagged(valNonNumTag(rawTag), p1)) == p1 &&
+  !valIsNumber(valMakeTagged(valNonNumTag(rawTag), p1))
+  proof by bv
+
+// Full pairwise disjointness across `valDisplay`, `valStr`, `valBool`, and `valInt32Bits` for all payloads.
+law val64_all_tagged_types_pairwise_disjoint(a: U32, b: U32, flag: Bool):
+  valDisplay(a) != valStr(b) &&
+  valDisplay(a) != valBool(flag) &&
+  valDisplay(a) != valInt32Bits(b) &&
+  valStr(a) != valBool(flag) &&
+  valStr(a) != valInt32Bits(b) &&
+  valBool(flag) != valInt32Bits(b)
+  proof by bv
+
+// ---- 11. DisplayList Depth, SWF Tag Header & Morph Ratio Safety (6 laws) ---
+
+// Morph fixed-point interpolation hits exact endpoints (`ratio=0 -> a`, `ratio=65535 -> b`) and preserves diagonals.
+law morph_lerp_endpoints_and_diagonal(a: U8, b: U8, ratio: U16):
+  lerpU8Fixed(a, b, 0u16) == a &&
+  lerpU8Fixed(a, b, 65535u16) == b &&
+  lerpU8Fixed(a, a, ratio) == a
+  proof by bv
+
+// Morph fixed-point interpolation ALWAYS stays inside `[min(a, b), max(a, b)]` (zero overshoot/wrap).
+law morph_lerp_bounded_between_endpoints(a: U8, b: U8, ratio: U16):
+  lerpU8Fixed(a, b, ratio) >= minU8(a, b) &&
+  lerpU8Fixed(a, b, ratio) <= maxU8(a, b)
+  proof by bv
+
+// Morph fixed-point interpolation is monotone non-decreasing in `ratio` whenever `a <= b`.
+law morph_lerp_monotone(a: U8, b: U8, r1: U16, r2: U16):
+  a > b || r1 > r2 || lerpU8Fixed(a, b, r1) <= lerpU8Fixed(a, b, r2)
+  proof by bv
+
+// Every 16-bit SWF tag header unpacks into `tagType < 1024`, `shortLen < 64`, and repacks losslessly.
+law swf_tag_header_unpack_repack(hdr: U16):
+  swfTagHeaderType(hdr) < 1024u16 &&
+  swfTagHeaderShortLen(hdr) < 64u16 &&
+  swfPackTagHeader(swfTagHeaderType(hdr), swfTagHeaderShortLen(hdr)) == hdr
+  proof by bv
+
+// Packing any valid `tagType < 1024` and `shortLen < 64` roundtrips both fields and the `0x3F` long-form sentinel.
+law swf_tag_header_pack_roundtrip(rawType: U16, rawLen: U16):
+  swfTagHeaderType(swfPackTagHeader(rawType & 0x03FFu16, rawLen & 0x003Fu16)) == (rawType & 0x03FFu16) &&
+  swfTagHeaderShortLen(swfPackTagHeader(rawType & 0x03FFu16, rawLen & 0x003Fu16)) == (rawLen & 0x003Fu16) &&
+  ((rawLen & 0x003Fu16) == SWF_TAG_LONG_LEN_MARKER) == (swfTagHeaderShortLen(swfPackTagHeader(rawType & 0x03FFu16, rawLen & 0x003Fu16)) == SWF_TAG_LONG_LEN_MARKER)
+  proof by bv
+
+// DisplayList & dictionary binary-search midpoint `lo + ((hi - lo) >> 1)` NEVER overflows and stays in `[lo, hi)`.
+law display_bsearch_mid_in_bounds(lo: U64, hi: U64):
+  lo >= hi || (dlBsearchMid(lo, hi) >= lo && dlBsearchMid(lo, hi) < hi)
+  proof by bv
+
+// ============================================================================
+// Pure Unsigned Helpers for Wave-5 Subsystem BV Proofs (ADPCM, Stage3D, WASM,
+// GPU Filters, BlendMode, RegExp ReDoS & XML)
+// ============================================================================
+
+// Exact unsigned 89-entry IMA/SWF ADPCM step-size table mirroring `adpcmStepSize` (`src/media/adpcm.clvr`).
+fun adpcmStepSizeU32(idx: U32): U32 =
+  when (adpcmClampIndex(idx)) {
+    0u32  -> 7u32
+    1u32  -> 8u32
+    2u32  -> 9u32
+    3u32  -> 10u32
+    4u32  -> 11u32
+    5u32  -> 12u32
+    6u32  -> 13u32
+    7u32  -> 14u32
+    8u32  -> 16u32
+    9u32  -> 17u32
+    10u32 -> 19u32
+    11u32 -> 21u32
+    12u32 -> 23u32
+    13u32 -> 25u32
+    14u32 -> 28u32
+    15u32 -> 31u32
+    16u32 -> 34u32
+    17u32 -> 37u32
+    18u32 -> 41u32
+    19u32 -> 45u32
+    20u32 -> 50u32
+    21u32 -> 55u32
+    22u32 -> 60u32
+    23u32 -> 66u32
+    24u32 -> 73u32
+    25u32 -> 80u32
+    26u32 -> 88u32
+    27u32 -> 97u32
+    28u32 -> 107u32
+    29u32 -> 118u32
+    30u32 -> 130u32
+    31u32 -> 143u32
+    32u32 -> 157u32
+    33u32 -> 173u32
+    34u32 -> 190u32
+    35u32 -> 209u32
+    36u32 -> 230u32
+    37u32 -> 253u32
+    38u32 -> 279u32
+    39u32 -> 307u32
+    40u32 -> 337u32
+    41u32 -> 371u32
+    42u32 -> 408u32
+    43u32 -> 449u32
+    44u32 -> 494u32
+    45u32 -> 544u32
+    46u32 -> 598u32
+    47u32 -> 658u32
+    48u32 -> 724u32
+    49u32 -> 796u32
+    50u32 -> 876u32
+    51u32 -> 963u32
+    52u32 -> 1060u32
+    53u32 -> 1166u32
+    54u32 -> 1282u32
+    55u32 -> 1411u32
+    56u32 -> 1552u32
+    57u32 -> 1707u32
+    58u32 -> 1878u32
+    59u32 -> 2066u32
+    60u32 -> 2272u32
+    61u32 -> 2499u32
+    62u32 -> 2749u32
+    63u32 -> 3024u32
+    64u32 -> 3327u32
+    65u32 -> 3660u32
+    66u32 -> 4026u32
+    67u32 -> 4428u32
+    68u32 -> 4871u32
+    69u32 -> 5358u32
+    70u32 -> 5894u32
+    71u32 -> 6484u32
+    72u32 -> 7132u32
+    73u32 -> 7845u32
+    74u32 -> 8630u32
+    75u32 -> 9493u32
+    76u32 -> 10442u32
+    77u32 -> 11487u32
+    78u32 -> 12635u32
+    79u32 -> 13899u32
+    80u32 -> 15289u32
+    81u32 -> 16818u32
+    82u32 -> 18500u32
+    83u32 -> 20350u32
+    84u32 -> 22385u32
+    85u32 -> 24623u32
+    86u32 -> 27086u32
+    87u32 -> 29794u32
+    else  -> 32767u32
+  }
+
+// Bit-exact unsigned two's-complement mirror of `adpcmClampIndexI32` (`src/media/adpcm.clvr`).
+fun adpcmClampIndexI32Bits(u: U32): U32 =
+  if ((u & 0x80000000u32) != 0u32) { 0u32 } else { adpcmClampIndex(u) }
+
+// Bit-exact unsigned two's-complement mirror of `pcmClampI16` (`-32768..32767` -> `0x8000..0x7FFF`).
+fun pcmClampI16Bits(u: U32): U16 =
+  if ((u & 0x80000000u32) != 0u32) {
+    if (u <= 0xFFFF8000u32) { 0x8000u16 } else { u.truncU16() }
+  } else {
+    if (u >= 0x00007FFFu32) { 0x7FFFu16 } else { u.truncU16() }
+  }
+
+// Pure unsigned expression-body mirror of `mixerStepFixed` for standard Flash rates (`src/media/audio.clvr`).
+fun mixerStepFixedSwf(rateHz: U32): U64 =
+  if (rateHz == 5512u32) { 8192u64 }
+  else if (rateHz == 11025u32) { 16384u64 }
+  else if (rateHz == 22050u32) { 32768u64 }
+  else { 65536u64 }
+
+// Bit-exact unsigned expression-body mirror of `agalPackSampler` (`src/stage3d/agal.clvr`).
+fun agalPackSamplerU8(
+  regNum: U16,
+  dim: U8,
+  fmt: U8,
+  wrap: U8,
+  filter: U8,
+  mipmap: U8,
+  special: U8,
+  lodBiasU8: U8
+): U64 =
+  regNum.toU64() |
+  (lodBiasU8.toU64() << 16u64) |
+  (AGAL_REG_SAMPLER.toU64() << 32u64) |
+  ((fmt & 0x0Fu8).toU64() << 40u64) |
+  ((dim & 0x0Fu8).toU64() << 44u64) |
+  ((special & 0x0Fu8).toU64() << 48u64) |
+  ((wrap & 0x0Fu8).toU64() << 52u64) |
+  ((mipmap & 0x0Fu8).toU64() << 56u64) |
+  ((filter & 0x0Fu8).toU64() << 60u64)
+
+// Bit-exact unsigned 32-bit two's-complement mirror of `agalSamplerLodBiasRaw` (`src/stage3d/agal.clvr`).
+fun agalSamplerLodBiasBits(src: U64): U32 =
+  if (agalSamplerLodBiasU8(src) >= 128u8) {
+    agalSamplerLodBiasU8(src).toU32() | 0xFFFFFF00u32
+  } else {
+    agalSamplerLodBiasU8(src).toU32()
+  }
+
+// Canonical 5-group 7-bit ULEB128 split/reassembly matching `wasmPushUleb32` / `wasmReadUleb32C`.
+fun wasmUlebByte(v: U32, idx: U32): U8 =
+  if (idx == 0u32) { (v & 0x7Fu32).truncU8() }
+  else if (idx == 1u32) { ((v >> 7u32) & 0x7Fu32).truncU8() }
+  else if (idx == 2u32) { ((v >> 14u32) & 0x7Fu32).truncU8() }
+  else if (idx == 3u32) { ((v >> 21u32) & 0x7Fu32).truncU8() }
+  else { (v >> 28u32).truncU8() }
+
+fun wasmUlebReassemble(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8): U32 =
+  (b0 & 0x7Fu8).toU32() |
+  ((b1 & 0x7Fu8).toU32() << 7u32) |
+  ((b2 & 0x7Fu8).toU32() << 14u32) |
+  ((b3 & 0x7Fu8).toU32() << 21u32) |
+  ((b4 & 0x0Fu8).toU32() << 28u32)
+
+// GPU offscreen filter nesting stack (`0..4` pooled render targets).
+const GPU_FILTER_MAX_DEPTH: U8 = 4u8
+
+fun gpuFilterStackPush(depth: U8): U8 =
+  if (depth < GPU_FILTER_MAX_DEPTH) { depth +% 1u8 } else { GPU_FILTER_MAX_DEPTH }
+
+fun gpuFilterStackPop(depth: U8): U8 =
+  if (depth > 0u8) { depth -% 1u8 } else { 0u8 }
+
+fun gpuFilterSlotIndex(depth: U8): U8 =
+  if (depth == 0u8) { 0u8 }
+  else if (depth > GPU_FILTER_MAX_DEPTH) { GPU_FILTER_MAX_DEPTH -% 1u8 }
+  else { depth -% 1u8 }
+
+// SWF BlendMode canonicalization (`0/1=normal, 2..14=Flash modes, >14 -> normal=1`).
+const SWF_BLEND_NORMAL: U8 = 1u8
+const SWF_BLEND_MAX: U8    = 14u8
+
+fun swfCanonBlendMode(raw: U8): U8 =
+  if (raw <= 1u8 || raw > SWF_BLEND_MAX) { SWF_BLEND_NORMAL } else { raw }
+
+// RegExp ReDoS step-budget transition (`src/vm/regexp.clvr`: `while (budget > 0) { budget -= 1 }`).
+fun rxStepBudget(budget: U32): U32 = satSubU32(budget, 1u32)
+
+// XML parser element nesting depth transition (`src/vm/xml.clvr`: `XML_MAX_DEPTH = 128`).
+fun xmlDepthPush(depth: U32): U32 =
+  if (depth < XML_MAX_DEPTH) { depth +% 1u32 } else { XML_MAX_DEPTH }
+
+fun xmlDepthPop(depth: U32): U32 = satSubU32(depth, 1u32)
+
+// ---- 12. SWF ADPCM & Audio Mixer Safety (11 laws) --------------------------
+
+// `adpcmClampIndex(idx)` ALWAYS stays in `0..88` (never out-of-bounds into the 89-entry IMA step table).
+law adpcm_clamp_index_in_bounds(idx: U32):
+  adpcmClampIndex(idx) <= ADPCM_MAX_INDEX &&
+  adpcmClampIndex(idx) <= 88u32
+  proof by bv
+
+// `adpcmClampIndex` is strictly idempotent and preserves every valid index `0..88`.
+law adpcm_clamp_index_idempotent_and_preserves(idx: U32):
+  adpcmClampIndex(adpcmClampIndex(idx)) == adpcmClampIndex(idx) &&
+  (idx > 88u32 || adpcmClampIndex(idx) == idx)
+  proof by bv
+
+// `adpcmClampIndex` is monotone non-decreasing across all `U32`.
+law adpcm_clamp_index_monotone(a: U32, b: U32):
+  a > b || adpcmClampIndex(a) <= adpcmClampIndex(b)
+  proof by bv
+
+// Signed 32-bit step-index clamping always lands in `0..88`, clamps negative to `0`, and is idempotent.
+law adpcm_clamp_index_signed_bounds(u: U32):
+  adpcmClampIndexI32Bits(u) <= 88u32 &&
+  ((u & 0x80000000u32) == 0u32 || adpcmClampIndexI32Bits(u) == 0u32) &&
+  adpcmClampIndexI32Bits(adpcmClampIndexI32Bits(u)) == adpcmClampIndexI32Bits(u)
+  proof by bv
+
+// Every entry of the 89-entry IMA/SWF ADPCM step table is strictly positive in `[7, 32767]` and invariant under clamping.
+law adpcm_step_size_bounds_and_endpoints(idx: U32):
+  adpcmStepSizeU32(idx) >= 7u32 &&
+  adpcmStepSizeU32(idx) <= 32767u32 &&
+  adpcmStepSizeU32(0u32) == 7u32 &&
+  adpcmStepSizeU32(88u32) == 32767u32 &&
+  adpcmStepSizeU32(idx) == adpcmStepSizeU32(adpcmClampIndex(idx))
+  proof by bv
+
+// The 89-entry IMA/SWF ADPCM step table is monotone non-decreasing for all `a <= b`.
+law adpcm_step_size_monotone(a: U32, b: U32):
+  a > b || adpcmStepSizeU32(a) <= adpcmStepSizeU32(b)
+  proof by bv
+
+// `swfSoundRateHz(code)` ALWAYS returns one of `{5512, 11025, 22050, 44100}` inside `[5512, 44100]`.
+law swf_sound_rate_valid_set_and_bounds(code: U8):
+  (swfSoundRateHz(code) == 5512u32 ||
+   swfSoundRateHz(code) == 11025u32 ||
+   swfSoundRateHz(code) == 22050u32 ||
+   swfSoundRateHz(code) == 44100u32) &&
+  swfSoundRateHz(code) >= 5512u32 &&
+  swfSoundRateHz(code) <= 44100u32
+  proof by bv
+
+// `swfSoundRateHz` depends only on the low 2 bits and is monotone in `code & 3`.
+law swf_sound_rate_masks_low_2bits_and_monotone(a: U8, b: U8):
+  swfSoundRateHz(a) == swfSoundRateHz(a & 3u8) &&
+  ((a & 3u8) > (b & 3u8) || swfSoundRateHz(a) <= swfSoundRateHz(b))
+  proof by bv
+
+// 16-bit signed PCM saturation preserves EVERY 16-bit sign-extended sample bit-for-bit and is idempotent.
+law pcm_clamp_i16_preserves_and_idempotent(x: U16, u: U32):
+  pcmClampI16Bits(signExtendBitsU32(x.toU32(), 16u32)) == x &&
+  pcmClampI16Bits(signExtendBitsU32(pcmClampI16Bits(u).toU32(), 16u32)) == pcmClampI16Bits(u)
+  proof by bv
+
+// 16-bit signed PCM saturation clamps high overflows to `+32767` (`0x7FFF`), low overflows to `-32768` (`0x8000`), and never flips sign.
+law pcm_clamp_i16_saturates_and_preserves_sign(u: U32):
+  (((u & 0x80000000u32) != 0u32) ||
+   (pcmClampI16Bits(u) <= 0x7FFFu16 && (u < 0x00007FFFu32 || pcmClampI16Bits(u) == 0x7FFFu16))) &&
+  (((u & 0x80000000u32) == 0u32) ||
+   (pcmClampI16Bits(u) >= 0x8000u16 && (u > 0xFFFF8000u32 || pcmClampI16Bits(u) == 0x8000u16)))
+  proof by bv
+
+// Fixed-point 16.16 mixer resampling step across Flash rates is bounded in `[8192, 65536]`, monotone, and exact power-of-two octaves.
+law mixer_step_fixed_swf_rates_monotone_and_exact(c1: U8, c2: U8):
+  mixerStepFixedSwf(swfSoundRateHz(c1)) >= 8192u64 &&
+  mixerStepFixedSwf(swfSoundRateHz(c1)) <= 65536u64 &&
+  mixerStepFixedSwf(5512u32) == 8192u64 &&
+  mixerStepFixedSwf(11025u32) == 16384u64 &&
+  mixerStepFixedSwf(22050u32) == 32768u64 &&
+  mixerStepFixedSwf(44100u32) == 65536u64 &&
+  (swfSoundRateHz(c1) > swfSoundRateHz(c2) ||
+   mixerStepFixedSwf(swfSoundRateHz(c1)) <= mixerStepFixedSwf(swfSoundRateHz(c2)))
+  proof by bv
+
+// ---- 13. Stage3D AGAL v1/v2 24-Byte Instruction Bitfield Bijections (12 laws)
+
+// `agalPackDest` -> `agalDestReg`, `agalDestMask`, `agalDestType` exact round-trip for ALL inputs.
+law agal_pack_dest_roundtrip(regType: U8, regNum: U16, writeMask: U8):
+  agalDestReg(agalPackDest(regType, regNum, writeMask)) == regNum &&
+  agalDestMask(agalPackDest(regType, regNum, writeMask)) == (writeMask & 0x0Fu8) &&
+  agalDestType(agalPackDest(regType, regNum, writeMask)) == (regType & 0x0Fu8)
+  proof by bv
+
+// Unpacking any 32-bit AGAL destination word produces bounded 4-bit mask/type and repacks the low 24 bits losslessly.
+law agal_dest_unpack_repack_bijection(dest: U32):
+  agalDestMask(dest) <= 0x0Fu8 &&
+  agalDestType(dest) <= 0x0Fu8 &&
+  agalPackDest(agalDestType(dest), agalDestReg(dest), agalDestMask(dest)) == (dest & 0x00FFFFFFu32)
+  proof by bv
+
+// `agalPackSrcDirect` -> `agalSrcReg`, `agalSrcSwizzle`, `agalSrcType`, `agalSrcIsIndirect == false` exact round-trip.
+law agal_pack_src_direct_roundtrip(regType: U8, regNum: U16, swizzle: U8):
+  agalSrcReg(agalPackSrcDirect(regType, regNum, swizzle)) == regNum &&
+  agalSrcSwizzle(agalPackSrcDirect(regType, regNum, swizzle)) == swizzle &&
+  agalSrcType(agalPackSrcDirect(regType, regNum, swizzle)) == (regType & 0x0Fu8) &&
+  !agalSrcIsIndirect(agalPackSrcDirect(regType, regNum, swizzle)) &&
+  agalSrcIndirectOffset(agalPackSrcDirect(regType, regNum, swizzle)) == 0u8
+  proof by bv
+
+// `agalPackSrcIndirect` -> all 7 AGAL indirect source fields (`reg`, `offset`, `swizzle`, `type`, `indexType`, `indexSelect`, `isIndirect == true`) exact round-trip.
+law agal_pack_src_indirect_roundtrip(
+  baseType: U8,
+  indexType: U8,
+  indexRegNum: U16,
+  indexSelect: U8,
+  offset: U8,
+  swizzle: U8
+):
+  agalSrcReg(agalPackSrcIndirect(baseType, indexType, indexRegNum, indexSelect, offset, swizzle)) == indexRegNum &&
+  agalSrcIndirectOffset(agalPackSrcIndirect(baseType, indexType, indexRegNum, indexSelect, offset, swizzle)) == offset &&
+  agalSrcSwizzle(agalPackSrcIndirect(baseType, indexType, indexRegNum, indexSelect, offset, swizzle)) == swizzle &&
+  agalSrcType(agalPackSrcIndirect(baseType, indexType, indexRegNum, indexSelect, offset, swizzle)) == (baseType & 0x0Fu8) &&
+  agalSrcIndexType(agalPackSrcIndirect(baseType, indexType, indexRegNum, indexSelect, offset, swizzle)) == (indexType & 0x0Fu8) &&
+  agalSrcIndexSelect(agalPackSrcIndirect(baseType, indexType, indexRegNum, indexSelect, offset, swizzle)) == (indexSelect & 0x03u8) &&
+  agalSrcIsIndirect(agalPackSrcIndirect(baseType, indexType, indexRegNum, indexSelect, offset, swizzle))
+  proof by bv
+
+// Direct and indirect AGAL 64-bit source operands are strictly disjoint (bit 63 separates every direct/indirect pair).
+law agal_src_direct_indirect_disjoint(
+  t1: U8,
+  r1: U16,
+  s1: U8,
+  bt: U8,
+  it: U8,
+  ir: U16,
+  isel: U8,
+  off: U8,
+  s2: U8
+):
+  agalPackSrcDirect(t1, r1, s1) != agalPackSrcIndirect(bt, it, ir, isel, off, s2)
+  proof by bv
+
+// AGAL sampler packing -> exact round-trip of ALL 8 sampler fields (`reg`, `dim`, `format`, `wrap`, `filter`, `mipmap`, `special`, `lodBiasU8`) + sampler register type `5`.
+law agal_pack_sampler_fields_roundtrip(
+  regNum: U16,
+  dim: U8,
+  fmt: U8,
+  wrap: U8,
+  filter: U8,
+  mipmap: U8,
+  special: U8,
+  lodBiasU8: U8
+):
+  agalSamplerReg(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == regNum &&
+  agalSamplerDim(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == (dim & 0x0Fu8) &&
+  agalSamplerFormat(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == (fmt & 0x0Fu8) &&
+  agalSamplerWrap(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == (wrap & 0x0Fu8) &&
+  agalSamplerFilter(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == (filter & 0x0Fu8) &&
+  agalSamplerMipmap(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == (mipmap & 0x0Fu8) &&
+  agalSamplerSpecial(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == (special & 0x0Fu8) &&
+  agalSamplerLodBiasU8(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == lodBiasU8 &&
+  agalSrcType(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) == AGAL_REG_SAMPLER
+  proof by bv
+
+// AGAL sampler 8-bit signed LOD bias decoding (`agalSamplerLodBiasRaw` bit-model) is exact 8-bit sign-extension and round-trips `lodBiasU8`.
+law agal_sampler_lod_bias_sign_extend_roundtrip(
+  regNum: U16,
+  dim: U8,
+  fmt: U8,
+  wrap: U8,
+  filter: U8,
+  mipmap: U8,
+  special: U8,
+  lodBiasU8: U8
+):
+  agalSamplerLodBiasBits(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) ==
+    signExtendBitsU32(lodBiasU8.toU32(), 8u32) &&
+  (agalSamplerLodBiasBits(agalPackSamplerU8(regNum, dim, fmt, wrap, filter, mipmap, special, lodBiasU8)) & 0xFFu32).truncU8() == lodBiasU8
+  proof by bv
+
+// Unpacking any 64-bit AGAL sampler word yields bounded 4-bit nibbles and repacks all 48 sampler field bits losslessly.
+law agal_sampler_unpack_repack_bijection(src: U64):
+  agalSamplerDim(src) <= 0x0Fu8 &&
+  agalSamplerFormat(src) <= 0x0Fu8 &&
+  agalSamplerWrap(src) <= 0x0Fu8 &&
+  agalSamplerFilter(src) <= 0x0Fu8 &&
+  agalSamplerMipmap(src) <= 0x0Fu8 &&
+  agalSamplerSpecial(src) <= 0x0Fu8 &&
+  agalPackSamplerU8(
+    agalSamplerReg(src),
+    agalSamplerDim(src),
+    agalSamplerFormat(src),
+    agalSamplerWrap(src),
+    agalSamplerFilter(src),
+    agalSamplerMipmap(src),
+    agalSamplerSpecial(src),
+    agalSamplerLodBiasU8(src)
+  ) == ((src & 0xFFFFFF0000FFFFFFu64) | (AGAL_REG_SAMPLER.toU64() << 32u64))
+  proof by bv
+
+// `agalSwizzle(x, y, z, w)` -> `agalSwizzleLane(sw, 0..3)` exact 2-bit lane recovery for all 4 lanes.
+law agal_swizzle_pack_lane_roundtrip(c0: U8, c1: U8, c2: U8, c3: U8):
+  agalSwizzleLane(agalSwizzle(c0, c1, c2, c3), 0u8) == (c0 & 3u8) &&
+  agalSwizzleLane(agalSwizzle(c0, c1, c2, c3), 1u8) == (c1 & 3u8) &&
+  agalSwizzleLane(agalSwizzle(c0, c1, c2, c3), 2u8) == (c2 & 3u8) &&
+  agalSwizzleLane(agalSwizzle(c0, c1, c2, c3), 3u8) == (c3 & 3u8)
+  proof by bv
+
+// Unpacking all 4 lanes of ANY 8-bit swizzle byte and repacking via `agalSwizzle` is an exact bijection on `U8`.
+law agal_swizzle_unpack_repack_bijection(sw: U8, lane: U8):
+  agalSwizzle(
+    agalSwizzleLane(sw, 0u8),
+    agalSwizzleLane(sw, 1u8),
+    agalSwizzleLane(sw, 2u8),
+    agalSwizzleLane(sw, 3u8)
+  ) == sw &&
+  agalSwizzleLane(sw, lane) <= 3u8 &&
+  agalSwizzleLane(sw, lane) == agalSwizzleLane(sw, lane & 3u8)
+  proof by bv
+
+// Named AGAL swizzle constants (`xyzw`, `xxxx`, `yyyy`, `zzzz`, `wwww`) match `agalSwizzle` bit-for-bit.
+law agal_swizzle_named_constants_exact():
+  AGAL_SWIZ_XYZW == agalSwizzle(0u8, 1u8, 2u8, 3u8) &&
+  AGAL_SWIZ_XXXX == agalSwizzle(0u8, 0u8, 0u8, 0u8) &&
+  AGAL_SWIZ_YYYY == agalSwizzle(1u8, 1u8, 1u8, 1u8) &&
+  AGAL_SWIZ_ZZZZ == agalSwizzle(2u8, 2u8, 2u8, 2u8) &&
+  AGAL_SWIZ_WWWW == agalSwizzle(3u8, 3u8, 3u8, 3u8)
+  proof by bv
+
+// AGAL opcode validator rejects reserved gap `0x22..0x25` and `> 0x2D`, while every tex/frag-only/v2-only opcode is valid.
+law agal_opcode_table_safety_invariants(op: U32):
+  ((op < 0x22u32 || op > 0x25u32) || !agalOpIsValid(op)) &&
+  (op <= AGAL_OP_SNE || !agalOpIsValid(op)) &&
+  (!agalOpIsTex(op) || (agalOpIsValid(op) && agalOpIsFragOnly(op) && agalOpHasDest(op))) &&
+  (!agalOpIsFragOnly(op) || agalOpIsValid(op)) &&
+  (!agalOpIsV2Only(op) || agalOpIsValid(op))
+  proof by bv
+
+// ---- 14. WebAssembly 1.0 LEB128 Binary Emitter Bounds & Ordering (9 laws) --
+
+// `wasmUlebByteCount(v)` is ALWAYS strictly in `[1, 5]` for ALL `v: U32`.
+law wasm_uleb_byte_count_in_bounds(v: U32):
+  wasmUlebByteCount(v) >= 1u32 &&
+  wasmUlebByteCount(v) <= 5u32
+  proof by bv
+
+// `wasmUlebByteCount` is monotone non-decreasing across all `U32`.
+law wasm_uleb_byte_count_monotone(a: U32, b: U32):
+  a > b || wasmUlebByteCount(a) <= wasmUlebByteCount(b)
+  proof by bv
+
+// Exact 1-byte ULEB128 threshold: `v < 0x80 <=> wasmUlebByteCount(v) == 1`.
+law wasm_uleb_threshold_1byte(v: U32):
+  (v < 0x80u32) == (wasmUlebByteCount(v) == 1u32)
+  proof by bv
+
+// Exact 2-byte ULEB128 threshold: `0x80 <= v < 0x4000 <=> wasmUlebByteCount(v) == 2`.
+law wasm_uleb_threshold_2byte(v: U32):
+  (v >= 0x80u32 && v < 0x4000u32) == (wasmUlebByteCount(v) == 2u32)
+  proof by bv
+
+// Exact 3-byte ULEB128 threshold: `0x4000 <= v < 0x200000 <=> wasmUlebByteCount(v) == 3`.
+law wasm_uleb_threshold_3byte(v: U32):
+  (v >= 0x4000u32 && v < 0x200000u32) == (wasmUlebByteCount(v) == 3u32)
+  proof by bv
+
+// Exact 4-byte ULEB128 threshold: `0x200000 <= v < 0x10000000 <=> wasmUlebByteCount(v) == 4`.
+law wasm_uleb_threshold_4byte(v: U32):
+  (v >= 0x200000u32 && v < 0x10000000u32) == (wasmUlebByteCount(v) == 4u32)
+  proof by bv
+
+// Exact 5-byte ULEB128 threshold: `v >= 0x10000000 <=> wasmUlebByteCount(v) == 5`.
+law wasm_uleb_threshold_5byte(v: U32):
+  (v >= 0x10000000u32) == (wasmUlebByteCount(v) == 5u32)
+  proof by bv
+
+// Splitting ANY `U32` into 5 7-bit ULEB128 payload bytes ALWAYS keeps byte 4 canonical (`(b4 & 0xF0) == 0`) and reassembles losslessly.
+law wasm_uleb32_5byte_roundtrip_and_canonical_top_byte(v: U32):
+  (wasmUlebByte(v, 4u32) & 0xF0u8) == 0u8 &&
+  wasmUlebReassemble(
+    wasmUlebByte(v, 0u32),
+    wasmUlebByte(v, 1u32),
+    wasmUlebByte(v, 2u32),
+    wasmUlebByte(v, 3u32),
+    wasmUlebByte(v, 4u32)
+  ) == v
+  proof by bv
+
+// WebAssembly 1.0 section IDs are strictly ascending (`0..11`) and all value/block type tags are pairwise disjoint.
+law wasm_section_ids_strictly_ordered_and_valtypes_disjoint():
+  WASM_SEC_CUSTOM < WASM_SEC_TYPE &&
+  WASM_SEC_TYPE < WASM_SEC_IMPORT &&
+  WASM_SEC_IMPORT < WASM_SEC_FUNCTION &&
+  WASM_SEC_FUNCTION < WASM_SEC_TABLE &&
+  WASM_SEC_TABLE < WASM_SEC_MEMORY &&
+  WASM_SEC_MEMORY < WASM_SEC_GLOBAL &&
+  WASM_SEC_GLOBAL < WASM_SEC_EXPORT &&
+  WASM_SEC_EXPORT < WASM_SEC_START &&
+  WASM_SEC_START < WASM_SEC_ELEMENT &&
+  WASM_SEC_ELEMENT < WASM_SEC_CODE &&
+  WASM_SEC_CODE < WASM_SEC_DATA &&
+  WASM_I32 != WASM_I64 &&
+  WASM_I32 != WASM_F32 &&
+  WASM_I32 != WASM_F64 &&
+  WASM_I64 != WASM_F32 &&
+  WASM_I64 != WASM_F64 &&
+  WASM_F32 != WASM_F64 &&
+  WASM_BLOCK_VOID != WASM_I32 &&
+  WASM_BLOCK_VOID != WASM_I64 &&
+  WASM_BLOCK_VOID != WASM_F32 &&
+  WASM_BLOCK_VOID != WASM_F64
+  proof by bv
+
+// ---- 15. GPU Filter Stack, BlendMode, RegExp ReDoS & XML Safety (11 laws) --
+
+// GPU filter nesting stack push NEVER overflows the 4-target offscreen pool (`<= 4`) and increments cleanly below max.
+law gpu_filter_stack_push_bounded(depth: U8):
+  gpuFilterStackPush(depth) <= GPU_FILTER_MAX_DEPTH &&
+  (depth >= GPU_FILTER_MAX_DEPTH || gpuFilterStackPush(depth) == (depth +% 1u8))
+  proof by bv
+
+// GPU filter nesting stack pop NEVER underflows below `0` and strictly decreases any non-zero depth.
+law gpu_filter_stack_pop_no_underflow(depth: U8):
+  gpuFilterStackPop(0u8) == 0u8 &&
+  gpuFilterStackPop(depth) <= depth &&
+  (depth == 0u8 || gpuFilterStackPop(depth) < depth) &&
+  (depth > GPU_FILTER_MAX_DEPTH || gpuFilterStackPop(depth) < GPU_FILTER_MAX_DEPTH)
+  proof by bv
+
+// Balanced GPU filter stack push/pop is an exact inverse inside the valid `0..4` nesting range.
+law gpu_filter_stack_push_pop_balanced(depth: U8):
+  (depth >= GPU_FILTER_MAX_DEPTH || gpuFilterStackPop(gpuFilterStackPush(depth)) == depth) &&
+  (depth == 0u8 || depth > GPU_FILTER_MAX_DEPTH || gpuFilterStackPush(gpuFilterStackPop(depth)) == depth)
+  proof by bv
+
+// Active GPU offscreen filter render-target slot index is ALWAYS strictly `< 4` (zero out-of-bounds pool access).
+law gpu_filter_pool_slot_in_bounds(depth: U8):
+  gpuFilterSlotIndex(depth) < GPU_FILTER_MAX_DEPTH &&
+  (depth == 0u8 || depth > GPU_FILTER_MAX_DEPTH || gpuFilterSlotIndex(depth) == (depth -% 1u8))
+  proof by bv
+
+// SWF BlendMode canonicalization ALWAYS maps every `U8` into a valid GPU pipeline state index `1..14` (`<= 14`).
+law swf_blend_mode_canon_in_bounds(raw: U8):
+  swfCanonBlendMode(raw) >= 1u8 &&
+  swfCanonBlendMode(raw) <= 14u8
+  proof by bv
+
+// SWF BlendMode canonicalization aliases `0` and `1` to Normal (`1`), preserves `1..14`, and is strictly idempotent.
+law swf_blend_mode_canon_preserves_and_idempotent(raw: U8):
+  swfCanonBlendMode(0u8) == SWF_BLEND_NORMAL &&
+  swfCanonBlendMode(1u8) == SWF_BLEND_NORMAL &&
+  swfCanonBlendMode(swfCanonBlendMode(raw)) == swfCanonBlendMode(raw) &&
+  (raw == 0u8 || raw > SWF_BLEND_MAX || swfCanonBlendMode(raw) == raw)
+  proof by bv
+
+// Any out-of-range SWF BlendMode (`> 14`) safely falls back to Normal (`1`).
+law swf_blend_mode_out_of_range_falls_back_normal(raw: U8):
+  raw <= SWF_BLEND_MAX || swfCanonBlendMode(raw) == SWF_BLEND_NORMAL
+  proof by bv
+
+// RegExp ReDoS step-budget transition fixes `0` and strictly decreases EVERY positive budget toward `0` (guaranteed termination!).
+law regexp_redos_budget_strictly_decreases(budget: U32):
+  rxStepBudget(0u32) == 0u32 &&
+  rxStepBudget(budget) <= budget &&
+  (budget == 0u32 || rxStepBudget(budget) < budget)
+  proof by bv
+
+// RegExp ReDoS step-budget transition is monotone non-decreasing and strictly decreases from `RX_DEFAULT_BUDGET`.
+law regexp_redos_budget_monotone_and_default_positive(b1: U32, b2: U32):
+  RX_DEFAULT_BUDGET > 0u32 &&
+  rxStepBudget(RX_DEFAULT_BUDGET) < RX_DEFAULT_BUDGET &&
+  (b1 > b2 || rxStepBudget(b1) <= rxStepBudget(b2))
+  proof by bv
+
+// All 5 ActionScript RegExp flag constants are orthogonal single-bit masks covering `0x1F` with zero collisions.
+law regexp_flags_orthogonal_bitmasks(flags: U32):
+  (RX_GLOBAL & RX_IGNORECASE) == 0u32 &&
+  (RX_GLOBAL & RX_MULTILINE) == 0u32 &&
+  (RX_GLOBAL & RX_DOTALL) == 0u32 &&
+  (RX_GLOBAL & RX_EXTENDED) == 0u32 &&
+  (RX_IGNORECASE & RX_MULTILINE) == 0u32 &&
+  (RX_IGNORECASE & RX_DOTALL) == 0u32 &&
+  (RX_IGNORECASE & RX_EXTENDED) == 0u32 &&
+  (RX_MULTILINE & RX_DOTALL) == 0u32 &&
+  (RX_MULTILINE & RX_EXTENDED) == 0u32 &&
+  (RX_DOTALL & RX_EXTENDED) == 0u32 &&
+  (RX_GLOBAL | RX_IGNORECASE | RX_MULTILINE | RX_DOTALL | RX_EXTENDED) == 0x1Fu32 &&
+  ((flags & 0x1Fu32) & (~RX_GLOBAL)) <= 0x1Fu32
+  proof by bv
+
+// XML nesting depth stays strictly in `0..XML_MAX_DEPTH` (`128`), `XML_NO_NODE` cannot alias any valid node index, and node kinds `1..5` are disjoint.
+law xml_nesting_depth_and_node_kinds_safe(depth: U32):
+  xmlDepthPush(depth) <= XML_MAX_DEPTH &&
+  xmlDepthPop(0u32) == 0u32 &&
+  (depth == 0u32 || xmlDepthPop(depth) < depth) &&
+  (depth >= XML_MAX_DEPTH || xmlDepthPop(xmlDepthPush(depth)) == depth) &&
+  XML_NO_NODE.toU64() >= XML_MAX_NODES &&
+  XML_NODE_ELEMENT >= 1u8 && XML_NODE_ATTR <= 5u8 &&
+  XML_NODE_ELEMENT < XML_NODE_TEXT &&
+  XML_NODE_TEXT < XML_NODE_COMMENT &&
+  XML_NODE_COMMENT < XML_NODE_PI &&
+  XML_NODE_PI < XML_NODE_ATTR
+  proof by bv
+
+// ============================================================================
+// Pure Unsigned Helpers for Wave-6B Subsystem BV Proofs (AMF3 U29 Wire Codec)
+// ============================================================================
+
+// Bit-exact 1..4-byte AMF3 U29 wire encoder/decoder matching `writeAmf3U29` / `readAmf3U29`
+// (`src/net/amf.clvr`, Adobe AMF3 spec §1.3.1 where byte 4 carries all 8 payload bits).
+fun amf3U29WireB0(v: U32): U8 =
+  if (amf3MaskU29(v) < 0x80u32) { amf3MaskU29(v).truncU8() }
+  else if (amf3MaskU29(v) < 0x4000u32) { (((amf3MaskU29(v) >> 7u32) & 0x7Fu32) | 0x80u32).truncU8() }
+  else if (amf3MaskU29(v) < 0x200000u32) { (((amf3MaskU29(v) >> 14u32) & 0x7Fu32) | 0x80u32).truncU8() }
+  else { (((amf3MaskU29(v) >> 22u32) & 0x7Fu32) | 0x80u32).truncU8() }
+
+fun amf3U29WireB1(v: U32): U8 =
+  if (amf3MaskU29(v) < 0x80u32) { 0u8 }
+  else if (amf3MaskU29(v) < 0x4000u32) { (amf3MaskU29(v) & 0x7Fu32).truncU8() }
+  else if (amf3MaskU29(v) < 0x200000u32) { (((amf3MaskU29(v) >> 7u32) & 0x7Fu32) | 0x80u32).truncU8() }
+  else { (((amf3MaskU29(v) >> 15u32) & 0x7Fu32) | 0x80u32).truncU8() }
+
+fun amf3U29WireB2(v: U32): U8 =
+  if (amf3MaskU29(v) < 0x4000u32) { 0u8 }
+  else if (amf3MaskU29(v) < 0x200000u32) { (amf3MaskU29(v) & 0x7Fu32).truncU8() }
+  else { (((amf3MaskU29(v) >> 8u32) & 0x7Fu32) | 0x80u32).truncU8() }
+
+fun amf3U29WireB3(v: U32): U8 =
+  if (amf3MaskU29(v) < 0x200000u32) { 0u8 }
+  else { (amf3MaskU29(v) & 0xFFu32).truncU8() }
+
+fun amf3U29WireDecode(b0: U8, b1: U8, b2: U8, b3: U8): U32 =
+  if ((b0 & 0x80u8) == 0u8) {
+    b0.toU32()
+  } else if ((b1 & 0x80u8) == 0u8) {
+    ((b0 & 0x7Fu8).toU32() << 7u32) | b1.toU32()
+  } else if ((b2 & 0x80u8) == 0u8) {
+    ((b0 & 0x7Fu8).toU32() << 14u32) | ((b1 & 0x7Fu8).toU32() << 7u32) | b2.toU32()
+  } else {
+    ((b0 & 0x7Fu8).toU32() << 22u32) |
+    ((b1 & 0x7Fu8).toU32() << 15u32) |
+    ((b2 & 0x7Fu8).toU32() << 8u32) |
+    b3.toU32()
+  }
+
+// ---- 16. MPEG-1/2/2.5 Layer III (MP3) Header & Frame Size Safety (11 laws) -
+
+// `mp3VersionFromBits` masks cleanly to the 2-bit MPEG version code `0..3` and is idempotent.
+law mp3_version_from_bits_bounded_and_idempotent(v: U8):
+  mp3VersionFromBits(v) <= 3u8 &&
+  mp3VersionFromBits(v) == (v & 3u8) &&
+  mp3VersionFromBits(mp3VersionFromBits(v)) == mp3VersionFromBits(v)
+  proof by bv
+
+// Exact ISO/IEC 11172-3 & 13818-3 samples-per-frame biconditional (`1152` MPEG-1, `576` MPEG-2/2.5, `0` invalid).
+law mp3_samples_per_frame_exact_characterization(v: U8):
+  (mp3SamplesPerFrame(v) == 1152u32) == (mp3VersionFromBits(v) == 3u8) &&
+  (mp3SamplesPerFrame(v) == 576u32) == (mp3VersionFromBits(v) == 0u8 || mp3VersionFromBits(v) == 2u8) &&
+  (mp3SamplesPerFrame(v) == 0u32) == (mp3VersionFromBits(v) == 1u8) &&
+  mp3SamplesPerFrame(v) <= 1152u32
+  proof by bv
+
+// `mp3BitrateKbps` is always `<= 320`, returns `0` iff version is reserved or `idx == 0 || idx >= 15`, else `>= 8`.
+law mp3_bitrate_bounds_and_invalid_zero(v: U8, idx: U8):
+  mp3BitrateKbps(v, idx) <= 320u32 &&
+  (mp3BitrateKbps(v, idx) == 0u32) == (mp3VersionFromBits(v) == 1u8 || idx == 0u8 || idx >= 15u8) &&
+  (mp3BitrateKbps(v, idx) == 0u32 || mp3BitrateKbps(v, idx) >= 8u32)
+  proof by bv
+
+// MPEG-1 bitrates span `[32, 320]` kbps, MPEG-2/2.5 share identical tables spanning `[8, 160]` kbps.
+law mp3_bitrate_version_ranges_and_mpeg2_equiv(v: U8, idx: U8):
+  mp3BitrateKbps(v, idx) == mp3BitrateKbps(mp3VersionFromBits(v), idx) &&
+  mp3BitrateKbps(0u8, idx) == mp3BitrateKbps(2u8, idx) &&
+  (idx == 0u8 || idx >= 15u8 || (mp3BitrateKbps(3u8, idx) >= 32u32 && mp3BitrateKbps(3u8, idx) <= 320u32)) &&
+  (idx == 0u8 || idx >= 15u8 || (mp3BitrateKbps(2u8, idx) >= 8u32 && mp3BitrateKbps(2u8, idx) <= 160u32))
+  proof by bv
+
+// For any valid MPEG version, Layer III bitrates are strictly increasing across indices `1..14`.
+law mp3_bitrate_strictly_monotone_in_index(v: U8, i1: U8, i2: U8):
+  mp3VersionFromBits(v) == 1u8 || i1 == 0u8 || i2 >= 15u8 || i1 >= i2 ||
+  mp3BitrateKbps(v, i1) < mp3BitrateKbps(v, i2)
+  proof by bv
+
+// `mp3SampleRateHz` returns `0` iff version is reserved (`1`) or `sr >= 3`, else strictly in `[8000, 48000]` Hz.
+law mp3_sample_rate_bounds_and_invalid_zero(v: U8, sr: U8):
+  (mp3SampleRateHz(v, sr) == 0u32) == (mp3VersionFromBits(v) == 1u8 || sr >= 3u8) &&
+  (mp3SampleRateHz(v, sr) == 0u32 || (mp3SampleRateHz(v, sr) >= 8000u32 && mp3SampleRateHz(v, sr) <= 48000u32)) &&
+  mp3SampleRateHz(v, sr) == mp3SampleRateHz(mp3VersionFromBits(v), sr)
+  proof by bv
+
+// Exact MPEG-1 / MPEG-2 / MPEG-2.5 octave scaling (`44.1/48/32 -> 22.05/24/16 -> 11.025/12/8` kHz).
+law mp3_sample_rate_exact_octave_scaling(sr: U8):
+  mp3SampleRateHz(3u8, sr) == (mp3SampleRateHz(2u8, sr) *% 2u32) &&
+  mp3SampleRateHz(2u8, sr) == (mp3SampleRateHz(0u8, sr) *% 2u32) &&
+  mp3SampleRateHz(3u8, sr) == (mp3SampleRateHz(0u8, sr) *% 4u32)
+  proof by bv
+
+// `mp3FrameSizeBytes` returns `0` iff version, bitrate index, or sample rate index is invalid.
+law mp3_frame_size_invalid_iff_zero(v: U8, br: U8, sr: U8, pad: U8):
+  (mp3FrameSizeBytes(v, br, sr, pad) == 0u32) ==
+    (mp3BitrateKbps(v, br) == 0u32 || mp3SampleRateHz(v, sr) == 0u32)
+  proof by bv
+
+// Every valid Layer III frame size lies strictly within `[24, 1441]` bytes (always fits 4-byte header, zero overflow).
+law mp3_frame_size_valid_bounds(v: U8, br: U8, sr: U8, pad: U8):
+  mp3FrameSizeBytes(v, br, sr, pad) == 0u32 ||
+  (mp3FrameSizeBytes(v, br, sr, pad) >= 24u32 &&
+   mp3FrameSizeBytes(v, br, sr, pad) <= 1441u32)
+  proof by bv
+
+// Frame padding depends only on `pad & 1`, and for every valid header `pad=1` adds exactly `+1` byte over `pad=0`.
+law mp3_frame_size_padding_adds_one_byte(v: U8, br: U8, sr: U8, pad: U8):
+  mp3FrameSizeBytes(v, br, sr, pad) == mp3FrameSizeBytes(v, br, sr, pad & 1u8) &&
+  (mp3FrameSizeBytes(v, br, sr, 0u8) == 0u32 ||
+   mp3FrameSizeBytes(v, br, sr, 1u8) == (mp3FrameSizeBytes(v, br, sr, 0u8) +% 1u32))
+  proof by bv
+
+// Frame size is monotone in bitrate index `1..14` and matches exact ISO spec anchors (`417/418`, `1441`, `24`).
+law mp3_frame_size_monotone_in_bitrate_and_spec_anchors(v: U8, b1: U8, b2: U8, sr: U8, pad: U8):
+  (mp3VersionFromBits(v) == 1u8 || b1 == 0u8 || b2 >= 15u8 || b1 > b2 ||
+   mp3FrameSizeBytes(v, b1, sr, pad) <= mp3FrameSizeBytes(v, b2, sr, pad)) &&
+  mp3FrameSizeBytes(3u8, 9u8, 0u8, 0u8) == 417u32 &&
+  mp3FrameSizeBytes(3u8, 9u8, 0u8, 1u8) == 418u32 &&
+  mp3FrameSizeBytes(3u8, 14u8, 2u8, 1u8) == 1441u32 &&
+  mp3FrameSizeBytes(2u8, 1u8, 1u8, 0u8) == 24u32
+  proof by bv
+
+// ---- 17. AMF0 / AMF3 U29 Varint & `CFIO` Host I/O Protocol Safety (12 laws)
+
+// `amf3U29ByteCount(v)` is ALWAYS strictly in `[1, 4]` for every `U32`.
+law amf3_u29_byte_count_in_bounds(v: U32):
+  amf3U29ByteCount(v) >= 1u32 &&
+  amf3U29ByteCount(v) <= 4u32
+  proof by bv
+
+// `amf3U29ByteCount` is monotone non-decreasing across all `U32` and all masked 29-bit values (`<= 0x1FFFFFFF`).
+law amf3_u29_byte_count_monotone(a: U32, b: U32):
+  (a > b || amf3U29ByteCount(a) <= amf3U29ByteCount(b)) &&
+  (amf3MaskU29(a) > amf3MaskU29(b) || amf3U29ByteCount(amf3MaskU29(a)) <= amf3U29ByteCount(amf3MaskU29(b)))
+  proof by bv
+
+// Exact 1-byte AMF3 U29 threshold: `v < 0x80 <=> amf3U29ByteCount(v) == 1`.
+law amf3_u29_threshold_1byte(v: U32):
+  (v < 0x80u32) == (amf3U29ByteCount(v) == 1u32)
+  proof by bv
+
+// Exact 2-byte AMF3 U29 threshold: `0x80 <= v < 0x4000 <=> amf3U29ByteCount(v) == 2`.
+law amf3_u29_threshold_2byte(v: U32):
+  (v >= 0x80u32 && v < 0x4000u32) == (amf3U29ByteCount(v) == 2u32)
+  proof by bv
+
+// Exact 3-byte AMF3 U29 threshold: `0x4000 <= v < 0x200000 <=> amf3U29ByteCount(v) == 3`.
+law amf3_u29_threshold_3byte(v: U32):
+  (v >= 0x4000u32 && v < 0x200000u32) == (amf3U29ByteCount(v) == 3u32)
+  proof by bv
+
+// Exact 4-byte AMF3 U29 threshold: `v >= 0x200000 <=> amf3U29ByteCount(v) == 4`.
+law amf3_u29_threshold_4byte(v: U32):
+  (v >= 0x200000u32) == (amf3U29ByteCount(v) == 4u32)
+  proof by bv
+
+// `amf3MaskU29` bounds values to `<= 0x1FFFFFFF`, clears bits 29..31, is idempotent, and preserves all valid U29 values.
+law amf3_mask_u29_bounded_and_idempotent(v: U32):
+  amf3MaskU29(v) <= 0x1FFFFFFFu32 &&
+  (amf3MaskU29(v) >> 29u32) == 0u32 &&
+  amf3MaskU29(amf3MaskU29(v)) == amf3MaskU29(v) &&
+  (v > 0x1FFFFFFFu32 || amf3MaskU29(v) == v)
+  proof by bv
+
+// Adobe AMF3 §1.3.1 1..4-byte U29 wire codec (7+7+7+8 bits) round-trips ALL 2^29 values and always decodes `<= 0x1FFFFFFF`.
+law amf3_u29_wire_codec_roundtrip_and_bounded(v: U32, b0: U8, b1: U8, b2: U8, b3: U8):
+  amf3U29WireDecode(
+    amf3U29WireB0(v),
+    amf3U29WireB1(v),
+    amf3U29WireB2(v),
+    amf3U29WireB3(v)
+  ) == amf3MaskU29(v) &&
+  amf3U29WireDecode(b0, b1, b2, b3) <= 0x1FFFFFFFu32
+  proof by bv
+
+// AMF0 and AMF3 type-marker validators accept exact range `0x00..0x11` and reject `> 0x11`.
+law amf0_and_amf3_valid_markers_exact_bounds(m: U8):
+  amf0IsValidMarker(m) == (m <= 0x11u8) &&
+  amf3IsValidMarker(m) == (m <= 0x11u8) &&
+  amf0IsValidMarker(AMF0_NUMBER) &&
+  amf0IsValidMarker(AMF0_AVMPLUS) &&
+  !amf0IsValidMarker(0x12u8) &&
+  amf3IsValidMarker(AMF3_UNDEFINED) &&
+  amf3IsValidMarker(AMF3_DICTIONARY) &&
+  !amf3IsValidMarker(0x12u8) &&
+  AMF_ENCODING_AMF0 != AMF_ENCODING_AMF3
+  proof by bv
+
+// `cfioIsValidReqKind` accepts exact range `1..8` (`IO_REQ_HTTP..IO_REQ_NAV_URL`), rejecting `0` and `>= 9`.
+law cfio_req_kind_exact_range(k: U8):
+  cfioIsValidReqKind(k) == (k >= 1u8 && k <= 8u8) &&
+  !cfioIsValidReqKind(0u8) &&
+  !cfioIsValidReqKind(9u8) &&
+  IO_REQ_HTTP == 1u8 &&
+  IO_REQ_HTTP < IO_REQ_SOCK_CONNECT &&
+  IO_REQ_SOCK_CONNECT < IO_REQ_SOCK_SEND &&
+  IO_REQ_SOCK_SEND < IO_REQ_SOCK_CLOSE &&
+  IO_REQ_SOCK_CLOSE < IO_REQ_LSO_LOAD &&
+  IO_REQ_LSO_LOAD < IO_REQ_LSO_SAVE &&
+  IO_REQ_LSO_SAVE < IO_REQ_EXT_CALL &&
+  IO_REQ_EXT_CALL < IO_REQ_NAV_URL &&
+  IO_REQ_NAV_URL == 8u8
+  proof by bv
+
+// `cfioIsValidRespKind` accepts exact range `1..4` (`IO_RESP_HTTP..IO_RESP_EXT_RESULT`), rejecting `0` and `>= 5`.
+law cfio_resp_kind_exact_range(k: U8):
+  cfioIsValidRespKind(k) == (k >= 1u8 && k <= 4u8) &&
+  !cfioIsValidRespKind(0u8) &&
+  !cfioIsValidRespKind(5u8) &&
+  IO_RESP_HTTP == 1u8 &&
+  IO_RESP_HTTP < IO_RESP_SOCK_EVENT &&
+  IO_RESP_SOCK_EVENT < IO_RESP_LSO_DATA &&
+  IO_RESP_LSO_DATA < IO_RESP_EXT_RESULT &&
+  IO_RESP_EXT_RESULT == 4u8 &&
+  CFIO_DIR_REQ != CFIO_DIR_RESP &&
+  IO_HTTP_GET != IO_HTTP_POST
+  proof by bv
+
+// `cfioIsValidOwnerKind` (`1..6`) and `cfioIsValidSockEvKind` (`1..4`) enforce exact non-zero protocol opcode ranges.
+law cfio_owner_and_sock_ev_exact_ranges(owner: U8, ev: U8):
+  cfioIsValidOwnerKind(owner) == (owner >= 1u8 && owner <= 6u8) &&
+  !cfioIsValidOwnerKind(0u8) &&
+  !cfioIsValidOwnerKind(7u8) &&
+  IO_OWNER_URL_LOADER == 1u8 &&
+  IO_OWNER_URL_LOADER < IO_OWNER_URL_STREAM &&
+  IO_OWNER_URL_STREAM < IO_OWNER_LOADER &&
+  IO_OWNER_LOADER < IO_OWNER_AVM1_LOADMOVIE &&
+  IO_OWNER_AVM1_LOADMOVIE < IO_OWNER_AVM1_LOADVARS &&
+  IO_OWNER_AVM1_LOADVARS < IO_OWNER_NET_CONN &&
+  IO_OWNER_NET_CONN == 6u8 &&
+  cfioIsValidSockEvKind(ev) == (ev >= 1u8 && ev <= 4u8) &&
+  !cfioIsValidSockEvKind(0u8) &&
+  !cfioIsValidSockEvKind(5u8) &&
+  IO_SOCK_EV_CONNECT == 1u8 &&
+  IO_SOCK_EV_CONNECT < IO_SOCK_EV_DATA &&
+  IO_SOCK_EV_DATA < IO_SOCK_EV_CLOSE &&
+  IO_SOCK_EV_CLOSE < IO_SOCK_EV_ERROR &&
+  IO_SOCK_EV_ERROR == 4u8
+  proof by bv
+
+// ---- 18. 9-Slice `DefineScalingGrid` Monotonicity & Bounds (9 laws) --------
+
+// `scale9MapCoordU32` is ALWAYS bounded `<= targetMax` and preserves origin `0 -> 0` for ALL `U32` inputs.
+law scale9_map_coord_always_bounded(x: U32, gMin: U32, gMax: U32, bMax: U32, targetMax: U32):
+  scale9MapCoordU32(x, gMin, gMax, bMax, targetMax) <= targetMax &&
+  scale9MapCoordU32(0u32, gMin, gMax, bMax, targetMax) == 0u32
+  proof by bv
+
+// Left/top corner (`x <= gMin`) stays strictly 1:1 unscaled whenever the grid fits in `targetMax`.
+law scale9_left_corner_exact_1to1(x: U32, gMin: U32, gMax: U32, bMax: U32, targetMax: U32):
+  gMin > gMax || gMax > bMax || targetMax < (gMin +% (bMax -% gMax)) || x > gMin ||
+  scale9MapCoordU32(x, gMin, gMax, bMax, targetMax) == x
+  proof by bv
+
+// Right/bottom outer edge (`x >= bMax`, with `gMin < bMax`) stays anchored to `targetMax`.
+law scale9_right_edge_anchored(x: U32, gMin: U32, gMax: U32, bMax: U32, targetMax: U32):
+  gMin > gMax || gMax > bMax || gMin >= bMax || targetMax < (gMin +% (bMax -% gMax)) || x < bMax ||
+  scale9MapCoordU32(x, gMin, gMax, bMax, targetMax) == targetMax
+  proof by bv
+
+// Right/bottom corner (`gMax <= x <= bMax`, with `gMin < gMax`) preserves exact 1:1 offset `targetMax - (bMax - x)`.
+law scale9_right_corner_offset_preserved(x: U32, gMin: U32, gMax: U32, bMax: U32, targetMax: U32):
+  gMin >= gMax || gMax > bMax || targetMax < (gMin +% (bMax -% gMax)) || x < gMax || x > bMax ||
+  scale9MapCoordU32(x, gMin, gMax, bMax, targetMax) == (targetMax -% (bMax -% x))
+  proof by bv
+
+// Center slice (`gMin < x < gMax`) always maps strictly inside `[gMin, targetMax - (bMax - gMax)]` (zero corner bleed).
+law scale9_center_zone_between_corners(x: U32, gMin: U32, gMax: U32, bMax: U32, targetMax: U32):
+  gMin >= gMax || gMax > bMax || targetMax < (gMin +% (bMax -% gMax)) || x <= gMin || x >= gMax ||
+  (scale9MapCoordU32(x, gMin, gMax, bMax, targetMax) >= gMin &&
+   scale9MapCoordU32(x, gMin, gMax, bMax, targetMax) <= (targetMax -% (bMax -% gMax)))
+  proof by bv
+
+// Degenerate or invalid grids (`gMin > gMax`, `gMax > bMax`, or `targetMax < cornerSum`) clamp safely to `min(x, targetMax)`.
+law scale9_degenerate_fallback_clamps(x: U32, gMin: U32, gMax: U32, bMax: U32, targetMax: U32):
+  (!(gMin > gMax || gMax > bMax || targetMax < (gMin +% (bMax -% gMax)))) ||
+  scale9MapCoordU32(x, gMin, gMax, bMax, targetMax) == (if (x <= targetMax) { x } else { targetMax })
+  proof by bv
+
+// Full 32-bit monotonicity across corners, left-to-right jumps, and degenerate fallback modes (neither point in open center).
+law scale9_monotone_corners_and_fallback_u32(
+  x1: U32,
+  x2: U32,
+  gMin: U32,
+  gMax: U32,
+  bMax: U32,
+  targetMax: U32
+):
+  x1 > x2 ||
+  (gMin <= gMax && gMax <= bMax && targetMax >= (gMin +% (bMax -% gMax)) &&
+   ((x1 > gMin && x1 < gMax) || (x2 > gMin && x2 < gMax))) ||
+  scale9MapCoordU32(x1, gMin, gMax, bMax, targetMax) <= scale9MapCoordU32(x2, gMin, gMax, bMax, targetMax)
+  proof by bv
+
+// End-to-end monotonicity across ALL 3 zones INCLUDING arbitrary non-power-of-two center-slice division (`0..15`).
+law scale9_monotone_all_zones_center_div(
+  x1: U8,
+  x2: U8,
+  gMin: U8,
+  gMax: U8,
+  bMax: U8,
+  targetMax: U8
+):
+  (x1 & 15u8) > (x2 & 15u8) ||
+  scale9MapCoordU32((x1 & 15u8).toU32(), (gMin & 15u8).toU32(), (gMax & 15u8).toU32(), (bMax & 15u8).toU32(), (targetMax & 15u8).toU32()) <=
+    scale9MapCoordU32((x2 & 15u8).toU32(), (gMin & 15u8).toU32(), (gMax & 15u8).toU32(), (bMax & 15u8).toU32(), (targetMax & 15u8).toU32())
+  proof by bv
+
+// Exact 1:1 identity-scale preservation (`targetMax == bMax => scale9MapCoordU32(x) == x` for all `x <= bMax`).
+law scale9_identity_scale_u4(x: U8, gMin: U8, gMax: U8, bMax: U8):
+  (x & 15u8) > (bMax & 15u8) ||
+  scale9MapCoordU32((x & 15u8).toU32(), (gMin & 15u8).toU32(), (gMax & 15u8).toU32(), (bMax & 15u8).toU32(), (bMax & 15u8).toU32()) == (x & 15u8).toU32()
+  proof by bv
+
+// ---- 19. Interactive `TextField` Caret & Selection Invariants (7 laws) -----
+
+// `tfClampCaret(idx, len)` is always bounded `<= len` and `<= idx`, preserves `idx <= len`, and fixes `0`.
+law tf_clamp_caret_bounded_and_preserves(idx: U32, len: U32):
+  tfClampCaret(idx, len) <= len &&
+  tfClampCaret(idx, len) <= idx &&
+  (idx > len || tfClampCaret(idx, len) == idx) &&
+  tfClampCaret(0u32, len) == 0u32 &&
+  tfClampCaret(idx, 0u32) == 0u32
+  proof by bv
+
+// `tfClampCaret` is strictly idempotent across all `U32`.
+law tf_clamp_caret_idempotent(idx: U32, len: U32):
+  tfClampCaret(tfClampCaret(idx, len), len) == tfClampCaret(idx, len)
+  proof by bv
+
+// `tfClampCaret` is monotone non-decreasing in both caret index and text length.
+law tf_clamp_caret_monotone(i1: U32, i2: U32, l1: U32, l2: U32):
+  (i1 > i2 || tfClampCaret(i1, l1) <= tfClampCaret(i2, l1)) &&
+  (l1 > l2 || tfClampCaret(i1, l1) <= tfClampCaret(i1, l2))
+  proof by bv
+
+// Normalized selection endpoints always satisfy `0 <= start <= end <= len` for ALL `U32`.
+law tf_norm_sel_ordered_and_bounded(a: U32, b: U32, len: U32):
+  tfNormSelStart(a, b, len) <= tfNormSelEnd(a, b, len) &&
+  tfNormSelEnd(a, b, len) <= len
+  proof by bv
+
+// Selection normalization is strictly symmetric in anchor/active endpoints `(a, b) == (b, a)`.
+law tf_norm_sel_symmetric(a: U32, b: U32, len: U32):
+  tfNormSelStart(a, b, len) == tfNormSelStart(b, a, len) &&
+  tfNormSelEnd(a, b, len) == tfNormSelEnd(b, a, len)
+  proof by bv
+
+// Collapsed selection (`a == b`) equals `tfClampCaret(a, len)` on both ends, and re-normalizing is idempotent.
+law tf_norm_sel_collapsed_and_idempotent(a: U32, b: U32, len: U32):
+  tfNormSelStart(a, a, len) == tfClampCaret(a, len) &&
+  tfNormSelEnd(a, a, len) == tfClampCaret(a, len) &&
+  tfNormSelStart(tfNormSelStart(a, b, len), tfNormSelEnd(a, b, len), len) == tfNormSelStart(a, b, len) &&
+  tfNormSelEnd(tfNormSelStart(a, b, len), tfNormSelEnd(a, b, len), len) == tfNormSelEnd(a, b, len)
+  proof by bv
+
+// Selected span `end - start` never underflows or exceeds `len`, and Select-All `(0, len)` / `(len, 0)` spans `[0, len]`.
+law tf_norm_sel_span_bounded_and_select_all(a: U32, b: U32, len: U32):
+  (tfNormSelEnd(a, b, len) -% tfNormSelStart(a, b, len)) <= len &&
+  tfNormSelStart(0u32, len, len) == 0u32 &&
+  tfNormSelEnd(0u32, len, len) == len &&
+  tfNormSelStart(len, 0u32, len) == 0u32 &&
+  tfNormSelEnd(len, 0u32, len) == len
+  proof by bv
