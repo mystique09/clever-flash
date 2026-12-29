@@ -52,6 +52,15 @@
   - **WASM Heap:** `91–307 MB` -> **`23.31–23.63 MB` flat** across `6.4M+` VM ops
   - **Health bars:** Base health bar shrinks smoothly (`100% -> 55% -> 25% -> Defeat`); unit hover health bar renders above fighting units; `Audio Ch: 1`, `0` console errors.
 - **Chaos Faction 2 (`chaos_faction_2.swf`, live Chromium WebGL2):**
-  - **Main Menu (`Frame 813`):** `Audio Ch: 1` (was `0`), `62 FPS`
-  - **Character Select (`Frame 839`):** `P1` (`Zack`) renders visibly (`77 FPS`, `Audio Ch: 1`), `nextbutton` advances cleanly past `Frame 839`
-  - **Active Gameplay (`Frame 903`):** **`89–120 FPS`**, flat **`69.63 MB` WASM Heap** across `2.36M` VM ops, `0` `"undefined"` text, `0` WASM/JS/AudioWorklet errors.
+  - **Main Menu (`Frame 813`):** `Audio Ch: 1` (was `0`)
+  - **Deathmatch Character Select (`Frame 839`):** All 6 cards render distinct labels (`P1`–`P6`), right-side-up tooltips dismiss cleanly via `unloadMovie()`, Character Picker shows distinct names (`Zack`, `Dexter`, `Punk`, `Random`, ...) at **`62 FPS`** with **`Filters: 111`** (up from `12 FPS`) and **`Audio Ch: 1`** (up from `0`).
+  - **Survival Active Gameplay (`Frame 903`):** Both fighters stand cleanly on the sidewalk/platforms (fixed `with (target)` built-in clip property lookup + `avm1ClipLocalBounds` `(baseMinX, baseMinY)` / double-scale bug), `ArrowRight`/`ArrowUp`/`ArrowLeft`/`Z`/`X` movement & jumping work smoothly at **`104–120 FPS`**, **`WASM Heap 74.06 MB`**, **`Audio Ch: 1`–`4`**, `0` console/WASM errors.
+
+## 3. Follow-Up Wave Fixes (2026-12-29, `dist/clever_flash.wasm` 2442.2 KB, `dist/clever_flash.exe` 4024.5 KB)
+1. **AVM1 `with (target)` built-in clip property resolution (`src/avm1/vm.clvr`):** Added `avm1WithObjHasProp` so `GetVariable`/`SetVariable`/`ResolveCallTarget` inside `with (target)` resolve `_x`, `_y`, `_xscale`, `_yscale`, `_rotation`, `_alpha`, `_visible`, `_width`, `_height`, `_currentframe`, `_parent`, `text`, and child clips on `target` instead of falling through to `_root`.
+2. **True local origin & non-double-scaled `avm1ClipLocalBounds` (`src/avm1/builtins.clvr`, `src/runtime/vm_bridge.clvr`):** Persisted unscaled `(baseMinX, baseMinY, baseW, baseH)` on `Avm1ClipMirror` so `hitTest`/`getBounds` no longer shift centered platforms/fighters downward or square their scale.
+3. **Per-instance `SwfEditTextOverride` + dynamic GPU slot `0xFC00` (`src/runtime/player.clvr`, `src/runtime/vm_bridge.clvr`):** Keyed overrides by `(parentSpriteUid, depth, charId)` with dead-sprite pruning so shared `DefineEditText` characters (`P1`–`P6`, 50 character picker names, tooltips, multi-player HUDs) render independently.
+4. **Implemented `MovieClip.unloadMovie()` & global `unloadMovie()` (`src/avm1/builtins.clvr`, `src/runtime/vm_bridge.clvr`):** Clears unloaded sprite children & event listeners (`AVM1_CMD_UNLOAD_MOVIE`), fixing stuck/upside-down tooltips.
+5. **Scoped `Sound.stop()` & loop-seam audio fix (`src/avm1/builtins.clvr`, `src/runtime/vm_bridge.clvr`, `src/runtime/player.clvr`):** `new Sound(mc).stop()` now stops only its own channel (`VM_AUD_STOP_CHAN`) instead of `VM_AUD_STOP_ALL`; fixed `wrapAt == 0` exact loop boundary wrap.
+6. **Scissor-boxed dirty-rect WebGL2 filter FBOs & 25-key input (`web/webgl2_renderer.mjs`, `web/app.mjs`, `src/runtime/vm_bridge.clvr`):** Tracks per-group screen-space bbox + per-slot `dirtyRect` to scissor MSAA clears, resolves, blur/shadow/glow passes, and composites (`Filters: 111`: `12 FPS` → `62 FPS`); expanded `keysMask` from 14 to 25 keys (`C/V/T/P/Esc/Q/E/I/J/K/L`).
+

@@ -1057,6 +1057,17 @@ const KEY_CODE_BITS = {
   KeyD:         1 << 11,
   KeyZ:         1 << 12,
   KeyX:         1 << 13,
+  KeyC:         1 << 14,
+  KeyV:         1 << 15,
+  KeyT:         1 << 16,
+  KeyP:         1 << 17,
+  Escape:       1 << 18,
+  KeyQ:         1 << 19,
+  KeyE:         1 << 20,
+  KeyI:         1 << 21,
+  KeyJ:         1 << 22,
+  KeyK:         1 << 23,
+  KeyL:         1 << 24,
 };
 
 const MODIFIER_ONLY_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock"]);
