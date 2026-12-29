@@ -1,0 +1,456 @@
+package clever_flash
+
+import std.strings.fromUtf8Lossy
+import gzip.{INF_WS, errorCode, inflateBlocks, isError}
+import self.core.*
+
+// ============================================================================
+// Pure-CleverLang SWF Bitstream Reader, FWS/CWS Decompressor & Binary Codecs
+// Zero unsafe, zero extern — uses verified `gzip.inflateBlocks`.
+// ============================================================================
+
+data SwfRect(val xMin: I32, val xMax: I32, val yMin: I32, val yMax: I32)
+
+data SwfHeaderBody(
+  val compression: U8,   // 0 = FWS, 1 = CWS, 2 = ZWS
+  val version: U8,
+  val frameRate: F32,
+  val frameCount: U16,
+  val stageRect: SwfRect,
+  val body: Bytes,
+  val tagsStart: U64
+)
+
+// ---- Compact Little-Endian Binary Writer & Reader --------------------------
+
+fun binPushU8(out: &mut Buf<U8>, v: U8) {
+  out.push(v)
+}
+
+fun binPushU16(out: &mut Buf<U8>, v: U16) {
+  out.push((v & 0xFFu16).truncU8())
+  out.push(((v >> 8) & 0xFFu16).truncU8())
+}
+
+fun binPushI16(out: &mut Buf<U8>, v: I16) {
+  binPushU16(out, v.truncU16())
+}
+
+fun binPushU32(out: &mut Buf<U8>, v: U32) {
+  out.push((v & 0xFFu32).truncU8())
+  out.push(((v >> 8) & 0xFFu32).truncU8())
+  out.push(((v >> 16) & 0xFFu32).truncU8())
+  out.push(((v >> 24) & 0xFFu32).truncU8())
+}
+
+fun binPushI32(out: &mut Buf<U8>, v: I32) {
+  binPushU32(out, v.truncU32())
+}
+
+fun binPushU64(out: &mut Buf<U8>, v: U64) {
+  binPushU32(out, (v & 0xFFFFFFFFu64).truncU32())
+  binPushU32(out, ((v >> 32) & 0xFFFFFFFFu64).truncU32())
+}
+
+fun binPushF32(out: &mut Buf<U8>, v: F32) {
+  binPushU32(out, v.toBits())
+}
+
+fun binPatchU32(out: &mut Buf<U8>, offset: U64, v: U32) {
+  if (offset + 4u64 > out.len) { return }
+  out[offset] = (v & 0xFFu32).truncU8()
+  out[offset + 1u64] = ((v >> 8) & 0xFFu32).truncU8()
+  out[offset + 2u64] = ((v >> 16) & 0xFFu32).truncU8()
+  out[offset + 3u64] = ((v >> 24) & 0xFFu32).truncU8()
+}
+
+fun binPushBytes(out: &mut Buf<U8>, slice: &Bytes) {
+  binPushU32(out, slice.len.truncU32())
+  out.append(slice)
+}
+
+fun binPushStr(out: &mut Buf<U8>, s: &String) {
+  val b = s.utf8
+  binPushU16(out, b.len.truncU16())
+  out.append(b)
+}
+
+data BinCursor(val pos: U64)
+
+fun binCurNew(start: U64): BinCursor = BinCursor(start)
+
+fun curReadU8(src: &Bytes, cur: &mut BinCursor): U8 {
+  if (cur.pos >= src.len) { return 0u8 }
+  val v = src[cur.pos]
+  cur = BinCursor(cur.pos + 1u64)
+  v
+}
+
+fun curReadU16(src: &Bytes, cur: &mut BinCursor): U16 {
+  val p = cur.pos
+  if (p + 2u64 > src.len) { cur = BinCursor(src.len); return 0u16 }
+  val v = src[p].toU16() | (src[p + 1u64].toU16() << 8)
+  cur = BinCursor(p + 2u64)
+  v
+}
+
+fun curReadI16(src: &Bytes, cur: &mut BinCursor): I16 =
+  curReadU16(src, cur).truncI16()
+
+fun curReadU32(src: &Bytes, cur: &mut BinCursor): U32 {
+  val p = cur.pos
+  if (p + 4u64 > src.len) { cur = BinCursor(src.len); return 0u32 }
+  val v = src[p].toU32() |
+    (src[p + 1u64].toU32() << 8) |
+    (src[p + 2u64].toU32() << 16) |
+    (src[p + 3u64].toU32() << 24)
+  cur = BinCursor(p + 4u64)
+  v
+}
+
+fun curReadI32(src: &Bytes, cur: &mut BinCursor): I32 =
+  curReadU32(src, cur).truncI32()
+
+fun curReadU64(src: &Bytes, cur: &mut BinCursor): U64 {
+  val lo = curReadU32(src, cur).toU64()
+  val hi = curReadU32(src, cur).toU64()
+  lo | (hi << 32)
+}
+
+fun curReadF32(src: &Bytes, cur: &mut BinCursor): F32 =
+  F32.fromBits(curReadU32(src, cur))
+
+fun curReadStr(src: &Bytes, cur: &mut BinCursor): String {
+  val n = curReadU16(src, cur).toU64()
+  val p = cur.pos
+  if (p + n > src.len) { cur = BinCursor(src.len); return "" }
+  cur = BinCursor(p + n)
+  if (n == 0u64) { "" } else { fromUtf8Lossy(src.sub(p, n)) }
+}
+
+fun curReadBytes(src: &Bytes, cur: &mut BinCursor): Bytes {
+  val n = curReadU32(src, cur).toU64()
+  val p = cur.pos
+  if (p + n > src.len) { cur = BinCursor(src.len); return Bytes() }
+  cur = BinCursor(p + n)
+  var out = Bytes.withCapacity(n)
+  out.append(src.sub(p, n))
+  out
+}
+
+fun u16LeAt(b: &Bytes, pos: U64): U16 {
+  if (pos + 2u64 > b.len) { return 0u16 }
+  b[pos].toU16() | (b[pos + 1u64].toU16() << 8)
+}
+
+fun u32LeAt(b: &Bytes, pos: U64): U32 {
+  if (pos + 4u64 > b.len) { return 0u32 }
+  b[pos].toU32() |
+    (b[pos + 1u64].toU32() << 8) |
+    (b[pos + 2u64].toU32() << 16) |
+    (b[pos + 3u64].toU32() << 24)
+}
+
+fun u64LeAt(b: &Bytes, pos: U64): U64 {
+  if (pos + 8u64 > b.len) { return 0u64 }
+  u32LeAt(b, pos).toU64() | (u32LeAt(b, pos + 4u64).toU64() << 32u64)
+}
+
+// ---- MSB-First SWF Bitstream Reader ----------------------------------------
+
+data BitReader(val bytePos: U64, val bitOffset: U32)
+
+fun bitReaderAt(pos: U64): BitReader = BitReader(pos, 0u32)
+
+fun brAlign(br: &mut BitReader) {
+  if (br.bitOffset > 0u32) {
+    br = BitReader(br.bytePos + 1u64, 0u32)
+  }
+}
+
+fun brReadUB(src: &Bytes, br: &mut BitReader, nBits: U32): U32 {
+  if (nBits == 0u32) { return 0u32 }
+  var rem = nBits
+  var bp = br.bytePos
+  var bo = br.bitOffset
+  var acc = 0u32
+  while (rem > 0u32 && bp < src.len) decreases (rem) {
+    val avail = 8u32 - bo
+    val take = if (rem < avail) { rem } else { avail }
+    val shift = avail - take
+    val mask = (1u32 << take) - 1u32
+    val bits = (src[bp].toU32() >> shift) & mask
+    acc = (acc << take) | bits
+    rem = rem - take
+    bo = bo + take
+    if (bo >= 8u32) {
+      bo = 0u32
+      bp = bp + 1u64
+    }
+  }
+  br = BitReader(bp, bo)
+  acc
+}
+
+fun brReadSB(src: &Bytes, br: &mut BitReader, nBits: U32): I32 {
+  if (nBits == 0u32) { return 0i32 }
+  val u = brReadUB(src, br, nBits)
+  signExtendU32(u, nBits)
+}
+
+fun brReadFB(src: &Bytes, br: &mut BitReader, nBits: U32): F32 {
+  val s = brReadSB(src, br, nBits)
+  s.toF32() / 65536.0f32
+}
+
+fun brReadU8(src: &Bytes, br: &mut BitReader): U8 {
+  brAlign(br)
+  if (br.bytePos >= src.len) { return 0u8 }
+  val v = src[br.bytePos]
+  br = BitReader(br.bytePos + 1u64, 0u32)
+  v
+}
+
+fun brReadU16Le(src: &Bytes, br: &mut BitReader): U16 {
+  brAlign(br)
+  val p = br.bytePos
+  if (p + 2u64 > src.len) { br = BitReader(src.len, 0u32); return 0u16 }
+  val v = src[p].toU16() | (src[p + 1u64].toU16() << 8)
+  br = BitReader(p + 2u64, 0u32)
+  v
+}
+
+fun brReadU32Le(src: &Bytes, br: &mut BitReader): U32 {
+  brAlign(br)
+  val p = br.bytePos
+  if (p + 4u64 > src.len) { br = BitReader(src.len, 0u32); return 0u32 }
+  val v = src[p].toU32() |
+    (src[p + 1u64].toU32() << 8) |
+    (src[p + 2u64].toU32() << 16) |
+    (src[p + 3u64].toU32() << 24)
+  br = BitReader(p + 4u64, 0u32)
+  v
+}
+
+fun brReadRgb(src: &Bytes, br: &mut BitReader): SwfRgba {
+  val r = brReadU8(src, br)
+  val g = brReadU8(src, br)
+  val b = brReadU8(src, br)
+  SwfRgba(r, g, b, 255u8)
+}
+
+fun brReadRgba(src: &Bytes, br: &mut BitReader): SwfRgba {
+  val r = brReadU8(src, br)
+  val g = brReadU8(src, br)
+  val b = brReadU8(src, br)
+  val a = brReadU8(src, br)
+  SwfRgba(r, g, b, a)
+}
+
+fun brReadCStr(src: &Bytes, br: &mut BitReader, limit: U64): String {
+  brAlign(br)
+  val start = br.bytePos
+  val endLim = if (limit < src.len) { limit } else { src.len }
+  var p = start
+  while (p < endLim && src[p] != 0u8) decreases (endLim - p) {
+    p = p + 1u64
+  }
+  val len = p - start
+  val nextPos = if (p < endLim) { p + 1u64 } else { endLim }
+  br = BitReader(nextPos, 0u32)
+  if (len == 0u64) { return "" }
+  fromUtf8Lossy(src.sub(start, len))
+}
+
+fun brSkipBytes(br: &mut BitReader, n: U64, limit: U64) {
+  brAlign(br)
+  val nextPos = br.bytePos + n
+  br = BitReader(if (nextPos < limit) { nextPos } else { limit }, 0u32)
+}
+
+fun brReadRect(src: &Bytes, br: &mut BitReader): SwfRect {
+  brAlign(br)
+  val nbits = brReadUB(src, br, 5u32)
+  val xMin = brReadSB(src, br, nbits)
+  val xMax = brReadSB(src, br, nbits)
+  val yMin = brReadSB(src, br, nbits)
+  val yMax = brReadSB(src, br, nbits)
+  brAlign(br)
+  SwfRect(xMin, xMax, yMin, yMax)
+}
+
+// Reads a Flash MATRIX converting twips translation into pixel coordinates (twips / 20.0).
+fun brReadMatrixPx(src: &Bytes, br: &mut BitReader): Affine2D {
+  brAlign(br)
+  var a = 1.0f32
+  var b = 0.0f32
+  var c = 0.0f32
+  var d = 1.0f32
+  if (brReadUB(src, br, 1u32) != 0u32) {
+    val nScale = brReadUB(src, br, 5u32)
+    a = brReadFB(src, br, nScale)
+    d = brReadFB(src, br, nScale)
+  }
+  if (brReadUB(src, br, 1u32) != 0u32) {
+    val nRot = brReadUB(src, br, 5u32)
+    b = brReadFB(src, br, nRot)
+    c = brReadFB(src, br, nRot)
+  }
+  val nTrans = brReadUB(src, br, 5u32)
+  val tx = brReadSB(src, br, nTrans).toF32() / 20.0f32
+  val ty = brReadSB(src, br, nTrans).toF32() / 20.0f32
+  brAlign(br)
+  Affine2D(a, b, c, d, tx, ty)
+}
+
+// Reads a Flash CXFORM or CXFORMWITHALPHA in exact 8.8 fixed-point.
+fun brReadCxform(src: &Bytes, br: &mut BitReader, withAlpha: Bool): SwfCxform {
+  brAlign(br)
+  val hasAdd = brReadUB(src, br, 1u32) != 0u32
+  val hasMul = brReadUB(src, br, 1u32) != 0u32
+  val nBits = brReadUB(src, br, 4u32)
+  var rm = 256i16
+  var gm = 256i16
+  var bm = 256i16
+  var am = 256i16
+  if (hasMul) {
+    rm = clampI16I32(brReadSB(src, br, nBits))
+    gm = clampI16I32(brReadSB(src, br, nBits))
+    bm = clampI16I32(brReadSB(src, br, nBits))
+    if (withAlpha) {
+      am = clampI16I32(brReadSB(src, br, nBits))
+    }
+  }
+  var ra = 0i16
+  var ga = 0i16
+  var ba = 0i16
+  var aa = 0i16
+  if (hasAdd) {
+    ra = clampI16I32(brReadSB(src, br, nBits))
+    ga = clampI16I32(brReadSB(src, br, nBits))
+    ba = clampI16I32(brReadSB(src, br, nBits))
+    if (withAlpha) {
+      aa = clampI16I32(brReadSB(src, br, nBits))
+    }
+  }
+  brAlign(br)
+  SwfCxform(rm, gm, bm, am, ra, ga, ba, aa)
+}
+
+fun brSkipFilterList(src: &Bytes, br: &mut BitReader, limit: U64) {
+  val endLim = if (limit < src.len) { limit } else { src.len }
+  if (br.bytePos >= endLim) { return }
+  val count = brReadU8(src, br).toU64()
+  for (fi in 0u64 until count) {
+    if (br.bytePos >= endLim) { break }
+    val fid = brReadU8(src, br)
+    if (fid == 0u8) { brSkipBytes(br, 23u64, endLim) }
+    else if (fid == 1u8) { brSkipBytes(br, 9u64, endLim) }
+    else if (fid == 2u8) { brSkipBytes(br, 15u64, endLim) }
+    else if (fid == 3u8) { brSkipBytes(br, 27u64, endLim) }
+    else if (fid == 4u8 || fid == 7u8) {
+      val nc = brReadU8(src, br).toU64()
+      brSkipBytes(br, nc * 5u64 + 19u64, endLim)
+    } else if (fid == 5u8) {
+      val mx = brReadU8(src, br).toU64()
+      val my = brReadU8(src, br).toU64()
+      brSkipBytes(br, mx * my * 4u64 + 13u64, endLim)
+    } else if (fid == 6u8) { brSkipBytes(br, 80u64, endLim) }
+    else { br = BitReader(endLim, 0u32); break }
+  }
+}
+
+// ---- Zlib Inflate Helper & SWF Header/Body Decompressor --------------------
+
+fun inflateZlibRange(src: &Bytes, start: U64, end: U64, expectedOut: U64): Bytes? {
+  if (start + 2u64 >= end || end > src.len) { return null }
+  val flg = src[start + 1u64]
+  val dStart = if ((flg & 0x20u8) != 0u8) { start + 6u64 } else { start + 2u64 }
+  if (dStart >= end) { return null }
+  val dEnd = if (end >= dStart + 4u64) { end - 4u64 } else { end }
+  val outCap = if (expectedOut > 0u64) { expectedOut + 2048u64 } else { 65536u64 }
+  var out = Bytes.zeros(outCap)
+  var ws = Bytes.zeros(INF_WS)
+  val n = inflateBlocks(out, src, dStart, dEnd, ws, 32768u64)
+  if (!isError(n)) {
+    var trimmed = Bytes.withCapacity(n)
+    trimmed.append(out.sub(0u64, n))
+    return trimmed
+  }
+  var ws2 = Bytes.zeros(INF_WS)
+  val n2 = inflateBlocks(out, src, dStart, end, ws2, 32768u64)
+  if (isError(n2)) { return null }
+  var trimmed2 = Bytes.withCapacity(n2)
+  trimmed2.append(out.sub(0u64, n2))
+  trimmed2
+}
+
+fun parseSwfHeaderAndBody(raw: &Bytes): Result<SwfHeaderBody, String> {
+  if (raw.len < 16u64) { return Err("SWF too short (< 16 bytes)") }
+  val c0 = raw[0]
+  val c1 = raw[1]
+  val c2 = raw[2]
+  if (c1 != 87u8 || c2 != 83u8) { return Err("invalid SWF magic (expected ?WS)") }
+  val version = raw[3]
+  val fileLen = u32LeAt(raw, 4u64).toU64()
+  if (fileLen < 12u64 || fileLen > 134217728u64) {
+    return Err("SWF uncompressed length out of range: $fileLen")
+  }
+  val bodyLen = fileLen - 8u64
+
+  var comp = 0u8
+  var body = Bytes()
+  if (c0 == 70u8) {
+    // 'FWS' uncompressed
+    comp = 0u8
+    val take = if (raw.len >= 8u64 + bodyLen) { bodyLen } else { raw.len - 8u64 }
+    var tmp = Bytes.withCapacity(take)
+    tmp.append(raw.sub(8u64, take))
+    body = tmp
+  } else if (c0 == 67u8) {
+    // 'CWS' zlib-compressed
+    comp = 1u8
+    if (raw.len < 14u64) { return Err("truncated CWS stream") }
+    val flg = raw[9]
+    val dStart = if ((flg & 0x20u8) != 0u8) { 14u64 } else { 10u64 }
+    val dEnd = if (raw.len >= 4u64) { raw.len - 4u64 } else { raw.len }
+    if (dStart >= dEnd) { return Err("empty CWS deflate payload") }
+    var out = Bytes.zeros(bodyLen + 256u64)
+    var ws = Bytes.zeros(INF_WS)
+    val n = inflateBlocks(out, raw, dStart, dEnd, ws, 32768u64)
+    if (isError(n)) {
+      var ws2 = Bytes.zeros(INF_WS)
+      val n2 = inflateBlocks(out, raw, dStart, raw.len, ws2, 32768u64)
+      if (isError(n2)) {
+        return Err("CWS inflate failed (code ${errorCode(n)})")
+      }
+      var trimmed2 = Bytes.withCapacity(n2)
+      trimmed2.append(out.sub(0u64, n2))
+      body = trimmed2
+    } else {
+      var trimmed = Bytes.withCapacity(n)
+      trimmed.append(out.sub(0u64, n))
+      body = trimmed
+    }
+  } else if (c0 == 90u8) {
+    // 'ZWS' LZMA1-compressed (SWF v13+):
+    //   [0..2]="ZWS", [3]=ver, [4..7]=uncompLen, [8..11]=compLen, [12]=props, [13..16]=dictSize, [17..]=LZMA stream
+    comp = 2u8
+    if (raw.len < 22u64) { return Err("truncated ZWS stream") }
+    val propsByte = raw[12]
+    val zRes = lzmaDecompressRaw(raw, propsByte, 17u64, raw.len, bodyLen)
+    when (zRes) {
+      is Ok -> { body = zRes.value.share() }
+      is Err -> { return Err("ZWS LZMA decompress failed: ${zRes.error.share()}") }
+    }
+  } else {
+    return Err("unsupported SWF signature prefix byte $c0")
+  }
+
+  var br = bitReaderAt(0u64)
+  val stageRect = brReadRect(body, br)
+  val fpsFixed = brReadU16Le(body, br)
+  val frameRate = if (fpsFixed == 0u16) { 24.0f32 } else { fpsFixed.toF32() / 256.0f32 }
+  val frameCount = brReadU16Le(body, br)
+  Ok(SwfHeaderBody(comp, version, frameRate, frameCount, stageRect, body, br.bytePos))
+}

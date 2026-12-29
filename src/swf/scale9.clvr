@@ -1,0 +1,391 @@
+package clever_flash
+
+import self.core.*
+
+// ============================================================================
+// Pure-CleverLang SWF 9-Slice Scaling (`DefineScalingGrid` Tag 78 +
+// `DisplayObject.scale9Grid`)
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Preserves 1:1 crisp corner geometry when stretching UI panels, buttons,
+// dialog boxes, and rounded frames along X and/or Y:
+//   - Zone 0 (`[bMin .. gMin]`): unscaled left/top corner anchored to `bMin * s`
+//   - Zone 1 (`[gMin .. gMax]`): linearly stretched center slice
+//   - Zone 2 (`[gMax .. bMax]`): unscaled right/bottom corner anchored to `bMax * s`
+//   - Degenerate small scales (`targetSpan < leftCorner + rightCorner`):
+//     proportionally shrinks corners so corners NEVER invert or self-intersect!
+// ============================================================================
+
+const TAG_DEFINE_SCALING_GRID: U16 = 78u16
+
+// ---- 1. Pure BV-Provable Integer 9-Slice Mapper ----------------------------
+//
+// Maps `x in [0, bMax]` through the 3-zone 9-slice grid `[0..gMin]`,
+// `[gMin..gMax]`, `[gMax..bMax]` onto `[0, targetMax]`.
+//
+// Provable BV invariants when `gMin <= gMax <= bMax` and
+// `targetMax >= gMin + (bMax - gMax)`:
+//   - Bounded:   `scale9MapCoordU32(x, gMin, gMax, bMax, targetMax) <= targetMax`
+//   - Monotone:  `x1 <= x2 => f(x1) <= f(x2)`
+//   - Endpoints: `f(0) == 0`, `f(gMin) == gMin`,
+//                `f(gMax) == targetMax - (bMax - gMax)`, `f(bMax) == targetMax`
+//   - Left 1:1:  `x <= gMin => f(x) == x`
+//   - Right 1:1: `gMax <= x <= bMax => f(x) == targetMax - (bMax - x)`
+fun scale9MapCoordU32(x: U32, gMin: U32, gMax: U32, bMax: U32, targetMax: U32): U32 =
+  if (gMin > gMax || gMax > bMax) {
+    if (x <= targetMax) { x } else { targetMax }
+  } else {
+    val rightW = bMax -% gMax
+    val cornerSum = gMin +% rightW
+    if (targetMax < cornerSum) {
+      if (x <= targetMax) { x } else { targetMax }
+    } else if (x <= gMin) {
+      x
+    } else if (x >= bMax) {
+      targetMax
+    } else if (x >= gMax) {
+      targetMax -% (bMax -% x)
+    } else {
+      val centerSrc = gMax -% gMin
+      val centerDst = targetMax -% cornerSum
+      val dx = x -% gMin
+      val raw = if (centerSrc == 0u32) {
+        0u32
+      } else if (dx <= 65535u32 && centerDst <= 65535u32) {
+        (dx *% centerDst) / centerSrc
+      } else {
+        ((dx.toU64() *% centerDst.toU64()) / centerSrc.toU64()).truncU32()
+      }
+      val mapped = if (raw <= centerDst) { raw } else { centerDst }
+      gMin +% mapped
+    }
+  }
+
+// ---- 2. Tag 78 (`DefineScalingGrid`) Data & Parser -------------------------
+
+data SwfScalingGridTag(
+  val charId: U16,
+  val minX: F32,
+  val minY: F32,
+  val maxX: F32,
+  val maxY: F32
+)
+
+fun scale9IsValidGrid(grid: &SwfScalingGridTag): Bool =
+  grid.maxX > grid.minX || grid.maxY > grid.minY
+
+fun scale9FindGridForChar(grids: &Buf<SwfScalingGridTag>, charId: U16): U64 {
+  for (i in 0u64 until grids.len) {
+    if (grids[i].charId == charId) { return i }
+  }
+  grids.len
+}
+
+// Parses SWF Tag 78 (`DefineScalingGrid`): `CharacterId: U16` + `Splitter: RECT`
+// converting SWF twips (1/20 px) directly into pixel coordinates.
+fun parseDefineScalingGridTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfScalingGridTag {
+  val tagEnd = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart + 2u64 > tagEnd) {
+    return SwfScalingGridTag(0u16, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  }
+  var br = bitReaderAt(tagStart)
+  val charId = brReadU16Le(src, br)
+  if (br.bytePos >= tagEnd) {
+    return SwfScalingGridTag(charId, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  }
+  val rect = brReadRect(src, br)
+  var minX = rect.xMin.toF32() / 20.0f32
+  var maxX = rect.xMax.toF32() / 20.0f32
+  var minY = rect.yMin.toF32() / 20.0f32
+  var maxY = rect.yMax.toF32() / 20.0f32
+  if (minX > maxX) {
+    val tmp = minX
+    minX = maxX
+    maxX = tmp
+  }
+  if (minY > maxY) {
+    val tmp = minY
+    minY = maxY
+    maxY = tmp
+  }
+  SwfScalingGridTag(charId, minX, minY, maxX, maxY)
+}
+
+// ---- 3. Floating-Point 9-Slice Axis Mapper ---------------------------------
+
+private fun s9AbsF32(v: F32): F32 = if (v < 0.0f32) { 0.0f32 - v } else { v }
+private fun s9MinF32(a: F32, b: F32): F32 = if (a < b) { a } else { b }
+private fun s9MaxF32(a: F32, b: F32): F32 = if (a > b) { a } else { b }
+private fun s9ClampF32(v: F32, lo: F32, hi: F32): F32 =
+  if (v < lo) { lo } else if (v > hi) { hi } else { v }
+
+private fun scale9MapAxisPos(
+  v: F32,
+  bMin: F32,
+  bMax: F32,
+  gMinIn: F32,
+  gMaxIn: F32,
+  absScale: F32
+): F32 {
+  val span = bMax - bMin
+  if (span <= 0.00001f32 || absScale <= 0.00001f32) {
+    return v * absScale
+  }
+  val gLo = if (gMinIn <= gMaxIn) { gMinIn } else { gMaxIn }
+  val gHi = if (gMinIn <= gMaxIn) { gMaxIn } else { gMinIn }
+  val gMin = s9ClampF32(gLo, bMin, bMax)
+  val gMax = s9ClampF32(gHi, gMin, bMax)
+
+  val outMin = bMin * absScale
+  val outMax = bMax * absScale
+  val targetSpan = span * absScale
+  val leftW = gMin - bMin
+  val rightW = bMax - gMax
+  val corners = leftW + rightW
+  val centerSrc = gMax - gMin
+
+  // Degenerate small scale: target span is smaller than combined corner widths.
+  // Proportionally shrink both corners so they meet cleanly without inversion!
+  if (corners > 0.00001f32 && targetSpan < corners) {
+    val k = targetSpan / corners
+    val split = outMin + leftW * k
+    if (v <= gMin) {
+      return outMin + (v - bMin) * k
+    } else if (v >= gMax) {
+      return outMax - (bMax - v) * k
+    } else {
+      return split
+    }
+  }
+
+  // Standard 3-zone 9-slice mapping (`targetSpan >= leftW + rightW`)
+  if (v <= gMin) {
+    outMin + (v - bMin)
+  } else if (v >= gMax) {
+    outMax - (bMax - v)
+  } else if (centerSrc <= 0.00001f32) {
+    outMin + leftW
+  } else {
+    val centerDst = targetSpan - corners
+    val t = (v - gMin) / centerSrc
+    (outMin + leftW) + t * centerDst
+  }
+}
+
+// Maps a single local-space coordinate `v` along an axis with shape bounds
+// `[bMin, bMax]`, 9-slice inner grid `[gMin, gMax]`, and target axis scale `scale`.
+// Handles degenerate small scales via proportional corner shrink (never inverts)
+// and negative scales via mirrored 9-slice projection.
+fun scale9MapAxis(v: F32, bMin: F32, bMax: F32, gMin: F32, gMax: F32, scale: F32): F32 {
+  if (scale < 0.0f32) {
+    0.0f32 - scale9MapAxisPos(v, bMin, bMax, gMin, gMax, 0.0f32 - scale)
+  } else {
+    scale9MapAxisPos(v, bMin, bMax, gMin, gMax, scale)
+  }
+}
+
+// ---- 4. `CompiledShape` Loop-Blinn 9-Slice Transformer ---------------------
+
+private fun s9CloneGradStops(stops: &Buf<SwfGradStop>): Buf<SwfGradStop> {
+  var out = Buf<SwfGradStop>.withCapacity(stops.len)
+  for (i in 0u64 until stops.len) {
+    out.push(stops[i])
+  }
+  out
+}
+
+private fun s9ScaleFillStyle(fill: &SwfFillStyle, sx: F32, sy: F32): SwfFillStyle {
+  val stops = s9CloneGradStops(fill.stops)
+  if (fill.kind == FILL_SOLID) {
+    return SwfFillStyle(
+      fill.kind, fill.spread, fill.solid, fill.matrix,
+      stops, fill.focalPoint, fill.bitmapId, fill.bitmapClipped
+    )
+  }
+  val scaleMat = Affine2D(sx, 0.0f32, 0.0f32, sy, 0.0f32, 0.0f32)
+  val scaledMat = affineMul(scaleMat, fill.matrix)
+  SwfFillStyle(
+    fill.kind, fill.spread, fill.solid, scaledMat,
+    stops, fill.focalPoint, fill.bitmapId, fill.bitmapClipped
+  )
+}
+
+// Scales a pre-inverted fill matrix (`localPx -> grad/bitmap space`) cleanly
+// by pre-multiplying with `diag(1/sx, 1/sy)` (`newInv = oldInv * S^-1`).
+private fun s9ScaleInvFillMatrix(invMat: &Affine2D, fillKind: U8, sx: F32, sy: F32): Affine2D {
+  if (fillKind == FILL_SOLID) {
+    return affineIdentity()
+  }
+  val invSx = if (s9AbsF32(sx) > 0.0001f32) { 1.0f32 / sx } else { 1.0f32 }
+  val invSy = if (s9AbsF32(sy) > 0.0001f32) { 1.0f32 / sy } else { 1.0f32 }
+  val invScale = Affine2D(invSx, 0.0f32, 0.0f32, invSy, 0.0f32, 0.0f32)
+  affineMul(invMat, invScale)
+}
+
+private fun s9ResolveShapeBounds(
+  shape: &CompiledShape,
+  bMinX: &mut F32,
+  bMinY: &mut F32,
+  bMaxX: &mut F32,
+  bMaxY: &mut F32
+) {
+  if (shape.boundsMaxX > shape.boundsMinX && shape.boundsMaxY > shape.boundsMinY) {
+    bMinX = shape.boundsMinX
+    bMinY = shape.boundsMinY
+    bMaxX = shape.boundsMaxX
+    bMaxY = shape.boundsMaxY
+    return
+  }
+  var has = false
+  var mnX = 0.0f32
+  var mxX = 0.0f32
+  var mnY = 0.0f32
+  var mxY = 0.0f32
+  for (li in 0u64 until shape.layers.len) {
+    val ly = shape.layers[li].share()
+    for (fi in 0u64 until ly.fills.len) {
+      val fb = ly.fills[fi].share()
+      var vi = 0u64
+      while (vi + 3u64 < fb.verts.len) decreases (fb.verts.len - vi) {
+        val x = fb.verts[vi]
+        val y = fb.verts[vi + 1u64]
+        if (!has) { mnX = x; mxX = x; mnY = y; mxY = y; has = true }
+        else {
+          mnX = s9MinF32(mnX, x); mxX = s9MaxF32(mxX, x)
+          mnY = s9MinF32(mnY, y); mxY = s9MaxF32(mxY, y)
+        }
+        vi = vi + 4u64
+      }
+    }
+    for (si in 0u64 until ly.strokes.len) {
+      val sb = ly.strokes[si].share()
+      var vi = 0u64
+      while (vi + 1u64 < sb.verts.len) decreases (sb.verts.len - vi) {
+        val x = sb.verts[vi]
+        val y = sb.verts[vi + 1u64]
+        if (!has) { mnX = x; mxX = x; mnY = y; mxY = y; has = true }
+        else {
+          mnX = s9MinF32(mnX, x); mxX = s9MaxF32(mxX, x)
+          mnY = s9MinF32(mnY, y); mxY = s9MaxF32(mxY, y)
+        }
+        vi = vi + 2u64
+      }
+    }
+  }
+  bMinX = if (shape.boundsMaxX > shape.boundsMinX) { shape.boundsMinX } else { mnX }
+  bMaxX = if (shape.boundsMaxX > shape.boundsMinX) { shape.boundsMaxX } else { mxX }
+  bMinY = if (shape.boundsMaxY > shape.boundsMinY) { shape.boundsMinY } else { mnY }
+  bMaxY = if (shape.boundsMaxY > shape.boundsMinY) { shape.boundsMaxY } else { mxY }
+}
+
+// Transforms a compiled Loop-Blinn `CompiledShape` through a 9-slice grid at
+// scale `(sx, sy)`, preserving exact Loop-Blinn `(u, v)` curve coordinates,
+// recomputing cover bounding boxes, and cleanly adjusting fill inverse matrices.
+fun compileShapeWithScale9(
+  shape: &CompiledShape,
+  grid: &SwfScalingGridTag,
+  sx: F32,
+  sy: F32
+): CompiledShape {
+  var bMinX = 0.0f32
+  var bMinY = 0.0f32
+  var bMaxX = 0.0f32
+  var bMaxY = 0.0f32
+  s9ResolveShapeBounds(shape, bMinX, bMinY, bMaxX, bMaxY)
+
+  val gMinX = grid.minX
+  val gMaxX = grid.maxX
+  val gMinY = grid.minY
+  val gMaxY = grid.maxY
+
+  var outLayers = Buf<CompiledLayer>.withCapacity(shape.layers.len)
+  var totalTris = 0u32
+  var totalCurves = 0u32
+  var memBytes = 128u64
+
+  for (li in 0u64 until shape.layers.len) {
+    val ly = shape.layers[li].share()
+    var outFills = Buf<CompiledFillBatch>.withCapacity(ly.fills.len)
+    for (fi in 0u64 until ly.fills.len) {
+      val fb = ly.fills[fi].share()
+      var newVerts = Buf<F32>.withCapacity(fb.verts.len)
+      var hasB = false
+      var fMinX = 0.0f32
+      var fMaxX = 0.0f32
+      var fMinY = 0.0f32
+      var fMaxY = 0.0f32
+
+      var vi = 0u64
+      while (vi + 3u64 < fb.verts.len) decreases (fb.verts.len - vi) {
+        val nx = scale9MapAxis(fb.verts[vi], bMinX, bMaxX, gMinX, gMaxX, sx)
+        val ny = scale9MapAxis(fb.verts[vi + 1u64], bMinY, bMaxY, gMinY, gMaxY, sy)
+        val nu = fb.verts[vi + 2u64]
+        val nv = fb.verts[vi + 3u64]
+        newVerts.push(nx)
+        newVerts.push(ny)
+        newVerts.push(nu)
+        newVerts.push(nv)
+        if (!hasB) {
+          fMinX = nx; fMaxX = nx; fMinY = ny; fMaxY = ny; hasB = true
+        } else {
+          fMinX = s9MinF32(fMinX, nx); fMaxX = s9MaxF32(fMaxX, nx)
+          fMinY = s9MinF32(fMinY, ny); fMaxY = s9MaxF32(fMaxY, ny)
+        }
+        vi = vi + 4u64
+      }
+
+      val covMinX = if (hasB) { fMinX - 1.5f32 } else { 0.0f32 }
+      val covMinY = if (hasB) { fMinY - 1.5f32 } else { 0.0f32 }
+      val covMaxX = if (hasB) { fMaxX + 1.5f32 } else { 0.0f32 }
+      val covMaxY = if (hasB) { fMaxY + 1.5f32 } else { 0.0f32 }
+      val newFill = s9ScaleFillStyle(fb.fill, sx, sy)
+      val newInvMat = s9ScaleInvFillMatrix(fb.invFillMat, fb.fill.kind, sx, sy)
+
+      totalTris = totalTris + fb.triCount
+      totalCurves = totalCurves + fb.curveCount
+      memBytes = memBytes + (newVerts.len * 4u64) + 128u64
+      outFills.push(CompiledFillBatch(
+        newFill, newInvMat,
+        covMinX, covMinY, covMaxX, covMaxY,
+        fb.triCount, fb.curveCount, newVerts
+      ))
+    }
+
+    var outStrokes = Buf<CompiledStrokeBatch>.withCapacity(ly.strokes.len)
+    for (si in 0u64 until ly.strokes.len) {
+      val sb = ly.strokes[si].share()
+      var newVerts = Buf<F32>.withCapacity(sb.verts.len)
+      var vi = 0u64
+      while (vi + 1u64 < sb.verts.len) decreases (sb.verts.len - vi) {
+        val nx = scale9MapAxis(sb.verts[vi], bMinX, bMaxX, gMinX, gMaxX, sx)
+        val ny = scale9MapAxis(sb.verts[vi + 1u64], bMinY, bMaxY, gMinY, gMaxY, sy)
+        newVerts.push(nx)
+        newVerts.push(ny)
+        vi = vi + 2u64
+      }
+      totalTris = totalTris + sb.triCount
+      memBytes = memBytes + (newVerts.len * 4u64) + 64u64
+      outStrokes.push(CompiledStrokeBatch(sb.color, sb.widthPx, sb.triCount, newVerts))
+    }
+
+    outLayers.push(CompiledLayer(outFills, outStrokes))
+  }
+
+  val mappedX0 = scale9MapAxis(bMinX, bMinX, bMaxX, gMinX, gMaxX, sx)
+  val mappedX1 = scale9MapAxis(bMaxX, bMinX, bMaxX, gMinX, gMaxX, sx)
+  val mappedY0 = scale9MapAxis(bMinY, bMinY, bMaxY, gMinY, gMaxY, sy)
+  val mappedY1 = scale9MapAxis(bMaxY, bMinY, bMaxY, gMinY, gMaxY, sy)
+
+  CompiledShape(
+    shape.charId,
+    s9MinF32(mappedX0, mappedX1),
+    s9MinF32(mappedY0, mappedY1),
+    s9MaxF32(mappedX0, mappedX1),
+    s9MaxF32(mappedY0, mappedY1),
+    shape.usesNonZeroWinding,
+    totalTris,
+    totalCurves,
+    memBytes,
+    outLayers
+  )
+}

@@ -1,0 +1,277 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+
+// ============================================================================
+// Compact Binary GPU Command Buffer (`CFGR` v3)
+//
+// Shared byte-for-byte between Desktop Direct3D 11 (`host/src/cf_d3d11.c`)
+// and Browser WebGL2 (`web/webgl2_renderer.mjs`).
+//
+// Upload-once, draw-by-handle design:
+// - `CMD_UPLOAD_SHAPE` / `CMD_UPLOAD_TEXTURE_*` fire lazily on first use.
+// - `CMD_EVICT_SHAPE` / `CMD_EVICT_TEXTURE` enforce strict LRU VRAM/RAM caps.
+// - `CMD_DRAW_SHAPE` is only 60 bytes per placed DisplayObject per frame!
+// - v2 adds `CMD_SET_BLEND` (9), `CMD_FILTER_BEGIN` (10), `CMD_FILTER_END` (11),
+//   and `CMD_STAGE3D_STREAM` (12, carrying raw `CF3D` v1 bytes).
+// - v3 extends `CMD_FILTER_END` with `FILTER_CONVOLUTION` (5),
+//   `FILTER_DISPLACEMENT` (6), `FILTER_GRADIENT_GLOW` (7), and
+//   `FILTER_GRADIENT_BEVEL` (8).
+// ============================================================================
+
+const CFGR_MAGIC: U32            = 0x52474643u32 // "CFGR" LE
+const CFGR_VERSION: U16          = 3u16
+
+const CMD_CLEAR: U8              = 1u8
+const CMD_UPLOAD_TEX_RGBA: U8    = 2u8
+const CMD_UPLOAD_TEX_JPEG: U8    = 3u8
+const CMD_EVICT_TEX: U8          = 4u8
+const CMD_UPLOAD_SHAPE: U8       = 5u8
+const CMD_EVICT_SHAPE: U8        = 6u8
+const CMD_DRAW_SHAPE: U8         = 7u8
+const CMD_CLIP_POP: U8           = 8u8
+const CMD_SET_BLEND: U8          = 9u8
+const CMD_FILTER_BEGIN: U8       = 10u8
+const CMD_FILTER_END: U8         = 11u8
+const CMD_STAGE3D_STREAM: U8     = 12u8
+const CMD_END: U8                = 0xFFu8
+
+fun cmdBeginFrame(stageMinX: F32, stageMinY: F32, stageW: F32, stageH: F32): Buf<U8> {
+  var out = Bytes.withCapacity(4096u64)
+  binPushU32(out, CFGR_MAGIC)
+  binPushU16(out, CFGR_VERSION)
+  binPushU16(out, 0u16)
+  binPushF32(out, stageMinX)
+  binPushF32(out, stageMinY)
+  binPushF32(out, stageW)
+  binPushF32(out, stageH)
+  out
+}
+
+fun cmdClear(out: &mut Buf<U8>, col: SwfRgba) {
+  binPushU8(out, CMD_CLEAR)
+  binPushU8(out, col.r)
+  binPushU8(out, col.g)
+  binPushU8(out, col.b)
+  binPushU8(out, col.a)
+}
+
+fun cmdUploadTexRgba(out: &mut Buf<U8>, texId: U16, w: U16, h: U16, rgba: &Bytes) {
+  binPushU8(out, CMD_UPLOAD_TEX_RGBA)
+  binPushU16(out, texId)
+  binPushU16(out, w)
+  binPushU16(out, h)
+  binPushU32(out, rgba.len.truncU32())
+  out.append(rgba)
+}
+
+fun cmdUploadTexJpeg(out: &mut Buf<U8>, texId: U16, w: U16, h: U16, jpeg: &Bytes, alpha: &Bytes) {
+  binPushU8(out, CMD_UPLOAD_TEX_JPEG)
+  binPushU16(out, texId)
+  binPushU16(out, w)
+  binPushU16(out, h)
+  binPushU32(out, jpeg.len.truncU32())
+  binPushU32(out, alpha.len.truncU32())
+  out.append(jpeg)
+  out.append(alpha)
+}
+
+fun cmdEvictTex(out: &mut Buf<U8>, texId: U16) {
+  binPushU8(out, CMD_EVICT_TEX)
+  binPushU16(out, texId)
+}
+
+fun cmdUploadShape(out: &mut Buf<U8>, shape: &CompiledShape) {
+  binPushU8(out, CMD_UPLOAD_SHAPE)
+  binPushU16(out, shape.charId)
+  val flags = if (shape.usesNonZeroWinding) { 1u8 } else { 0u8 }
+  binPushU8(out, flags)
+  binPushU16(out, shape.layers.len.truncU16())
+
+  for (li in 0u64 until shape.layers.len) {
+    val layer = shape.layers[li].share()
+    binPushU16(out, layer.fills.len.truncU16())
+    for (fi in 0u64 until layer.fills.len) {
+      val fb = layer.fills[fi].share()
+      binPushU8(out, fb.fill.kind)
+      binPushU8(out, fb.fill.spread)
+      val bFlags = if (fb.fill.bitmapClipped) { 1u8 } else { 0u8 }
+      binPushU8(out, bFlags)
+      val stopCnt = if (fb.fill.stops.len > 16u64) { 16u8 } else { fb.fill.stops.len.truncU8() }
+      binPushU8(out, stopCnt)
+      binPushU16(out, fb.fill.bitmapId)
+      binPushU8(out, fb.fill.solid.r)
+      binPushU8(out, fb.fill.solid.g)
+      binPushU8(out, fb.fill.solid.b)
+      binPushU8(out, fb.fill.solid.a)
+      binPushF32(out, fb.fill.focalPoint)
+      // Inverse fill matrix (6 floats)
+      binPushF32(out, fb.invFillMat.a)
+      binPushF32(out, fb.invFillMat.b)
+      binPushF32(out, fb.invFillMat.c)
+      binPushF32(out, fb.invFillMat.d)
+      binPushF32(out, fb.invFillMat.tx)
+      binPushF32(out, fb.invFillMat.ty)
+      // Cover bbox (4 floats)
+      binPushF32(out, fb.minX)
+      binPushF32(out, fb.minY)
+      binPushF32(out, fb.maxX)
+      binPushF32(out, fb.maxY)
+      // Gradient stops (5 bytes each)
+      for (si in 0u64 until stopCnt.toU64()) {
+        val st = fb.fill.stops[si]
+        binPushU8(out, st.ratio)
+        binPushU8(out, st.color.r)
+        binPushU8(out, st.color.g)
+        binPushU8(out, st.color.b)
+        binPushU8(out, st.color.a)
+      }
+      // Loop-Blinn stencil triangles: triCount + 3*4 floats per tri
+      binPushU32(out, fb.triCount)
+      for (vi in 0u64 until fb.verts.len) {
+        binPushF32(out, fb.verts[vi])
+      }
+    }
+
+    binPushU16(out, layer.strokes.len.truncU16())
+    for (si in 0u64 until layer.strokes.len) {
+      val sb = layer.strokes[si].share()
+      binPushU8(out, sb.color.r)
+      binPushU8(out, sb.color.g)
+      binPushU8(out, sb.color.b)
+      binPushU8(out, sb.color.a)
+      binPushU32(out, sb.triCount)
+      for (vi in 0u64 until sb.verts.len) {
+        binPushF32(out, sb.verts[vi])
+      }
+    }
+  }
+}
+
+fun cmdEvictShape(out: &mut Buf<U8>, charId: U16) {
+  binPushU8(out, CMD_EVICT_SHAPE)
+  binPushU16(out, charId)
+}
+
+fun cmdDrawShape(
+  out: &mut Buf<U8>,
+  charId: U16,
+  clipLevel: U8,
+  isMaskPush: Bool,
+  worldMat: &Affine2D,
+  cx: &SwfCxform
+) {
+  binPushU8(out, CMD_DRAW_SHAPE)
+  binPushU16(out, charId)
+  binPushU8(out, clipLevel)
+  binPushU8(out, if (isMaskPush) { 1u8 } else { 0u8 })
+  // Affine world matrix (24B)
+  binPushF32(out, worldMat.a)
+  binPushF32(out, worldMat.b)
+  binPushF32(out, worldMat.c)
+  binPushF32(out, worldMat.d)
+  binPushF32(out, worldMat.tx)
+  binPushF32(out, worldMat.ty)
+  // CXFORM mul + add (32B)
+  binPushF32(out, cx.rMul.toF32() / 256.0f32)
+  binPushF32(out, cx.gMul.toF32() / 256.0f32)
+  binPushF32(out, cx.bMul.toF32() / 256.0f32)
+  binPushF32(out, cx.aMul.toF32() / 256.0f32)
+  binPushF32(out, cx.rAdd.toF32() / 255.0f32)
+  binPushF32(out, cx.gAdd.toF32() / 255.0f32)
+  binPushF32(out, cx.bAdd.toF32() / 255.0f32)
+  binPushF32(out, cx.aAdd.toF32() / 255.0f32)
+}
+
+fun cmdClipPop(out: &mut Buf<U8>, targetClipLevel: U8) {
+  binPushU8(out, CMD_CLIP_POP)
+  binPushU8(out, targetClipLevel)
+}
+
+fun cmdSetBlend(out: &mut Buf<U8>, blendMode: U8) {
+  binPushU8(out, CMD_SET_BLEND)
+  binPushU8(out, blendMode)
+}
+
+fun cmdFilterBegin(out: &mut Buf<U8>, filterCount: U8) {
+  val cnt = if (filterCount == 0u8) { 1u8 } else if (filterCount > 8u8) { 8u8 } else { filterCount }
+  binPushU8(out, CMD_FILTER_BEGIN)
+  binPushU8(out, cnt)
+}
+
+fun cmdFilterEnd(out: &mut Buf<U8>, filters: &Buf<SwfFilter>) {
+  val cnt = if (filters.len > 8u64) { 8u8 } else { filters.len.truncU8() }
+  binPushU8(out, CMD_FILTER_END)
+  binPushU8(out, cnt)
+  for (i in 0u64 until cnt.toU64()) {
+    val f = filters[i].share()
+    binPushU8(out, f.kind)
+    binPushU8(out, f.r)
+    binPushU8(out, f.g)
+    binPushU8(out, f.b)
+    binPushU8(out, f.a)
+    binPushF32(out, f.blurX)
+    binPushF32(out, f.blurY)
+    binPushF32(out, f.strength)
+    binPushF32(out, f.distance)
+    binPushF32(out, f.angleRad)
+    val passes = if (f.passes == 0u8) { 1u8 } else if (f.passes > 3u8) { 3u8 } else { f.passes }
+    binPushU8(out, passes)
+    binPushU8(out, f.flags)
+    if (f.kind == FILTER_COLORMATRIX) {
+      for (mi in 0u64 until 20u64) {
+        val v = if (mi < f.matrix.len) {
+          f.matrix[mi]
+        } else if (mi == 0u64 || mi == 6u64 || mi == 12u64 || mi == 18u64) {
+          1.0f32
+        } else {
+          0.0f32
+        }
+        binPushF32(out, v)
+      }
+    } else if (f.kind == FILTER_CONVOLUTION) {
+      val mx = if (f.convMatX == 0u8) { 1u8 } else if (f.convMatX > 5u8) { 5u8 } else { f.convMatX }
+      val my = if (f.convMatY == 0u8) { 1u8 } else if (f.convMatY > 5u8) { 5u8 } else { f.convMatY }
+      binPushU8(out, mx)
+      binPushU8(out, my)
+      binPushF32(out, f.convDivisor)
+      binPushF32(out, f.convBias)
+      val total = mx.toU64() * my.toU64()
+      for (mi in 0u64 until total) {
+        val v = if (mi < f.matrix.len) { f.matrix[mi] } else { 0.0f32 }
+        binPushF32(out, v)
+      }
+    } else if (f.kind == FILTER_DISPLACEMENT) {
+      binPushU16(out, f.dispTexId)
+      binPushU8(out, f.dispCompX)
+      binPushU8(out, f.dispCompY)
+      binPushF32(out, f.dispScaleX)
+      binPushF32(out, f.dispScaleY)
+      binPushU8(out, f.dispMode)
+      binPushF32(out, f.dispMapX)
+      binPushF32(out, f.dispMapY)
+    } else if (f.kind == FILTER_GRADIENT_GLOW || f.kind == FILTER_GRADIENT_BEVEL) {
+      val sc = if (f.gradStops.len > 8u64) { 8u8 } else { f.gradStops.len.truncU8() }
+      binPushU8(out, sc)
+      for (si in 0u64 until sc.toU64()) {
+        val st = f.gradStops[si]
+        binPushU8(out, st.ratio)
+        binPushU8(out, st.color.r)
+        binPushU8(out, st.color.g)
+        binPushU8(out, st.color.b)
+        binPushU8(out, st.color.a)
+      }
+    }
+  }
+}
+
+fun cmdStage3dStream(out: &mut Buf<U8>, cf3dBytes: &Bytes) {
+  binPushU8(out, CMD_STAGE3D_STREAM)
+  binPushU32(out, cf3dBytes.len.truncU32())
+  out.append(cf3dBytes)
+}
+
+fun cmdEndFrame(out: &mut Buf<U8>) {
+  binPushU8(out, CMD_END)
+}

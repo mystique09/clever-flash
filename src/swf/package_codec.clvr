@@ -1,0 +1,1094 @@
+package clever_flash
+
+import self.core.*
+
+// ============================================================================
+// O(1) Offset-Indexed Compiled-SWF Metadata Codec (`CFSW` v4) & Load Envelope
+//
+// Fixed 316-byte header (76B movie header + 30*8B section directory):
+//   0: shapes       (19 B/entry)  |  1: bitmaps        (19 B/entry)
+//   2: fonts        (19 B/entry)  |  3: texts          (19 B/entry)
+//   4: editTexts    (18 B/entry)  |  5: morphs         (19 B/entry)
+//   6: buttons      (35 B/entry)  |  7: binaryData     (18 B/entry)
+//   8: avm1Spans    (23 B/entry)  |  9: avm2Spans      (var)
+//  10: symbols      (var)         | 11: spriteIndex    (12 B/entry -> swfBody!)
+//  12: rootTimeline (var)         | 13: sounds         (18 B/entry)
+//  14: startSounds  (22 B/entry)  | 15: streamHeads    (21 B/entry)
+//  16: streamBlocks (20 B/entry)  | 17: videoStreams   (18 B/entry)
+//  18: videoFrames  (24 B/entry)  | 19: scalingGrids   (18 B/entry)
+//  20: scenes       (var)         | 21: buttonSounds   (74 B/entry)
+//  22: startSound2s (var)         | 23: fontInfos      (19 B/entry)
+//  24: imports      (var)         | 25: tabIndices     (4 B/entry)
+//  26: buttonCxforms(18 B/entry)  | 27: fontAlignZones (18 B/entry)
+//  28: csmTextSets  (18 B/entry)  | 29: fontNames      (var)
+// ============================================================================
+
+const CFSW_MAGIC: U32       = 0x57534643u32 // "CFSW" LE
+const CFSW_VERSION: U8      = 4u8
+const CFSW_DIR_OFFSET: U64  = 76u64
+const CFSW_DIR_SLOTS: U64   = 30u64
+const CFSW_HEADER_SIZE: U64 = 316u64 // 76 + 30 * 8
+const CFLS_MAGIC: U32       = 0x534C4643u32 // "CFLS" LE
+const CFERR_MAGIC: U32      = 0x52524543u32 // "CERR" LE
+
+fun encodeSwfFilter(out: &mut Buf<U8>, f: &SwfFilter) {
+  binPushU8(out, f.kind)
+  binPushU8(out, f.r)
+  binPushU8(out, f.g)
+  binPushU8(out, f.b)
+  binPushU8(out, f.a)
+  binPushF32(out, f.blurX)
+  binPushF32(out, f.blurY)
+  binPushF32(out, f.strength)
+  binPushF32(out, f.distance)
+  binPushF32(out, f.angleRad)
+  binPushU8(out, f.passes)
+  binPushU8(out, f.flags)
+  if (f.kind == FILTER_COLORMATRIX) {
+    for (mi in 0u64 until 20u64) {
+      val v = if (mi < f.matrix.len) {
+        f.matrix[mi]
+      } else if (mi == 0u64 || mi == 6u64 || mi == 12u64 || mi == 18u64) {
+        1.0f32
+      } else {
+        0.0f32
+      }
+      binPushF32(out, v)
+    }
+  } else if (f.kind == FILTER_CONVOLUTION) {
+    val mx = if (f.convMatX == 0u8) { 1u8 } else if (f.convMatX > 5u8) { 5u8 } else { f.convMatX }
+    val my = if (f.convMatY == 0u8) { 1u8 } else if (f.convMatY > 5u8) { 5u8 } else { f.convMatY }
+    binPushU8(out, mx)
+    binPushU8(out, my)
+    binPushF32(out, f.convDivisor)
+    binPushF32(out, f.convBias)
+    val total = mx.toU64() * my.toU64()
+    for (mi in 0u64 until total) {
+      val v = if (mi < f.matrix.len) { f.matrix[mi] } else { 0.0f32 }
+      binPushF32(out, v)
+    }
+  } else if (f.kind == FILTER_DISPLACEMENT) {
+    binPushU16(out, f.dispTexId)
+    binPushU8(out, f.dispCompX)
+    binPushU8(out, f.dispCompY)
+    binPushF32(out, f.dispScaleX)
+    binPushF32(out, f.dispScaleY)
+    binPushU8(out, f.dispMode)
+    binPushF32(out, f.dispMapX)
+    binPushF32(out, f.dispMapY)
+  } else if (f.kind == FILTER_GRADIENT_GLOW || f.kind == FILTER_GRADIENT_BEVEL) {
+    val sc = if (f.gradStops.len > 8u64) { 8u8 } else { f.gradStops.len.truncU8() }
+    binPushU8(out, sc)
+    for (si in 0u64 until sc.toU64()) {
+      val st = f.gradStops[si]
+      binPushU8(out, st.ratio)
+      binPushU8(out, st.color.r)
+      binPushU8(out, st.color.g)
+      binPushU8(out, st.color.b)
+      binPushU8(out, st.color.a)
+    }
+  }
+}
+
+fun decodeSwfFilter(src: &Bytes, cur: &mut BinCursor): SwfFilter {
+  val kind = curReadU8(src, cur)
+  val r = curReadU8(src, cur)
+  val g = curReadU8(src, cur)
+  val b = curReadU8(src, cur)
+  val a = curReadU8(src, cur)
+  val bx = curReadF32(src, cur)
+  val by = curReadF32(src, cur)
+  val str = curReadF32(src, cur)
+  val dist = curReadF32(src, cur)
+  val ang = curReadF32(src, cur)
+  val passes = curReadU8(src, cur)
+  val fl = curReadU8(src, cur)
+  var mat = Buf<F32>()
+  var convMatX = 0u8
+  var convMatY = 0u8
+  var convDivisor = 1.0f32
+  var convBias = 0.0f32
+  var dispTexId = 0u16
+  var dispCompX = 0u8
+  var dispCompY = 0u8
+  var dispScaleX = 0.0f32
+  var dispScaleY = 0.0f32
+  var dispMode = 0u8
+  var dispMapX = 0.0f32
+  var dispMapY = 0.0f32
+  var gradStops = Buf<SwfGradStop>()
+
+  if (kind == FILTER_COLORMATRIX) {
+    mat = Buf<F32>.withCapacity(20u64)
+    for (mi in 0u64 until 20u64) {
+      mat.push(curReadF32(src, cur))
+    }
+  } else if (kind == FILTER_CONVOLUTION) {
+    convMatX = curReadU8(src, cur)
+    convMatY = curReadU8(src, cur)
+    convDivisor = curReadF32(src, cur)
+    convBias = curReadF32(src, cur)
+    val total = convMatX.toU64() * convMatY.toU64()
+    val cap = if (total > 25u64) { 25u64 } else { total }
+    mat = Buf<F32>.withCapacity(cap)
+    for (mi in 0u64 until cap) {
+      mat.push(curReadF32(src, cur))
+    }
+  } else if (kind == FILTER_DISPLACEMENT) {
+    dispTexId = curReadU16(src, cur)
+    dispCompX = curReadU8(src, cur)
+    dispCompY = curReadU8(src, cur)
+    dispScaleX = curReadF32(src, cur)
+    dispScaleY = curReadF32(src, cur)
+    dispMode = curReadU8(src, cur)
+    dispMapX = curReadF32(src, cur)
+    dispMapY = curReadF32(src, cur)
+  } else if (kind == FILTER_GRADIENT_GLOW || kind == FILTER_GRADIENT_BEVEL) {
+    val sc = curReadU8(src, cur).toU64()
+    val cap = if (sc > 8u64) { 8u64 } else { sc }
+    for (si in 0u64 until cap) {
+      val ratio = curReadU8(src, cur)
+      val sr = curReadU8(src, cur)
+      val sg = curReadU8(src, cur)
+      val sb = curReadU8(src, cur)
+      val sa = curReadU8(src, cur)
+      gradStops.push(SwfGradStop(ratio, SwfRgba(sr, sg, sb, sa)))
+    }
+  }
+  SwfFilter(
+    kind, r, g, b, a, bx, by, str, dist, ang, passes, fl, mat,
+    convMatX, convMatY, convDivisor, convBias,
+    dispTexId, dispCompX, dispCompY, dispScaleX, dispScaleY, dispMode, dispMapX, dispMapY,
+    gradStops
+  )
+}
+
+private fun encodeTimeline(out: &mut Buf<U8>, tl: &SwfTimelineDef) {
+  binPushU16(out, tl.charId)
+  binPushU16(out, tl.frameCount)
+  binPushU32(out, tl.labels.len.truncU32())
+  for (i in 0u64 until tl.labels.len) {
+    val l = tl.labels[i].share()
+    binPushU32(out, l.frameIdx)
+    binPushStr(out, l.name)
+  }
+  binPushU32(out, tl.ops.len.truncU32())
+  for (i in 0u64 until tl.ops.len) {
+    val op = tl.ops[i].share()
+    binPushU8(out, op.kind)
+    binPushU32(out, op.frameIdx)
+    binPushU16(out, op.depth)
+    binPushU8(out, op.flags)
+    binPushU8(out, op.flags2)
+    binPushU16(out, op.charId)
+    binPushF32(out, op.matrix.a)
+    binPushF32(out, op.matrix.b)
+    binPushF32(out, op.matrix.c)
+    binPushF32(out, op.matrix.d)
+    binPushF32(out, op.matrix.tx)
+    binPushF32(out, op.matrix.ty)
+    binPushI16(out, op.cxform.rMul)
+    binPushI16(out, op.cxform.gMul)
+    binPushI16(out, op.cxform.bMul)
+    binPushI16(out, op.cxform.aMul)
+    binPushI16(out, op.cxform.rAdd)
+    binPushI16(out, op.cxform.gAdd)
+    binPushI16(out, op.cxform.bAdd)
+    binPushI16(out, op.cxform.aAdd)
+    binPushU16(out, op.ratio)
+    binPushU16(out, op.clipDepth)
+    if ((op.flags & 0x80u8) != 0u8) {
+      binPushU64(out, op.clipActStart)
+      binPushU64(out, op.clipActLen)
+    }
+    if ((op.flags2 & 0x02u8) != 0u8) {
+      binPushU8(out, op.blendMode)
+    }
+    if ((op.flags2 & 0x01u8) != 0u8) {
+      val fCnt = if (op.filters.len > 8u64) { 8u8 } else { op.filters.len.truncU8() }
+      binPushU8(out, fCnt)
+      for (fi in 0u64 until fCnt.toU64()) {
+        encodeSwfFilter(out, op.filters[fi])
+      }
+    }
+    if ((op.flags2 & 0x20u8) != 0u8) {
+      binPushU64(out, op.amfStart)
+      binPushU64(out, op.amfLen)
+    }
+    binPushStr(out, op.name)
+  }
+}
+
+private fun decodeTimeline(src: &Bytes, cur: &mut BinCursor): SwfTimelineDef {
+  val cid = curReadU16(src, cur)
+  val fc = curReadU16(src, cur)
+  val lCnt = curReadU32(src, cur).toU64()
+  var labels = Buf<SwfFrameLabel>()
+  for (i in 0u64 until lCnt) {
+    if (cur.pos >= src.len) { break }
+    val fi = curReadU32(src, cur)
+    val nm = curReadStr(src, cur)
+    labels.push(SwfFrameLabel(fi, nm))
+  }
+  val oCnt = curReadU32(src, cur).toU64()
+  var ops = Buf<SwfTimelineOp>()
+  for (i in 0u64 until oCnt) {
+    if (cur.pos >= src.len) { break }
+    val kind = curReadU8(src, cur)
+    val fi = curReadU32(src, cur)
+    val depth = curReadU16(src, cur)
+    val flags = curReadU8(src, cur)
+    val flags2 = curReadU8(src, cur)
+    val ocid = curReadU16(src, cur)
+    val ma = curReadF32(src, cur)
+    val mb = curReadF32(src, cur)
+    val mc = curReadF32(src, cur)
+    val md = curReadF32(src, cur)
+    val mtx = curReadF32(src, cur)
+    val mty = curReadF32(src, cur)
+    val rm = curReadI16(src, cur)
+    val gm = curReadI16(src, cur)
+    val bm = curReadI16(src, cur)
+    val am = curReadI16(src, cur)
+    val ra = curReadI16(src, cur)
+    val ga = curReadI16(src, cur)
+    val ba = curReadI16(src, cur)
+    val aa = curReadI16(src, cur)
+    val ratio = curReadU16(src, cur)
+    val clip = curReadU16(src, cur)
+    var caStart = 0u64
+    var caLen = 0u64
+    if ((flags & 0x80u8) != 0u8) {
+      caStart = curReadU64(src, cur)
+      caLen = curReadU64(src, cur)
+    }
+    var blendMode = 0u8
+    if ((flags2 & 0x02u8) != 0u8) {
+      blendMode = curReadU8(src, cur)
+    }
+    var filters = Buf<SwfFilter>()
+    if ((flags2 & 0x01u8) != 0u8) {
+      val fCnt = curReadU8(src, cur).toU64()
+      for (fIdx in 0u64 until fCnt) {
+        if (cur.pos >= src.len) { break }
+        filters.push(decodeSwfFilter(src, cur))
+      }
+    }
+    var amfStart = 0u64
+    var amfLen = 0u64
+    if ((flags2 & 0x20u8) != 0u8) {
+      amfStart = curReadU64(src, cur)
+      amfLen = curReadU64(src, cur)
+    }
+    val nm = curReadStr(src, cur)
+    ops.push(SwfTimelineOp(
+      kind, fi, depth, flags, flags2, ocid,
+      Affine2D(ma, mb, mc, md, mtx, mty),
+      SwfCxform(rm, gm, bm, am, ra, ga, ba, aa),
+      ratio, clip, caStart, caLen, blendMode, filters, nm, amfStart, amfLen
+    ))
+  }
+  SwfTimelineDef(cid, fc, labels, ops)
+}
+
+fun encodeSwfMovieMeta(m: &SwfMovie): Bytes {
+  var out = Bytes.withCapacity(8192u64)
+  // Fixed 76-byte movie header
+  binPushU32(out, CFSW_MAGIC)                          // 0..3
+  binPushU8(out, CFSW_VERSION)                         // 4
+  binPushU8(out, m.compression)                        // 5
+  binPushU8(out, m.version)                            // 6
+  binPushU8(out, if (m.isAvm2) { 1u8 } else { 0u8 })   // 7
+  binPushF32(out, m.frameRate)                         // 8..11
+  binPushU16(out, m.frameCount)                        // 12..13
+  binPushU16(out, 0u16)                                // 14..15
+  binPushF32(out, m.stageMinX)                         // 16..19
+  binPushF32(out, m.stageMinY)                         // 20..23
+  binPushF32(out, m.stageW)                            // 24..27
+  binPushF32(out, m.stageH)                            // 28..31
+  binPushU8(out, m.bgColor.r)                          // 32
+  binPushU8(out, m.bgColor.g)                          // 33
+  binPushU8(out, m.bgColor.b)                          // 34
+  binPushU8(out, m.bgColor.a)                          // 35
+  binPushU32(out, m.fileAttrs)                         // 36..39
+  binPushU64(out, m.jpegTablesStart)                   // 40..47
+  binPushU64(out, m.jpegTablesLen)                     // 48..55
+  binPushU16(out, m.maxRecursionDepth)                 // 56..57
+  binPushU16(out, m.scriptTimeoutSec)                  // 58..59
+  binPushU64(out, m.metadataStart)                     // 60..67
+  binPushU64(out, m.metadataLen)                       // 68..75
+
+  // 30-slot section directory (240 bytes: 76..315), each slot = (off: U32, countOrLen: U32)
+  for (slot in 0u64 until CFSW_DIR_SLOTS) {
+    binPushU32(out, 0u32)
+    binPushU32(out, 0u32)
+  }
+
+  // Slot 0: shapes
+  binPatchU32(out, CFSW_DIR_OFFSET + 0u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 4u64, m.shapes.len.truncU32())
+  for (i in 0u64 until m.shapes.len) {
+    val s = m.shapes[i]
+    binPushU16(out, s.charId)
+    binPushU8(out, s.shapeVer)
+    binPushU64(out, s.tagStart)
+    binPushU64(out, s.tagLen)
+  }
+
+  // Slot 1: bitmaps
+  binPatchU32(out, CFSW_DIR_OFFSET + 8u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 12u64, m.bitmaps.len.truncU32())
+  for (i in 0u64 until m.bitmaps.len) {
+    val b = m.bitmaps[i]
+    binPushU16(out, b.charId)
+    binPushU8(out, b.tagType)
+    binPushU64(out, b.tagStart)
+    binPushU64(out, b.tagLen)
+  }
+
+  // Slot 2: fonts
+  binPatchU32(out, CFSW_DIR_OFFSET + 16u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 20u64, m.fonts.len.truncU32())
+  for (i in 0u64 until m.fonts.len) {
+    val f = m.fonts[i]
+    binPushU16(out, f.charId)
+    binPushU8(out, f.tagType)
+    binPushU64(out, f.tagStart)
+    binPushU64(out, f.tagLen)
+  }
+
+  // Slot 3: texts
+  binPatchU32(out, CFSW_DIR_OFFSET + 24u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 28u64, m.texts.len.truncU32())
+  for (i in 0u64 until m.texts.len) {
+    val t = m.texts[i]
+    binPushU16(out, t.charId)
+    binPushU8(out, t.tagType)
+    binPushU64(out, t.tagStart)
+    binPushU64(out, t.tagLen)
+  }
+
+  // Slot 4: editTexts
+  binPatchU32(out, CFSW_DIR_OFFSET + 32u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 36u64, m.editTexts.len.truncU32())
+  for (i in 0u64 until m.editTexts.len) {
+    val et = m.editTexts[i]
+    binPushU16(out, et.charId)
+    binPushU64(out, et.tagStart)
+    binPushU64(out, et.tagLen)
+  }
+
+  // Slot 5: morphs
+  binPatchU32(out, CFSW_DIR_OFFSET + 40u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 44u64, m.morphs.len.truncU32())
+  for (i in 0u64 until m.morphs.len) {
+    val mp = m.morphs[i]
+    binPushU16(out, mp.charId)
+    binPushU8(out, mp.tagType)
+    binPushU64(out, mp.tagStart)
+    binPushU64(out, mp.tagLen)
+  }
+
+  // Slot 6: buttons (compact tag + action spans, zero nested allocations)
+  binPatchU32(out, CFSW_DIR_OFFSET + 48u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 52u64, m.buttons.len.truncU32())
+  for (i in 0u64 until m.buttons.len) {
+    val bt = m.buttons[i]
+    binPushU16(out, bt.charId)
+    binPushU8(out, bt.isBtn2)
+    binPushU64(out, bt.tagStart)
+    binPushU64(out, bt.tagLen)
+    binPushU64(out, bt.actionStart)
+    binPushU64(out, bt.actionLen)
+  }
+
+  // Slot 7: binaryData
+  binPatchU32(out, CFSW_DIR_OFFSET + 56u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 60u64, m.binaryData.len.truncU32())
+  for (i in 0u64 until m.binaryData.len) {
+    val bd = m.binaryData[i]
+    binPushU16(out, bd.charId)
+    binPushU64(out, bd.offset)
+    binPushU64(out, bd.length)
+  }
+
+  // Slot 8: avm1Spans (cold during render; decoded on demand by AVM1 VM)
+  binPatchU32(out, CFSW_DIR_OFFSET + 64u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 68u64, m.avm1Spans.len.truncU32())
+  for (i in 0u64 until m.avm1Spans.len) {
+    val a1 = m.avm1Spans[i]
+    binPushU8(out, a1.tagType)
+    binPushU16(out, a1.ownerCharId)
+    binPushU32(out, a1.frameIdx)
+    binPushU64(out, a1.offset)
+    binPushU64(out, a1.length)
+  }
+
+  // Slot 9: avm2Spans (cold during render; decoded on demand by AVM2 VM)
+  binPatchU32(out, CFSW_DIR_OFFSET + 72u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 76u64, m.avm2Spans.len.truncU32())
+  for (i in 0u64 until m.avm2Spans.len) {
+    val a2 = m.avm2Spans[i].share()
+    binPushU32(out, a2.flags)
+    binPushStr(out, a2.name)
+    binPushU64(out, a2.offset)
+    binPushU64(out, a2.length)
+  }
+
+  // Slot 10: symbols (cold during render; decoded on demand by AVM1/AVM2 VMs)
+  binPatchU32(out, CFSW_DIR_OFFSET + 80u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 84u64, m.symbols.len.truncU32())
+  for (i in 0u64 until m.symbols.len) {
+    val sym = m.symbols[i].share()
+    binPushU16(out, sym.charId)
+    binPushStr(out, sym.name)
+  }
+
+  // Slot 11: compact spriteIndex (EXACTLY 12 bytes/sprite!)
+  binPatchU32(out, CFSW_DIR_OFFSET + 88u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 92u64, m.sprites.len.truncU32())
+  for (i in 0u64 until m.sprites.len) {
+    val sp = m.sprites[i]
+    binPushU16(out, sp.charId)
+    binPushU32(out, sp.off)
+    binPushU32(out, sp.len)
+    binPushU16(out, sp.frameCount)
+  }
+
+  // Slot 12: rootTimeline
+  val rootOff = out.len
+  encodeTimeline(out, m.rootTimeline)
+  val rootLen = out.len - rootOff
+  binPatchU32(out, CFSW_DIR_OFFSET + 96u64, rootOff.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 100u64, rootLen.truncU32())
+
+  // Slot 13: sounds (18 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 104u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 108u64, m.sounds.len.truncU32())
+  for (i in 0u64 until m.sounds.len) {
+    val sn = m.sounds[i]
+    binPushU16(out, sn.charId)
+    binPushU64(out, sn.tagStart)
+    binPushU64(out, sn.tagLen)
+  }
+
+  // Slot 14: startSounds (22 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 112u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 116u64, m.startSounds.len.truncU32())
+  for (i in 0u64 until m.startSounds.len) {
+    val ss = m.startSounds[i]
+    binPushU32(out, ss.frameIdx)
+    binPushU16(out, ss.charId)
+    binPushU64(out, ss.tagStart)
+    binPushU64(out, ss.tagLen)
+  }
+
+  // Slot 15: streamHeads (21 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 120u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 124u64, m.streamHeads.len.truncU32())
+  for (i in 0u64 until m.streamHeads.len) {
+    val sh = m.streamHeads[i]
+    binPushU8(out, sh.tagType)
+    binPushU32(out, sh.frameIdx)
+    binPushU64(out, sh.tagStart)
+    binPushU64(out, sh.tagLen)
+  }
+
+  // Slot 16: streamBlocks (20 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 128u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 132u64, m.streamBlocks.len.truncU32())
+  for (i in 0u64 until m.streamBlocks.len) {
+    val sb = m.streamBlocks[i]
+    binPushU32(out, sb.frameIdx)
+    binPushU64(out, sb.tagStart)
+    binPushU64(out, sb.tagLen)
+  }
+
+  // Slot 17: videoStreams (18 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 136u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 140u64, m.videoStreams.len.truncU32())
+  for (i in 0u64 until m.videoStreams.len) {
+    val vs = m.videoStreams[i]
+    binPushU16(out, vs.charId)
+    binPushU64(out, vs.tagStart)
+    binPushU64(out, vs.tagLen)
+  }
+
+  // Slot 18: videoFrames (24 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 144u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 148u64, m.videoFrames.len.truncU32())
+  for (i in 0u64 until m.videoFrames.len) {
+    val vf = m.videoFrames[i]
+    binPushU16(out, vf.streamId)
+    binPushU16(out, vf.frameNum)
+    binPushU32(out, vf.frameIdx)
+    binPushU64(out, vf.tagStart)
+    binPushU64(out, vf.tagLen)
+  }
+
+  // Slot 19: scalingGrids (18 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 152u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 156u64, m.scalingGrids.len.truncU32())
+  for (i in 0u64 until m.scalingGrids.len) {
+    val sg = m.scalingGrids[i]
+    binPushU16(out, sg.charId)
+    binPushF32(out, sg.minX)
+    binPushF32(out, sg.minY)
+    binPushF32(out, sg.maxX)
+    binPushF32(out, sg.maxY)
+  }
+
+  // Slot 20: scenes (var)
+  binPatchU32(out, CFSW_DIR_OFFSET + 160u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 164u64, m.scenes.len.truncU32())
+  for (i in 0u64 until m.scenes.len) {
+    val sc = m.scenes[i].share()
+    binPushU32(out, sc.frameOffset)
+    binPushStr(out, sc.name)
+  }
+
+  // Slot 21: buttonSounds (74 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 168u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 172u64, m.buttonSounds.len.truncU32())
+  for (i in 0u64 until m.buttonSounds.len) {
+    val bs = m.buttonSounds[i]
+    binPushU16(out, bs.buttonId)
+    binPushU16(out, bs.soundId0)
+    binPushU16(out, bs.soundId1)
+    binPushU16(out, bs.soundId2)
+    binPushU16(out, bs.soundId3)
+    binPushU64(out, bs.info0Start); binPushU64(out, bs.info0Len)
+    binPushU64(out, bs.info1Start); binPushU64(out, bs.info1Len)
+    binPushU64(out, bs.info2Start); binPushU64(out, bs.info2Len)
+    binPushU64(out, bs.info3Start); binPushU64(out, bs.info3Len)
+  }
+
+  // Slot 22: startSound2s (var)
+  binPatchU32(out, CFSW_DIR_OFFSET + 176u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 180u64, m.startSound2s.len.truncU32())
+  for (i in 0u64 until m.startSound2s.len) {
+    val s2 = m.startSound2s[i].share()
+    binPushU32(out, s2.frameIdx)
+    binPushStr(out, s2.className)
+    binPushU64(out, s2.soundInfoStart)
+    binPushU64(out, s2.soundInfoLen)
+  }
+
+  // Slot 23: fontInfos (19 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 184u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 188u64, m.fontInfos.len.truncU32())
+  for (i in 0u64 until m.fontInfos.len) {
+    val fi = m.fontInfos[i]
+    binPushU16(out, fi.fontId)
+    binPushU8(out, fi.tagType)
+    binPushU64(out, fi.tagStart)
+    binPushU64(out, fi.tagLen)
+  }
+
+  // Slot 24: imports (var)
+  binPatchU32(out, CFSW_DIR_OFFSET + 192u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 196u64, m.imports.len.truncU32())
+  for (i in 0u64 until m.imports.len) {
+    val im = m.imports[i].share()
+    binPushStr(out, im.url)
+    binPushU16(out, im.charId)
+    binPushStr(out, im.name)
+  }
+
+  // Slot 25: tabIndices (4 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 200u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 204u64, m.tabIndices.len.truncU32())
+  for (i in 0u64 until m.tabIndices.len) {
+    val ti = m.tabIndices[i]
+    binPushU16(out, ti.depth)
+    binPushU16(out, ti.tabIndex)
+  }
+
+  // Slot 26: buttonCxforms (18 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 208u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 212u64, m.buttonCxforms.len.truncU32())
+  for (i in 0u64 until m.buttonCxforms.len) {
+    val bc = m.buttonCxforms[i]
+    binPushU16(out, bc.buttonId)
+    binPushI16(out, bc.cxform.rMul); binPushI16(out, bc.cxform.gMul)
+    binPushI16(out, bc.cxform.bMul); binPushI16(out, bc.cxform.aMul)
+    binPushI16(out, bc.cxform.rAdd); binPushI16(out, bc.cxform.gAdd)
+    binPushI16(out, bc.cxform.bAdd); binPushI16(out, bc.cxform.aAdd)
+  }
+
+  // Slot 27: fontAlignZones (18 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 216u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 220u64, m.fontAlignZones.len.truncU32())
+  for (i in 0u64 until m.fontAlignZones.len) {
+    val ts = m.fontAlignZones[i]
+    binPushU16(out, ts.charId); binPushU64(out, ts.tagStart); binPushU64(out, ts.tagLen)
+  }
+
+  // Slot 28: csmTextSettings (18 B/entry)
+  binPatchU32(out, CFSW_DIR_OFFSET + 224u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 228u64, m.csmTextSettings.len.truncU32())
+  for (i in 0u64 until m.csmTextSettings.len) {
+    val ts = m.csmTextSettings[i]
+    binPushU16(out, ts.charId); binPushU64(out, ts.tagStart); binPushU64(out, ts.tagLen)
+  }
+
+  // Slot 29: fontNames (var)
+  binPatchU32(out, CFSW_DIR_OFFSET + 232u64, out.len.truncU32())
+  binPatchU32(out, CFSW_DIR_OFFSET + 236u64, m.fontNames.len.truncU32())
+  for (i in 0u64 until m.fontNames.len) {
+    val fnm = m.fontNames[i].share()
+    binPushU16(out, fnm.fontId)
+    binPushStr(out, fnm.name)
+    binPushStr(out, fnm.copyright)
+  }
+
+  out
+}
+
+private fun validateCfswV2(raw: &Bytes): Bool =
+  raw.len >= CFSW_HEADER_SIZE && u32LeAt(raw, 0u64) == CFSW_MAGIC && raw[4] == CFSW_VERSION
+
+// Decodes ONLY the compact flat index tables + root timeline (O(1) skip of all
+// sprite timelines, symbol strings, and AVM1/AVM2 script tables!).
+fun decodeSwfMovieMeta(raw: &Bytes): SwfMovie? {
+  if (!validateCfswV2(raw)) { return null }
+  var cur = binCurNew(5u64)
+  val comp = curReadU8(raw, cur)
+  val ver = curReadU8(raw, cur)
+  val isAvm2 = curReadU8(raw, cur) != 0u8
+  val fps = curReadF32(raw, cur)
+  val fc = curReadU16(raw, cur)
+  val _pad = curReadU16(raw, cur)
+  val minX = curReadF32(raw, cur)
+  val minY = curReadF32(raw, cur)
+  val stW = curReadF32(raw, cur)
+  val stH = curReadF32(raw, cur)
+  val bgr = curReadU8(raw, cur)
+  val bgg = curReadU8(raw, cur)
+  val bgb = curReadU8(raw, cur)
+  val bga = curReadU8(raw, cur)
+  val attrs = curReadU32(raw, cur)
+  val jtStart = curReadU64(raw, cur)
+  val jtLen = curReadU64(raw, cur)
+  val maxRecDepth = curReadU16(raw, cur)
+  val scriptTimeout = curReadU16(raw, cur)
+  val metaStart = curReadU64(raw, cur)
+  val metaLen = curReadU64(raw, cur)
+
+  val shapesOff   = u32LeAt(raw, CFSW_DIR_OFFSET + 0u64).toU64()
+  val shapesCnt   = u32LeAt(raw, CFSW_DIR_OFFSET + 4u64).toU64()
+  val bitmapsOff  = u32LeAt(raw, CFSW_DIR_OFFSET + 8u64).toU64()
+  val bitmapsCnt  = u32LeAt(raw, CFSW_DIR_OFFSET + 12u64).toU64()
+  val fontsOff    = u32LeAt(raw, CFSW_DIR_OFFSET + 16u64).toU64()
+  val fontsCnt    = u32LeAt(raw, CFSW_DIR_OFFSET + 20u64).toU64()
+  val textsOff    = u32LeAt(raw, CFSW_DIR_OFFSET + 24u64).toU64()
+  val textsCnt    = u32LeAt(raw, CFSW_DIR_OFFSET + 28u64).toU64()
+  val editOff     = u32LeAt(raw, CFSW_DIR_OFFSET + 32u64).toU64()
+  val editCnt     = u32LeAt(raw, CFSW_DIR_OFFSET + 36u64).toU64()
+  val morphsOff   = u32LeAt(raw, CFSW_DIR_OFFSET + 40u64).toU64()
+  val morphsCnt   = u32LeAt(raw, CFSW_DIR_OFFSET + 44u64).toU64()
+  val btnsOff     = u32LeAt(raw, CFSW_DIR_OFFSET + 48u64).toU64()
+  val btnsCnt     = u32LeAt(raw, CFSW_DIR_OFFSET + 52u64).toU64()
+  val binOff      = u32LeAt(raw, CFSW_DIR_OFFSET + 56u64).toU64()
+  val binCnt      = u32LeAt(raw, CFSW_DIR_OFFSET + 60u64).toU64()
+  val avm1Cnt     = u32LeAt(raw, CFSW_DIR_OFFSET + 68u64)
+  val avm2Cnt     = u32LeAt(raw, CFSW_DIR_OFFSET + 76u64)
+  val symCnt      = u32LeAt(raw, CFSW_DIR_OFFSET + 84u64)
+  val spIdxOff    = u32LeAt(raw, CFSW_DIR_OFFSET + 88u64).toU64()
+  val spIdxCnt    = u32LeAt(raw, CFSW_DIR_OFFSET + 92u64).toU64()
+  val rootTlOff   = u32LeAt(raw, CFSW_DIR_OFFSET + 96u64).toU64()
+  val soundsOff   = u32LeAt(raw, CFSW_DIR_OFFSET + 104u64).toU64()
+  val soundsCnt   = u32LeAt(raw, CFSW_DIR_OFFSET + 108u64).toU64()
+  val startSndOff = u32LeAt(raw, CFSW_DIR_OFFSET + 112u64).toU64()
+  val startSndCnt = u32LeAt(raw, CFSW_DIR_OFFSET + 116u64).toU64()
+  val stHeadOff   = u32LeAt(raw, CFSW_DIR_OFFSET + 120u64).toU64()
+  val stHeadCnt   = u32LeAt(raw, CFSW_DIR_OFFSET + 124u64).toU64()
+  val stBlkOff    = u32LeAt(raw, CFSW_DIR_OFFSET + 128u64).toU64()
+  val stBlkCnt    = u32LeAt(raw, CFSW_DIR_OFFSET + 132u64).toU64()
+  val vidStrmOff  = u32LeAt(raw, CFSW_DIR_OFFSET + 136u64).toU64()
+  val vidStrmCnt  = u32LeAt(raw, CFSW_DIR_OFFSET + 140u64).toU64()
+  val vidFrmOff   = u32LeAt(raw, CFSW_DIR_OFFSET + 144u64).toU64()
+  val vidFrmCnt   = u32LeAt(raw, CFSW_DIR_OFFSET + 148u64).toU64()
+  val sgOff       = u32LeAt(raw, CFSW_DIR_OFFSET + 152u64).toU64()
+  val sgCnt       = u32LeAt(raw, CFSW_DIR_OFFSET + 156u64).toU64()
+  val scOff       = u32LeAt(raw, CFSW_DIR_OFFSET + 160u64).toU64()
+  val scCnt       = u32LeAt(raw, CFSW_DIR_OFFSET + 164u64).toU64()
+  val bsOff       = u32LeAt(raw, CFSW_DIR_OFFSET + 168u64).toU64()
+  val bsCnt       = u32LeAt(raw, CFSW_DIR_OFFSET + 172u64).toU64()
+  val s2Off       = u32LeAt(raw, CFSW_DIR_OFFSET + 176u64).toU64()
+  val s2Cnt       = u32LeAt(raw, CFSW_DIR_OFFSET + 180u64).toU64()
+  val fiOff       = u32LeAt(raw, CFSW_DIR_OFFSET + 184u64).toU64()
+  val fiCnt       = u32LeAt(raw, CFSW_DIR_OFFSET + 188u64).toU64()
+  val impOff      = u32LeAt(raw, CFSW_DIR_OFFSET + 192u64).toU64()
+  val impCnt      = u32LeAt(raw, CFSW_DIR_OFFSET + 196u64).toU64()
+  val tabOff      = u32LeAt(raw, CFSW_DIR_OFFSET + 200u64).toU64()
+  val tabCnt      = u32LeAt(raw, CFSW_DIR_OFFSET + 204u64).toU64()
+  val bcxOff      = u32LeAt(raw, CFSW_DIR_OFFSET + 208u64).toU64()
+  val bcxCnt      = u32LeAt(raw, CFSW_DIR_OFFSET + 212u64).toU64()
+  val fazOff      = u32LeAt(raw, CFSW_DIR_OFFSET + 216u64).toU64()
+  val fazCnt      = u32LeAt(raw, CFSW_DIR_OFFSET + 220u64).toU64()
+  val csmOff      = u32LeAt(raw, CFSW_DIR_OFFSET + 224u64).toU64()
+  val csmCnt      = u32LeAt(raw, CFSW_DIR_OFFSET + 228u64).toU64()
+  val fnmOff      = u32LeAt(raw, CFSW_DIR_OFFSET + 232u64).toU64()
+  val fnmCnt      = u32LeAt(raw, CFSW_DIR_OFFSET + 236u64).toU64()
+
+  var shapes = Buf<SwfShapeTag>()
+  var p = shapesOff
+  for (i in 0u64 until shapesCnt) {
+    if (p + 19u64 > raw.len) { break }
+    shapes.push(SwfShapeTag(u16LeAt(raw, p), raw[p + 2u64], u64LeAt(raw, p + 3u64), u64LeAt(raw, p + 11u64)))
+    p = p + 19u64
+  }
+
+  var bitmaps = Buf<SwfBitmapTag>()
+  p = bitmapsOff
+  for (i in 0u64 until bitmapsCnt) {
+    if (p + 19u64 > raw.len) { break }
+    bitmaps.push(SwfBitmapTag(u16LeAt(raw, p), raw[p + 2u64], u64LeAt(raw, p + 3u64), u64LeAt(raw, p + 11u64)))
+    p = p + 19u64
+  }
+
+  var fonts = Buf<SwfFontTag>()
+  p = fontsOff
+  for (i in 0u64 until fontsCnt) {
+    if (p + 19u64 > raw.len) { break }
+    fonts.push(SwfFontTag(u16LeAt(raw, p), raw[p + 2u64], u64LeAt(raw, p + 3u64), u64LeAt(raw, p + 11u64)))
+    p = p + 19u64
+  }
+
+  var texts = Buf<SwfTextTag>()
+  p = textsOff
+  for (i in 0u64 until textsCnt) {
+    if (p + 19u64 > raw.len) { break }
+    texts.push(SwfTextTag(u16LeAt(raw, p), raw[p + 2u64], u64LeAt(raw, p + 3u64), u64LeAt(raw, p + 11u64)))
+    p = p + 19u64
+  }
+
+  var editTexts = Buf<SwfEditTextTag>()
+  p = editOff
+  for (i in 0u64 until editCnt) {
+    if (p + 18u64 > raw.len) { break }
+    editTexts.push(SwfEditTextTag(u16LeAt(raw, p), u64LeAt(raw, p + 2u64), u64LeAt(raw, p + 10u64)))
+    p = p + 18u64
+  }
+
+  var morphs = Buf<SwfMorphTag>()
+  p = morphsOff
+  for (i in 0u64 until morphsCnt) {
+    if (p + 19u64 > raw.len) { break }
+    morphs.push(SwfMorphTag(u16LeAt(raw, p), raw[p + 2u64], u64LeAt(raw, p + 3u64), u64LeAt(raw, p + 11u64)))
+    p = p + 19u64
+  }
+
+  var buttons = Buf<SwfButtonTag>()
+  p = btnsOff
+  for (i in 0u64 until btnsCnt) {
+    if (p + 35u64 > raw.len) { break }
+    buttons.push(SwfButtonTag(
+      u16LeAt(raw, p), raw[p + 2u64],
+      u64LeAt(raw, p + 3u64), u64LeAt(raw, p + 11u64),
+      u64LeAt(raw, p + 19u64), u64LeAt(raw, p + 27u64)
+    ))
+    p = p + 35u64
+  }
+
+  var binaryData = Buf<SwfBinaryDataTag>()
+  p = binOff
+  for (i in 0u64 until binCnt) {
+    if (p + 18u64 > raw.len) { break }
+    binaryData.push(SwfBinaryDataTag(u16LeAt(raw, p), u64LeAt(raw, p + 2u64), u64LeAt(raw, p + 10u64)))
+    p = p + 18u64
+  }
+
+  var sprites = Buf<SwfSpriteIndexEntry>()
+  p = spIdxOff
+  for (i in 0u64 until spIdxCnt) {
+    if (p + 12u64 > raw.len) { break }
+    sprites.push(SwfSpriteIndexEntry(
+      u16LeAt(raw, p), u32LeAt(raw, p + 2u64), u32LeAt(raw, p + 6u64), u16LeAt(raw, p + 10u64)
+    ))
+    p = p + 12u64
+  }
+
+  var sounds = Buf<SwfSoundSpan>()
+  p = soundsOff
+  for (i in 0u64 until soundsCnt) {
+    if (p + 18u64 > raw.len) { break }
+    sounds.push(SwfSoundSpan(u16LeAt(raw, p), u64LeAt(raw, p + 2u64), u64LeAt(raw, p + 10u64)))
+    p = p + 18u64
+  }
+
+  var startSounds = Buf<SwfStartSoundSpan>()
+  p = startSndOff
+  for (i in 0u64 until startSndCnt) {
+    if (p + 22u64 > raw.len) { break }
+    startSounds.push(SwfStartSoundSpan(
+      u32LeAt(raw, p), u16LeAt(raw, p + 4u64), u64LeAt(raw, p + 6u64), u64LeAt(raw, p + 14u64)
+    ))
+    p = p + 22u64
+  }
+
+  var streamHeads = Buf<SwfStreamHeadSpan>()
+  p = stHeadOff
+  for (i in 0u64 until stHeadCnt) {
+    if (p + 21u64 > raw.len) { break }
+    streamHeads.push(SwfStreamHeadSpan(
+      raw[p], u32LeAt(raw, p + 1u64), u64LeAt(raw, p + 5u64), u64LeAt(raw, p + 13u64)
+    ))
+    p = p + 21u64
+  }
+
+  var streamBlocks = Buf<SwfStreamBlockSpan>()
+  p = stBlkOff
+  for (i in 0u64 until stBlkCnt) {
+    if (p + 20u64 > raw.len) { break }
+    streamBlocks.push(SwfStreamBlockSpan(
+      u32LeAt(raw, p), u64LeAt(raw, p + 4u64), u64LeAt(raw, p + 12u64)
+    ))
+    p = p + 20u64
+  }
+
+  var videoStreams = Buf<SwfVideoStreamSpan>()
+  p = vidStrmOff
+  for (i in 0u64 until vidStrmCnt) {
+    if (p + 18u64 > raw.len) { break }
+    videoStreams.push(SwfVideoStreamSpan(u16LeAt(raw, p), u64LeAt(raw, p + 2u64), u64LeAt(raw, p + 10u64)))
+    p = p + 18u64
+  }
+
+  var videoFrames = Buf<SwfVideoFrameSpan>()
+  p = vidFrmOff
+  for (i in 0u64 until vidFrmCnt) {
+    if (p + 24u64 > raw.len) { break }
+    videoFrames.push(SwfVideoFrameSpan(
+      u16LeAt(raw, p), u16LeAt(raw, p + 2u64), u32LeAt(raw, p + 4u64),
+      u64LeAt(raw, p + 8u64), u64LeAt(raw, p + 16u64)
+    ))
+    p = p + 24u64
+  }
+
+  var scalingGrids = Buf<SwfScalingGridTag>()
+  p = sgOff
+  for (i in 0u64 until sgCnt) {
+    if (p + 18u64 > raw.len) { break }
+    scalingGrids.push(SwfScalingGridTag(
+      u16LeAt(raw, p),
+      F32.fromBits(u32LeAt(raw, p + 2u64)),
+      F32.fromBits(u32LeAt(raw, p + 6u64)),
+      F32.fromBits(u32LeAt(raw, p + 10u64)),
+      F32.fromBits(u32LeAt(raw, p + 14u64))
+    ))
+    p = p + 18u64
+  }
+
+  var scenes = Buf<SwfSceneDef>()
+  var scc = binCurNew(scOff)
+  for (i in 0u64 until scCnt) {
+    if (scc.pos >= raw.len) { break }
+    val fo = curReadU32(raw, scc)
+    val nm = curReadStr(raw, scc)
+    scenes.push(SwfSceneDef(fo, nm))
+  }
+
+  var buttonSounds = Buf<SwfButtonSoundTag>()
+  p = bsOff
+  for (i in 0u64 until bsCnt) {
+    if (p + 74u64 > raw.len) { break }
+    buttonSounds.push(SwfButtonSoundTag(
+      u16LeAt(raw, p),
+      u16LeAt(raw, p + 2u64), u16LeAt(raw, p + 4u64), u16LeAt(raw, p + 6u64), u16LeAt(raw, p + 8u64),
+      u64LeAt(raw, p + 10u64), u64LeAt(raw, p + 18u64),
+      u64LeAt(raw, p + 26u64), u64LeAt(raw, p + 34u64),
+      u64LeAt(raw, p + 42u64), u64LeAt(raw, p + 50u64),
+      u64LeAt(raw, p + 58u64), u64LeAt(raw, p + 66u64)
+    ))
+    p = p + 74u64
+  }
+
+  var startSound2s = Buf<SwfStartSound2Span>()
+  var s2c = binCurNew(s2Off)
+  for (i in 0u64 until s2Cnt) {
+    if (s2c.pos >= raw.len) { break }
+    val fidx = curReadU32(raw, s2c)
+    val cname = curReadStr(raw, s2c)
+    val st = curReadU64(raw, s2c)
+    val ln = curReadU64(raw, s2c)
+    startSound2s.push(SwfStartSound2Span(fidx, cname, st, ln))
+  }
+
+  var fontInfos = Buf<SwfFontInfoTag>()
+  p = fiOff
+  for (i in 0u64 until fiCnt) {
+    if (p + 19u64 > raw.len) { break }
+    fontInfos.push(SwfFontInfoTag(u16LeAt(raw, p), raw[p + 2u64], u64LeAt(raw, p + 3u64), u64LeAt(raw, p + 11u64)))
+    p = p + 19u64
+  }
+
+  var imports = Buf<SwfImportEntry>()
+  var imc = binCurNew(impOff)
+  for (i in 0u64 until impCnt) {
+    if (imc.pos >= raw.len) { break }
+    val u = curReadStr(raw, imc)
+    val cid = curReadU16(raw, imc)
+    val nm = curReadStr(raw, imc)
+    imports.push(SwfImportEntry(u, cid, nm))
+  }
+
+  var tabIndices = Buf<SwfTabIndexEntry>()
+  p = tabOff
+  for (i in 0u64 until tabCnt) {
+    if (p + 4u64 > raw.len) { break }
+    tabIndices.push(SwfTabIndexEntry(u16LeAt(raw, p), u16LeAt(raw, p + 2u64)))
+    p = p + 4u64
+  }
+
+  var buttonCxforms = Buf<SwfButtonCxformTag>()
+  p = bcxOff
+  for (i in 0u64 until bcxCnt) {
+    if (p + 18u64 > raw.len) { break }
+    buttonCxforms.push(SwfButtonCxformTag(
+      u16LeAt(raw, p),
+      SwfCxform(
+        u16LeAt(raw, p + 2u64).truncI16(), u16LeAt(raw, p + 4u64).truncI16(),
+        u16LeAt(raw, p + 6u64).truncI16(), u16LeAt(raw, p + 8u64).truncI16(),
+        u16LeAt(raw, p + 10u64).truncI16(), u16LeAt(raw, p + 12u64).truncI16(),
+        u16LeAt(raw, p + 14u64).truncI16(), u16LeAt(raw, p + 16u64).truncI16()
+      )
+    ))
+    p = p + 18u64
+  }
+
+  var fontAlignZones = Buf<SwfTagSpan>()
+  p = fazOff
+  for (i in 0u64 until fazCnt) {
+    if (p + 18u64 > raw.len) { break }
+    fontAlignZones.push(SwfTagSpan(u16LeAt(raw, p), u64LeAt(raw, p + 2u64), u64LeAt(raw, p + 10u64)))
+    p = p + 18u64
+  }
+
+  var csmTextSettings = Buf<SwfTagSpan>()
+  p = csmOff
+  for (i in 0u64 until csmCnt) {
+    if (p + 18u64 > raw.len) { break }
+    csmTextSettings.push(SwfTagSpan(u16LeAt(raw, p), u64LeAt(raw, p + 2u64), u64LeAt(raw, p + 10u64)))
+    p = p + 18u64
+  }
+
+  var fontNames = Buf<SwfFontNameTag>()
+  var fnc = binCurNew(fnmOff)
+  for (i in 0u64 until fnmCnt) {
+    if (fnc.pos >= raw.len) { break }
+    val fid = curReadU16(raw, fnc)
+    val nm = curReadStr(raw, fnc)
+    val cp = curReadStr(raw, fnc)
+    fontNames.push(SwfFontNameTag(fid, nm, cp))
+  }
+
+  var rtc = binCurNew(rootTlOff)
+  val rootTl = decodeTimeline(raw, rtc)
+
+  SwfMovie(
+    comp, ver, fps, fc, minX, minY, stW, stH,
+    SwfRgba(bgr, bgg, bgb, bga), attrs, isAvm2,
+    jtStart, jtLen,
+    shapes, bitmaps, fonts, texts, editTexts, morphs, buttons, binaryData, sprites,
+    Buf<SwfSymbolEntry>(), Buf<SwfAvm1Span>(), Buf<SwfAvm2Span>(),
+    sounds, startSounds, streamHeads, streamBlocks, videoStreams, videoFrames,
+    scalingGrids, scenes, buttonSounds, startSound2s, fontInfos, imports,
+    tabIndices, buttonCxforms, fontAlignZones, csmTextSettings, fontNames,
+    maxRecDepth, scriptTimeout, metaStart, metaLen,
+    symCnt, avm1Cnt, avm2Cnt,
+    rootTl
+  )
+}
+
+// ---- O(1) Lazy On-Demand Section & Sprite Timeline Decoders ----------------
+
+fun decodeSpriteTimelineAt(
+  swfBody: &Bytes,
+  off: U32,
+  len: U32,
+  charId: U16,
+  frameCount: U16
+): SwfTimelineDef {
+  val start = off.toU64()
+  val end = start + len.toU64()
+  parseSpriteTimeline(swfBody, start, end, charId, frameCount)
+}
+
+fun decodeSpriteFrameOpsAt(
+  swfBody: &Bytes,
+  off: U32,
+  len: U32,
+  targetFrame: U32
+): Buf<SwfTimelineOp> {
+  val start = off.toU64()
+  val end = start + len.toU64()
+  parseSpriteFrameOps(swfBody, start, end, targetFrame)
+}
+
+fun decodeSwfSymbols(raw: &Bytes): Buf<SwfSymbolEntry> {
+  var out = Buf<SwfSymbolEntry>()
+  if (!validateCfswV2(raw)) { return out }
+  val off = u32LeAt(raw, CFSW_DIR_OFFSET + 80u64).toU64()
+  val cnt = u32LeAt(raw, CFSW_DIR_OFFSET + 84u64).toU64()
+  var cur = binCurNew(off)
+  for (i in 0u64 until cnt) {
+    if (cur.pos >= raw.len) { break }
+    val sid = curReadU16(raw, cur)
+    val nm = curReadStr(raw, cur)
+    out.push(SwfSymbolEntry(sid, nm))
+  }
+  out
+}
+
+fun decodeSwfAvm1Spans(raw: &Bytes): Buf<SwfAvm1Span> {
+  var out = Buf<SwfAvm1Span>()
+  if (!validateCfswV2(raw)) { return out }
+  val off = u32LeAt(raw, CFSW_DIR_OFFSET + 64u64).toU64()
+  val cnt = u32LeAt(raw, CFSW_DIR_OFFSET + 68u64).toU64()
+  var cur = binCurNew(off)
+  for (i in 0u64 until cnt) {
+    if (cur.pos + 23u64 > raw.len) { break }
+    val tt = curReadU8(raw, cur)
+    val oc = curReadU16(raw, cur)
+    val fi = curReadU32(raw, cur)
+    val sOff = curReadU64(raw, cur)
+    val sLen = curReadU64(raw, cur)
+    out.push(SwfAvm1Span(tt, oc, fi, sOff, sLen))
+  }
+  out
+}
+
+fun decodeSwfAvm2Spans(raw: &Bytes): Buf<SwfAvm2Span> {
+  var out = Buf<SwfAvm2Span>()
+  if (!validateCfswV2(raw)) { return out }
+  val off = u32LeAt(raw, CFSW_DIR_OFFSET + 72u64).toU64()
+  val cnt = u32LeAt(raw, CFSW_DIR_OFFSET + 76u64).toU64()
+  var cur = binCurNew(off)
+  for (i in 0u64 until cnt) {
+    if (cur.pos >= raw.len) { break }
+    val fl = curReadU32(raw, cur)
+    val nm = curReadStr(raw, cur)
+    val sOff = curReadU64(raw, cur)
+    val sLen = curReadU64(raw, cur)
+    out.push(SwfAvm2Span(fl, nm, sOff, sLen))
+  }
+  out
+}
+
+fun decodeSwfBinaryData(raw: &Bytes): Buf<SwfBinaryDataTag> {
+  var out = Buf<SwfBinaryDataTag>()
+  if (!validateCfswV2(raw)) { return out }
+  val off = u32LeAt(raw, CFSW_DIR_OFFSET + 56u64).toU64()
+  val cnt = u32LeAt(raw, CFSW_DIR_OFFSET + 60u64).toU64()
+  var cur = binCurNew(off)
+  for (i in 0u64 until cnt) {
+    if (cur.pos + 18u64 > raw.len) { break }
+    val cid = curReadU16(raw, cur)
+    val bOff = curReadU64(raw, cur)
+    val bLen = curReadU64(raw, cur)
+    out.push(SwfBinaryDataTag(cid, bOff, bLen))
+  }
+  out
+}

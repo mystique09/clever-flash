@@ -1,0 +1,292 @@
+package clever_flash
+
+// ============================================================================
+// CleverFlash — Foundational Memory, Value64, Handle, LRU & Stencil Primitives
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Designed upfront for BOTH AVM1 (AS1/AS2) and AVM2 (AS3):
+// - Flat-arena 32-bit index + 32-bit generation handles (zero pointer soup)
+// - Unified NaN-boxed 64-bit `Value64` for AVM1 + AVM2 VMs (Phase 2 & 3)
+// - Bounded LRU byte-budget state machine (prevents WASM linear-memory spikes)
+// - Hardware 8-bit stencil-then-cover + nested `clipDepth` mask protocol
+// ============================================================================
+
+// ---- 1. Pure Bit & Clamping Helpers (shared with formal BV proofs) ---------
+
+fun satSubU32(a: U32, b: U32): U32 = if (a > b) { a - b } else { 0u32 }
+
+fun satSubU64(a: U64, b: U64): U64 = if (a > b) { a - b } else { 0u64 }
+
+fun clampU8U32(v: U32): U8 = if (v >= 255u32) { 255u8 } else { v.truncU8() }
+
+fun clampU8I32(v: I32): U8 {
+  if (v <= 0i32) { 0u8 }
+  else if (v >= 255i32) { 255u8 }
+  else { v.truncU8() }
+}
+
+fun clampI16I32(v: I32): I16 {
+  if (v <= -32768i32) { -32768i16 }
+  else if (v >= 32767i32) { 32767i16 }
+  else { v.truncI16() }
+}
+
+// Pure two's-complement bit-vector sign extension of the lowest `nBits` (0..32) of `u`.
+fun signExtendBitsU32(u: U32, nBits: U32): U32 =
+  if (nBits == 0u32) {
+    0u32
+  } else if (nBits >= 32u32) {
+    u
+  } else {
+    val mask = (1u32 << nBits) -% 1u32
+    val low = u & mask
+    val signBit = 1u32 << (nBits -% 1u32)
+    if ((low & signBit) != 0u32) {
+      low | (~mask)
+    } else {
+      low
+    }
+  }
+
+// Sign-extends the lowest `nBits` (1..32) of unsigned value `u` into a 32-bit signed int.
+fun signExtendU32(u: U32, nBits: U32): I32 =
+  signExtendBitsU32(u, nBits).truncI32()
+
+// ---- 2. Flat-Arena Generational Handles (32-bit index + 32-bit gen) --------
+
+fun packHandle(index: U32, gen: U32): U64 =
+  (gen.toU64() << 32) | index.toU64()
+
+fun handleIndex(h: U64): U32 = (h & 0xFFFFFFFFu64).truncU32()
+
+fun handleGen(h: U64): U32 = ((h >> 32) & 0xFFFFFFFFu64).truncU32()
+
+// ---- 3. Unified AVM1/AVM2 NaN-Boxed `Value64` (IEEE-754 Quiet-NaN Tagging) -
+//
+// Layout:
+//   Normal F64: any bit pattern where `(bits & VAL_TAG_PREFIX) != VAL_TAG_PREFIX`
+//               or where tag nibble (bits 48..50) == 0.
+//               All real NaNs are canonicalized to `VAL_CANON_NAN = 0x7FF8_0000_0000_0000`.
+//   Tagged:     0xFFF8_0000_0000_0000 | (tag << 48) | payload32   (tag in 1..7)
+//
+//   tag 1 = Undefined
+//   tag 2 = Null
+//   tag 3 = Bool       (payload 0 or 1)
+//   tag 4 = Int32      (payload = I32 bits)
+//   tag 5 = String     (payload = StrId U32 in interned string arena)
+//   tag 6 = Object     (payload = ObjId U32 in flat GC object arena)
+//   tag 7 = DisplayObj (payload = NodeId U32 in DisplayList arena)
+
+const VAL_CANON_NAN: U64   = 0x7FF8000000000000u64
+const VAL_TAG_PREFIX: U64  = 0xFFF8000000000000u64
+const VAL_TAG_MASK: U64    = 0xFFFF000000000000u64
+
+const VAL_TAG_NUM: U32     = 0u32
+const VAL_TAG_UNDEF: U32   = 1u32
+const VAL_TAG_NULL: U32    = 2u32
+const VAL_TAG_BOOL: U32    = 3u32
+const VAL_TAG_INT32: U32   = 4u32
+const VAL_TAG_STR: U32     = 5u32
+const VAL_TAG_OBJ: U32     = 6u32
+const VAL_TAG_DISPLAY: U32 = 7u32
+
+fun valIsFloatNaNBits(bits: U64): Bool =
+  ((bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64) &&
+  ((bits & 0x000FFFFFFFFFFFFFu64) != 0u64)
+
+fun valCanonicalizeF64Bits(bits: U64): U64 =
+  if (valIsFloatNaNBits(bits)) { VAL_CANON_NAN } else { bits }
+
+fun valFromF64(v: F64): U64 = valCanonicalizeF64Bits(v.toBits())
+
+fun valMakeTagged(tag: U32, payload: U32): U64 =
+  VAL_TAG_PREFIX | (((tag & 7u32).toU64()) << 48) | payload.toU64()
+
+fun valUndefined(): U64 = valMakeTagged(VAL_TAG_UNDEF, 0u32)
+fun valNull(): U64 = valMakeTagged(VAL_TAG_NULL, 0u32)
+fun valBool(b: Bool): U64 = valMakeTagged(VAL_TAG_BOOL, if (b) { 1u32 } else { 0u32 })
+fun valInt32Bits(bits: U32): U64 = valMakeTagged(VAL_TAG_INT32, bits)
+fun valInt32(v: I32): U64 = valInt32Bits(v.truncU32())
+fun valStr(id: U32): U64 = valMakeTagged(VAL_TAG_STR, id)
+fun valObj(id: U32): U64 = valMakeTagged(VAL_TAG_OBJ, id)
+fun valDisplay(id: U32): U64 = valMakeTagged(VAL_TAG_DISPLAY, id)
+
+fun valTag(v: U64): U32 =
+  if ((v & VAL_TAG_PREFIX) != VAL_TAG_PREFIX) {
+    VAL_TAG_NUM
+  } else {
+    ((v >> 48) & 7u64).truncU32()
+  }
+
+fun valIsNumber(v: U64): Bool = valTag(v) == VAL_TAG_NUM
+fun valPayloadU32(v: U64): U32 = (v & 0xFFFFFFFFu64).truncU32()
+fun valPayloadI32(v: U64): I32 = (v & 0xFFFFFFFFu64).truncU32().truncI32()
+fun valPayloadBool(v: U64): Bool = (v & 1u64) != 0u64
+fun valAsF64(v: U64): F64 = F64.fromBits(v)
+
+// ---- 4. Bounded LRU Byte-Budget State Machine ------------------------------
+
+data LruBudget(
+  val usedBytes: U64,
+  val limitBytes: U64,
+  val peakBytes: U64,
+  val evictions: U32
+)
+
+fun lruBudgetNew(limitBytes: U64): LruBudget = LruBudget(0u64, limitBytes, 0u64, 0u32)
+
+// Pure arithmetic step: computes how many bytes must be evicted to admit `addBytes`.
+fun lruBytesToEvict(used: U64, limit: U64, addBytes: U64): U64 =
+  if (addBytes > limit) {
+    used
+  } else {
+    val room = limit -% addBytes
+    if (used > room) { used -% room } else { 0u64 }
+  }
+
+// Pure arithmetic step: resulting `usedBytes` after evicting `need` and adding `addBytes`.
+fun lruAdmitUsed(used: U64, limit: U64, addBytes: U64): U64 =
+  if (addBytes > limit) {
+    used
+  } else {
+    val need = lruBytesToEvict(used, limit, addBytes)
+    val afterEvict = satSubU64(used, need)
+    afterEvict +% addBytes
+  }
+
+// ---- 5. Hardware 8-Bit Stencil-Then-Cover + Nested `clipDepth` Protocol ----
+//
+// Stencil byte layout:
+//   bit 0     (0x01): active fill even-odd parity (0 = outside, 1 = inside)
+//   bits 1..7 (0xFE): active nested clip-mask level C (0..126)
+//
+// Pass 1 (Shape Stencil Invert):
+//   if (stencil & 0xFE) == (C << 1): stencil ^= 0x01
+// Pass 2 (Shape Cover Quad):
+//   if stencil == ((C << 1) | 1): shade pixel AND stencil &= 0xFE (ZERO with writeMask 0x01)
+// Clip Push (Mask Cover Quad, color write OFF):
+//   if stencil == ((C << 1) | 1): stencil = stencil + 1  (HW STENCIL_OP_INCR -> (C + 1) << 1!)
+// Clip Pop (Pop Quad, color write OFF):
+//   if (C << 1) < stencil: stencil = (C << 1)            (HW FUNC_LESS + STENCIL_OP_REPLACE)
+
+fun stencilPass1Invert(s: U8, clipLevel: U8): U8 {
+  val refMask = clipLevel << 1
+  if ((s & 0xFEu8) == refMask) { s ^ 0x01u8 } else { s }
+}
+
+fun stencilPass2Cover(s: U8, clipLevel: U8): U8 {
+  val ref = (clipLevel << 1) | 0x01u8
+  if (s == ref) { s & 0xFEu8 } else { s }
+}
+
+fun stencilClipPush(s: U8, clipLevel: U8): U8 {
+  val ref = (clipLevel << 1) | 0x01u8
+  if (s == ref) {
+    if (s < 255u8) { s + 1u8 } else { 255u8 }
+  } else {
+    s
+  }
+}
+
+fun stencilClipPop(s: U8, targetClipLevel: U8): U8 {
+  val ref = targetClipLevel << 1
+  if (ref < s) { ref } else { s }
+}
+
+// ---- 6. 2D Affine Transform & Flash CXFORM Math ----------------------------
+
+data Affine2D(
+  val a: F32,
+  val b: F32,
+  val c: F32,
+  val d: F32,
+  val tx: F32,
+  val ty: F32
+)
+
+fun affineIdentity(): Affine2D = Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+
+fun affineMul(p: &Affine2D, ch: &Affine2D): Affine2D =
+  Affine2D(
+    p.a * ch.a + p.c * ch.b,
+    p.b * ch.a + p.d * ch.b,
+    p.a * ch.c + p.c * ch.d,
+    p.b * ch.c + p.d * ch.d,
+    p.a * ch.tx + p.c * ch.ty + p.tx,
+    p.b * ch.tx + p.d * ch.ty + p.ty
+  )
+
+// Inverts a 2D affine matrix (returns identity if singular).
+fun affineInvert(m: &Affine2D): Affine2D {
+  val det = m.a * m.d - m.b * m.c
+  if (det > -0.0000001f32 && det < 0.0000001f32) {
+    return affineIdentity()
+  }
+  val inv = 1.0f32 / det
+  val na = m.d * inv
+  val nb = (0.0f32 - m.b) * inv
+  val nc = (0.0f32 - m.c) * inv
+  val nd = m.a * inv
+  val ntx = (0.0f32 - (na * m.tx + nc * m.ty))
+  val nty = (0.0f32 - (nb * m.tx + nd * m.ty))
+  Affine2D(na, nb, nc, nd, ntx, nty)
+}
+
+data SwfRgba(val r: U8, val g: U8, val b: U8, val a: U8)
+
+fun packRgba8(r: U8, g: U8, b: U8, a: U8): U32 =
+  r.toU32() | (g.toU32() << 8u32) | (b.toU32() << 16u32) | (a.toU32() << 24u32)
+
+fun unpackRgbaR(p: U32): U8 = (p & 0xFFu32).truncU8()
+fun unpackRgbaG(p: U32): U8 = ((p >> 8u32) & 0xFFu32).truncU8()
+fun unpackRgbaB(p: U32): U8 = ((p >> 16u32) & 0xFFu32).truncU8()
+fun unpackRgbaA(p: U32): U8 = ((p >> 24u32) & 0xFFu32).truncU8()
+
+// Pure unsigned 8.8 fixed-point channel transform (for positive multipliers & additive bias).
+fun cxformChannelPos(c: U8, mul88: U16, add: U16): U8 =
+  clampU8U32(((c.toU32() *% mul88.toU32()) >> 8u32) +% add.toU32())
+
+// Fixed-point 8.8 CXFORM multiplier + signed 16-bit additive term (exact Flash semantics).
+data SwfCxform(
+  val rMul: I16,
+  val gMul: I16,
+  val bMul: I16,
+  val aMul: I16,
+  val rAdd: I16,
+  val gAdd: I16,
+  val bAdd: I16,
+  val aAdd: I16
+)
+
+fun cxformIdentity(): SwfCxform =
+  SwfCxform(256i16, 256i16, 256i16, 256i16, 0i16, 0i16, 0i16, 0i16)
+
+// Exact Flash integer channel transform: clamp(((c * mul) >> 8) + add, 0, 255).
+fun cxformApplyChannelFixed(c: U8, mul88: I16, add: I16): U8 =
+  clampU8I32((((c.toI32() *% mul88.toI32()) >> 8u32) +% add.toI32()))
+
+fun cxformMulFixed(pm: I16, cm: I16): I16 =
+  clampI16I32((pm.toI32() *% cm.toI32()) >> 8u32)
+
+fun cxformAddFixed(pm: I16, pa: I16, ca: I16): I16 =
+  clampI16I32(((pm.toI32() *% ca.toI32()) >> 8u32) +% pa.toI32())
+
+fun cxformMul(parent: &SwfCxform, child: &SwfCxform): SwfCxform =
+  SwfCxform(
+    cxformMulFixed(parent.rMul, child.rMul),
+    cxformMulFixed(parent.gMul, child.gMul),
+    cxformMulFixed(parent.bMul, child.bMul),
+    cxformMulFixed(parent.aMul, child.aMul),
+    cxformAddFixed(parent.rMul, parent.rAdd, child.rAdd),
+    cxformAddFixed(parent.gMul, parent.gAdd, child.gAdd),
+    cxformAddFixed(parent.bMul, parent.bAdd, child.bAdd),
+    cxformAddFixed(parent.aMul, parent.aAdd, child.aAdd)
+  )
+
+fun cxformApplyRgba(col: SwfRgba, cx: &SwfCxform): SwfRgba =
+  SwfRgba(
+    cxformApplyChannelFixed(col.r, cx.rMul, cx.rAdd),
+    cxformApplyChannelFixed(col.g, cx.gMul, cx.gAdd),
+    cxformApplyChannelFixed(col.b, cx.bMul, cx.bAdd),
+    cxformApplyChannelFixed(col.a, cx.aMul, cx.aAdd)
+  )

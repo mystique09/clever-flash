@@ -1,0 +1,1447 @@
+package clever_flash
+
+import self.core.*
+
+// ============================================================================
+// Pure-CleverLang SWF Tag Scanner, Dictionary & Dual AVM1/AVM2 Script Indexer
+//
+// Zero eager decoding of ABC/bitmaps/shapes/fonts/texts/morphs/sprites:
+// - Shapes, bitmaps, fonts, texts, editTexts, morphs, buttons, binaryData,
+//   and sprites are indexed as compact `(offset, len)` spans sorted by `charId`
+//   for O(log N) lookup and compiled/parsed lazily on first reference!
+// - `DefineSprite` tags are NOT eagerly expanded into timeline op arrays at
+//   load time; only live advancing sprites parse their target frame ops
+//   directly from zero-copy `swfBody`.
+// - Captures `ratio` and `CLIPACTIONS` byte spans on `PlaceObject2/3` and
+//   button action byte spans on `DefineButton`/`DefineButton2` for Phase 2 AVM1.
+// ============================================================================
+
+const OP_PLACE: U8  = 1u8
+const OP_REMOVE: U8 = 2u8
+
+const BTN_STATE_UP: U8   = 0x01u8
+const BTN_STATE_OVER: U8 = 0x02u8
+const BTN_STATE_DOWN: U8 = 0x04u8
+const BTN_STATE_HIT: U8  = 0x08u8
+
+// Normalized GPU Filter Kinds (`CFGR` v3 wire contract)
+const FILTER_DROPSHADOW: U8    = 0u8
+const FILTER_BLUR: U8          = 1u8
+const FILTER_GLOW: U8          = 2u8
+const FILTER_BEVEL: U8         = 3u8
+const FILTER_COLORMATRIX: U8   = 4u8
+const FILTER_CONVOLUTION: U8   = 5u8
+const FILTER_DISPLACEMENT: U8  = 6u8
+const FILTER_GRADIENT_GLOW: U8 = 7u8
+const FILTER_GRADIENT_BEVEL: U8 = 8u8
+
+data SwfFilter(
+  val kind: U8,          // 0=DropShadow, 1=Blur, 2=Glow, 3=Bevel, 4=ColorMatrix, 5=Convolution, 6=Displacement, 7=GradientGlow, 8=GradientBevel
+  val r: U8,
+  val g: U8,
+  val b: U8,
+  val a: U8,
+  val blurX: F32,
+  val blurY: F32,
+  val strength: F32,
+  val distance: F32,
+  val angleRad: F32,
+  val passes: U8,        // 1..3
+  val flags: U8,         // bit0=inner, bit1=knockout, bit2=compositeSource (Convolution: bit0=preserveAlpha, bit1=clamp)
+  val matrix: Buf<F32>,  // ColorMatrix(20) or Convolution(<=25)
+  val convMatX: U8,
+  val convMatY: U8,
+  val convDivisor: F32,
+  val convBias: F32,
+  val dispTexId: U16,
+  val dispCompX: U8,
+  val dispCompY: U8,
+  val dispScaleX: F32,
+  val dispScaleY: F32,
+  val dispMode: U8,
+  val dispMapX: F32,
+  val dispMapY: F32,
+  val gradStops: Buf<SwfGradStop>
+)
+
+fun swfFilterBasic(
+  kind: U8,
+  r: U8, g: U8, b: U8, a: U8,
+  blurX: F32, blurY: F32, strength: F32, distance: F32, angleRad: F32,
+  passes: U8, flags: U8, matrix: Buf<F32>
+): SwfFilter =
+  SwfFilter(
+    kind, r, g, b, a, blurX, blurY, strength, distance, angleRad, passes, flags, matrix,
+    0u8, 0u8, 1.0f32, 0.0f32,
+    0u16, 0u8, 0u8, 0.0f32, 0.0f32, 0u8, 0.0f32, 0.0f32,
+    Buf<SwfGradStop>()
+  )
+
+fun swfFilterConvolution(
+  matX: U8, matY: U8,
+  matrix: Buf<F32>,
+  divisor: F32, bias: F32,
+  r: U8, g: U8, b: U8, a: U8,
+  flags: U8
+): SwfFilter {
+  val cx = if (matX == 0u8) { 1u8 } else if (matX > 5u8) { 5u8 } else { matX }
+  val cy = if (matY == 0u8) { 1u8 } else if (matY > 5u8) { 5u8 } else { matY }
+  SwfFilter(
+    FILTER_CONVOLUTION, r, g, b, a, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1u8, flags, matrix,
+    cx, cy, divisor, bias,
+    0u16, 0u8, 0u8, 0.0f32, 0.0f32, 0u8, 0.0f32, 0.0f32,
+    Buf<SwfGradStop>()
+  )
+}
+
+fun swfFilterDisplacement(
+  mapTexId: U16, compX: U8, compY: U8,
+  scaleX: F32, scaleY: F32, mode: U8,
+  mapX: F32, mapY: F32,
+  r: U8, g: U8, b: U8, a: U8
+): SwfFilter =
+  SwfFilter(
+    FILTER_DISPLACEMENT, r, g, b, a, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1u8, 0u8, Buf<F32>(),
+    0u8, 0u8, 1.0f32, 0.0f32,
+    mapTexId, compX, compY, scaleX, scaleY, mode, mapX, mapY,
+    Buf<SwfGradStop>()
+  )
+
+fun swfFilterGradient(
+  kind: U8,
+  stops: Buf<SwfGradStop>,
+  blurX: F32, blurY: F32, strength: F32, distance: F32, angleRad: F32,
+  passes: U8, flags: U8
+): SwfFilter {
+  val last = if (stops.len > 0u64) { stops[stops.len - 1u64].color } else { SwfRgba(255u8, 255u8, 255u8, 255u8) }
+  SwfFilter(
+    kind, last.r, last.g, last.b, last.a, blurX, blurY, strength, distance, angleRad, passes, flags, Buf<F32>(),
+    0u8, 0u8, 1.0f32, 0.0f32,
+    0u16, 0u8, 0u8, 0.0f32, 0.0f32, 0u8, 0.0f32, 0.0f32,
+    stops
+  )
+}
+
+data SwfSceneDef(
+  val frameOffset: U32,
+  val name: String
+)
+
+data SwfButtonSoundTag(
+  val buttonId: U16,
+  val soundId0: U16, // OverUpToIdle (Up/Out)
+  val soundId1: U16, // IdleToOverUp (Over)
+  val soundId2: U16, // OverUpToOverDown (Down)
+  val soundId3: U16, // OverDownToOverUp (Release)
+  val info0Start: U64,
+  val info0Len: U64,
+  val info1Start: U64,
+  val info1Len: U64,
+  val info2Start: U64,
+  val info2Len: U64,
+  val info3Start: U64,
+  val info3Len: U64
+)
+
+data SwfStartSound2Span(
+  val frameIdx: U32,
+  val className: String,
+  val soundInfoStart: U64,
+  val soundInfoLen: U64
+)
+
+data SwfFontInfoTag(
+  val fontId: U16,
+  val tagType: U8,   // 13 = DefineFontInfo, 62 = DefineFontInfo2
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfImportEntry(
+  val url: String,
+  val charId: U16,
+  val name: String
+)
+
+data SwfTabIndexEntry(
+  val depth: U16,
+  val tabIndex: U16
+)
+
+data SwfButtonCxformTag(
+  val buttonId: U16,
+  val cxform: SwfCxform
+)
+
+data SwfTagSpan(
+  val charId: U16,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfFontNameTag(
+  val fontId: U16,
+  val name: String,
+  val copyright: String
+)
+
+data SwfSoundSpan(
+  val charId: U16,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfStartSoundSpan(
+  val frameIdx: U32,
+  val charId: U16,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfStreamHeadSpan(
+  val tagType: U8,
+  val frameIdx: U32,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfStreamBlockSpan(
+  val frameIdx: U32,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfVideoStreamSpan(
+  val charId: U16,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfVideoFrameSpan(
+  val streamId: U16,
+  val frameNum: U16,
+  val frameIdx: U32,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfShapeTag(
+  val charId: U16,
+  val shapeVer: U8,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data SwfBinaryDataTag(
+  val charId: U16,
+  val offset: U64,
+  val length: U64
+)
+
+// Compact 12-byte indexed sprite descriptor pointing directly into zero-copy `swfBody`.
+data SwfSpriteIndexEntry(
+  val charId: U16,
+  val off: U32,        // byte offset of DefineSprite inner tag stream inside swfBody
+  val len: U32,        // byte length of DefineSprite inner tag stream inside swfBody
+  val frameCount: U16
+)
+
+data SwfButtonTag(
+  val charId: U16,
+  val isBtn2: U8,
+  val tagStart: U64,
+  val tagLen: U64,
+  val actionStart: U64,
+  val actionLen: U64
+)
+
+data SwfTimelineOp(
+  val kind: U8,          // OP_PLACE or OP_REMOVE
+  val frameIdx: U32,
+  val depth: U16,
+  val flags: U8,         // bit0=move, bit1=hasChar, bit2=hasMat, bit3=hasCx, bit4=hasName, bit5=hasClip, bit6=hasRatio, bit7=hasClipAct
+  val flags2: U8,        // bit0=hasFilters, bit1=hasBlendMode, bit2=cacheAsBitmap, bit3=hasVisible, bit4=visibleVal, bit5=hasAmfMeta
+  val charId: U16,
+  val matrix: Affine2D,
+  val cxform: SwfCxform,
+  val ratio: U16,
+  val clipDepth: U16,
+  val clipActStart: U64,
+  val clipActLen: U64,
+  val blendMode: U8,
+  val filters: Buf<SwfFilter>,
+  val name: String,
+  val amfStart: U64,
+  val amfLen: U64
+)
+
+data SwfFrameLabel(val frameIdx: U32, val name: String)
+
+data SwfTimelineDef(
+  val charId: U16,        // 0 = root stage
+  val frameCount: U16,
+  val labels: Buf<SwfFrameLabel>,
+  val ops: Buf<SwfTimelineOp>
+)
+
+data SwfButtonRecord(
+  val stateMask: U8,      // BTN_STATE_UP | OVER | DOWN | HIT
+  val charId: U16,
+  val depth: U16,
+  val matrix: Affine2D,
+  val cxform: SwfCxform
+)
+
+data SwfButtonDef(
+  val charId: U16,
+  val isBtn2: Bool,
+  val trackAsMenu: Bool,
+  val actionStart: U64,
+  val actionLen: U64,
+  val records: Buf<SwfButtonRecord>
+)
+
+data SwfSymbolEntry(val charId: U16, val name: String)
+
+// Lazy AVM1 script span (`DoAction` tag 12 / `DoInitAction` tag 59)
+data SwfAvm1Span(
+  val tagType: U8,
+  val ownerCharId: U16,   // 0 = root, >0 = sprite charId or DoInitAction spriteId
+  val frameIdx: U32,
+  val offset: U64,
+  val length: U64
+)
+
+// Lazy AVM2 ABC span (`DoABC` tag 72 / `DoABCDefine` tag 82)
+data SwfAvm2Span(
+  val flags: U32,
+  val name: String,
+  val offset: U64,
+  val length: U64
+)
+
+data SwfMovie(
+  val compression: U8,
+  val version: U8,
+  val frameRate: F32,
+  val frameCount: U16,
+  val stageMinX: F32,
+  val stageMinY: F32,
+  val stageW: F32,
+  val stageH: F32,
+  val bgColor: SwfRgba,
+  val fileAttrs: U32,
+  val isAvm2: Bool,
+  val jpegTablesStart: U64,
+  val jpegTablesLen: U64,
+  val shapes: Buf<SwfShapeTag>,
+  val bitmaps: Buf<SwfBitmapTag>,
+  val fonts: Buf<SwfFontTag>,
+  val texts: Buf<SwfTextTag>,
+  val editTexts: Buf<SwfEditTextTag>,
+  val morphs: Buf<SwfMorphTag>,
+  val buttons: Buf<SwfButtonTag>,
+  val binaryData: Buf<SwfBinaryDataTag>,
+  val sprites: Buf<SwfSpriteIndexEntry>,
+  val symbols: Buf<SwfSymbolEntry>,
+  val avm1Spans: Buf<SwfAvm1Span>,
+  val avm2Spans: Buf<SwfAvm2Span>,
+  val sounds: Buf<SwfSoundSpan>,
+  val startSounds: Buf<SwfStartSoundSpan>,
+  val streamHeads: Buf<SwfStreamHeadSpan>,
+  val streamBlocks: Buf<SwfStreamBlockSpan>,
+  val videoStreams: Buf<SwfVideoStreamSpan>,
+  val videoFrames: Buf<SwfVideoFrameSpan>,
+  val scalingGrids: Buf<SwfScalingGridTag>,
+  val scenes: Buf<SwfSceneDef>,
+  val buttonSounds: Buf<SwfButtonSoundTag>,
+  val startSound2s: Buf<SwfStartSound2Span>,
+  val fontInfos: Buf<SwfFontInfoTag>,
+  val imports: Buf<SwfImportEntry>,
+  val tabIndices: Buf<SwfTabIndexEntry>,
+  val buttonCxforms: Buf<SwfButtonCxformTag>,
+  val fontAlignZones: Buf<SwfTagSpan>,
+  val csmTextSettings: Buf<SwfTagSpan>,
+  val fontNames: Buf<SwfFontNameTag>,
+  val maxRecursionDepth: U16,
+  val scriptTimeoutSec: U16,
+  val metadataStart: U64,
+  val metadataLen: U64,
+  val symbolCount: U32,
+  val avm1Count: U32,
+  val avm2Count: U32,
+  val rootTimeline: SwfTimelineDef
+)
+
+data ParsedSwfBundle(
+  val movie: SwfMovie,
+  val body: Bytes
+)
+
+// ---- PlaceObject3 Filter List Parser & PlaceObject/Button Parsers ----------
+
+private fun clampFilterPasses(raw: U8): U8 =
+  if (raw == 0u8) { 1u8 } else if (raw > 3u8) { 3u8 } else { raw }
+
+private fun swfFilterFlagsToWire(rawFlags: U8): U8 {
+  var out = 0u8
+  if ((rawFlags & 0x80u8) != 0u8) { out = out | 0x01u8 } // inner
+  if ((rawFlags & 0x40u8) != 0u8) { out = out | 0x02u8 } // knockout
+  if ((rawFlags & 0x20u8) != 0u8) { out = out | 0x04u8 } // compositeSource
+  out
+}
+
+private fun brReadFixed16_16(src: &Bytes, br: &mut BitReader): F32 =
+  brReadU32Le(src, br).truncI32().toF32() / 65536.0f32
+
+private fun brReadFixed8_8(src: &Bytes, br: &mut BitReader): F32 =
+  brReadU16Le(src, br).truncI16().toF32() / 256.0f32
+
+fun brParseFilterList(src: &Bytes, br: &mut BitReader, limit: U64): Buf<SwfFilter> {
+  var out = Buf<SwfFilter>()
+  val endLim = if (limit < src.len) { limit } else { src.len }
+  if (br.bytePos >= endLim) { return out }
+  val count = brReadU8(src, br).toU64()
+  for (fi in 0u64 until count) {
+    if (br.bytePos >= endLim) { break }
+    val fid = brReadU8(src, br)
+    if (fid == 0u8) {
+      // DropShadowFilter (23 bytes)
+      val col = brReadRgba(src, br)
+      val bx = brReadFixed16_16(src, br)
+      val by = brReadFixed16_16(src, br)
+      val ang = brReadFixed16_16(src, br)
+      val dist = brReadFixed16_16(src, br)
+      val str = brReadFixed8_8(src, br)
+      val fl = brReadU8(src, br)
+      if (out.len < 8u64) {
+        out.push(swfFilterBasic(
+          FILTER_DROPSHADOW, col.r, col.g, col.b, col.a,
+          bx, by, str, dist, ang, clampFilterPasses(fl & 0x1Fu8),
+          swfFilterFlagsToWire(fl), Buf<F32>()
+        ))
+      }
+    } else if (fid == 1u8) {
+      // BlurFilter (9 bytes)
+      val bx = brReadFixed16_16(src, br)
+      val by = brReadFixed16_16(src, br)
+      val fl = brReadU8(src, br)
+      val passes = clampFilterPasses((fl >> 3u8) & 0x1Fu8)
+      if (out.len < 8u64) {
+        out.push(swfFilterBasic(
+          FILTER_BLUR, 0u8, 0u8, 0u8, 0u8,
+          bx, by, 1.0f32, 0.0f32, 0.0f32, passes, 0u8, Buf<F32>()
+        ))
+      }
+    } else if (fid == 2u8) {
+      // GlowFilter (15 bytes)
+      val col = brReadRgba(src, br)
+      val bx = brReadFixed16_16(src, br)
+      val by = brReadFixed16_16(src, br)
+      val str = brReadFixed8_8(src, br)
+      val fl = brReadU8(src, br)
+      if (out.len < 8u64) {
+        out.push(swfFilterBasic(
+          FILTER_GLOW, col.r, col.g, col.b, col.a,
+          bx, by, str, 0.0f32, 0.0f32, clampFilterPasses(fl & 0x1Fu8),
+          swfFilterFlagsToWire(fl), Buf<F32>()
+        ))
+      }
+    } else if (fid == 3u8) {
+      // BevelFilter (27 bytes)
+      val shadowCol = brReadRgba(src, br)
+      val _hiCol = brReadRgba(src, br)
+      val bx = brReadFixed16_16(src, br)
+      val by = brReadFixed16_16(src, br)
+      val ang = brReadFixed16_16(src, br)
+      val dist = brReadFixed16_16(src, br)
+      val str = brReadFixed8_8(src, br)
+      val fl = brReadU8(src, br)
+      if (out.len < 8u64) {
+        out.push(swfFilterBasic(
+          FILTER_BEVEL, shadowCol.r, shadowCol.g, shadowCol.b, shadowCol.a,
+          bx, by, str, dist, ang, clampFilterPasses(fl & 0x0Fu8),
+          swfFilterFlagsToWire(fl), Buf<F32>()
+        ))
+      }
+    } else if (fid == 4u8 || fid == 7u8) {
+      // GradientGlowFilter (fid=4 -> FILTER_GRADIENT_GLOW=7) / GradientBevelFilter (fid=7 -> FILTER_GRADIENT_BEVEL=8)
+      val nc = brReadU8(src, br).toU64()
+      var cols = Buf<SwfRgba>()
+      for (ci in 0u64 until nc) {
+        if (br.bytePos + 4u64 > endLim) { break }
+        cols.push(brReadRgba(src, br))
+      }
+      var stops = Buf<SwfGradStop>()
+      for (ci in 0u64 until nc) {
+        if (br.bytePos >= endLim) { break }
+        val ratio = brReadU8(src, br)
+        if (ci < cols.len && stops.len < 8u64) {
+          stops.push(SwfGradStop(ratio, cols[ci]))
+        }
+      }
+      val bx = brReadFixed16_16(src, br)
+      val by = brReadFixed16_16(src, br)
+      val ang = brReadFixed16_16(src, br)
+      val dist = brReadFixed16_16(src, br)
+      val str = brReadFixed8_8(src, br)
+      val fl = brReadU8(src, br)
+      if (out.len < 8u64) {
+        val mappedKind = if (fid == 4u8) { FILTER_GRADIENT_GLOW } else { FILTER_GRADIENT_BEVEL }
+        out.push(swfFilterGradient(
+          mappedKind, stops,
+          bx, by, str, dist, ang, clampFilterPasses(fl & 0x0Fu8),
+          swfFilterFlagsToWire(fl)
+        ))
+      }
+    } else if (fid == 5u8) {
+      // ConvolutionFilter (fid=5 -> FILTER_CONVOLUTION=5)
+      val mx = brReadU8(src, br)
+      val my = brReadU8(src, br)
+      val divisor = F32.fromBits(brReadU32Le(src, br))
+      val bias = F32.fromBits(brReadU32Le(src, br))
+      val total = mx.toU64() * my.toU64()
+      var mat = Buf<F32>()
+      for (mi in 0u64 until total) {
+        if (br.bytePos + 4u64 > endLim) { break }
+        val v = F32.fromBits(brReadU32Le(src, br))
+        if (mat.len < 25u64) { mat.push(v) }
+      }
+      val defCol = if (br.bytePos + 4u64 <= endLim) { brReadRgba(src, br) } else { SwfRgba(0u8, 0u8, 0u8, 0u8) }
+      val fl = if (br.bytePos < endLim) { brReadU8(src, br) } else { 0u8 }
+      if (out.len < 8u64) {
+        out.push(swfFilterConvolution(mx, my, mat, divisor, bias, defCol.r, defCol.g, defCol.b, defCol.a, fl))
+      }
+    } else if (fid == 6u8) {
+      // ColorMatrixFilter (80 bytes = 20 F32s)
+      var mat = Buf<F32>.withCapacity(20u64)
+      for (mi in 0u64 until 20u64) {
+        mat.push(F32.fromBits(brReadU32Le(src, br)))
+      }
+      if (out.len < 8u64) {
+        out.push(swfFilterBasic(
+          FILTER_COLORMATRIX, 0u8, 0u8, 0u8, 0u8,
+          0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1u8, 0u8, mat
+        ))
+      }
+    } else {
+      br = BitReader(endLim, 0u32)
+      break
+    }
+  }
+  out
+}
+
+private fun parsePlaceOp1(src: &Bytes, tagStart: U64, tagLen: U64, frameIdx: U32): SwfTimelineOp {
+  val tagEnd = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  var br = bitReaderAt(tagStart)
+  val charId = brReadU16Le(src, br)
+  val depth = brReadU16Le(src, br)
+  val mat = brReadMatrixPx(src, br)
+  var cx = cxformIdentity()
+  var flags = 0x02u8 | 0x04u8 // hasChar | hasMat
+  if (br.bytePos < tagEnd) {
+    cx = brReadCxform(src, br, false)
+    flags = flags | 0x08u8
+  }
+  SwfTimelineOp(OP_PLACE, frameIdx, depth, flags, 0u8, charId, mat, cx, 0u16, 0u16, 0u64, 0u64, 0u8, Buf<SwfFilter>(), "", 0u64, 0u64)
+}
+
+private fun scanClipActionsEnd(src: &Bytes, startPos: U64, tagEnd: U64): U64 {
+  // SWF6+ CLIPACTIONS: reserved(2) + allEventFlags(4) + records(flags(4) + size(4) + body) terminated by flags==0
+  var p = startPos + 6u64
+  if (p > tagEnd) { return tagEnd }
+  var guard = 256u32
+  while (p + 4u64 <= tagEnd && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val evFlags = u32LeAt(src, p)
+    p = p + 4u64
+    if (evFlags == 0u32) { return p }
+    if (p + 4u64 > tagEnd) { return tagEnd }
+    val recSize = u32LeAt(src, p).toU64()
+    p = p + 4u64 + recSize
+  }
+  if (p <= tagEnd) { p } else { tagEnd }
+}
+
+private fun parsePlaceOp234(
+  src: &Bytes,
+  tagStart: U64,
+  tagLen: U64,
+  isTag70Or94: Bool,
+  isTag94: Bool,
+  frameIdx: U32
+): SwfTimelineOp {
+  val tagEnd = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  var br = bitReaderAt(tagStart)
+  val flags1 = brReadU8(src, br)
+  var flags2 = 0u8
+  if (isTag70Or94) {
+    flags2 = brReadU8(src, br)
+  }
+  val hasMove = (flags1 & 0x01u8) != 0u8
+  val hasChar = (flags1 & 0x02u8) != 0u8
+  val hasMat = (flags1 & 0x04u8) != 0u8
+  val hasCx = (flags1 & 0x08u8) != 0u8
+  val hasRatio = (flags1 & 0x10u8) != 0u8
+  val hasName = (flags1 & 0x20u8) != 0u8
+  val hasClip = (flags1 & 0x40u8) != 0u8
+  val hasClipAct = (flags1 & 0x80u8) != 0u8
+  val hasClassName = isTag70Or94 && (((flags2 & 0x08u8) != 0u8) || (((flags2 & 0x10u8) != 0u8) && hasChar))
+
+  val depth = brReadU16Le(src, br)
+  if (hasClassName) {
+    val _cls = brReadCStr(src, br, tagEnd)
+  }
+  var charId = 0u16
+  var mat = affineIdentity()
+  var cx = cxformIdentity()
+  var ratio = 0u16
+  var name = ""
+  var clipDepth = 0u16
+  var clipActStart = 0u64
+  var clipActLen = 0u64
+  var amfStart = 0u64
+  var amfLen = 0u64
+  var blendMode = 0u8
+  var filters = Buf<SwfFilter>()
+  var packedFlags2 = 0u8
+
+  if (hasChar) { charId = brReadU16Le(src, br) }
+  if (hasMat) { mat = brReadMatrixPx(src, br) }
+  if (hasCx) { cx = brReadCxform(src, br, true) }
+  if (hasRatio) { ratio = brReadU16Le(src, br) }
+  if (hasName) { name = brReadCStr(src, br, tagEnd) }
+  if (hasClip) { clipDepth = brReadU16Le(src, br) }
+  if (isTag70Or94) {
+    if ((flags2 & 0x01u8) != 0u8) {
+      filters = brParseFilterList(src, br, tagEnd)
+      packedFlags2 = packedFlags2 | 0x01u8
+    }
+    if ((flags2 & 0x02u8) != 0u8) {
+      blendMode = brReadU8(src, br)
+      packedFlags2 = packedFlags2 | 0x02u8
+    }
+    if ((flags2 & 0x04u8) != 0u8) {
+      val cab = brReadU8(src, br)
+      if (cab != 0u8) { packedFlags2 = packedFlags2 | 0x04u8 }
+    }
+    if ((flags2 & 0x20u8) != 0u8) {
+      val vis = brReadU8(src, br)
+      packedFlags2 = packedFlags2 | 0x08u8
+      if (vis != 0u8) { packedFlags2 = packedFlags2 | 0x10u8 }
+    }
+    if ((flags2 & 0x40u8) != 0u8) { brSkipBytes(br, 4u64, tagEnd) } // OpaqueBackground RGBA
+  }
+  if (hasClipAct) {
+    brAlign(br)
+    if (br.bytePos < tagEnd) {
+      clipActStart = br.bytePos
+      if (isTag94) {
+        val caEnd = scanClipActionsEnd(src, clipActStart, tagEnd)
+        clipActLen = caEnd - clipActStart
+        if (caEnd < tagEnd) {
+          amfStart = caEnd
+          amfLen = tagEnd - caEnd
+          packedFlags2 = packedFlags2 | 0x20u8
+        }
+      } else {
+        clipActLen = tagEnd - br.bytePos
+      }
+    }
+  } else if (isTag94) {
+    brAlign(br)
+    if (br.bytePos < tagEnd) {
+      amfStart = br.bytePos
+      amfLen = tagEnd - br.bytePos
+      packedFlags2 = packedFlags2 | 0x20u8
+    }
+  }
+
+  var packedFlags = 0u8
+  if (hasMove) { packedFlags = packedFlags | 0x01u8 }
+  if (hasChar) { packedFlags = packedFlags | 0x02u8 }
+  if (hasMat) { packedFlags = packedFlags | 0x04u8 }
+  if (hasCx) { packedFlags = packedFlags | 0x08u8 }
+  if (hasName) { packedFlags = packedFlags | 0x10u8 }
+  if (hasClip) { packedFlags = packedFlags | 0x20u8 }
+  if (hasRatio) { packedFlags = packedFlags | 0x40u8 }
+  if (clipActLen > 0u64) { packedFlags = packedFlags | 0x80u8 }
+
+  SwfTimelineOp(
+    OP_PLACE, frameIdx, depth, packedFlags, packedFlags2, charId,
+    mat, cx, ratio, clipDepth, clipActStart, clipActLen, blendMode, filters, name,
+    amfStart, amfLen
+  )
+}
+
+private fun makeRemoveOp(frameIdx: U32, depth: U16): SwfTimelineOp =
+  SwfTimelineOp(
+    OP_REMOVE, frameIdx, depth, 0u8, 0u8, 0u16,
+    affineIdentity(), cxformIdentity(), 0u16, 0u16, 0u64, 0u64, 0u8,
+    Buf<SwfFilter>(), "", 0u64, 0u64
+  )
+
+// EncodedU32 (LEB128 7-bit unsigned varint, used by DefineSceneAndFrameLabelData Tag 86)
+private fun brReadEncodedU32(src: &Bytes, br: &mut BitReader, limit: U64): U32 {
+  var result = 0u32
+  var shift = 0u32
+  for (i in 0u32 until 5u32) {
+    if (br.bytePos >= limit) { break }
+    val b = brReadU8(src, br).toU32()
+    result = result | ((b & 0x7Fu32) << shift)
+    if ((b & 0x80u32) == 0u32) { break }
+    shift = shift + 7u32
+  }
+  result
+}
+
+// Measures the byte span of a SWF SOUNDINFO record starting at `br.bytePos` and advances `br`.
+private fun skipSoundInfoRecord(src: &Bytes, br: &mut BitReader, limit: U64): U64 {
+  val start = br.bytePos
+  if (br.bytePos >= limit) { return 0u64 }
+  val flags = brReadU8(src, br)
+  if ((flags & 0x01u8) != 0u8) { brSkipBytes(br, 4u64, limit) } // InPoint
+  if ((flags & 0x02u8) != 0u8) { brSkipBytes(br, 4u64, limit) } // OutPoint
+  if ((flags & 0x04u8) != 0u8) { brSkipBytes(br, 2u64, limit) } // LoopCount
+  if ((flags & 0x08u8) != 0u8 && br.bytePos < limit) {
+    val envPts = brReadU8(src, br).toU64()
+    brSkipBytes(br, envPts * 8u64, limit)
+  }
+  if (br.bytePos >= start) { br.bytePos - start } else { 0u64 }
+}
+
+private fun parseDefineButtonSoundTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfButtonSoundTag {
+  val tagEnd = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  var br = bitReaderAt(tagStart)
+  val buttonId = brReadU16Le(src, br)
+  var sid0 = 0u16; var sid1 = 0u16; var sid2 = 0u16; var sid3 = 0u16
+  var s0 = 0u64; var l0 = 0u64
+  var s1 = 0u64; var l1 = 0u64
+  var s2 = 0u64; var l2 = 0u64
+  var s3 = 0u64; var l3 = 0u64
+  for (slot in 0u32 until 4u32) {
+    if (br.bytePos + 2u64 > tagEnd) { break }
+    val sid = brReadU16Le(src, br)
+    var iStart = 0u64
+    var iLen = 0u64
+    if (sid != 0u16) {
+      iStart = br.bytePos
+      iLen = skipSoundInfoRecord(src, br, tagEnd)
+    }
+    if (slot == 0u32) { sid0 = sid; s0 = iStart; l0 = iLen }
+    else if (slot == 1u32) { sid1 = sid; s1 = iStart; l1 = iLen }
+    else if (slot == 2u32) { sid2 = sid; s2 = iStart; l2 = iLen }
+    else { sid3 = sid; s3 = iStart; l3 = iLen }
+  }
+  SwfButtonSoundTag(buttonId, sid0, sid1, sid2, sid3, s0, l0, s1, l1, s2, l2, s3, l3)
+}
+
+fun parseDefineButton(src: &Bytes, tagStart: U64, tagLen: U64, isBtn2: Bool): SwfButtonDef {
+  val tagEnd = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  var br = bitReaderAt(tagStart)
+  val charId = brReadU16Le(src, br)
+  var trackAsMenu = false
+  var actionStart = 0u64
+  var actionLen = 0u64
+  if (isBtn2) {
+    val flags = brReadU8(src, br)
+    trackAsMenu = (flags & 0x01u8) != 0u8
+    val actionOffPos = br.bytePos
+    val actionOff = brReadU16Le(src, br)
+    if (actionOff > 0u16) {
+      val aPos = actionOffPos + actionOff.toU64()
+      if (aPos < tagEnd) {
+        actionStart = aPos
+        actionLen = tagEnd - aPos
+      }
+    }
+  }
+  var records = Buf<SwfButtonRecord>()
+  var guard = 512u32
+  while (br.bytePos < tagEnd && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val bf = brReadU8(src, br)
+    if (bf == 0u8) { break }
+    val stateMask = bf & 0x0Fu8
+    val hasFilter = isBtn2 && ((bf & 0x10u8) != 0u8)
+    val hasBlend = isBtn2 && ((bf & 0x20u8) != 0u8)
+    val chId = brReadU16Le(src, br)
+    val depth = brReadU16Le(src, br)
+    val mat = brReadMatrixPx(src, br)
+    var cx = cxformIdentity()
+    if (isBtn2) {
+      cx = brReadCxform(src, br, true)
+    }
+    if (hasFilter) {
+      brSkipFilterList(src, br, tagEnd)
+    }
+    if (hasBlend) {
+      val _blend = brReadU8(src, br)
+    }
+    records.push(SwfButtonRecord(stateMask, chId, depth, mat, cx))
+  }
+  if (!isBtn2) {
+    brAlign(br)
+    if (br.bytePos < tagEnd) {
+      actionStart = br.bytePos
+      actionLen = tagEnd - br.bytePos
+    }
+  }
+  SwfButtonDef(charId, isBtn2, trackAsMenu, actionStart, actionLen, records)
+}
+
+// Fast load-time scan of a `DefineSprite` tag ONLY to index AVM1 `DoAction` (tag 12) spans.
+private fun scanSpriteAvm1Spans(
+  src: &Bytes,
+  startPos: U64,
+  endPos: U64,
+  charId: U16,
+  avm1Spans: &mut Buf<SwfAvm1Span>
+) {
+  var curFrame = 0u32
+  var pos = startPos
+  while (pos + 2u64 <= endPos) decreases (endPos - pos) {
+    val hdr = u16LeAt(src, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > endPos) { break }
+      tagLen = u32LeAt(src, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= endPos) { pos + tagLen } else { endPos }
+    if (tagType == 1u16) {
+      curFrame = curFrame + 1u32
+    } else if (tagType == 12u16) {
+      avm1Spans.push(SwfAvm1Span(12u8, charId, curFrame, pos, tagEnd - pos))
+    }
+    pos = tagEnd
+  }
+}
+
+// Decodes a complete `DefineSprite` timeline (labels + all frames' ops) on demand from `swfBody`.
+fun parseSpriteTimeline(
+  src: &Bytes,
+  startPos: U64,
+  endPos: U64,
+  charId: U16,
+  frameCount: U16
+): SwfTimelineDef {
+  var labels = Buf<SwfFrameLabel>()
+  var ops = Buf<SwfTimelineOp>()
+  val lim = if (endPos <= src.len) { endPos } else { src.len }
+  var curFrame = 0u32
+  var pos = startPos
+
+  while (pos + 2u64 <= lim) decreases (lim - pos) {
+    val hdr = u16LeAt(src, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > lim) { break }
+      tagLen = u32LeAt(src, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= lim) { pos + tagLen } else { lim }
+    val actualLen = tagEnd - pos
+
+    if (tagType == 1u16) {
+      curFrame = curFrame + 1u32
+    } else if (tagType == 43u16) {
+      var br = bitReaderAt(pos)
+      val lbl = brReadCStr(src, br, tagEnd)
+      if (lbl.utf8.len > 0u64) { labels.push(SwfFrameLabel(curFrame, lbl)) }
+    } else if (tagType == 4u16) {
+      ops.push(parsePlaceOp1(src, pos, actualLen, curFrame))
+    } else if (tagType == 26u16) {
+      ops.push(parsePlaceOp234(src, pos, actualLen, false, false, curFrame))
+    } else if (tagType == 70u16) {
+      ops.push(parsePlaceOp234(src, pos, actualLen, true, false, curFrame))
+    } else if (tagType == 94u16) {
+      ops.push(parsePlaceOp234(src, pos, actualLen, true, true, curFrame))
+    } else if (tagType == 5u16 && actualLen >= 4u64) {
+      val d = u16LeAt(src, pos + 2u64)
+      ops.push(makeRemoveOp(curFrame, d))
+    } else if (tagType == 28u16 && actualLen >= 2u64) {
+      val d = u16LeAt(src, pos)
+      ops.push(makeRemoveOp(curFrame, d))
+    }
+
+    pos = tagEnd
+  }
+
+  val fc = if (frameCount == 0u16) { 1u16 } else { frameCount }
+  SwfTimelineDef(charId, fc, labels, ops)
+}
+
+// Hot-path single-frame sprite op extractor: skips non-target frames in O(tags) with ZERO
+// allocations and stops immediately after `targetFrame`'s `ShowFrame` tag!
+fun parseSpriteFrameOps(
+  src: &Bytes,
+  startPos: U64,
+  endPos: U64,
+  targetFrame: U32
+): Buf<SwfTimelineOp> {
+  var ops = Buf<SwfTimelineOp>()
+  val lim = if (endPos <= src.len) { endPos } else { src.len }
+  var curFrame = 0u32
+  var pos = startPos
+
+  while (pos + 2u64 <= lim) decreases (lim - pos) {
+    val hdr = u16LeAt(src, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > lim) { break }
+      tagLen = u32LeAt(src, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= lim) { pos + tagLen } else { lim }
+
+    if (tagType == 1u16) {
+      curFrame = curFrame + 1u32
+      if (curFrame > targetFrame) { break }
+    } else if (curFrame == targetFrame) {
+      val actualLen = tagEnd - pos
+      if (tagType == 4u16) {
+        ops.push(parsePlaceOp1(src, pos, actualLen, curFrame))
+      } else if (tagType == 26u16) {
+        ops.push(parsePlaceOp234(src, pos, actualLen, false, false, curFrame))
+      } else if (tagType == 70u16) {
+        ops.push(parsePlaceOp234(src, pos, actualLen, true, false, curFrame))
+      } else if (tagType == 94u16) {
+        ops.push(parsePlaceOp234(src, pos, actualLen, true, true, curFrame))
+      } else if (tagType == 5u16 && actualLen >= 4u64) {
+        val d = u16LeAt(src, pos + 2u64)
+        ops.push(makeRemoveOp(curFrame, d))
+      } else if (tagType == 28u16 && actualLen >= 2u64) {
+        val d = u16LeAt(src, pos)
+        ops.push(makeRemoveOp(curFrame, d))
+      }
+    }
+
+    pos = tagEnd
+  }
+  ops
+}
+
+// ---- Load-Time Sort Helpers (O(N) on nearly-sorted SWF CharacterIDs) -------
+
+private fun sortShapeTags(arr: &mut Buf<SwfShapeTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortBitmapTags(arr: &mut Buf<SwfBitmapTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortFontTags(arr: &mut Buf<SwfFontTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortTextTags(arr: &mut Buf<SwfTextTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortEditTextTags(arr: &mut Buf<SwfEditTextTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortMorphTags(arr: &mut Buf<SwfMorphTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortButtonTags(arr: &mut Buf<SwfButtonTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortBinaryDataTags(arr: &mut Buf<SwfBinaryDataTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortSpriteEntries(arr: &mut Buf<SwfSpriteIndexEntry>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortSoundSpans(arr: &mut Buf<SwfSoundSpan>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortVideoStreamSpans(arr: &mut Buf<SwfVideoStreamSpan>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortScalingGrids(arr: &mut Buf<SwfScalingGridTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].charId > key.charId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+private fun sortFontInfos(arr: &mut Buf<SwfFontInfoTag>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 && arr[j - 1u64].fontId > key.fontId) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
+// ---- Main SWF Movie Tag Scanner --------------------------------------------
+
+fun parseSwfMovie(raw: &Bytes): Result<ParsedSwfBundle, String> {
+  val hbRes = parseSwfHeaderAndBody(raw)
+  val hb = when (hbRes) {
+    is Ok -> hbRes.value.share()
+    is Err -> return Err(hbRes.error.share())
+  }
+
+  val src = hb.body.share()
+  val endPos = src.len
+  var pos = hb.tagsStart
+
+  var bgColor = SwfRgba(24u8, 26u8, 34u8, 255u8)
+  var fileAttrs = 0u32
+  var jpegTablesStart = 0u64
+  var jpegTablesLen = 0u64
+  var shapes = Buf<SwfShapeTag>()
+  var bitmaps = Buf<SwfBitmapTag>()
+  var fonts = Buf<SwfFontTag>()
+  var texts = Buf<SwfTextTag>()
+  var editTexts = Buf<SwfEditTextTag>()
+  var morphs = Buf<SwfMorphTag>()
+  var buttons = Buf<SwfButtonTag>()
+  var binaryData = Buf<SwfBinaryDataTag>()
+  var sprites = Buf<SwfSpriteIndexEntry>()
+  var symbols = Buf<SwfSymbolEntry>()
+  var avm1Spans = Buf<SwfAvm1Span>()
+  var avm2Spans = Buf<SwfAvm2Span>()
+  var sounds = Buf<SwfSoundSpan>()
+  var startSounds = Buf<SwfStartSoundSpan>()
+  var streamHeads = Buf<SwfStreamHeadSpan>()
+  var streamBlocks = Buf<SwfStreamBlockSpan>()
+  var videoStreams = Buf<SwfVideoStreamSpan>()
+  var videoFrames = Buf<SwfVideoFrameSpan>()
+  var scalingGrids = Buf<SwfScalingGridTag>()
+  var scenes = Buf<SwfSceneDef>()
+  var buttonSounds = Buf<SwfButtonSoundTag>()
+  var startSound2s = Buf<SwfStartSound2Span>()
+  var fontInfos = Buf<SwfFontInfoTag>()
+  var imports = Buf<SwfImportEntry>()
+  var tabIndices = Buf<SwfTabIndexEntry>()
+  var buttonCxforms = Buf<SwfButtonCxformTag>()
+  var fontAlignZones = Buf<SwfTagSpan>()
+  var csmTextSettings = Buf<SwfTagSpan>()
+  var fontNames = Buf<SwfFontNameTag>()
+  var maxRecursionDepth = 256u16
+  var scriptTimeoutSec = 15u16
+  var metadataStart = 0u64
+  var metadataLen = 0u64
+  var rootLabels = Buf<SwfFrameLabel>()
+  var rootOps = Buf<SwfTimelineOp>()
+  var curFrame = 0u32
+
+  while (pos + 2u64 <= endPos) decreases (endPos - pos) {
+    val hdr = u16LeAt(src, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > endPos) { break }
+      tagLen = u32LeAt(src, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= endPos) { pos + tagLen } else { endPos }
+    val actualLen = tagEnd - pos
+
+    if (tagType == 1u16) {
+      curFrame = curFrame + 1u32
+    } else if (tagType == 9u16 && actualLen >= 3u64) {
+      bgColor = SwfRgba(src[pos], src[pos + 1u64], src[pos + 2u64], 255u8)
+    } else if (tagType == 69u16 && actualLen >= 4u64) {
+      fileAttrs = u32LeAt(src, pos)
+    } else if (tagType == 8u16) {
+      // JPEGTables (used by DefineBits tag 6)
+      jpegTablesStart = pos
+      jpegTablesLen = actualLen
+    } else if (tagType == 2u16 || tagType == 22u16 || tagType == 32u16 || tagType == 83u16) {
+      if (actualLen >= 2u64) {
+        val cid = u16LeAt(src, pos)
+        val ver = if (tagType == 2u16) { 1u8 }
+                  else if (tagType == 22u16) { 2u8 }
+                  else if (tagType == 32u16) { 3u8 }
+                  else { 4u8 }
+        shapes.push(SwfShapeTag(cid, ver, pos, actualLen))
+      }
+    } else if (tagType == 6u16 || tagType == 20u16 || tagType == 21u16 || tagType == 35u16 || tagType == 36u16 || tagType == 90u16) {
+      if (actualLen >= 2u64) {
+        val cid = u16LeAt(src, pos)
+        bitmaps.push(SwfBitmapTag(cid, tagType.truncU8(), pos, actualLen))
+      }
+    } else if (tagType == 10u16 || tagType == 48u16 || tagType == 75u16) {
+      if (actualLen >= 2u64) {
+        val cid = u16LeAt(src, pos)
+        fonts.push(SwfFontTag(cid, tagType.truncU8(), pos, actualLen))
+      }
+    } else if (tagType == 11u16 || tagType == 33u16) {
+      if (actualLen >= 2u64) {
+        val cid = u16LeAt(src, pos)
+        texts.push(SwfTextTag(cid, tagType.truncU8(), pos, actualLen))
+      }
+    } else if (tagType == 37u16) {
+      if (actualLen >= 2u64) {
+        val cid = u16LeAt(src, pos)
+        editTexts.push(SwfEditTextTag(cid, pos, actualLen))
+      }
+    } else if (tagType == 46u16 || tagType == 84u16) {
+      if (actualLen >= 2u64) {
+        val cid = u16LeAt(src, pos)
+        morphs.push(SwfMorphTag(cid, tagType.truncU8(), pos, actualLen))
+      }
+    } else if (tagType == 87u16 && actualLen >= 6u64) {
+      // DefineBinaryData: charId(2) + reserved(4) + raw binary bytes
+      val cid = u16LeAt(src, pos)
+      binaryData.push(SwfBinaryDataTag(cid, pos + 6u64, actualLen - 6u64))
+    } else if (tagType == 39u16 && actualLen >= 4u64) {
+      val sid = u16LeAt(src, pos)
+      val sfc = u16LeAt(src, pos + 2u64)
+      val innerStart = pos + 4u64
+      val innerLen = tagEnd - innerStart
+      sprites.push(SwfSpriteIndexEntry(sid, innerStart.truncU32(), innerLen.truncU32(), if (sfc == 0u16) { 1u16 } else { sfc }))
+      scanSpriteAvm1Spans(src, innerStart, tagEnd, sid, avm1Spans)
+    } else if (tagType == 7u16 || tagType == 34u16) {
+      if (actualLen >= 2u64) {
+        val isB2 = tagType == 34u16
+        val btn = parseDefineButton(src, pos, actualLen, isB2)
+        buttons.push(SwfButtonTag(btn.charId, if (isB2) { 1u8 } else { 0u8 }, pos, actualLen, btn.actionStart, btn.actionLen))
+      }
+    } else if (tagType == 43u16) {
+      var br = bitReaderAt(pos)
+      val lbl = brReadCStr(src, br, tagEnd)
+      if (lbl.utf8.len > 0u64) { rootLabels.push(SwfFrameLabel(curFrame, lbl)) }
+    } else if (tagType == 4u16) {
+      rootOps.push(parsePlaceOp1(src, pos, actualLen, curFrame))
+    } else if (tagType == 26u16) {
+      rootOps.push(parsePlaceOp234(src, pos, actualLen, false, false, curFrame))
+    } else if (tagType == 70u16) {
+      rootOps.push(parsePlaceOp234(src, pos, actualLen, true, false, curFrame))
+    } else if (tagType == 94u16) {
+      rootOps.push(parsePlaceOp234(src, pos, actualLen, true, true, curFrame))
+    } else if (tagType == 5u16 && actualLen >= 4u64) {
+      val d = u16LeAt(src, pos + 2u64)
+      rootOps.push(makeRemoveOp(curFrame, d))
+    } else if (tagType == 28u16 && actualLen >= 2u64) {
+      val d = u16LeAt(src, pos)
+      rootOps.push(makeRemoveOp(curFrame, d))
+    } else if (tagType == 14u16 && actualLen >= 7u64) {
+      val cid = u16LeAt(src, pos)
+      sounds.push(SwfSoundSpan(cid, pos, actualLen))
+    } else if (tagType == 15u16 && actualLen >= 3u64) {
+      val cid = u16LeAt(src, pos)
+      startSounds.push(SwfStartSoundSpan(curFrame, cid, pos, actualLen))
+    } else if (tagType == 17u16 && actualLen >= 4u64) {
+      // DefineButtonSound
+      buttonSounds.push(parseDefineButtonSoundTag(src, pos, actualLen))
+    } else if (tagType == 89u16 && actualLen >= 2u64) {
+      // StartSound2: className(cstr) + SOUNDINFO
+      var br = bitReaderAt(pos)
+      val clsName = brReadCStr(src, br, tagEnd)
+      val siStart = br.bytePos
+      val siLen = if (tagEnd > siStart) { tagEnd - siStart } else { 0u64 }
+      startSound2s.push(SwfStartSound2Span(curFrame, clsName, siStart, siLen))
+    } else if ((tagType == 18u16 || tagType == 45u16) && actualLen >= 4u64) {
+      streamHeads.push(SwfStreamHeadSpan(tagType.truncU8(), curFrame, pos, actualLen))
+    } else if (tagType == 19u16 && actualLen > 0u64) {
+      streamBlocks.push(SwfStreamBlockSpan(curFrame, pos, actualLen))
+    } else if (tagType == 60u16 && actualLen >= 10u64) {
+      val cid = u16LeAt(src, pos)
+      videoStreams.push(SwfVideoStreamSpan(cid, pos, actualLen))
+    } else if (tagType == 61u16 && actualLen >= 4u64) {
+      val sid = u16LeAt(src, pos)
+      val fnum = u16LeAt(src, pos + 2u64)
+      videoFrames.push(SwfVideoFrameSpan(sid, fnum, curFrame, pos, actualLen))
+    } else if (tagType == 78u16 && actualLen >= 3u64) {
+      // DefineScalingGrid
+      val sg = parseDefineScalingGridTag(src, pos, actualLen)
+      if (sg.charId > 0u16) { scalingGrids.push(sg) }
+    } else if (tagType == 86u16 && actualLen >= 2u64) {
+      // DefineSceneAndFrameLabelData
+      var br = bitReaderAt(pos)
+      val sceneCnt = brReadEncodedU32(src, br, tagEnd).toU64()
+      for (si in 0u64 until sceneCnt) {
+        if (br.bytePos >= tagEnd) { break }
+        val fOff = brReadEncodedU32(src, br, tagEnd)
+        val sName = brReadCStr(src, br, tagEnd)
+        scenes.push(SwfSceneDef(fOff, sName))
+      }
+      val lblCnt = brReadEncodedU32(src, br, tagEnd).toU64()
+      for (li in 0u64 until lblCnt) {
+        if (br.bytePos >= tagEnd) { break }
+        val fNum = brReadEncodedU32(src, br, tagEnd)
+        val lName = brReadCStr(src, br, tagEnd)
+        if (lName.utf8.len > 0u64) { rootLabels.push(SwfFrameLabel(fNum, lName)) }
+      }
+    } else if ((tagType == 13u16 || tagType == 62u16) && actualLen >= 4u64) {
+      // DefineFontInfo (13) / DefineFontInfo2 (62)
+      val fid = u16LeAt(src, pos)
+      fontInfos.push(SwfFontInfoTag(fid, tagType.truncU8(), pos, actualLen))
+    } else if ((tagType == 57u16 || tagType == 71u16) && actualLen >= 3u64) {
+      // ImportAssets (57) / ImportAssets2 (71)
+      var br = bitReaderAt(pos)
+      val impUrl = brReadCStr(src, br, tagEnd)
+      if (tagType == 71u16) { brSkipBytes(br, 2u64, tagEnd) } // reserved 1, 0
+      if (br.bytePos + 2u64 <= tagEnd) {
+        val cnt = brReadU16Le(src, br).toU64()
+        for (ii in 0u64 until cnt) {
+          if (br.bytePos + 2u64 > tagEnd) { break }
+          val cid = brReadU16Le(src, br)
+          val nm = brReadCStr(src, br, tagEnd)
+          imports.push(SwfImportEntry(impUrl.share(), cid, nm))
+        }
+      }
+    } else if (tagType == 65u16 && actualLen >= 4u64) {
+      // ScriptLimits
+      maxRecursionDepth = u16LeAt(src, pos)
+      scriptTimeoutSec = u16LeAt(src, pos + 2u64)
+    } else if (tagType == 66u16 && actualLen >= 4u64) {
+      // SetTabIndex
+      tabIndices.push(SwfTabIndexEntry(u16LeAt(src, pos), u16LeAt(src, pos + 2u64)))
+    } else if (tagType == 77u16 && actualLen > 0u64) {
+      // Metadata (UTF-8 XML span)
+      metadataStart = pos
+      metadataLen = actualLen
+    } else if (tagType == 23u16 && actualLen >= 3u64) {
+      // DefineButtonCxform
+      var br = bitReaderAt(pos)
+      val bid = brReadU16Le(src, br)
+      val cx = brReadCxform(src, br, false)
+      buttonCxforms.push(SwfButtonCxformTag(bid, cx))
+    } else if (tagType == 73u16 && actualLen >= 2u64) {
+      // DefineFontAlignZones
+      fontAlignZones.push(SwfTagSpan(u16LeAt(src, pos), pos, actualLen))
+    } else if (tagType == 74u16 && actualLen >= 2u64) {
+      // CsmTextSettings
+      csmTextSettings.push(SwfTagSpan(u16LeAt(src, pos), pos, actualLen))
+    } else if (tagType == 88u16 && actualLen >= 4u64) {
+      // DefineFontName
+      var br = bitReaderAt(pos)
+      val fid = brReadU16Le(src, br)
+      val fnm = brReadCStr(src, br, tagEnd)
+      val fcp = brReadCStr(src, br, tagEnd)
+      fontNames.push(SwfFontNameTag(fid, fnm, fcp))
+    } else if (tagType == 56u16 || tagType == 76u16) {
+      // ExportAssets (56) / SymbolClass (76)
+      var br = bitReaderAt(pos)
+      val cnt = brReadU16Le(src, br).toU64()
+      for (si in 0u64 until cnt) {
+        if (br.bytePos >= tagEnd) { break }
+        val sid = brReadU16Le(src, br)
+        val sname = brReadCStr(src, br, tagEnd)
+        symbols.push(SwfSymbolEntry(sid, sname))
+      }
+    } else if (tagType == 12u16) {
+      avm1Spans.push(SwfAvm1Span(12u8, 0u16, curFrame, pos, actualLen))
+    } else if (tagType == 59u16 && actualLen >= 2u64) {
+      val targetCid = u16LeAt(src, pos)
+      avm1Spans.push(SwfAvm1Span(59u8, targetCid, curFrame, pos + 2u64, actualLen - 2u64))
+    } else if (tagType == 72u16) {
+      avm2Spans.push(SwfAvm2Span(0u32, "", pos, actualLen))
+    } else if (tagType == 82u16 && actualLen >= 5u64) {
+      var br = bitReaderAt(pos)
+      val abcFlags = brReadU32Le(src, br)
+      val abcName = brReadCStr(src, br, tagEnd)
+      val abcOff = br.bytePos
+      val abcLen = if (tagEnd > abcOff) { tagEnd - abcOff } else { 0u64 }
+      avm2Spans.push(SwfAvm2Span(abcFlags, abcName, abcOff, abcLen))
+    }
+
+    pos = tagEnd
+  }
+
+  sortShapeTags(shapes)
+  sortBitmapTags(bitmaps)
+  sortFontTags(fonts)
+  sortTextTags(texts)
+  sortEditTextTags(editTexts)
+  sortMorphTags(morphs)
+  sortButtonTags(buttons)
+  sortBinaryDataTags(binaryData)
+  sortSpriteEntries(sprites)
+  sortSoundSpans(sounds)
+  sortVideoStreamSpans(videoStreams)
+  sortScalingGrids(scalingGrids)
+  sortFontInfos(fontInfos)
+
+  val stageMinX = hb.stageRect.xMin.toF32() / 20.0f32
+  val stageMinY = hb.stageRect.yMin.toF32() / 20.0f32
+  val rawW = (hb.stageRect.xMax - hb.stageRect.xMin).toF32() / 20.0f32
+  val rawH = (hb.stageRect.yMax - hb.stageRect.yMin).toF32() / 20.0f32
+  val stageW = if (rawW > 1.0f32) { rawW } else { 550.0f32 }
+  val stageH = if (rawH > 1.0f32) { rawH } else { 400.0f32 }
+  val isAvm2 = ((fileAttrs & 0x08u32) != 0u32) || (avm2Spans.len > 0u64)
+  val totalFrames = if (hb.frameCount > 0u16) { hb.frameCount } else if (curFrame > 0u32) { curFrame.truncU16() } else { 1u16 }
+  val rootTimeline = SwfTimelineDef(0u16, totalFrames, rootLabels, rootOps)
+  val symCnt = symbols.len.truncU32()
+  val a1Cnt = avm1Spans.len.truncU32()
+  val a2Cnt = avm2Spans.len.truncU32()
+
+  Ok(ParsedSwfBundle(
+    SwfMovie(
+      hb.compression,
+      hb.version,
+      hb.frameRate,
+      totalFrames,
+      stageMinX,
+      stageMinY,
+      stageW,
+      stageH,
+      bgColor,
+      fileAttrs,
+      isAvm2,
+      jpegTablesStart,
+      jpegTablesLen,
+      shapes,
+      bitmaps,
+      fonts,
+      texts,
+      editTexts,
+      morphs,
+      buttons,
+      binaryData,
+      sprites,
+      symbols,
+      avm1Spans,
+      avm2Spans,
+      sounds,
+      startSounds,
+      streamHeads,
+      streamBlocks,
+      videoStreams,
+      videoFrames,
+      scalingGrids,
+      scenes,
+      buttonSounds,
+      startSound2s,
+      fontInfos,
+      imports,
+      tabIndices,
+      buttonCxforms,
+      fontAlignZones,
+      csmTextSettings,
+      fontNames,
+      maxRecursionDepth,
+      scriptTimeoutSec,
+      metadataStart,
+      metadataLen,
+      symCnt,
+      a1Cnt,
+      a2Cnt,
+      rootTimeline
+    ),
+    src
+  ))
+}

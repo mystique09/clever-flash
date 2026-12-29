@@ -1,0 +1,585 @@
+package clever_flash
+
+import self.core.*
+
+// ============================================================================
+// Pure-CleverLang SWF DefineShape (1/2/3/4) Parser & Loop-Blinn GPU Compiler
+//
+// Zero CPU polygon triangulation!
+// Compiles Flash's dual-fill quadratic Bezier edges directly into:
+//   - Pass 1 Stencil vertices `(x, y, u, v)` combining fan triangles `(0, 1)`
+//     with exact Loop-Blinn quadratic curve triangles `(0,0)-(0.5,0)-(1,1)`
+//     evaluated via `u*u - v < 0` in hardware (4x MSAA per-sample on D3D11!).
+//   - Pass 2 Cover bounding box + pre-inverted gradient / bitmap fill matrix.
+//   - Adaptive quadratic stroke expansion with bevel/cap joints.
+// ============================================================================
+
+const FILL_SOLID: U8        = 0u8
+const FILL_LINEAR_GRAD: U8  = 1u8
+const FILL_RADIAL_GRAD: U8  = 2u8
+const FILL_FOCAL_GRAD: U8   = 3u8
+const FILL_BITMAP: U8       = 4u8
+
+const SPREAD_PAD: U8        = 0u8
+const SPREAD_REFLECT: U8    = 1u8
+const SPREAD_REPEAT: U8     = 2u8
+
+data SwfGradStop(val ratio: U8, val color: SwfRgba)
+
+data SwfFillStyle(
+  val kind: U8,
+  val spread: U8,
+  val solid: SwfRgba,
+  val matrix: Affine2D,
+  val stops: Buf<SwfGradStop>,
+  val focalPoint: F32,
+  val bitmapId: U16,
+  val bitmapClipped: Bool
+)
+
+data SwfLineStyle(
+  val widthPx: F32,
+  val color: SwfRgba
+)
+
+data SwfEdge(
+  val x0: I32,
+  val y0: I32,
+  val cx: I32,
+  val cy: I32,
+  val x1: I32,
+  val y1: I32,
+  val isCurve: Bool
+)
+
+data CompiledFillBatch(
+  val fill: SwfFillStyle,
+  val invFillMat: Affine2D,
+  val minX: F32,
+  val minY: F32,
+  val maxX: F32,
+  val maxY: F32,
+  val triCount: U32,
+  val curveCount: U32,
+  val verts: Buf<F32> // packed [x, y, u, v] * (triCount * 3)
+)
+
+data CompiledStrokeBatch(
+  val color: SwfRgba,
+  val widthPx: F32,
+  val triCount: U32,
+  val verts: Buf<F32> // packed [x, y] * (triCount * 3)
+)
+
+data CompiledLayer(
+  val fills: Buf<CompiledFillBatch>,
+  val strokes: Buf<CompiledStrokeBatch>
+)
+
+data CompiledShape(
+  val charId: U16,
+  val boundsMinX: F32,
+  val boundsMinY: F32,
+  val boundsMaxX: F32,
+  val boundsMaxY: F32,
+  val usesNonZeroWinding: Bool,
+  val totalTris: U32,
+  val totalCurves: U32,
+  val memBytes: U64,
+  val layers: Buf<CompiledLayer>
+)
+
+// ---- FillStyle & LineStyle Parsing -----------------------------------------
+
+private fun readFillStyleArray(src: &Bytes, br: &mut BitReader, shapeVer: U8): Buf<SwfFillStyle> {
+  var out = Buf<SwfFillStyle>()
+  var count = brReadU8(src, br).toU64()
+  if (count == 255u64 && shapeVer >= 2u8) {
+    count = brReadU16Le(src, br).toU64()
+  }
+  for (i in 0u64 until count) {
+    val ftype = brReadU8(src, br)
+    if (ftype == 0x00u8) {
+      val col = if (shapeVer >= 3u8) { brReadRgba(src, br) } else { brReadRgb(src, br) }
+      out.push(SwfFillStyle(FILL_SOLID, SPREAD_PAD, col, affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false))
+    } else if (ftype == 0x10u8 || ftype == 0x12u8 || ftype == 0x13u8) {
+      val mat = brReadMatrixPx(src, br)
+      val gradHdr = brReadU8(src, br)
+      val spread = (gradHdr >> 6) & 3u8
+      val numStops = (gradHdr & 0x0Fu8).toU64()
+      var stops = Buf<SwfGradStop>()
+      for (si in 0u64 until numStops) {
+        val ratio = brReadU8(src, br)
+        val col = if (shapeVer >= 3u8) { brReadRgba(src, br) } else { brReadRgb(src, br) }
+        stops.push(SwfGradStop(ratio, col))
+      }
+      var focal = 0.0f32
+      if (ftype == 0x13u8) {
+        val fp = brReadU16Le(src, br).truncI16()
+        focal = fp.toF32() / 256.0f32
+        if (focal > 0.98f32) { focal = 0.98f32 }
+        if (focal < -0.98f32) { focal = -0.98f32 }
+      }
+      val kind = if (ftype == 0x10u8) {
+        FILL_LINEAR_GRAD
+      } else if (ftype == 0x13u8) {
+        FILL_FOCAL_GRAD
+      } else {
+        FILL_RADIAL_GRAD
+      }
+      val fallback = if (stops.len > 0u64) { stops[0u64].color } else { SwfRgba(128u8, 128u8, 128u8, 255u8) }
+      out.push(SwfFillStyle(kind, spread, fallback, mat, stops, focal, 0u16, false))
+    } else if (ftype >= 0x40u8 && ftype <= 0x43u8) {
+      val bmpId = brReadU16Le(src, br)
+      val mat = brReadMatrixPx(src, br)
+      val isClipped = ftype == 0x41u8 || ftype == 0x43u8
+      out.push(SwfFillStyle(FILL_BITMAP, SPREAD_PAD, SwfRgba(255u8, 255u8, 255u8, 255u8), mat, Buf<SwfGradStop>(), 0.0f32, bmpId, isClipped))
+    } else {
+      out.push(SwfFillStyle(FILL_SOLID, SPREAD_PAD, SwfRgba(255u8, 0u8, 255u8, 255u8), affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false))
+    }
+  }
+  out
+}
+
+private fun readLineStyleArray(src: &Bytes, br: &mut BitReader, shapeVer: U8): Buf<SwfLineStyle> {
+  var out = Buf<SwfLineStyle>()
+  var count = brReadU8(src, br).toU64()
+  if (count == 255u64 && shapeVer >= 2u8) {
+    count = brReadU16Le(src, br).toU64()
+  }
+  for (i in 0u64 until count) {
+    val widthTwips = brReadU16Le(src, br)
+    val rawW = if (widthTwips == 0u16) { 1.0f32 } else { widthTwips.toF32() / 20.0f32 }
+    val widthPx = if (rawW < 0.75f32) { 0.75f32 } else { rawW }
+    if (shapeVer < 4u8) {
+      val col = if (shapeVer >= 3u8) { brReadRgba(src, br) } else { brReadRgb(src, br) }
+      out.push(SwfLineStyle(widthPx, col))
+    } else {
+      // LINESTYLE2
+      val flags1 = brReadU8(src, br)
+      val _flags2 = brReadU8(src, br)
+      val joinStyle = (flags1 >> 4) & 3u8
+      val hasFillFlag = (flags1 & 0x08u8) != 0u8
+      if (joinStyle == 2u8) {
+        val _miter = brReadU16Le(src, br)
+      }
+      if (hasFillFlag) {
+        val ftype = brReadU8(src, br)
+        var strokeCol = SwfRgba(30u8, 30u8, 36u8, 255u8)
+        if (ftype == 0x00u8) {
+          strokeCol = brReadRgba(src, br)
+        } else if (ftype == 0x10u8 || ftype == 0x12u8 || ftype == 0x13u8) {
+          val _mat = brReadMatrixPx(src, br)
+          val gh = brReadU8(src, br)
+          val ns = (gh & 0x0Fu8).toU64()
+          for (si in 0u64 until ns) {
+            val _r = brReadU8(src, br)
+            val c = brReadRgba(src, br)
+            if (si == 0u64) { strokeCol = c }
+          }
+          if (ftype == 0x13u8) { val _fp = brReadU16Le(src, br) }
+        } else if (ftype >= 0x40u8 && ftype <= 0x43u8) {
+          val _bid = brReadU16Le(src, br)
+          val _mat = brReadMatrixPx(src, br)
+        }
+        out.push(SwfLineStyle(widthPx, strokeCol))
+      } else {
+        val col = brReadRgba(src, br)
+        out.push(SwfLineStyle(widthPx, col))
+      }
+    }
+  }
+  out
+}
+
+// ---- Loop-Blinn Stencil Compiler & Adaptive Stroke Expander ----------------
+
+private fun absF32(v: F32): F32 = if (v < 0.0f32) { 0.0f32 - v } else { v }
+
+private fun minF32(a: F32, b: F32): F32 = if (a < b) { a } else { b }
+
+private fun maxF32(a: F32, b: F32): F32 = if (a > b) { a } else { b }
+
+private fun pushVert4(v: &mut Buf<F32>, x: F32, y: F32, u: F32, w: F32) {
+  v.push(x); v.push(y); v.push(u); v.push(w)
+}
+
+private fun pushVert2(v: &mut Buf<F32>, x: F32, y: F32) {
+  v.push(x); v.push(y)
+}
+
+// Computes the inverse fill matrix mapping shape-local pixels `(px, py)` directly into:
+// - Gradient space `[-1, +1]` (for linear/radial/focal gradients, where Flash canonical box is +-819.2px)
+// - Bitmap pixel space `[0, texW] x [0, texH]` (for bitmap fills, scaling SWF twips/px by 1/20)
+private fun computeInvFillMatrix(fill: &SwfFillStyle): Affine2D {
+  if (fill.kind == FILL_SOLID) {
+    return affineIdentity()
+  }
+  if (fill.kind == FILL_BITMAP) {
+    // SWF bitmap MATRIX maps bitmap pixels -> twips, so divide linear 2x2 by 20 for shape pixels
+    val mPx = Affine2D(
+      fill.matrix.a / 20.0f32,
+      fill.matrix.b / 20.0f32,
+      fill.matrix.c / 20.0f32,
+      fill.matrix.d / 20.0f32,
+      fill.matrix.tx,
+      fill.matrix.ty
+    )
+    return affineInvert(mPx)
+  }
+  // Flash gradient square is [-16384, +16384] twips = [-819.2, +819.2] pixels.
+  // Scaling linear 2x2 by 819.2 makes the matrix map normalized [-1, +1] -> shape pixels.
+  val s = 819.2f32
+  val mGrad = Affine2D(
+    fill.matrix.a * s,
+    fill.matrix.b * s,
+    fill.matrix.c * s,
+    fill.matrix.d * s,
+    fill.matrix.tx,
+    fill.matrix.ty
+  )
+  affineInvert(mGrad)
+}
+
+private fun compileFillBucket(fill: SwfFillStyle, edges: &Buf<SwfEdge>): CompiledFillBatch {
+  if (edges.len == 0u64) {
+    return CompiledFillBatch(fill, affineIdentity(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32, 0u32, Buf<F32>())
+  }
+
+  var minX = edges[0u64].x0.toF32() / 20.0f32
+  var maxX = minX
+  var minY = edges[0u64].y0.toF32() / 20.0f32
+  var maxY = minY
+
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    val x0 = e.x0.toF32() / 20.0f32
+    val y0 = e.y0.toF32() / 20.0f32
+    val x1 = e.x1.toF32() / 20.0f32
+    val y1 = e.y1.toF32() / 20.0f32
+    minX = minF32(minX, minF32(x0, x1))
+    maxX = maxF32(maxX, maxF32(x0, x1))
+    minY = minF32(minY, minF32(y0, y1))
+    maxY = maxF32(maxY, maxF32(y0, y1))
+    if (e.isCurve) {
+      val cx = e.cx.toF32() / 20.0f32
+      val cy = e.cy.toF32() / 20.0f32
+      minX = minF32(minX, cx)
+      maxX = maxF32(maxX, cx)
+      minY = minF32(minY, cy)
+      maxY = maxF32(maxY, cy)
+    }
+  }
+
+  // Anchor at (minX, minY) keeps fan triangles tightly localized for float precision
+  val ox = minX
+  val oy = minY
+
+  var verts = Buf<F32>()
+  var tris = 0u32
+  var curves = 0u32
+
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    val x0 = e.x0.toF32() / 20.0f32
+    val y0 = e.y0.toF32() / 20.0f32
+    val x1 = e.x1.toF32() / 20.0f32
+    val y1 = e.y1.toF32() / 20.0f32
+
+    // 1. Chord fan triangle (O, P0, P1) with UV (0, 1) -> u^2 - v = -1 < 0 (always kept)
+    pushVert4(verts, ox, oy, 0.0f32, 1.0f32)
+    pushVert4(verts, x0, y0, 0.0f32, 1.0f32)
+    pushVert4(verts, x1, y1, 0.0f32, 1.0f32)
+    tris = tris + 1u32
+
+    // 2. Exact Loop-Blinn quadratic Bezier lens triangle (P0, Pc, P1)
+    //    UVs: P0=(0,0), Pc=(0.5,0), P1=(1,1) -> pixel shader keeps `u*u - v < 0`
+    if (e.isCurve) {
+      val cx = e.cx.toF32() / 20.0f32
+      val cy = e.cy.toF32() / 20.0f32
+      pushVert4(verts, x0, y0, 0.0f32, 0.0f32)
+      pushVert4(verts, cx, cy, 0.5f32, 0.0f32)
+      pushVert4(verts, x1, y1, 1.0f32, 1.0f32)
+      tris = tris + 1u32
+      curves = curves + 1u32
+    }
+  }
+
+  val invMat = computeInvFillMatrix(fill)
+  // Pad cover bbox slightly so MSAA edge samples are always included
+  CompiledFillBatch(fill, invMat, minX - 1.5f32, minY - 1.5f32, maxX + 1.5f32, maxY + 1.5f32, tris, curves, verts)
+}
+
+private fun emitStrokeSegment(verts: &mut Buf<F32>, tris: &mut U32, x0: F32, y0: F32, x1: F32, y1: F32, halfW: F32) {
+  val dx = x1 - x0
+  val dy = y1 - y0
+  val lenSq = dx * dx + dy * dy
+  if (lenSq < 0.000001f32) { return }
+  val invLen = 1.0f32 / lenSq.sqrt()
+  val nx = (0.0f32 - dy) * invLen * halfW
+  val ny = dx * invLen * halfW
+  val tx = dx * invLen * halfW * 0.35f32
+  val ty = dy * invLen * halfW * 0.35f32
+
+  val ax = x0 + nx
+  val ay = y0 + ny
+  val bx = x0 - nx
+  val by = y0 - ny
+  val cx = x1 - nx
+  val cy = y1 - ny
+  val dxp = x1 + nx
+  val dyp = y1 + ny
+
+  // Segment body quad (2 tris)
+  pushVert2(verts, ax, ay); pushVert2(verts, bx, by); pushVert2(verts, cx, cy)
+  pushVert2(verts, ax, ay); pushVert2(verts, cx, cy); pushVert2(verts, dxp, dyp)
+  tris = tris + 2u32
+
+  // Bevel end-caps at both endpoints so angled stroke joints close smoothly with zero notches
+  if (halfW >= 0.9f32) {
+    pushVert2(verts, ax, ay); pushVert2(verts, x0 - tx, y0 - ty); pushVert2(verts, bx, by)
+    pushVert2(verts, dxp, dyp); pushVert2(verts, cx, cy); pushVert2(verts, x1 + tx, y1 + ty)
+    tris = tris + 2u32
+  }
+}
+
+private fun compileStrokeBucket(line: SwfLineStyle, edges: &Buf<SwfEdge>): CompiledStrokeBatch {
+  if (edges.len == 0u64 || line.color.a == 0u8) {
+    return CompiledStrokeBatch(line.color, line.widthPx, 0u32, Buf<F32>())
+  }
+  val halfW = line.widthPx * 0.5f32
+  var verts = Buf<F32>()
+  var tris = 0u32
+
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    val x0 = e.x0.toF32() / 20.0f32
+    val y0 = e.y0.toF32() / 20.0f32
+    val x1 = e.x1.toF32() / 20.0f32
+    val y1 = e.y1.toF32() / 20.0f32
+    if (!e.isCurve) {
+      emitStrokeSegment(verts, tris, x0, y0, x1, y1, halfW)
+    } else {
+      val cx = e.cx.toF32() / 20.0f32
+      val cy = e.cy.toF32() / 20.0f32
+      // Adaptive subdivision count based on control-point deviation from chord midpoint
+      val mx = (x0 + x1) * 0.5f32
+      val my = (y0 + y1) * 0.5f32
+      val dev = maxF32(absF32(cx - mx), absF32(cy - my))
+      val steps = if (dev < 1.0f32) { 2u32 }
+                  else if (dev < 4.0f32) { 4u32 }
+                  else if (dev < 16.0f32) { 6u32 }
+                  else { 10u32 }
+      var px = x0
+      var py = y0
+      val invSteps = 1.0f32 / steps.toF32()
+      for (s in 1u32 until steps + 1u32) {
+        val t = s.toF32() * invSteps
+        val omt = 1.0f32 - t
+        val qx = omt * omt * x0 + 2.0f32 * omt * t * cx + t * t * x1
+        val qy = omt * omt * y0 + 2.0f32 * omt * t * cy + t * t * y1
+        emitStrokeSegment(verts, tris, px, py, qx, qy, halfW)
+        px = qx
+        py = qy
+      }
+    }
+  }
+
+  CompiledStrokeBatch(line.color, line.widthPx, tris, verts)
+}
+
+private fun makeEmptyBuckets(n: U64): Buf<Buf<SwfEdge>> {
+  var b = Buf<Buf<SwfEdge>>()
+  for (i in 0u64 until n) {
+    b.push(Buf<SwfEdge>())
+  }
+  b
+}
+
+private fun pushEdgeBucket(buckets: &mut Buf<Buf<SwfEdge>>, idx1: U32, edge: SwfEdge) {
+  if (idx1 == 0u32) { return }
+  val idx = (idx1 - 1u32).toU64()
+  if (idx >= buckets.len) { return }
+  var list = buckets[idx].share()
+  // Release buckets's ref before push so `list` stays uniquely owned (RC=1, O(1) amortized!)
+  buckets[idx] = Buf<SwfEdge>()
+  list.push(edge)
+  buckets[idx] = list
+}
+
+fun compileFillAndStrokeLayer(
+  fills: &Buf<SwfFillStyle>,
+  lines: &Buf<SwfLineStyle>,
+  fillBuckets: &Buf<Buf<SwfEdge>>,
+  lineBuckets: &Buf<Buf<SwfEdge>>,
+  totalTris: &mut U32,
+  totalCurves: &mut U32,
+  memBytes: &mut U64
+): CompiledLayer {
+  var cFills = Buf<CompiledFillBatch>()
+  for (i in 0u64 until fills.len) {
+    if (i < fillBuckets.len && fillBuckets[i].len > 0u64) {
+      val batch = compileFillBucket(fills[i].share(), fillBuckets[i])
+      if (batch.triCount > 0u32) {
+        totalTris = totalTris + batch.triCount
+        totalCurves = totalCurves + batch.curveCount
+        memBytes = memBytes + (batch.verts.len * 4u64) + 128u64
+        cFills.push(batch)
+      }
+    }
+  }
+  var cStrokes = Buf<CompiledStrokeBatch>()
+  for (i in 0u64 until lines.len) {
+    if (i < lineBuckets.len && lineBuckets[i].len > 0u64) {
+      val sb = compileStrokeBucket(lines[i], lineBuckets[i])
+      if (sb.triCount > 0u32) {
+        totalTris = totalTris + sb.triCount
+        memBytes = memBytes + (sb.verts.len * 4u64) + 64u64
+        cStrokes.push(sb)
+      }
+    }
+  }
+  CompiledLayer(cFills, cStrokes)
+}
+
+fun compileDefineShape(src: &Bytes, tagStart: U64, tagLen: U64, shapeVer: U8): CompiledShape {
+  var br = bitReaderAt(tagStart)
+  val tagEnd = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  val charId = brReadU16Le(src, br)
+  val bounds = brReadRect(src, br)
+  var nonZeroWinding = false
+  if (shapeVer == 4u8) {
+    val _edgeBounds = brReadRect(src, br)
+    val flags = brReadU8(src, br)
+    nonZeroWinding = (flags & 0x04u8) != 0u8
+  }
+
+  var fills = readFillStyleArray(src, br, shapeVer)
+  var lines = readLineStyleArray(src, br, shapeVer)
+  var fillBuckets = makeEmptyBuckets(fills.len)
+  var lineBuckets = makeEmptyBuckets(lines.len)
+
+  var nFillBits = brReadUB(src, br, 4u32)
+  var nLineBits = brReadUB(src, br, 4u32)
+
+  var penX = 0i32
+  var penY = 0i32
+  var curFill0 = 0u32
+  var curFill1 = 0u32
+  var curLine = 0u32
+
+  var layers = Buf<CompiledLayer>()
+  var totalTris = 0u32
+  var totalCurves = 0u32
+  var memBytes = 128u64
+
+  var guard = 250000u64
+  while (br.bytePos < tagEnd && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val typeFlag = brReadUB(src, br, 1u32)
+    if (typeFlag == 0u32) {
+      val stateNewStyles = brReadUB(src, br, 1u32)
+      val stateLineStyle = brReadUB(src, br, 1u32)
+      val stateFill1 = brReadUB(src, br, 1u32)
+      val stateFill0 = brReadUB(src, br, 1u32)
+      val stateMoveTo = brReadUB(src, br, 1u32)
+      if (stateNewStyles == 0u32 && stateLineStyle == 0u32 && stateFill1 == 0u32 && stateFill0 == 0u32 && stateMoveTo == 0u32) {
+        break
+      }
+      if (stateMoveTo != 0u32) {
+        val mBits = brReadUB(src, br, 5u32)
+        penX = brReadSB(src, br, mBits)
+        penY = brReadSB(src, br, mBits)
+      }
+      if (stateFill0 != 0u32) {
+        curFill0 = brReadUB(src, br, nFillBits)
+      }
+      if (stateFill1 != 0u32) {
+        curFill1 = brReadUB(src, br, nFillBits)
+      }
+      if (stateLineStyle != 0u32) {
+        curLine = brReadUB(src, br, nLineBits)
+      }
+      if (stateNewStyles != 0u32) {
+        layers.push(compileFillAndStrokeLayer(fills, lines, fillBuckets, lineBuckets, totalTris, totalCurves, memBytes))
+        brAlign(br)
+        fills = readFillStyleArray(src, br, shapeVer)
+        lines = readLineStyleArray(src, br, shapeVer)
+        fillBuckets = makeEmptyBuckets(fills.len)
+        lineBuckets = makeEmptyBuckets(lines.len)
+        nFillBits = brReadUB(src, br, 4u32)
+        nLineBits = brReadUB(src, br, 4u32)
+        curFill0 = 0u32
+        curFill1 = 0u32
+        curLine = 0u32
+      }
+    } else {
+      val straightFlag = brReadUB(src, br, 1u32)
+      val nBits = brReadUB(src, br, 4u32) + 2u32
+      if (straightFlag != 0u32) {
+        val generalLine = brReadUB(src, br, 1u32)
+        var dx = 0i32
+        var dy = 0i32
+        if (generalLine != 0u32) {
+          dx = brReadSB(src, br, nBits)
+          dy = brReadSB(src, br, nBits)
+        } else {
+          val vert = brReadUB(src, br, 1u32)
+          if (vert != 0u32) {
+            dy = brReadSB(src, br, nBits)
+          } else {
+            dx = brReadSB(src, br, nBits)
+          }
+        }
+        val nx = penX + dx
+        val ny = penY + dy
+        if (curFill1 > 0u32) {
+          pushEdgeBucket(fillBuckets, curFill1, SwfEdge(penX, penY, 0i32, 0i32, nx, ny, false))
+        }
+        if (curFill0 > 0u32) {
+          pushEdgeBucket(fillBuckets, curFill0, SwfEdge(nx, ny, 0i32, 0i32, penX, penY, false))
+        }
+        if (curLine > 0u32) {
+          pushEdgeBucket(lineBuckets, curLine, SwfEdge(penX, penY, 0i32, 0i32, nx, ny, false))
+        }
+        penX = nx
+        penY = ny
+      } else {
+        val cdx = brReadSB(src, br, nBits)
+        val cdy = brReadSB(src, br, nBits)
+        val adx = brReadSB(src, br, nBits)
+        val ady = brReadSB(src, br, nBits)
+        val cx = penX + cdx
+        val cy = penY + cdy
+        val nx = cx + adx
+        val ny = cy + ady
+        if (curFill1 > 0u32) {
+          pushEdgeBucket(fillBuckets, curFill1, SwfEdge(penX, penY, cx, cy, nx, ny, true))
+        }
+        if (curFill0 > 0u32) {
+          pushEdgeBucket(fillBuckets, curFill0, SwfEdge(nx, ny, cx, cy, penX, penY, true))
+        }
+        if (curLine > 0u32) {
+          pushEdgeBucket(lineBuckets, curLine, SwfEdge(penX, penY, cx, cy, nx, ny, true))
+        }
+        penX = nx
+        penY = ny
+      }
+    }
+  }
+
+  layers.push(compileFillAndStrokeLayer(fills, lines, fillBuckets, lineBuckets, totalTris, totalCurves, memBytes))
+
+  CompiledShape(
+    charId,
+    bounds.xMin.toF32() / 20.0f32,
+    bounds.yMin.toF32() / 20.0f32,
+    bounds.xMax.toF32() / 20.0f32,
+    bounds.yMax.toF32() / 20.0f32,
+    nonZeroWinding,
+    totalTris,
+    totalCurves,
+    memBytes,
+    layers
+  )
+}

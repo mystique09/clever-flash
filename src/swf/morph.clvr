@@ -1,0 +1,275 @@
+package clever_flash
+
+import self.core.*
+
+// ============================================================================
+// Pure-CleverLang SWF DefineMorphShape (1 & 2, Tags 46 & 84) Compiler
+//
+// Interpolates start/end fill styles, stroke styles, and quadratic Bezier edge
+// streams by Flash `PlaceObject.ratio` (0..65535) directly into Loop-Blinn!
+// ============================================================================
+
+data SwfMorphTag(
+  val charId: U16,
+  val tagType: U8,   // 46 = DefineMorphShape, 84 = DefineMorphShape2
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+private fun lerpU8(a: U8, b: U8, t: F32): U8 {
+  val v = a.toF32() + (b.toF32() - a.toF32()) * t
+  if (v <= 0.0f32) { 0u8 } else if (v >= 255.0f32) { 255u8 } else { v.truncI32().truncU8() }
+}
+
+private fun lerpRgba(a: SwfRgba, b: SwfRgba, t: F32): SwfRgba =
+  SwfRgba(lerpU8(a.r, b.r, t), lerpU8(a.g, b.g, t), lerpU8(a.b, b.b, t), lerpU8(a.a, b.a, t))
+
+private fun lerpF32(a: F32, b: F32, t: F32): F32 = a + (b - a) * t
+
+private fun lerpAffine(a: &Affine2D, b: &Affine2D, t: F32): Affine2D =
+  Affine2D(
+    lerpF32(a.a, b.a, t), lerpF32(a.b, b.b, t),
+    lerpF32(a.c, b.c, t), lerpF32(a.d, b.d, t),
+    lerpF32(a.tx, b.tx, t), lerpF32(a.ty, b.ty, t)
+  )
+
+private fun readMorphFills(src: &Bytes, br: &mut BitReader, t: F32): Buf<SwfFillStyle> {
+  var out = Buf<SwfFillStyle>()
+  var cnt = brReadU8(src, br).toU64()
+  if (cnt == 255u64) { cnt = brReadU16Le(src, br).toU64() }
+  for (i in 0u64 until cnt) {
+    val ft = brReadU8(src, br)
+    if (ft == 0x00u8) {
+      val c0 = brReadRgba(src, br)
+      val c1 = brReadRgba(src, br)
+      out.push(SwfFillStyle(FILL_SOLID, SPREAD_PAD, lerpRgba(c0, c1, t), affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false))
+    } else if (ft == 0x10u8 || ft == 0x12u8 || ft == 0x13u8) {
+      val m0 = brReadMatrixPx(src, br)
+      val m1 = brReadMatrixPx(src, br)
+      val gradHdr = brReadU8(src, br)
+      val spread = (gradHdr >> 6) & 3u8
+      val ns = (gradHdr & 0x0Fu8).toU64()
+      var stops = Buf<SwfGradStop>()
+      for (si in 0u64 until ns) {
+        val r0 = brReadU8(src, br); val c0 = brReadRgba(src, br)
+        val r1 = brReadU8(src, br); val c1 = brReadRgba(src, br)
+        stops.push(SwfGradStop(lerpU8(r0, r1, t), lerpRgba(c0, c1, t)))
+      }
+      var focal = 0.0f32
+      if (ft == 0x13u8) {
+        val fp0 = brReadU16Le(src, br).truncI16().toF32() / 256.0f32
+        val fp1 = brReadU16Le(src, br).truncI16().toF32() / 256.0f32
+        focal = lerpF32(fp0, fp1, t)
+        if (focal > 0.98f32) { focal = 0.98f32 }
+        if (focal < -0.98f32) { focal = -0.98f32 }
+      }
+      val kind = if (ft == 0x10u8) {
+        FILL_LINEAR_GRAD
+      } else if (ft == 0x13u8) {
+        FILL_FOCAL_GRAD
+      } else {
+        FILL_RADIAL_GRAD
+      }
+      val fb = if (stops.len > 0u64) { stops[0u64].color } else { SwfRgba(128u8, 128u8, 128u8, 255u8) }
+      out.push(SwfFillStyle(kind, spread, fb, lerpAffine(m0, m1, t), stops, focal, 0u16, false))
+    } else if (ft >= 0x40u8 && ft <= 0x43u8) {
+      val bid = brReadU16Le(src, br)
+      val m0 = brReadMatrixPx(src, br)
+      val m1 = brReadMatrixPx(src, br)
+      out.push(SwfFillStyle(FILL_BITMAP, SPREAD_PAD, SwfRgba(255u8, 255u8, 255u8, 255u8), lerpAffine(m0, m1, t), Buf<SwfGradStop>(), 0.0f32, bid, ft == 0x41u8 || ft == 0x43u8))
+    } else {
+      out.push(SwfFillStyle(FILL_SOLID, SPREAD_PAD, SwfRgba(255u8, 0u8, 255u8, 255u8), affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false))
+    }
+  }
+  out
+}
+
+private fun readMorphLines(src: &Bytes, br: &mut BitReader, isV2: Bool, t: F32): Buf<SwfLineStyle> {
+  var out = Buf<SwfLineStyle>()
+  var cnt = brReadU8(src, br).toU64()
+  if (cnt == 255u64) { cnt = brReadU16Le(src, br).toU64() }
+  for (i in 0u64 until cnt) {
+    val w0 = brReadU16Le(src, br).toF32() / 20.0f32
+    val w1 = brReadU16Le(src, br).toF32() / 20.0f32
+    val w = lerpF32(w0, w1, t)
+    val wPx = if (w < 0.75f32) { 0.75f32 } else { w }
+    if (!isV2) {
+      val c0 = brReadRgba(src, br)
+      val c1 = brReadRgba(src, br)
+      out.push(SwfLineStyle(wPx, lerpRgba(c0, c1, t)))
+    } else {
+      val fl1 = brReadU8(src, br)
+      val _fl2 = brReadU8(src, br)
+      val join = (fl1 >> 4) & 3u8
+      val hasFill = (fl1 & 0x08u8) != 0u8
+      if (join == 2u8) { val _m = brReadU16Le(src, br) }
+      if (hasFill) {
+        val ft = brReadU8(src, br)
+        var col = SwfRgba(40u8, 40u8, 40u8, 255u8)
+        if (ft == 0x00u8) {
+          val c0 = brReadRgba(src, br); val c1 = brReadRgba(src, br)
+          col = lerpRgba(c0, c1, t)
+        } else if (ft == 0x10u8 || ft == 0x12u8 || ft == 0x13u8) {
+          val _m0 = brReadMatrixPx(src, br); val _m1 = brReadMatrixPx(src, br)
+          val ns = (brReadU8(src, br) & 0x0Fu8).toU64()
+          for (si in 0u64 until ns) {
+            val _r0 = brReadU8(src, br); val c0 = brReadRgba(src, br)
+            val _r1 = brReadU8(src, br); val c1 = brReadRgba(src, br)
+            if (si == 0u64) { col = lerpRgba(c0, c1, t) }
+          }
+          if (ft == 0x13u8) {
+            val _fp0 = brReadU16Le(src, br)
+            val _fp1 = brReadU16Le(src, br)
+          }
+        } else if (ft >= 0x40u8 && ft <= 0x43u8) {
+          val _bid = brReadU16Le(src, br); val _m0 = brReadMatrixPx(src, br); val _m1 = brReadMatrixPx(src, br)
+        }
+        out.push(SwfLineStyle(wPx, col))
+      } else {
+        val c0 = brReadRgba(src, br); val c1 = brReadRgba(src, br)
+        out.push(SwfLineStyle(wPx, lerpRgba(c0, c1, t)))
+      }
+    }
+  }
+  out
+}
+
+private data MorphEdgeRec(
+  val fill0: U32,
+  val fill1: U32,
+  val line: U32,
+  val edge: SwfEdge
+)
+
+private fun parseMorphEdgeStream(src: &Bytes, startPos: U64, endPos: U64): Buf<MorphEdgeRec> {
+  var out = Buf<MorphEdgeRec>()
+  var br = bitReaderAt(startPos)
+  val nFill = brReadUB(src, br, 4u32)
+  val nLine = brReadUB(src, br, 4u32)
+  var px = 0i32; var py = 0i32
+  var f0 = 0u32; var f1 = 0u32; var ln = 0u32
+  var guard = 100000u32
+  while (br.bytePos < endPos && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val tf = brReadUB(src, br, 1u32)
+    if (tf == 0u32) {
+      val sNew = brReadUB(src, br, 1u32)
+      val sLn = brReadUB(src, br, 1u32)
+      val sF1 = brReadUB(src, br, 1u32)
+      val sF0 = brReadUB(src, br, 1u32)
+      val sMv = brReadUB(src, br, 1u32)
+      if (sNew == 0u32 && sLn == 0u32 && sF1 == 0u32 && sF0 == 0u32 && sMv == 0u32) { break }
+      if (sMv != 0u32) {
+        val mb = brReadUB(src, br, 5u32)
+        px = brReadSB(src, br, mb); py = brReadSB(src, br, mb)
+      }
+      if (sF0 != 0u32) { f0 = brReadUB(src, br, nFill) }
+      if (sF1 != 0u32) { f1 = brReadUB(src, br, nFill) }
+      if (sLn != 0u32) { ln = brReadUB(src, br, nLine) }
+    } else {
+      val straight = brReadUB(src, br, 1u32)
+      val nb = brReadUB(src, br, 4u32) + 2u32
+      if (straight != 0u32) {
+        val gen = brReadUB(src, br, 1u32)
+        var dx = 0i32; var dy = 0i32
+        if (gen != 0u32) { dx = brReadSB(src, br, nb); dy = brReadSB(src, br, nb) }
+        else if (brReadUB(src, br, 1u32) != 0u32) { dy = brReadSB(src, br, nb) }
+        else { dx = brReadSB(src, br, nb) }
+        val nx = px + dx; val ny = py + dy
+        out.push(MorphEdgeRec(f0, f1, ln, SwfEdge(px, py, (px + nx) / 2i32, (py + ny) / 2i32, nx, ny, false)))
+        px = nx; py = ny
+      } else {
+        val cx = px + brReadSB(src, br, nb)
+        val cy = py + brReadSB(src, br, nb)
+        val nx = cx + brReadSB(src, br, nb)
+        val ny = cy + brReadSB(src, br, nb)
+        out.push(MorphEdgeRec(f0, f1, ln, SwfEdge(px, py, cx, cy, nx, ny, true)))
+        px = nx; py = ny
+      }
+    }
+  }
+  out
+}
+
+private fun lerpI32(a: I32, b: I32, t: F32): I32 =
+  (a.toF32() + (b.toF32() - a.toF32()) * t).truncI32()
+
+fun compileMorphShape(src: &Bytes, tag: &SwfMorphTag, ratio: U16): CompiledShape {
+  val end = if (tag.tagStart + tag.tagLen <= src.len) { tag.tagStart + tag.tagLen } else { src.len }
+  val isV2 = tag.tagType == 84u8
+  val t = ratio.toF32() / 65535.0f32
+  var br = bitReaderAt(tag.tagStart)
+  val _cid = brReadU16Le(src, br)
+  val b0 = brReadRect(src, br)
+  val b1 = brReadRect(src, br)
+  if (isV2) {
+    val _eb0 = brReadRect(src, br)
+    val _eb1 = brReadRect(src, br)
+    val _flags = brReadU8(src, br)
+  }
+  val offToEnd = brReadU32Le(src, br).toU64()
+  val endEdgesStart = br.bytePos + offToEnd
+
+  val fills = readMorphFills(src, br, t)
+  val lines = readMorphLines(src, br, isV2, t)
+  val startEdgesPos = br.bytePos
+  val startEnd = if (endEdgesStart <= end) { endEdgesStart } else { end }
+
+  val sRecs = parseMorphEdgeStream(src, startEdgesPos, startEnd)
+  val eRecs = parseMorphEdgeStream(src, startEnd, end)
+
+  var fillBuckets = Buf<Buf<SwfEdge>>()
+  for (i in 0u64 until fills.len) { fillBuckets.push(Buf<SwfEdge>()) }
+  var lineBuckets = Buf<Buf<SwfEdge>>()
+  for (i in 0u64 until lines.len) { lineBuckets.push(Buf<SwfEdge>()) }
+
+  for (i in 0u64 until sRecs.len) {
+    val sr = sRecs[i]
+    val e0 = sr.edge
+    val e1 = if (i < eRecs.len) { eRecs[i].edge } else { e0 }
+    val isC = e0.isCurve || e1.isCurve
+    val ie = SwfEdge(
+      lerpI32(e0.x0, e1.x0, t), lerpI32(e0.y0, e1.y0, t),
+      lerpI32(e0.cx, e1.cx, t), lerpI32(e0.cy, e1.cy, t),
+      lerpI32(e0.x1, e1.x1, t), lerpI32(e0.y1, e1.y1, t),
+      isC
+    )
+    if (sr.fill1 > 0u32 && (sr.fill1 - 1u32).toU64() < fillBuckets.len) {
+      val idx = (sr.fill1 - 1u32).toU64()
+      var lst = fillBuckets[idx].share()
+      fillBuckets[idx] = Buf<SwfEdge>()
+      lst.push(ie)
+      fillBuckets[idx] = lst
+    }
+    if (sr.fill0 > 0u32 && (sr.fill0 - 1u32).toU64() < fillBuckets.len) {
+      val idx = (sr.fill0 - 1u32).toU64()
+      var lst = fillBuckets[idx].share()
+      fillBuckets[idx] = Buf<SwfEdge>()
+      lst.push(SwfEdge(ie.x1, ie.y1, ie.cx, ie.cy, ie.x0, ie.y0, ie.isCurve))
+      fillBuckets[idx] = lst
+    }
+    if (sr.line > 0u32 && (sr.line - 1u32).toU64() < lineBuckets.len) {
+      val idx = (sr.line - 1u32).toU64()
+      var lst = lineBuckets[idx].share()
+      lineBuckets[idx] = Buf<SwfEdge>()
+      lst.push(ie)
+      lineBuckets[idx] = lst
+    }
+  }
+
+  var totalTris = 0u32
+  var totalCurves = 0u32
+  var memBytes = 128u64
+  val layer = compileFillAndStrokeLayer(fills, lines, fillBuckets, lineBuckets, totalTris, totalCurves, memBytes)
+  var layers = Buf<CompiledLayer>()
+  layers.push(layer)
+
+  CompiledShape(
+    tag.charId,
+    lerpF32(b0.xMin.toF32(), b1.xMin.toF32(), t) / 20.0f32,
+    lerpF32(b0.yMin.toF32(), b1.yMin.toF32(), t) / 20.0f32,
+    lerpF32(b0.xMax.toF32(), b1.xMax.toF32(), t) / 20.0f32,
+    lerpF32(b0.yMax.toF32(), b1.yMax.toF32(), t) / 20.0f32,
+    false, totalTris, totalCurves, memBytes, layers
+  )
+}

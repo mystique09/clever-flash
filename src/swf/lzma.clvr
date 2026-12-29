@@ -1,0 +1,289 @@
+package clever_flash
+
+// ============================================================================
+// Pure-CleverLang LZMA1 Decompressor (`ZWS` SWF v13+ Compression)
+//
+// Zero unsafe, zero extern, caps = [].
+// Implements the full standard LZMA1 range decoder (lc/lp/pb properties,
+// 12-state context machine, literal/matched-literal, rep0..3, posSlot/spec/align).
+// ============================================================================
+
+const LZMA_TOP_VALUE: U32      = 0x01000000u32
+const LZMA_BIT_MODEL_TOTAL: U32 = 2048u32
+const LZMA_NUM_MOVE_BITS: U32  = 5u32
+
+data LzmaRange(val pos: U64, val endPos: U64, val range: U32, val code: U32)
+
+fun lzmaRangeInit(src: &Bytes, start: U64, endPos: U64): LzmaRange {
+  var code = 0u32
+  var p = start
+  // LZMA stream starts with 1 ignored leading byte + 4 big-endian init bytes
+  if (p < endPos) { p = p + 1u64 }
+  for (i in 0u32 until 4u32) {
+    val b = if (p < endPos) { src[p].toU32() } else { 0u32 }
+    if (p < endPos) { p = p + 1u64 }
+    code = (code << 8u32) | b
+  }
+  LzmaRange(p, endPos, 0xFFFFFFFFu32, code)
+}
+
+fun lzmaNormalize(src: &Bytes, rd: &mut LzmaRange) {
+  if (rd.range < LZMA_TOP_VALUE) {
+    val b = if (rd.pos < rd.endPos) { src[rd.pos].toU32() } else { 0u32 }
+    val np = if (rd.pos < rd.endPos) { rd.pos + 1u64 } else { rd.endPos }
+    rd = LzmaRange(np, rd.endPos, rd.range << 8u32, (rd.code << 8u32) | b)
+  }
+}
+
+// Pure step function for provable BV bounds (probability always stays in [1, 2047]).
+fun lzmaUpdateProb0(prob: U16): U16 =
+  (prob.toU32() +% ((LZMA_BIT_MODEL_TOTAL -% prob.toU32()) >> LZMA_NUM_MOVE_BITS)).truncU16()
+
+fun lzmaUpdateProb1(prob: U16): U16 =
+  (prob.toU32() -% (prob.toU32() >> LZMA_NUM_MOVE_BITS)).truncU16()
+
+private fun rdDecodeBit(src: &Bytes, rd: &mut LzmaRange, probs: &mut Buf<U16>, idx: U64): U32 {
+  val prob = probs[idx]
+  val bound = (rd.range >> 11u32) *% prob.toU32()
+  if (rd.code < bound) {
+    rd = LzmaRange(rd.pos, rd.endPos, bound, rd.code)
+    probs[idx] = lzmaUpdateProb0(prob)
+    lzmaNormalize(src, rd)
+    0u32
+  } else {
+    rd = LzmaRange(rd.pos, rd.endPos, rd.range -% bound, rd.code -% bound)
+    probs[idx] = lzmaUpdateProb1(prob)
+    lzmaNormalize(src, rd)
+    1u32
+  }
+}
+
+private fun rdDecodeDirectBits(src: &Bytes, rd: &mut LzmaRange, numBits: U32): U32 {
+  var res = 0u32
+  var rem = numBits
+  while (rem > 0u32) decreases (rem) {
+    rem = rem - 1u32
+    val half = rd.range >> 1u32
+    val c = rd.code -% half
+    val t = 0u32 -% (c >> 31u32)
+    val nc = c +% (half & t)
+    rd = LzmaRange(rd.pos, rd.endPos, half, nc)
+    res = (res << 1u32) | (1u32 -% (t & 1u32))
+    lzmaNormalize(src, rd)
+  }
+  res
+}
+
+private fun rdBitTreeDecode(
+  src: &Bytes, rd: &mut LzmaRange, probs: &mut Buf<U16>, base: U64, numBits: U32
+): U32 {
+  var m = 1u32
+  var i = numBits
+  while (i > 0u32) decreases (i) {
+    i = i - 1u32
+    val bit = rdDecodeBit(src, rd, probs, base + m.toU64())
+    m = (m << 1u32) | bit
+  }
+  m -% (1u32 << numBits)
+}
+
+private fun rdBitTreeReverseDecode(
+  src: &Bytes, rd: &mut LzmaRange, probs: &mut Buf<U16>, base: U64, numBits: U32
+): U32 {
+  var m = 1u32
+  var sym = 0u32
+  for (i in 0u32 until numBits) {
+    val bit = rdDecodeBit(src, rd, probs, base + m.toU64())
+    m = (m << 1u32) | bit
+    sym = sym | (bit << i)
+  }
+  sym
+}
+
+// Length decoder layout inside flat prob buffer (514 entries per length coder):
+//   base + 0       : choice
+//   base + 1       : choice2
+//   base + 2..129  : low[16][8]
+//   base + 130..257: mid[16][8]
+//   base + 258..513: high[256]
+private fun rdDecodeLen(
+  src: &Bytes, rd: &mut LzmaRange, probs: &mut Buf<U16>, base: U64, posState: U32
+): U32 {
+  if (rdDecodeBit(src, rd, probs, base) == 0u32) {
+    return rdBitTreeDecode(src, rd, probs, base + 2u64 + (posState.toU64() * 8u64), 3u32)
+  }
+  if (rdDecodeBit(src, rd, probs, base + 1u64) == 0u32) {
+    return 8u32 + rdBitTreeDecode(src, rd, probs, base + 130u64 + (posState.toU64() * 8u64), 3u32)
+  }
+  16u32 + rdBitTreeDecode(src, rd, probs, base + 258u64, 8u32)
+}
+
+private fun makeProbBuf(n: U64): Buf<U16> {
+  var b = Buf<U16>()
+  for (i in 0u64 until n) { b.push(1024u16) }
+  b
+}
+
+fun lzmaDecompressRaw(
+  src: &Bytes,
+  propsByte: U8,
+  streamStart: U64,
+  streamEnd: U64,
+  outSize: U64
+): Result<Bytes, String> {
+  if (propsByte >= 225u8) { return Err("LZMA invalid properties byte") }
+  val lc = (propsByte % 9u8).toU32()
+  val rem1 = propsByte / 9u8
+  val lp = (rem1 % 5u8).toU32()
+  val pb = (rem1 / 5u8).toU32()
+  if (lc + lp > 12u32) { return Err("LZMA lc+lp too large") }
+
+  val posStateMask = (1u32 << pb) -% 1u32
+  val litPosMask = (1u32 << lp) -% 1u32
+
+  // Flat probability layout:
+  //   0..191     : isMatch[12][16]
+  //   192..203   : isRep[12]
+  //   204..215   : isRepG0[12]
+  //   216..227   : isRepG1[12]
+  //   228..239   : isRepG2[12]
+  //   240..431   : isRep0Long[12][16]
+  //   432..687   : posSlot[4][64]
+  //   688..802   : posSpec[115]
+  //   803..818   : posAlign[16]
+  //   819..1332  : lenCoder (514)
+  //   1333..1846 : repLenCoder (514)
+  //   1847..     : litProbs (768 << (lc + lp))
+  val litBase = 1847u64
+  val litCount = 768u64 << (lc + lp).toU64()
+  var probs = makeProbBuf(litBase + litCount)
+
+  var rd = lzmaRangeInit(src, streamStart, streamEnd)
+  var out = Bytes.zeros(outSize)
+  var outPos = 0u64
+
+  var state = 0u32
+  var rep0 = 0u32
+  var rep1 = 0u32
+  var rep2 = 0u32
+  var rep3 = 0u32
+
+  var guard = outSize + 16u64
+  while (outPos < outSize && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val posState = outPos.truncU32() & posStateMask
+    val stPosIdx = ((state << 4u32) + posState).toU64()
+
+    if (rdDecodeBit(src, rd, probs, stPosIdx) == 0u32) {
+      // Literal
+      val prevByte = if (outPos > 0u64) { out[outPos - 1u64].toU32() } else { 0u32 }
+      val litIdx = (((outPos.truncU32() & litPosMask) << lc) + (prevByte >> (8u32 -% lc))).toU64()
+      val subBase = litBase + litIdx * 768u64
+      var sym = 1u32
+      if (state >= 7u32) {
+        val matchPos = if (outPos >= rep0.toU64() + 1u64) { outPos - (rep0.toU64() + 1u64) } else { 0u64 }
+        var matchByte = if (outPos >= rep0.toU64() + 1u64) { out[matchPos].toU32() } else { 0u32 }
+        var lg = 8u32
+        while (sym < 0x100u32 && lg > 0u32) decreases (lg) {
+          lg = lg - 1u32
+          val mBit = (matchByte >> 7u32) & 1u32
+          matchByte = matchByte << 1u32
+          val bit = rdDecodeBit(src, rd, probs, subBase + (((1u32 + mBit) << 8u32) + sym).toU64())
+          sym = (sym << 1u32) | bit
+          if (mBit != bit) { break }
+        }
+      }
+      var lg2 = 8u32
+      while (sym < 0x100u32 && lg2 > 0u32) decreases (lg2) {
+        lg2 = lg2 - 1u32
+        sym = (sym << 1u32) | rdDecodeBit(src, rd, probs, subBase + sym.toU64())
+      }
+      out[outPos] = (sym & 0xFFu32).truncU8()
+      outPos = outPos + 1u64
+      state = if (state < 4u32) { 0u32 } else if (state < 10u32) { state - 3u32 } else { state - 6u32 }
+    } else {
+      // Match or RepMatch
+      var matchLen = 0u32
+      if (rdDecodeBit(src, rd, probs, 192u64 + state.toU64()) == 1u32) {
+        // RepMatch
+        if (rdDecodeBit(src, rd, probs, 204u64 + state.toU64()) == 0u32) {
+          if (rdDecodeBit(src, rd, probs, 240u64 + stPosIdx) == 0u32) {
+            // ShortRep (1 byte)
+            state = if (state < 7u32) { 9u32 } else { 11u32 }
+            val dist = rep0.toU64() + 1u64
+            if (dist > outPos) { return Err("LZMA shortrep distance out of range") }
+            out[outPos] = out[outPos - dist]
+            outPos = outPos + 1u64
+            matchLen = 0u32
+          } else {
+            matchLen = 2u32 + rdDecodeLen(src, rd, probs, 1333u64, posState)
+            state = if (state < 7u32) { 8u32 } else { 11u32 }
+          }
+        } else {
+          var dist = 0u32
+          if (rdDecodeBit(src, rd, probs, 216u64 + state.toU64()) == 0u32) {
+            dist = rep1
+          } else {
+            if (rdDecodeBit(src, rd, probs, 228u64 + state.toU64()) == 0u32) {
+              dist = rep2
+            } else {
+              dist = rep3
+              rep3 = rep2
+            }
+            rep2 = rep1
+          }
+          rep1 = rep0
+          rep0 = dist
+          matchLen = 2u32 + rdDecodeLen(src, rd, probs, 1333u64, posState)
+          state = if (state < 7u32) { 8u32 } else { 11u32 }
+        }
+      } else {
+        // Simple Match
+        rep3 = rep2
+        rep2 = rep1
+        rep1 = rep0
+        val rawLen = rdDecodeLen(src, rd, probs, 819u64, posState)
+        matchLen = 2u32 + rawLen
+        state = if (state < 7u32) { 7u32 } else { 10u32 }
+        val lenToPosState = if (rawLen < 4u32) { rawLen } else { 3u32 }
+        val posSlot = rdBitTreeDecode(src, rd, probs, 432u64 + (lenToPosState.toU64() * 64u64), 6u32)
+        if (posSlot < 4u32) {
+          rep0 = posSlot
+        } else {
+          val numDirect = (posSlot >> 1u32) - 1u32
+          var dist = (2u32 | (posSlot & 1u32)) << numDirect
+          if (posSlot < 14u32) {
+            val specBase = 688u64 + dist.toU64() - posSlot.toU64() - 1u64
+            dist = dist +% rdBitTreeReverseDecode(src, rd, probs, specBase, numDirect)
+          } else {
+            dist = dist +% (rdDecodeDirectBits(src, rd, numDirect - 4u32) << 4u32)
+            dist = dist +% rdBitTreeReverseDecode(src, rd, probs, 803u64, 4u32)
+          }
+          rep0 = dist
+          if (rep0 == 0xFFFFFFFFu32) {
+            // LZMA end-of-stream marker
+            break
+          }
+        }
+      }
+
+      if (matchLen > 0u32) {
+        val dist = rep0.toU64() + 1u64
+        if (dist > outPos) { return Err("LZMA match distance out of range") }
+        var remCopy = matchLen
+        while (remCopy > 0u32 && outPos < outSize) decreases (remCopy) {
+          remCopy = remCopy - 1u32
+          out[outPos] = out[outPos - dist]
+          outPos = outPos + 1u64
+        }
+      }
+    }
+  }
+
+  if (outPos < outSize) {
+    var trimmed = Bytes.withCapacity(outPos)
+    trimmed.append(out.sub(0u64, outPos))
+    return Ok(trimmed)
+  }
+  Ok(out)
+}
