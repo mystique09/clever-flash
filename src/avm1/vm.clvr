@@ -201,9 +201,21 @@ fun avm1RegisterClip(
     oid, spriteIdx, charId, depth, name.share(), parentObj,
     x, y, scaleX, scaleY, rotation, alpha,
     true, 0.0f32, 0.0f32, 0u32, tf, true,
-    NO_HANDLE, "", false, false, false
+    NO_HANDLE, "", false, false, false,
+    0u32, 0.0f32, 0.0f32
   )
-  vm.clips.push(mirror)
+  var reuseIdx = vm.clips.len
+  for (i in 0u64 until vm.clips.len) {
+    if (vm.clips[i].objId == NO_OBJ) {
+      reuseIdx = i
+      break
+    }
+  }
+  if (reuseIdx < vm.clips.len) {
+    vm.clips[reuseIdx] = mirror
+  } else {
+    vm.clips.push(mirror)
+  }
   if (parentObj != NO_OBJ && name.utf8.len > 0u64) {
     vmSetPropStr(vm.heap, parentObj, name, valObj(oid), avm1CaseInsensitive(vm))
   }
@@ -226,6 +238,23 @@ fun avm1SyncClipFromHost(
 fun avm1ClearClipDirty(vm: &mut Avm1Vm, clipIdx: U64) {
   if (clipIdx >= vm.clips.len) { return }
   { val _u = vm.clips[clipIdx].share().copy(dirtyTransform = false, dirtyGfx = false, dirtyText = false); vm.clips[clipIdx] = _u }
+}
+
+fun avm1SetClipSpriteUid(vm: &mut Avm1Vm, clipIdx: U64, uid: U32) {
+  if (clipIdx >= vm.clips.len) { return }
+  { val _u = vm.clips[clipIdx].share().copy(spriteUid = uid); vm.clips[clipIdx] = _u }
+}
+
+fun avm1SetClipBaseSize(vm: &mut Avm1Vm, clipIdx: U64, baseW: F32, baseH: F32) {
+  if (clipIdx >= vm.clips.len) { return }
+  val c = vm.clips[clipIdx].share()
+  val bw = if (baseW > 0.0f32) { baseW } else { 0.0f32 }
+  val bh = if (baseH > 0.0f32) { baseH } else { 0.0f32 }
+  val sx = if (c.scaleX < 0.0f32) { 0.0f32 - c.scaleX } else { c.scaleX }
+  val sy = if (c.scaleY < 0.0f32) { 0.0f32 - c.scaleY } else { c.scaleY }
+  val nw = if (bw > 0.0f32) { bw * sx * 0.01f32 } else { c.width }
+  val nh = if (bh > 0.0f32) { bh * sy * 0.01f32 } else { c.height }
+  vm.clips[clipIdx] = c.copy(width = nw, height = nh, baseW = bw, baseH = bh)
 }
 
 fun avm1DrainCmds(vm: &mut Avm1Vm): Buf<Avm1HostCmd> {
@@ -319,6 +348,16 @@ fun avm1CollectGarbage(vm: &mut Avm1Vm): U32 {
   if (p.mouseObj != NO_OBJ) { roots.push(valObj(p.mouseObj)) }
   if (p.stageObj != NO_OBJ) { roots.push(valObj(p.stageObj)) }
   if (p.mathObj != NO_OBJ) { roots.push(valObj(p.mathObj)) }
+  if (p.ssProto != NO_OBJ) { roots.push(valObj(p.ssProto)) }
+  if (p.lvProto != NO_OBJ) { roots.push(valObj(p.lvProto)) }
+  if (p.mclProto != NO_OBJ) { roots.push(valObj(p.mclProto)) }
+  if (p.xsProto != NO_OBJ) { roots.push(valObj(p.xsProto)) }
+  if (p.txProto != NO_OBJ) { roots.push(valObj(p.txProto)) }
+  if (p.filtProto != NO_OBJ) { roots.push(valObj(p.filtProto)) }
+  if (p.asBroadObj != NO_OBJ) { roots.push(valObj(p.asBroadObj)) }
+  if (p.selObj != NO_OBJ) { roots.push(valObj(p.selObj)) }
+  if (vm.dragClipObj != NO_OBJ) { roots.push(valObj(vm.dragClipObj)) }
+  if (vm.focusObj != NO_OBJ) { roots.push(valObj(vm.focusObj)) }
   for (i in 0u64 until vm.clips.len) {
     if (vm.clips[i].objId != NO_OBJ) { roots.push(valObj(vm.clips[i].objId)) }
   }
@@ -333,6 +372,9 @@ fun avm1CollectGarbage(vm: &mut Avm1Vm): U32 {
   for (i in 0u64 until vm.keyListeners.len) { roots.push(vm.keyListeners[i]) }
   for (i in 0u64 until vm.mouseListeners.len) { roots.push(vm.mouseListeners[i]) }
   for (i in 0u64 until vm.stageListeners.len) { roots.push(vm.stageListeners[i]) }
+  for (i in 0u64 until vm.ioReqs.len) {
+    if (vm.ioReqs[i].ownerObjId != NO_OBJ) { roots.push(valObj(vm.ioReqs[i].ownerObjId)) }
+  }
   vmCollectGarbage(vm.heap, roots)
 }
 
@@ -677,10 +719,24 @@ private fun avm1EnsureBlobId(
   cachedBlobId: &mut U32
 ): U32 {
   if (cachedBlobId != NO_HANDLE) { return cachedBlobId }
+  val copyLen = if (len > 0u64 && start <= src.len && len <= src.len - start) { len } else { 0u64 }
+  for (i in 0u64 until vm.codeBlobs.len) {
+    if (vm.codeBlobs[i].len == copyLen) {
+      var same = true
+      for (j in 0u64 until copyLen) {
+        if (vm.codeBlobs[i][j] != src[start + j]) { same = false; break }
+      }
+      if (same) {
+        val found = i.truncU32()
+        cachedBlobId = found
+        return found
+      }
+    }
+  }
   val idx = vm.codeBlobs.len.truncU32()
-  var copy = Bytes.withCapacity(len)
-  if (len > 0u64 && start + len <= src.len) {
-    copy.append(src.sub(start, len))
+  var copy = Bytes.withCapacity(copyLen)
+  if (copyLen > 0u64) {
+    copy.append(src.sub(start, copyLen))
   }
   vm.codeBlobs.push(copy)
   cachedBlobId = idx
@@ -688,9 +744,19 @@ private fun avm1EnsureBlobId(
 }
 
 private fun avm1SnapshotPool(vm: &mut Avm1Vm, pool: &Buf<U32>): U32 {
+  val pLen = pool.len
+  for (i in 0u64 until vm.closurePools.len) {
+    if (vm.closurePools[i].len == pLen) {
+      var same = true
+      for (j in 0u64 until pLen) {
+        if (vm.closurePools[i][j] != pool[j]) { same = false; break }
+      }
+      if (same) { return i.truncU32() }
+    }
+  }
   val idx = vm.closurePools.len.truncU32()
-  var copy = Buf<U32>.withCapacity(pool.len)
-  for (i in 0u64 until pool.len) { copy.push(pool[i]) }
+  var copy = Buf<U32>.withCapacity(pLen)
+  for (i in 0u64 until pLen) { copy.push(pool[i]) }
   vm.closurePools.push(copy)
   idx
 }
@@ -1505,8 +1571,9 @@ private fun avm1ExecFrame(
         val actualBodyLen = bodyEndAbs - bodyStartAbs
         pc = bodyEndAbs
 
+        val wasCached = existingBlobId != NO_HANDLE
         val bId = avm1EnsureBlobId(vm, src, codeStart, codeEnd - codeStart, blobId)
-        val relStart = bodyStartAbs - codeStart
+        val relStart = if (wasCached) { bodyStartAbs } else { bodyStartAbs - codeStart }
         val poolIdx = avm1SnapshotPool(vm, activePool)
 
         var capScopes = Buf<U64>.withCapacity(scopeChain.len)
@@ -1685,8 +1752,9 @@ private fun avm1ExecFrame(
         val actualBodyLen = bodyEndAbs - bodyStartAbs
         pc = bodyEndAbs
 
+        val wasCached = existingBlobId != NO_HANDLE
         val bId = avm1EnsureBlobId(vm, src, codeStart, codeEnd - codeStart, blobId)
-        val relStart = bodyStartAbs - codeStart
+        val relStart = if (wasCached) { bodyStartAbs } else { bodyStartAbs - codeStart }
         val poolIdx = avm1SnapshotPool(vm, activePool)
 
         var capScopes = Buf<U64>.withCapacity(scopeChain.len)
@@ -1731,7 +1799,7 @@ private fun avm1ExecFrame(
         if (valTag(frameVal) == VAL_TAG_STR) {
           gArgs.push(frameVal)
         } else {
-          val fNum = vmToInt32(vm.heap, frameVal) + bias
+          val fNum = vmToInt32(vm.heap, frameVal) +% bias
           gArgs.push(valFromF64(fNum.toF64()))
         }
         val _r = avm1CallNative(vm, NAT_MOVIECLIP, mId, valObj(targetObj), gArgs, false, depth - 1u32)
@@ -2489,15 +2557,21 @@ const AVM1_BTN_COND_ROLLOUT: U8  = 0x02u8 // CondOverUpToIdle
 const AVM1_BTN_COND_PRESS: U8    = 0x04u8 // CondOverUpToOverDown
 const AVM1_BTN_COND_RELEASE: U8  = 0x08u8 // CondOverDownToOverUp
 
-// SWF `CLIPEVENTFLAGS` byte-0 bitmasks:
-const AVM1_CLIP_EVT_LOAD: U32        = 0x01u32
-const AVM1_CLIP_EVT_ENTER_FRAME: U32 = 0x02u32
-const AVM1_CLIP_EVT_UNLOAD: U32      = 0x04u32
-const AVM1_CLIP_EVT_MOUSE_MOVE: U32  = 0x08u32
-const AVM1_CLIP_EVT_MOUSE_DOWN: U32  = 0x10u32
-const AVM1_CLIP_EVT_MOUSE_UP: U32    = 0x20u32
-const AVM1_CLIP_EVT_KEY_DOWN: U32    = 0x40u32
-const AVM1_CLIP_EVT_KEY_UP: U32      = 0x80u32
+// SWF `CLIPEVENTFLAGS` byte-0, byte-1 & byte-2 bitmasks:
+const AVM1_CLIP_EVT_LOAD: U32            = 0x01u32
+const AVM1_CLIP_EVT_ENTER_FRAME: U32     = 0x02u32
+const AVM1_CLIP_EVT_UNLOAD: U32          = 0x04u32
+const AVM1_CLIP_EVT_MOUSE_MOVE: U32      = 0x08u32
+const AVM1_CLIP_EVT_MOUSE_DOWN: U32      = 0x10u32
+const AVM1_CLIP_EVT_MOUSE_UP: U32        = 0x20u32
+const AVM1_CLIP_EVT_KEY_DOWN: U32        = 0x40u32
+const AVM1_CLIP_EVT_KEY_UP: U32          = 0x80u32
+const AVM1_CLIP_EVT_PRESS: U32           = 0x0400u32
+const AVM1_CLIP_EVT_RELEASE: U32         = 0x0800u32
+const AVM1_CLIP_EVT_RELEASE_OUTSIDE: U32 = 0x1000u32
+const AVM1_CLIP_EVT_ROLL_OVER: U32       = 0x2000u32
+const AVM1_CLIP_EVT_ROLL_OUT: U32        = 0x4000u32
+const AVM1_CLIP_EVT_CONSTRUCT: U32       = 0x00040000u32
 
 // Executes matching `DefineButton` (tag 7) or `DefineButton2` (tag 34) `BUTTONCONDACTION`
 // bytecode records from zero-copy `swfBody` on mouse transition `condMask`.

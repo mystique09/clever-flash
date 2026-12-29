@@ -397,12 +397,14 @@ fun vmAllocObj(
 ): U32 {
   val fresh = VmObject(true, false, kind, proto, classNameStr, nativeHandle, Buf<VmProp>(), Buf<U64>())
   heap = heap.copy(gcAllocSinceSweep = heap.gcAllocSinceSweep +% 1u32)
-  val reused = heap.freeObjs.pop()
-  if (reused != null) {
-    val u = reused.toU64()
-    if (u < heap.objs.len) {
-      heap.objs[u] = fresh
-      return reused
+  while (heap.freeObjs.len > 0u64) decreases (heap.freeObjs.len) {
+    val reused = heap.freeObjs.pop()
+    if (reused != null) {
+      val u = reused.toU64()
+      if (u < heap.objs.len && !heap.objs[u].alive) {
+        heap.objs[u] = fresh
+        return reused
+      }
     }
   }
   val id = heap.objs.len.truncU32()
@@ -975,10 +977,10 @@ fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
   }
 
   // 3. Track which auxiliary arena slots are still referenced by surviving objects
+  //    (Note: `heap.graphics` is intentionally left intact during GC so AVM1 clip
+  //    mirrors referencing `gfxId` directly never lose procedural vector drawings.)
   var baUsed = Buf<Bool>.withCapacity(heap.byteArrays.len)
   for (i in 0u64 until heap.byteArrays.len) { baUsed.push(false) }
-  var gfxUsed = Buf<Bool>.withCapacity(heap.graphics.len)
-  for (i in 0u64 until heap.graphics.len) { gfxUsed.push(false) }
   var clUsed = Buf<Bool>.withCapacity(heap.closures.len)
   for (i in 0u64 until heap.closures.len) { clUsed.push(false) }
   var bmpUsed = Buf<Bool>.withCapacity(heap.bitmapDatas.len)
@@ -991,20 +993,28 @@ fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
       if (h != NO_HANDLE) {
         val hu = h.toU64()
         if (k == OBJ_BYTEARRAY && hu < baUsed.len) { baUsed[hu] = true }
-        else if (k == OBJ_GRAPHICS && hu < gfxUsed.len) { gfxUsed[hu] = true }
         else if (k == OBJ_FUNCTION && hu < clUsed.len) { clUsed[hu] = true }
         else if (k == OBJ_BITMAPDATA && hu < bmpUsed.len) { bmpUsed[hu] = true }
       }
     }
   }
 
-  // 4. Sweep unreachable objects & reclaim slots
+  // 4. Sweep unreachable objects & rebuild freeObjs in descending order so
+  //    LIFO `pop()` reuses lowest dead indices first (maximizing tail compaction)
+  //    and guarantees zero duplicates or stale entries.
   var reclaimed = 0u32
   for (i in 0u64 until objCount) {
     if (heap.objs[i].alive && !heap.objs[i].marked) {
       heap.objs[i] = makeDeadObj()
-      heap.freeObjs.push(i.truncU32())
       reclaimed = reclaimed + 1u32
+    }
+  }
+  var nextFree = Buf<U32>()
+  var fi = objCount
+  while (fi > 0u64) decreases (fi) {
+    fi = fi - 1u64
+    if (!heap.objs[fi].alive) {
+      nextFree.push(fi.truncU32())
     }
   }
 
@@ -1016,22 +1026,17 @@ fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
     }
   }
 
-  // Sweep unreferenced auxiliary resources
+  // Sweep unreferenced auxiliary resources (leaving `heap.graphics` intact)
   for (i in 0u64 until heap.byteArrays.len) {
     if (heap.byteArrays[i].alive && !baUsed[i]) {
       heap.byteArrays[i] = VmByteArray(false, Buf<U8>(), 0u32, false)
     }
   }
-  for (i in 0u64 until heap.graphics.len) {
-    if (heap.graphics[i].alive && !gfxUsed[i]) {
-      heap.graphics[i] = VmGraphicsState(
-        false, false, 0u32, 0.0f32, 0.0f32, false, false,
-        Buf<SwfFillStyle>(), Buf<SwfLineStyle>(), Buf<VmGfxCmd>()
-      )
-    }
-  }
   for (i in 0u64 until heap.closures.len) {
-    if (heap.closures[i].alive && !clUsed[i]) {
+    // Keep static unbound native builtin closures intact so base closure
+    // watermark slots are never overwritten by user closures across delta syncs.
+    val isStaticNative = heap.closures[i].kind == CLOSURE_NATIVE && valTag(heap.closures[i].boundThis) == VAL_TAG_UNDEF
+    if (heap.closures[i].alive && !clUsed[i] && !isStaticNative) {
       heap.closures[i] = VmClosure(
         false, CLOSURE_NATIVE, 0u32, 0u32, 0u64, 0u64, NO_STR,
         0u32, 0u8, Buf<U32>(), Buf<U8>(), Buf<U64>(), valUndefined(), NO_OBJ
@@ -1045,8 +1050,31 @@ fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
   }
 
   heap = heap.copy(
+    freeObjs = nextFree,
     gcAllocSinceSweep = 0u32,
     gcCollections = heap.gcCollections +% 1u32
   )
   reclaimed
+}
+
+// Pops trailing dead (`!alive`) entries from `heap.objs` down to `minKeep`,
+// filters `heap.freeObjs` to keep only entries `< newLen`, and returns count popped.
+fun vmCompactTrailingDeadObjs(heap: &mut VmHeap, minKeep: U64): U32 {
+  val origLen = heap.objs.len
+  var newLen = origLen
+  while (newLen > minKeep && !heap.objs[newLen - 1u64].alive) decreases (newLen) {
+    newLen = newLen - 1u64
+  }
+  if (newLen == origLen) { return 0u32 }
+  heap.objs.truncate(newLen)
+  var kept = Buf<U32>()
+  for (i in 0u64 until heap.freeObjs.len) {
+    val fid = heap.freeObjs[i]
+    val fu = fid.toU64()
+    if (fu < newLen && !heap.objs[fu].alive) {
+      kept.push(fid)
+    }
+  }
+  heap = heap.copy(freeObjs = kept)
+  (origLen - newLen).truncU32()
 }
