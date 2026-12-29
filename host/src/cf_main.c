@@ -88,6 +88,7 @@ static void session_free(CfSession *s) {
 static bool session_load_bytes(CfSession *s, const uint8_t *raw, size_t raw_len, const char *label) {
   session_free(s);
   cf_d3d11_clear_resources();
+  cf_audio_reset();
   cf_io_reset_sockets();
   double t0 = cf_now_ms();
   uint8_t *res = cfLoadSwf(raw, (uint64_t)raw_len);
@@ -913,11 +914,17 @@ int main(int argc, char **argv) {
     }
 
     double now = cf_now_ms();
-    float dt = (float)(now - last_ms);
+    double dt_ms = now - last_ms;
+    if (dt_ms < 0.0) dt_ms = 0.0;
+    if (dt_ms > 200.0) dt_ms = 200.0;
+    float dt = (float)dt_ms;
     last_ms = now;
 
     uint8_t ctrl = g_win.pending_ctrl;
     g_win.pending_ctrl = 0;
+    if ((ctrl & 0x08u) != 0u) {
+      cf_audio_reset();
+    }
 
     /* Map window coordinates -> letterboxed stage coordinates */
     CfTelemetry tel;

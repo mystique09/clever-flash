@@ -640,7 +640,204 @@ export function decodeTel(buf) {
   return base;
 }
 
-// ---- Web Audio API 44100 Hz Stereo I16 PCM Streaming Queue -----------------
+// ---- Web Audio API 44100 Hz Stereo I16 PCM Streaming Engine ----------------
+// Primary path: Blob-URL AudioWorkletNode backed by a 16384-frame stereo Float32
+// ring buffer (~67 ms prefill, linear resampling when ctx.sampleRate !== 44100,
+// soft exponential fade-out on true underrun, zero-click reset).
+// Graceful fallback (when audioWorklet is unavailable or fails to load):
+// AudioBufferSourceNode with 0.08 s lead, snapping ONLY when nextTime < now.
+
+const CF_AUDIO_WORKLET_CODE = `
+class CfPcmRingProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = 16384;
+    this.mask = 16383;
+    this.ringL = new Float32Array(this.cap);
+    this.ringR = new Float32Array(this.cap);
+    this.readIdx = 0;
+    this.writeIdx = 0;
+    this.buffered = 0;
+    this.frac = 0.0;
+    this.step = 44100.0 / sampleRate;
+    this.exactRate = Math.abs(this.step - 1.0) < 1e-6;
+    this.prefillFrames = 2940; // ~66.7 ms @ 44100 Hz (within 60-80 ms target)
+    this.idleFlushQuanta = Math.max(4, Math.ceil((0.06 * sampleRate) / 128));
+    this.fadeDecay = Math.exp(-1.0 / (0.0025 * sampleRate));
+    this.fadeInSamples = Math.max(16, Math.round(0.0015 * sampleRate));
+    this.started = false;
+    this.idleQuanta = 0;
+    this.lastL = 0.0;
+    this.lastR = 0.0;
+    this.fadeInPos = this.fadeInSamples;
+    this.fadeStartL = 0.0;
+    this.fadeStartR = 0.0;
+
+    this.port.onmessage = (e) => {
+      const msg = e.data;
+      if (!msg) return;
+      if (msg.type === "reset") {
+        this.readIdx = 0;
+        this.writeIdx = 0;
+        this.buffered = 0;
+        this.frac = 0.0;
+        this.started = false;
+        this.idleQuanta = 0;
+        this.fadeInPos = this.fadeInSamples;
+        return;
+      }
+      if (msg.type === "push") {
+        const left = msg.left;
+        const right = msg.right;
+        if (!left || !right) return;
+        const n = left.length;
+        if (n <= 0) return;
+        this.idleQuanta = 0;
+
+        const cap = this.cap;
+        const mask = this.mask;
+        if (n >= cap) {
+          const start = n - cap;
+          this.ringL.set(left.subarray(start, n), 0);
+          this.ringR.set(right.subarray(start, n), 0);
+          this.readIdx = 0;
+          this.writeIdx = 0;
+          this.buffered = cap;
+          this.frac = 0.0;
+          return;
+        }
+        const excess = this.buffered + n - cap;
+        if (excess > 0) {
+          this.readIdx = (this.readIdx + excess) & mask;
+          this.buffered -= excess;
+        }
+        const first = Math.min(n, cap - this.writeIdx);
+        this.ringL.set(left.subarray(0, first), this.writeIdx);
+        this.ringR.set(right.subarray(0, first), this.writeIdx);
+        if (first < n) {
+          this.ringL.set(left.subarray(first, n), 0);
+          this.ringR.set(right.subarray(first, n), 0);
+        }
+        this.writeIdx = (this.writeIdx + n) & mask;
+        this.buffered += n;
+      }
+    };
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out.length > 1 ? out[1] : null;
+    const len = outL.length;
+    const minNeed = this.exactRate ? 1 : 2;
+    const decay = this.fadeDecay;
+
+    if (!this.started) {
+      if (this.buffered >= this.prefillFrames) {
+        this.started = true;
+        this.idleQuanta = 0;
+        this.fadeInPos = 0;
+        this.fadeStartL = this.lastL;
+        this.fadeStartR = this.lastR;
+      } else if (this.buffered >= minNeed) {
+        this.idleQuanta++;
+        if (this.idleQuanta >= this.idleFlushQuanta) {
+          this.started = true;
+          this.idleQuanta = 0;
+          this.fadeInPos = 0;
+          this.fadeStartL = this.lastL;
+          this.fadeStartR = this.lastR;
+        }
+      }
+    }
+
+    if (!this.started) {
+      let l = this.lastL;
+      let r = this.lastR;
+      if (Math.abs(l) > 1e-6 || Math.abs(r) > 1e-6) {
+        for (let i = 0; i < len; i++) {
+          l *= decay;
+          r *= decay;
+          outL[i] = outR ? l : (l + r) * 0.5;
+          if (outR) outR[i] = r;
+        }
+        this.lastL = Math.abs(l) > 1e-6 ? l : 0.0;
+        this.lastR = Math.abs(r) > 1e-6 ? r : 0.0;
+      } else {
+        outL.fill(0.0);
+        if (outR) outR.fill(0.0);
+        this.lastL = 0.0;
+        this.lastR = 0.0;
+      }
+      return true;
+    }
+
+    const ringL = this.ringL;
+    const ringR = this.ringR;
+    const mask = this.mask;
+    const exactRate = this.exactRate;
+    const step = this.step;
+    const fadeInSamples = this.fadeInSamples;
+    const invFadeIn = 1.0 / fadeInSamples;
+
+    for (let i = 0; i < len; i++) {
+      if (this.started && this.buffered >= minNeed) {
+        let l, r;
+        if (exactRate) {
+          const idx = this.readIdx;
+          l = ringL[idx];
+          r = ringR[idx];
+          this.readIdx = (idx + 1) & mask;
+          this.buffered--;
+        } else {
+          const i0 = this.readIdx;
+          const i1 = (i0 + 1) & mask;
+          const f = this.frac;
+          l = ringL[i0] + (ringL[i1] - ringL[i0]) * f;
+          r = ringR[i0] + (ringR[i1] - ringR[i0]) * f;
+          const nextFrac = f + step;
+          const adv = nextFrac | 0;
+          this.frac = nextFrac - adv;
+          if (adv > 0) {
+            const take = adv < this.buffered ? adv : this.buffered;
+            this.readIdx = (i0 + take) & mask;
+            this.buffered -= take;
+          }
+        }
+        if (this.fadeInPos < fadeInSamples) {
+          const g = (this.fadeInPos + 1) * invFadeIn;
+          l = this.fadeStartL * (1.0 - g) + l * g;
+          r = this.fadeStartR * (1.0 - g) + r * g;
+          this.fadeInPos++;
+        }
+        this.lastL = l;
+        this.lastR = r;
+        outL[i] = outR ? l : (l + r) * 0.5;
+        if (outR) outR[i] = r;
+      } else {
+        if (this.started) {
+          this.started = false;
+          this.idleQuanta = 0;
+          if (this.buffered < minNeed) {
+            this.readIdx = this.writeIdx;
+            this.buffered = 0;
+            this.frac = 0.0;
+          }
+        }
+        this.lastL *= decay;
+        this.lastR *= decay;
+        if (Math.abs(this.lastL) < 1e-6) this.lastL = 0.0;
+        if (Math.abs(this.lastR) < 1e-6) this.lastR = 0.0;
+        outL[i] = outR ? this.lastL : (this.lastL + this.lastR) * 0.5;
+        if (outR) outR[i] = this.lastR;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("cf-pcm-ring-processor", CfPcmRingProcessor);
+`;
 
 class WebAudioPcmPlayer {
   constructor() {
@@ -648,6 +845,62 @@ class WebAudioPcmPlayer {
     this.gain = null;
     this.muted = false;
     this.nextTime = 0;
+    this.workletState = "idle"; // "idle" | "loading" | "ready" | "failed"
+    this.workletNode = null;
+    this.pendingWorkletChunks = [];
+    this.fallbackSources = new Set();
+  }
+
+  initWorklet() {
+    if (!this.ctx || this.workletState !== "idle") return;
+    if (
+      !this.ctx.audioWorklet ||
+      typeof AudioWorkletNode === "undefined" ||
+      typeof Blob === "undefined" ||
+      typeof URL === "undefined" ||
+      typeof URL.createObjectURL !== "function"
+    ) {
+      this.workletState = "failed";
+      return;
+    }
+    this.workletState = "loading";
+    const ctx = this.ctx;
+    let url = "";
+    try {
+      const blob = new Blob([CF_AUDIO_WORKLET_CODE], { type: "application/javascript" });
+      url = URL.createObjectURL(blob);
+      ctx.audioWorklet
+        .addModule(url)
+        .then(() => {
+          try { URL.revokeObjectURL(url); } catch {}
+          if (this.ctx !== ctx) return;
+          const node = new AudioWorkletNode(ctx, "cf-pcm-ring-processor", {
+            numberOfInputs: 0,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+          });
+          node.connect(this.gain);
+          this.workletNode = node;
+          this.workletState = "ready";
+          const queued = this.pendingWorkletChunks;
+          this.pendingWorkletChunks = [];
+          for (const chunk of queued) {
+            node.port.postMessage(
+              { type: "push", left: chunk.left, right: chunk.right },
+              [chunk.left.buffer, chunk.right.buffer]
+            );
+          }
+        })
+        .catch(() => {
+          try { if (url) URL.revokeObjectURL(url); } catch {}
+          this.workletState = "failed";
+          this.pendingWorkletChunks = [];
+        });
+    } catch {
+      try { if (url) URL.revokeObjectURL(url); } catch {}
+      this.workletState = "failed";
+      this.pendingWorkletChunks = [];
+    }
   }
 
   unlock() {
@@ -664,6 +917,9 @@ class WebAudioPcmPlayer {
         this.gain = this.ctx.createGain();
         this.gain.gain.value = this.muted ? 0.0 : 1.0;
         this.gain.connect(this.ctx.destination);
+        this.initWorklet();
+      } else if (this.workletState === "idle") {
+        this.initWorklet();
       }
       if (this.ctx.state === "suspended") {
         this.ctx.resume().catch(() => {});
@@ -679,7 +935,7 @@ class WebAudioPcmPlayer {
       this.gain.gain.setValueAtTime(this.muted ? 0.0 : 1.0, this.ctx.currentTime);
     }
     if (!this.muted) {
-      this.nextTime = 0;
+      this.reset();
       this.unlock();
     }
   }
@@ -691,6 +947,20 @@ class WebAudioPcmPlayer {
 
   reset() {
     this.nextTime = 0;
+    this.pendingWorkletChunks = [];
+    if (this.workletNode) {
+      try { this.workletNode.port.postMessage({ type: "reset" }); } catch {}
+    }
+    if (this.fallbackSources.size > 0) {
+      for (const src of this.fallbackSources) {
+        try {
+          src.onended = null;
+          src.stop();
+          src.disconnect();
+        } catch {}
+      }
+      this.fallbackSources.clear();
+    }
   }
 
   pushStereoI16(pcmBytes) {
@@ -699,23 +969,69 @@ class WebAudioPcmPlayer {
     const numFrames = pcmBytes.byteLength >>> 2;
     if (numFrames <= 0) return;
 
+    if (this.workletState === "idle") {
+      this.initWorklet();
+    }
+
+    const dv = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
+    const inv = 1.0 / 32768.0;
+
+    if (this.workletState === "ready" && this.workletNode) {
+      try {
+        const chL = new Float32Array(numFrames);
+        const chR = new Float32Array(numFrames);
+        for (let i = 0; i < numFrames; i++) {
+          chL[i] = dv.getInt16(i * 4, true) * inv;
+          chR[i] = dv.getInt16(i * 4 + 2, true) * inv;
+        }
+        this.workletNode.port.postMessage(
+          { type: "push", left: chL, right: chR },
+          [chL.buffer, chR.buffer]
+        );
+        return;
+      } catch {
+        this.workletState = "failed";
+        try { this.workletNode.disconnect(); } catch {}
+        this.workletNode = null;
+      }
+    }
+
+    if (this.workletState === "loading") {
+      const chL = new Float32Array(numFrames);
+      const chR = new Float32Array(numFrames);
+      for (let i = 0; i < numFrames; i++) {
+        chL[i] = dv.getInt16(i * 4, true) * inv;
+        chR[i] = dv.getInt16(i * 4 + 2, true) * inv;
+      }
+      if (this.pendingWorkletChunks.length >= 16) {
+        this.pendingWorkletChunks.shift();
+      }
+      this.pendingWorkletChunks.push({ left: chL, right: chR });
+      return;
+    }
+
+    // Graceful fallback: AudioBufferSourceNode with 0.08 s lead,
+    // snapping ONLY when nextTime < now (never now + 0.005).
     try {
       const buf = this.ctx.createBuffer(2, numFrames, 44100);
       const chL = buf.getChannelData(0);
       const chR = buf.getChannelData(1);
-      const dv = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
-      const inv = 1.0 / 32768.0;
       for (let i = 0; i < numFrames; i++) {
         chL[i] = dv.getInt16(i * 4, true) * inv;
         chR[i] = dv.getInt16(i * 4 + 2, true) * inv;
       }
       const now = this.ctx.currentTime;
-      if (this.nextTime < now + 0.005 || this.nextTime > now + 0.35) {
-        this.nextTime = now + 0.02;
+      if (this.nextTime === 0 || this.nextTime < now || this.nextTime > now + 0.5) {
+        this.nextTime = now + 0.08;
       }
       const src = this.ctx.createBufferSource();
       src.buffer = buf;
       src.connect(this.gain);
+      this.fallbackSources.add(src);
+      src.onended = () => {
+        this.fallbackSources.delete(src);
+        try { src.disconnect(); } catch {}
+      };
       src.start(this.nextTime);
       this.nextTime += buf.duration;
     } catch {
@@ -1302,7 +1618,7 @@ async function boot() {
   let hudTs = lastTs, frames = 0;
 
   function tick(ts) {
-    const dtMs = Math.min(100, Math.max(0, ts - lastTs));
+    const dtMs = Math.min(200, Math.max(0, ts - lastTs));
     lastTs = ts;
 
     if (metaH && bodyH && stateH) {

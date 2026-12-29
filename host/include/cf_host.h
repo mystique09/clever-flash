@@ -68,6 +68,7 @@ void cf_d3d11_shutdown(void);
 /* Native Windows winmm Audio Ring (44100 Hz, 2ch, 16-bit PCM) */
 bool cf_audio_init(void);
 void cf_audio_submit_pcm(const uint8_t *pcm_i16_stereo, size_t byte_len);
+void cf_audio_reset(void);
 void cf_audio_shutdown(void);
 
 /* Live Native Windows CFIO v1 Host I/O Engine (WinHTTP + WinSock2 + File + .sol LSO) */

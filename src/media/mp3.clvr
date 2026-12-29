@@ -1996,50 +1996,64 @@ data Mp3SliceResult(
   val pcmStereo: Buf<I16>
 )
 
-// Decodes ONLY the small window `[targetSampleFrame .. targetSampleFrame + neededFrames)`
-// from `src[start .. start+len)` with 2-frame pre-roll (warming the 511-byte bit reservoir,
-// IMDCT overlap, and QMF filterbank without decoding the whole song!).
-// Pass the previous call's `(nextHintByteOff, nextHintSampleFrame)` for O(1) zero-scan continuation.
-fun mp3DecodeSlice(
-  src: &Bytes,
-  start: U64,
-  len: U64,
-  seekSamples: I16,
-  targetSampleFrame: U64,
-  neededFrames: U64,
-  hintByteOff: U64,
-  hintSampleFrame: U64
-): Mp3SliceResult {
-  val empty = Mp3SliceResult(false, 0u32, 0u8, targetSampleFrame, 0u64, 0u64, true, Buf<I16>())
-  if (len < 4u64 || start >= src.len || neededFrames == 0u64) { return empty }
-  val end = if (start + len <= src.len) { start + len } else { src.len }
-  if (end <= start) { return empty }
-
-  val skipLead = if (seekSamples > 0i16) { seekSamples.toI32().truncU32().toU64() } else { 0u64 }
-  val absTarget = targetSampleFrame + skipLead
-  val absEnd = absTarget + neededFrames
-
-  // Start header scan from persistent hint if valid and at/before our target; otherwise from `start`.
-  var scanPos = start
-  var scanSample = 0u64
-  if (hintByteOff >= start && hintByteOff + 4u64 <= end && hintSampleFrame <= absTarget) {
-    scanPos = hintByteOff
-    scanSample = hintSampleFrame
+// Computes main_data byte payload size for an MPEG Layer III frame header.
+private fun mp3FrameMainBytes(fsz: U64, b1: U8, b3: U8): U64 {
+  val hasCrc = ((b1 & 1u8) == 0u8)
+  val isMpeg1 = (((b1 >> 3u8) & 3u8) == 3u8)
+  val isMono = ((b3 & 0xC0u8) == 0xC0u8)
+  val hdrBytes = if (hasCrc) { 6u64 } else { 4u64 }
+  val sideBytes = if (isMpeg1) {
+    if (isMono) { 17u64 } else { 32u64 }
   } else {
-    scanPos = mp3SkipId3v2(src, start, end)
-    scanSample = 0u64
+    if (isMono) { 9u64 } else { 17u64 }
   }
+  if (fsz > hdrBytes + sideBytes) { fsz - hdrBytes - sideBytes } else { 1u64 }
+}
 
-  // Keep a 2-frame pre-roll history so bit reservoir + IMDCT overlap + QMF warm cleanly.
-  var hPos0 = scanPos; var hSamp0 = scanSample
-  var hPos1 = scanPos; var hSamp1 = scanSample
+// Dynamic pre-roll frame count: `clamp(ceil(511 / mainBytes) + 2, 3, 7)`
+// Ensures the 511-byte bit reservoir is completely filled plus 2 full warm frames for
+// IMDCT overlap and 15-step QMF filterbank priming (e.g. 5 @ 80 kbps, 4 @ 160 kbps, 3 @ >=192 kbps, 7 @ 32 kbps).
+private fun mp3CalcPreRoll(mainBytes: U64): U64 {
+  val mb = if (mainBytes == 0u64) { 1u64 } else { mainBytes }
+  val reservFrames = (511u64 + mb - 1u64) / mb
+  val raw = reservFrames + 2u64
+  if (raw < 3u64) { 3u64 } else if (raw > 7u64) { 7u64 } else { raw }
+}
+
+private data Mp3ScanResult(
+  val foundTarget: Bool,
+  val startPos: U64,
+  val startSample: U64,
+  val preRoll: U64,
+  val availBefore: U64,
+  val sampleRate: U32,
+  val channels: U8
+)
+
+// Scans MPEG Layer III frame headers from `(scanStart, initSample)` to the frame covering `absTarget`,
+// maintaining an 8-slot scan ring so decoding can begin `preRoll` (3..7) frames earlier.
+private fun mp3ScanToTarget(
+  src: &Bytes,
+  scanStart: U64,
+  end: U64,
+  initSample: U64,
+  absTarget: U64
+): Mp3ScanResult {
+  var ringPos = Buf<U64>.withCapacity(8u64)
+  var ringSamp = Buf<U64>.withCapacity(8u64)
+  var ringMain = Buf<U64>.withCapacity(8u64)
+  for (i in 0u64 until 8u64) {
+    ringPos.push(scanStart)
+    ringSamp.push(initSample)
+    ringMain.push(1u64)
+  }
+  var scannedCount = 0u64
   var locked = false
   var lockB1 = 0u8; var lockB2 = 0u8
   var sampleRate = 0u32
   var channels = 0u8
-  var foundTarget = false
-  var p = scanPos
-  var curSample = scanSample
+  var p = scanStart
+  var curSample = initSample
 
   while (p + 4u64 <= end) decreases (end - p) {
     var fp = p
@@ -2073,32 +2087,107 @@ fun mp3DecodeSlice(
         sampleRate = mp3SampleRateHz(verBits, srIdx)
         channels = if (((b3 >> 6u8) & 3u8) == 3u8) { 1u8 } else { 2u8 }
       }
+      val mainBytes = mp3FrameMainBytes(fsz, b1, b3)
       if (curSample + spc > absTarget) {
-        // Found the frame containing `absTarget`; start decoding 2 frames prior (`hPos0`)!
-        foundTarget = true
-        break
+        // Found the frame containing `absTarget`; compute dynamic pre-roll (3..7 frames).
+        var preRoll = mp3CalcPreRoll(mainBytes)
+        // For VBR streams where preceding frames are smaller, bump pre-roll up to 7 if needed.
+        val maxCheck = if (scannedCount < 7u64) { scannedCount } else { 7u64 }
+        if (maxCheck > 0u64) {
+          while (preRoll < 7u64 && preRoll <= maxCheck) decreases (7u64 - preRoll) {
+            var sumMain = 0u64
+            val needResFrames = preRoll - 2u64
+            for (k in 0u64 until needResFrames) {
+              val idx = (scannedCount - 1u64 - k) & 7u64
+              sumMain = sumMain + ringMain[idx]
+            }
+            if (sumMain >= 511u64) { break }
+            preRoll = preRoll + 1u64
+          }
+        }
+        val back = if (scannedCount < preRoll) { scannedCount } else { preRoll }
+        val startPos = if (back > 0u64) { ringPos[(scannedCount - back) & 7u64] } else { fp }
+        val startSample = if (back > 0u64) { ringSamp[(scannedCount - back) & 7u64] } else { curSample }
+        return Mp3ScanResult(true, startPos, startSample, preRoll, scannedCount, sampleRate, channels)
       }
-      hPos0 = hPos1; hSamp0 = hSamp1
-      hPos1 = fp;    hSamp1 = curSample
+      val slot = scannedCount & 7u64
+      ringPos[slot] = fp
+      ringSamp[slot] = curSample
+      ringMain[slot] = mainBytes
+      scannedCount = scannedCount + 1u64
       curSample = curSample + spc
       p = fp + fsz
     }
   }
 
-  if (!foundTarget) {
-    return Mp3SliceResult(false, sampleRate, channels, targetSampleFrame, hPos0, hSamp0, true, Buf<I16>())
+  val back = if (scannedCount < 6u64) { scannedCount } else { 6u64 }
+  val lastPos = if (back > 0u64) { ringPos[(scannedCount - back) & 7u64] } else { scanStart }
+  val lastSamp = if (back > 0u64) { ringSamp[(scannedCount - back) & 7u64] } else { initSample }
+  Mp3ScanResult(false, lastPos, lastSamp, 3u64, scannedCount, sampleRate, channels)
+}
+
+// Decodes ONLY the small window `[targetSampleFrame .. targetSampleFrame + neededFrames)`
+// from `src[start .. start+len)` with dynamic bitrate-aware pre-roll (`3..7` frames via an
+// 8-slot scan ring) so the 511-byte bit reservoir, IMDCT overlap, and 15-step QMF filterbank
+// are 100% warm before emitting the first output sample.
+// Pass the previous call's `(nextHintByteOff, nextHintSampleFrame)` for O(1) zero-scan continuation.
+fun mp3DecodeSlice(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  seekSamples: I16,
+  targetSampleFrame: U64,
+  neededFrames: U64,
+  hintByteOff: U64,
+  hintSampleFrame: U64
+): Mp3SliceResult {
+  val empty = Mp3SliceResult(false, 0u32, 0u8, targetSampleFrame, 0u64, 0u64, true, Buf<I16>())
+  if (len < 4u64 || start >= src.len || neededFrames == 0u64) { return empty }
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  if (end <= start) { return empty }
+
+  val skipLead = if (seekSamples > 0i16) { seekSamples.toI32().truncU32().toU64() } else { 0u64 }
+  val absTarget = targetSampleFrame + skipLead
+  val absEnd = absTarget + neededFrames
+
+  // Start header scan from persistent hint if valid and at/before our target; otherwise from `baseStart`.
+  val baseStart = mp3SkipId3v2(src, start, end)
+  var scan = Mp3ScanResult(false, baseStart, 0u64, 3u64, 0u64, 0u32, 0u8)
+  if (hintByteOff >= baseStart && hintByteOff + 4u64 <= end && hintSampleFrame <= absTarget) {
+    scan = mp3ScanToTarget(src, hintByteOff, end, hintSampleFrame, absTarget)
+    // If mid-stream hint was too close to `absTarget` for full `preRoll` (or stale), rescan from start.
+    if (!scan.foundTarget || (hintSampleFrame > 0u64 && scan.availBefore < scan.preRoll)) {
+      scan = mp3ScanToTarget(src, baseStart, end, 0u64, absTarget)
+    }
+  } else {
+    scan = mp3ScanToTarget(src, baseStart, end, 0u64, absTarget)
+  }
+
+  if (!scan.foundTarget) {
+    return Mp3SliceResult(false, scan.sampleRate, scan.channels, targetSampleFrame, scan.startPos, scan.startSample, true, Buf<I16>())
   }
 
   var st = mp3DecoderNew()
-  var decPos = hPos0
-  var decSample = hSamp0
-  var nextH0Pos = hPos0; var nextH0Samp = hSamp0
-  var nextH1Pos = hPos0; var nextH1Samp = hSamp0
+  var decPos = scan.startPos
+  var decSample = scan.startSample
+  var sampleRate = scan.sampleRate
+  var channels = scan.channels
+  var preRoll = scan.preRoll
   var outPcm = Buf<I16>.withCapacity(neededFrames * 2u64)
   var reachedEof = false
 
-  // Decode 2 pre-roll frames + only the 1..3 frames covering `[absTarget .. absEnd)`.
-  var frameGuard = 16u32
+  // 16-slot decode history ring to anchor `nextHint` at `preRoll + 1` frames (up to 8) before `absEnd`.
+  var decRingPos = Buf<U64>.withCapacity(16u64)
+  var decRingSamp = Buf<U64>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) {
+    decRingPos.push(decPos)
+    decRingSamp.push(decSample)
+  }
+  var decCount = 0u64
+
+  // Decode `preRoll` warm-up frames + the frames covering `[absTarget .. absEnd)`.
+  val maxWindowFrames = (neededFrames / 576u64) + 16u64
+  var frameGuard = if (maxWindowFrames > 4096u64) { 4096u32 } else { maxWindowFrames.truncU32() }
   while (decPos + 4u64 <= end && decSample < absEnd && frameGuard > 0u32) decreases (frameGuard) {
     frameGuard = frameGuard - 1u32
     val thisStartPos = decPos
@@ -2112,11 +2201,20 @@ fun mp3DecodeSlice(
       sampleRate = fr.sampleRateHz
       channels = fr.channels
     }
-    // Keep hint anchored 2 frames behind end of window (never past `absEnd`)
-    if (thisStartSamp <= absEnd) {
-      nextH0Pos = nextH1Pos; nextH0Samp = nextH1Samp
-      nextH1Pos = thisStartPos; nextH1Samp = thisStartSamp
+    val dSlot = decCount & 15u64
+    decRingPos[dSlot] = thisStartPos
+    decRingSamp[dSlot] = thisStartSamp
+    decCount = decCount + 1u64
+
+    if (thisStartPos + 4u64 <= end && mp3HdrValidL3(src[thisStartPos], src[thisStartPos + 1u64], src[thisStartPos + 2u64])) {
+      val hb1 = src[thisStartPos + 1u64]
+      val hb2 = src[thisStartPos + 2u64]
+      val hb3 = src[thisStartPos + 3u64]
+      val hFsz = mp3FrameSizeBytes((hb1 >> 3u8) & 3u8, (hb2 >> 4u8) & 15u8, (hb2 >> 2u8) & 3u8, (hb2 >> 1u8) & 1u8).toU64()
+      val fPre = mp3CalcPreRoll(mp3FrameMainBytes(hFsz, hb1, hb3))
+      if (fPre > preRoll) { preRoll = fPre }
     }
+
     val spc = fr.samplesPerChan.toU64()
     val fEnd = decSample + spc
     if (fEnd > absTarget && decSample < absEnd) {
@@ -2136,9 +2234,21 @@ fun mp3DecodeSlice(
   }
   if (decPos + 4u64 > end) { reachedEof = true }
 
+  // Anchor next hint `preRoll + 1` frames before the last decoded frame (never past `absEnd`)
+  // so the next sequential call gets full `preRoll` warmup in O(1) header scans.
+  var nextHintPos = scan.startPos
+  var nextHintSamp = scan.startSample
+  if (decCount > 0u64) {
+    val lastIdx = decCount - 1u64
+    val anchorBack = preRoll + 1u64
+    val anchorIdx = if (lastIdx > anchorBack) { lastIdx - anchorBack } else { 0u64 }
+    nextHintPos = decRingPos[anchorIdx & 15u64]
+    nextHintSamp = decRingSamp[anchorIdx & 15u64]
+  }
+
   Mp3SliceResult(
     outPcm.len >= 2u64, sampleRate, channels, targetSampleFrame,
-    nextH0Pos, nextH0Samp, reachedEof, outPcm
+    nextHintPos, nextHintSamp, reachedEof, outPcm
   )
 }
 

@@ -342,6 +342,59 @@ fun decodeSwfSoundStreamBlock(
   Buf<I16>()
 }
 
+// Decodes MP3 `SoundStreamBlock` `blocks[targetBlockIdx]` with up to 5 blocks of pre-roll
+// through a single `Mp3DecoderState`, warming the 511-byte bit reservoir, IMDCT overlap,
+// and QMF filterbank while discarding pre-roll PCM and emitting ONLY `targetBlockIdx`'s
+// warm stereo I16 PCM. Trims `latencySeek` ONLY when `targetBlockIdx == 0u64`.
+fun decodeMp3StreamBlockWithPreroll(
+  swfBody: &Bytes,
+  blocks: &Buf<SwfStreamBlockSpan>,
+  targetBlockIdx: U64,
+  latencySeek: I16
+): Buf<I16> {
+  if (targetBlockIdx >= blocks.len) { return Buf<I16>() }
+  val startIdx = if (targetBlockIdx > 5u64) { targetBlockIdx - 5u64 } else { 0u64 }
+  var mp3St = mp3DecoderNew()
+  var out = Buf<I16>()
+
+  for (bi in startIdx until targetBlockIdx + 1u64) {
+    val blk = blocks[bi]
+    if (blk.tagLen >= 4u64 && blk.tagStart < swfBody.len) {
+      val end = if (blk.tagStart + blk.tagLen <= swfBody.len) {
+        blk.tagStart + blk.tagLen
+      } else {
+        swfBody.len
+      }
+      if (end >= blk.tagStart + 4u64) {
+        // Skip 4-byte `MP3STREAMSOUNDDATA` prefix (`sampleCount: UI16` + `seekSamples: SI16`)
+        var pos = blk.tagStart + 4u64
+        while (pos + 4u64 <= end) decreases (end - pos) {
+          val fr = mp3DecodeFrame(mp3St, swfBody, pos, end)
+          if (!fr.ok) {
+            if (fr.nextPos > pos) { pos = fr.nextPos } else { pos = end }
+          } else {
+            if (bi == targetBlockIdx) {
+              val fp = fr.pcmStereo.share()
+              for (k in 0u64 until fp.len) { out.push(fp[k]) }
+            }
+            if (fr.nextPos > pos) { pos = fr.nextPos } else { pos = end }
+          }
+        }
+      }
+    }
+  }
+
+  if (targetBlockIdx == 0u64 && latencySeek > 0i16) {
+    val skipVals = latencySeek.toI32().truncU32().toU64() * 2u64
+    if (skipVals >= out.len) { return Buf<I16>() }
+    val keep = out.len - skipVals
+    var trimmed = Buf<I16>.withCapacity(keep)
+    for (i in 0u64 until keep) { trimmed.push(out[skipVals + i]) }
+    return trimmed
+  }
+  out
+}
+
 // Persistent frame-synced SWF timeline sound stream player (`SoundStreamHead` + `SoundStreamBlock`).
 data SwfStreamPlayer(
   val head: SwfStreamHead,

@@ -13,7 +13,7 @@
  *     up to 5x5 ConvolutionFilter, DisplacementMapFilter, GradientGlowFilter, and GradientBevelFilter
  *   - Live Stage3D / AGAL HLSL 5.0 execution (`CMD_STAGE3D_STREAM = 12` / `CF3D` v1)
  *     with dynamic `d3dcompiler_47.dll` shader compilation, depth test, culling & blending
- *   - Built-in Windows WIC JPEG decoder & `winmm` 8-buffer stereo PCM audio ring
+ *   - Built-in Windows WIC JPEG decoder & `winmm` 16-buffer stereo PCM audio ring
  *   - O(1) GPU shape & texture residency tables honoring `CMD_EVICT_*` LRU commands
  */
 
@@ -295,9 +295,9 @@ typedef struct {
 
 static CfD3D11 g_rd;
 
-/* ---- Native Windows winmm Audio Ring (44100 Hz Stereo I16, 8 buffers) ---- */
+/* ---- Native Windows winmm Audio Ring (44100 Hz Stereo I16, 16 buffers) ---- */
 
-#define CF_AUDIO_RING_SLOTS 8u
+#define CF_AUDIO_RING_SLOTS 16u
 
 typedef struct {
   WAVEHDR  hdr;
@@ -350,7 +350,7 @@ void cf_audio_submit_pcm(const uint8_t *pcm_i16_stereo, size_t byte_len) {
     }
   }
   if (chosen >= CF_AUDIO_RING_SLOTS) {
-    /* All 8 ring buffers still playing; drop frame cleanly rather than stalling UI */
+    /* All 16 ring buffers still playing; drop frame cleanly rather than stalling UI */
     return;
   }
 
@@ -382,6 +382,20 @@ void cf_audio_submit_pcm(const uint8_t *pcm_i16_stereo, size_t byte_len) {
     return;
   }
   g_aud.cursor = (chosen + 1u) % CF_AUDIO_RING_SLOTS;
+}
+
+void cf_audio_reset(void) {
+  if (g_aud.active && g_aud.hwo) {
+    waveOutReset(g_aud.hwo);
+    for (uint32_t i = 0; i < CF_AUDIO_RING_SLOTS; i++) {
+      if (g_aud.slots[i].prepared) {
+        waveOutUnprepareHeader(g_aud.hwo, &g_aud.slots[i].hdr, (UINT)sizeof(WAVEHDR));
+        g_aud.slots[i].prepared = false;
+      }
+      memset(&g_aud.slots[i].hdr, 0, sizeof(WAVEHDR));
+    }
+  }
+  g_aud.cursor = 0u;
 }
 
 void cf_audio_shutdown(void) {
