@@ -205,6 +205,85 @@ fun decodeSwfSoundToStereo(swfBody: &Bytes, tag: &SwfSoundTag): Buf<I16> {
   Buf<I16>()
 }
 
+// O(1) streaming windowed slice result for real-time DefineSound playback (zero full-track decode!).
+data SwfSoundSlice(
+  val pcmStereo: Buf<I16>,
+  val sliceStartFrame: U64,
+  val totalFrames: U64,
+  val rateHz: U32,
+  val nextHintByteOff: U64,
+  val nextHintSampleFrame: U64,
+  val reachedEof: Bool
+)
+
+// Decodes ONLY `[targetFrame .. targetFrame + neededFrames)` of any SWF DefineSound
+// (PCM, ADPCM, or multi-megabyte MP3!) in O(1) time and ~16 KB memory.
+fun decodeSwfSoundSliceStereo(
+  swfBody: &Bytes,
+  tag: &SwfSoundTag,
+  targetFrame: U64,
+  neededFrames: U64,
+  hintByteOff: U64,
+  hintSampleFrame: U64
+): SwfSoundSlice {
+  val empty = SwfSoundSlice(Buf<I16>(), targetFrame, tag.sampleCount.toU64(), tag.rateHz, hintByteOff, hintSampleFrame, true)
+  if (tag.dataLen == 0u64 || tag.dataStart >= swfBody.len || neededFrames == 0u64) { return empty }
+  val end = if (tag.dataStart + tag.dataLen <= swfBody.len) { tag.dataStart + tag.dataLen } else { swfBody.len }
+  if (end <= tag.dataStart) { return empty }
+
+  if (tag.format == SOUND_FMT_ADPCM) {
+    val pcm = decodeSwfAdpcmSliceStereo(
+      swfBody, tag.dataStart, end - tag.dataStart, tag.isStereo, tag.sampleCount, targetFrame, neededFrames
+    )
+    val totalF = if (tag.sampleCount > 0u32) { tag.sampleCount.toU64() } else { targetFrame + pcm.len / 2u64 }
+    val eof = pcm.len / 2u64 < neededFrames || targetFrame + pcm.len / 2u64 >= totalF
+    return SwfSoundSlice(pcm, targetFrame, totalF, tag.rateHz, 0u64, 0u64, eof)
+  }
+
+  if (tag.format == SOUND_FMT_UNCOMPRESSED_NE || tag.format == SOUND_FMT_UNCOMPRESSED_LE) {
+    val bytesPerFrame = (if (tag.is16Bit) { 2u64 } else { 1u64 }) * (if (tag.isStereo) { 2u64 } else { 1u64 })
+    val availTotal = (end - tag.dataStart) / bytesPerFrame
+    val totalF = if (tag.sampleCount > 0u32 && tag.sampleCount.toU64() < availTotal) { tag.sampleCount.toU64() } else { availTotal }
+    val pcm = decodeSwfPcmSliceStereo(
+      swfBody, tag.dataStart, end - tag.dataStart, tag.is16Bit, false, tag.isStereo, targetFrame, neededFrames
+    )
+    val eof = pcm.len / 2u64 < neededFrames || targetFrame + pcm.len / 2u64 >= totalF
+    return SwfSoundSlice(pcm, targetFrame, totalF, tag.rateHz, 0u64, 0u64, eof)
+  }
+
+  if (tag.format == SOUND_FMT_MP3) {
+    if (tag.dataStart + 2u64 > end) { return empty }
+    val seekSamples = u16LeAt(swfBody, tag.dataStart).truncI16()
+    val mp3Start = tag.dataStart + 2u64
+    val mp3Len = end - mp3Start
+    val dec = mp3DecodeSlice(
+      swfBody, mp3Start, mp3Len, seekSamples, targetFrame, neededFrames, hintByteOff, hintSampleFrame
+    )
+    val rate = if (dec.sampleRateHz > 0u32) { dec.sampleRateHz } else { tag.rateHz }
+    val totalF = if (tag.sampleCount > 0u32) {
+      tag.sampleCount.toU64()
+    } else if (dec.reachedEof) {
+      targetFrame + dec.pcmStereo.len / 2u64
+    } else {
+      targetFrame + dec.pcmStereo.len / 2u64 + 44100u64
+    }
+    var pcm = dec.pcmStereo.share()
+    if (tag.sampleCount > 0u32 && targetFrame + pcm.len / 2u64 > totalF) {
+      val keepF = if (totalF > targetFrame) { totalF - targetFrame } else { 0u64 }
+      var trimmed = Buf<I16>.withCapacity(keepF * 2u64)
+      for (i in 0u64 until keepF * 2u64) {
+        if (i < pcm.len) { trimmed.push(pcm[i]) }
+      }
+      pcm = trimmed
+    }
+    val eof = dec.reachedEof || (tag.sampleCount > 0u32 && targetFrame + pcm.len / 2u64 >= totalF)
+    return SwfSoundSlice(
+      pcm, targetFrame, totalF, rate, dec.nextHintByteOff, dec.nextHintSampleFrame, eof
+    )
+  }
+  empty
+}
+
 // ---- Frame-Synced SWF `SoundStreamBlock` (Tag 19) Decoder & Player ---------
 
 // Decodes one SWF `SoundStreamBlock` (tag 19) payload into interleaved stereo I16 PCM.

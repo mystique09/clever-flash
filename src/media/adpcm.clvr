@@ -522,6 +522,129 @@ fun pcmToStereo(pcm: &Buf<I16>, isStereo: Bool): Buf<I16> {
   out
 }
 
+// Streaming O(1) slice decoder for SWF ADPCM (`ADPCMSOUNDDATA`).
+// Jumps straight to packet `targetFrame / 4096` and decodes ONLY the 1..2 packets
+// overlapping `[targetFrame .. targetFrame + neededFrames)` into interleaved stereo I16 PCM!
+fun decodeSwfAdpcmSliceStereo(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  isStereo: Bool,
+  sampleCount: U32,
+  targetFrame: U64,
+  neededFrames: U64
+): Buf<I16> {
+  var out = Buf<I16>()
+  if (len == 0u64 || start >= src.len || neededFrames == 0u64) { return out }
+  val endByte = if (start + len <= src.len) { start + len } else { src.len }
+  if (endByte <= start) { return out }
+
+  var hdrBr = bitReaderAt(start)
+  if (adpcmBitsLeft(hdrBr, endByte) < 2u64) { return out }
+  val codeSizeCode = brReadUB(src, hdrBr, 2u32)
+  val nBits = codeSizeCode + 2u32
+  val headerBits = if (isStereo) { 44u64 } else { 22u64 }
+  val stepBits = if (isStereo) { (nBits * 2u32).toU64() } else { nBits.toU64() }
+  val pktBits = headerBits + (ADPCM_PACKET_SAMPLES.toU64() - 1u64) * stepBits
+
+  val maxFrames = if (sampleCount > 0u32) { sampleCount.toU64() } else { 0xFFFFFFFFu64 }
+  if (targetFrame >= maxFrames) { return out }
+  val endTarget = if (targetFrame + neededFrames > maxFrames) { maxFrames } else { targetFrame + neededFrames }
+  if (endTarget <= targetFrame) { return out }
+
+  val firstPkt = targetFrame / ADPCM_PACKET_SAMPLES.toU64()
+  val totalBitOff = 2u64 + firstPkt * pktBits
+  val startBytePos = start + (totalBitOff >> 3u64)
+  val startBitOff = (totalBitOff & 7u64).truncU32()
+  if (startBytePos >= endByte) { return out }
+
+  var br = BitReader(startBytePos, startBitOff)
+  var curFrame = firstPkt * ADPCM_PACKET_SAMPLES.toU64()
+  out = Buf<I16>.withCapacity((endTarget - targetFrame) * 2u64)
+
+  while (curFrame < endTarget && adpcmBitsLeft(br, endByte) >= headerBits)
+    decreases (adpcmBitsLeft(br, endByte))
+  {
+    if (!isStereo) {
+      val initSample = brReadSB(src, br, 16u32)
+      val initIdx = adpcmClampIndex(brReadUB(src, br, 6u32))
+      var st = AdpcmChanState(pcmClampI16(initSample).toI32(), initIdx)
+      if (curFrame >= targetFrame && curFrame < endTarget) {
+        val s = st.predictor.truncI16()
+        out.push(s); out.push(s)
+      }
+      curFrame = curFrame + 1u64
+
+      var pktRem = ADPCM_PACKET_SAMPLES - 1u32
+      while (pktRem > 0u32 && curFrame < endTarget && adpcmBitsLeft(br, endByte) >= stepBits)
+        decreases (pktRem)
+      {
+        val code = brReadUB(src, br, nBits)
+        st = adpcmDecodeStep(st, code, nBits)
+        if (curFrame >= targetFrame && curFrame < endTarget) {
+          val s = st.predictor.truncI16()
+          out.push(s); out.push(s)
+        }
+        curFrame = curFrame + 1u64
+        pktRem = pktRem - 1u32
+      }
+    } else {
+      val initL = brReadSB(src, br, 16u32)
+      val initIdxL = adpcmClampIndex(brReadUB(src, br, 6u32))
+      val initR = brReadSB(src, br, 16u32)
+      val initIdxR = adpcmClampIndex(brReadUB(src, br, 6u32))
+      var stL = AdpcmChanState(pcmClampI16(initL).toI32(), initIdxL)
+      var stR = AdpcmChanState(pcmClampI16(initR).toI32(), initIdxR)
+      if (curFrame >= targetFrame && curFrame < endTarget) {
+        out.push(stL.predictor.truncI16())
+        out.push(stR.predictor.truncI16())
+      }
+      curFrame = curFrame + 1u64
+
+      var pktRem = ADPCM_PACKET_SAMPLES - 1u32
+      while (pktRem > 0u32 && curFrame < endTarget && adpcmBitsLeft(br, endByte) >= stepBits)
+        decreases (pktRem)
+      {
+        val codeL = brReadUB(src, br, nBits)
+        val codeR = brReadUB(src, br, nBits)
+        stL = adpcmDecodeStep(stL, codeL, nBits)
+        stR = adpcmDecodeStep(stR, codeR, nBits)
+        if (curFrame >= targetFrame && curFrame < endTarget) {
+          out.push(stL.predictor.truncI16())
+          out.push(stR.predictor.truncI16())
+        }
+        curFrame = curFrame + 1u64
+        pktRem = pktRem - 1u32
+      }
+    }
+  }
+  out
+}
+
+// Streaming O(1) slice decoder for raw uncompressed SWF PCM into interleaved stereo I16 PCM.
+fun decodeSwfPcmSliceStereo(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  is16Bit: Bool,
+  isBigEndian: Bool,
+  isStereo: Bool,
+  targetFrame: U64,
+  neededFrames: U64
+): Buf<I16> {
+  if (len == 0u64 || start >= src.len || neededFrames == 0u64) { return Buf<I16>() }
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  val bytesPerSamp = if (is16Bit) { 2u64 } else { 1u64 }
+  val chans = if (isStereo) { 2u64 } else { 1u64 }
+  val frameBytes = bytesPerSamp * chans
+  val sliceByteStart = start + targetFrame * frameBytes
+  if (sliceByteStart >= end) { return Buf<I16>() }
+  val availFrames = (end - sliceByteStart) / frameBytes
+  val count = if (neededFrames < availFrames) { neededFrames } else { availFrames }
+  val raw = decodeSwfPcm(src, sliceByteStart, count * frameBytes, is16Bit, isBigEndian)
+  pcmToStereo(raw, isStereo)
+}
+
 // ---- MPEG Layer I/II/III (MP3) Header & SWF SeekSamples Parser -------------
 
 data Mp3HeaderInfo(
