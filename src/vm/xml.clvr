@@ -1,0 +1,1493 @@
+package clever_flash
+
+import self.core.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — Pure-CleverLang E4X XML / XMLList & AVM1 XML Engine
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Provides a flat-arena XML DOM / E4X engine usable standalone or embedded
+// inside AVM1 (`XML` / `XMLNode`) and AVM2 (`XML` / `XMLList` / `flash.xml.*`):
+//   - Flat `VmXmlStore` arena (`VmXmlNode`, `VmXmlAttr`, `VmXmlDoc`)
+//   - Full XML parser: XML prolog `<?xml ...?>`, DOCTYPE skip (incl. internal
+//     DTD subsets), comments `<!-- ... -->`, `<![CDATA[...]]>`, start/end/
+//     self-closing tags, lexical `xmlns` & `xmlns:prefix` scopes, named +
+//     decimal/hex numeric entity decoding, `ignoreWhitespace` /
+//     `ignoreComments` / `ignoreProcessingInstructions`, and structured error
+//     reporting on mismatched/unclosed tags
+//   - Complete E4X & AS2 query, mutation, XMLList, escaping (`esc_xelem` /
+//     `esc_xattr`), and lossless roundtrip serialization API
+// ============================================================================
+
+const XML_NO_NODE: U32 = 0xFFFFFFFFu32
+
+const XML_NODE_ELEMENT: U8 = 1u8
+const XML_NODE_TEXT: U8    = 2u8
+const XML_NODE_COMMENT: U8 = 3u8
+const XML_NODE_PI: U8      = 4u8
+const XML_NODE_ATTR: U8    = 5u8
+
+const XML_MAX_DEPTH: U32 = 128u32
+const XML_MAX_NODES: U64 = 262144u64
+
+const XML_XMLNS_URI: String = "http://www.w3.org/2000/xmlns/"
+const XML_XML_URI: String   = "http://www.w3.org/XML/1998/namespace"
+
+// ---- Core Flat-Arena Data Structures ---------------------------------------
+
+data VmXmlAttr(
+  val name: String,
+  val nsUri: String,
+  val value: String
+)
+
+data VmXmlNode(
+  val alive: Bool,
+  val kind: U8,
+  val parentId: U32,
+  val name: String,
+  val prefix: String,
+  val nsUri: String,
+  val textVal: String,
+  val attrs: Buf<VmXmlAttr>,
+  val children: Buf<U32>
+)
+
+data VmXmlStore(
+  val nodes: Buf<VmXmlNode>
+)
+
+data VmXmlDoc(
+  val rootId: U32,
+  val ignoreWhitespace: Bool,
+  val ignoreComments: Bool,
+  val ignoreProcessingInstructions: Bool
+)
+
+// Internal parser helper records
+private data XmlNsBinding(
+  val prefix: String,
+  val uri: String
+)
+
+private data XmlOpenFrame(
+  val nodeId: U32,
+  val qname: String,
+  val nsMark: U64
+)
+
+private data XmlQNameParts(
+  val prefix: String,
+  val local: String
+)
+
+private data XmlParseCur(
+  val pos: U64
+)
+
+// ---- Low-Level String / Byte Helpers ---------------------------------------
+
+private fun xmlIsWs(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+
+private fun xmlIsNameStart(c: U8): Bool =
+  (c >= 65u8 && c <= 90u8) ||
+  (c >= 97u8 && c <= 122u8) ||
+  c == 95u8 || c == 58u8 || c >= 128u8
+
+private fun xmlIsNameChar(c: U8): Bool =
+  xmlIsNameStart(c) ||
+  (c >= 48u8 && c <= 57u8) ||
+  c == 45u8 || c == 46u8
+
+private fun xmlStrEq(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  if (ba.len != bb.len) { return false }
+  for (i in 0u64 until ba.len) {
+    if (ba[i] != bb[i]) { return false }
+  }
+  true
+}
+
+private fun xmlStrEqLit(s: &String, lit: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len != lit.len) { return false }
+  for (i in 0u64 until b.len) {
+    if (b[i] != lit[i]) { return false }
+  }
+  true
+}
+
+private fun xmlMatchBytesAt(b: &Bytes, pos: U64, lit: &Bytes): Bool {
+  if (pos + lit.len > b.len) { return false }
+  for (i in 0u64 until lit.len) {
+    if (b[pos + i] != lit[i]) { return false }
+  }
+  true
+}
+
+private fun xmlSliceStr(b: &Bytes, start: U64, end: U64): String {
+  if (start >= end || start >= b.len) { return "" }
+  val e = if (end > b.len) { b.len } else { end }
+  fromUtf8Lossy(b.sub(start, e - start))
+}
+
+private fun xmlBufToString(buf: &Buf<U8>): String {
+  val n = buf.len
+  var out = Bytes.withCapacity(n)
+  for (i in 0u64 until n) {
+    out.push(buf[i])
+  }
+  fromUtf8Lossy(out)
+}
+
+private fun xmlBufPushBytes(out: &mut Buf<U8>, src: &Bytes) {
+  for (i in 0u64 until src.len) {
+    out.push(src[i])
+  }
+}
+
+private fun xmlBufPushStr(out: &mut Buf<U8>, s: &String) {
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    out.push(b[i])
+  }
+}
+
+private fun xmlBufPushChar(out: &mut Buf<U8>, cp: U32) {
+  var sb = stringBuilder()
+  sb.addChar(cp)
+  val enc = sb.build().utf8
+  for (i in 0u64 until enc.len) {
+    out.push(enc[i])
+  }
+}
+
+private fun xmlIsAllWsRange(b: &Bytes, start: U64, end: U64): Bool {
+  for (i in start until end) {
+    if (!xmlIsWs(b[i])) { return false }
+  }
+  true
+}
+
+private fun xmlSplitQName(qname: &String): XmlQNameParts {
+  val b = qname.utf8
+  for (i in 0u64 until b.len) {
+    if (b[i] == 58u8) { // ':'
+      return XmlQNameParts(xmlSliceStr(b, 0u64, i), xmlSliceStr(b, i + 1u64, b.len))
+    }
+  }
+  XmlQNameParts("", qname.share())
+}
+
+private fun xmlJoinQName(prefix: &String, local: &String): String {
+  if (prefix.utf8.len == 0u64) { return local.share() }
+  var sb = stringBuilder()
+  sb.add(prefix)
+  sb.add(":")
+  sb.add(local)
+  sb.build()
+}
+
+private fun xmlHexVal(c: U8): I32 {
+  if (c >= 48u8 && c <= 57u8) { return (c - 48u8).toI32() }
+  if (c >= 65u8 && c <= 70u8) { return (c - 55u8).toI32() }
+  if (c >= 97u8 && c <= 102u8) { return (c - 87u8).toI32() }
+  -1i32
+}
+
+private fun xmlIsValidCodepoint(cp: U32): Bool {
+  if (cp == 0u32 || cp > 0x10FFFFu32) { return false }
+  if (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return false }
+  true
+}
+
+fun xmlIsValidName(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64) { return false }
+  if (!xmlIsNameStart(b[0u64])) { return false }
+  for (i in 1u64 until b.len) {
+    if (!xmlIsNameChar(b[i])) { return false }
+  }
+  true
+}
+
+// ---- XML Entity Decoding & Escaping ----------------------------------------
+
+private fun xmlDecodeEntitiesRange(b: &Bytes, start: U64, end: U64): String {
+  var out = Buf<U8>()
+  var i = start
+  while (i < end) decreases (end - i) {
+    if (b[i] == 38u8) { // '&'
+      // Find closing ';' within reasonable window (max 16 bytes)
+      var semi = end
+      var j = i + 1u64
+      val lim = if (i + 16u64 < end) { i + 16u64 } else { end }
+      while (j < lim) decreases (lim - j) {
+        if (b[j] == 59u8) { semi = j; break }
+        if (b[j] == 38u8 || b[j] == 60u8) { break }
+        j = j + 1u64
+      }
+      if (semi < end && semi > i + 1u64) {
+        val eStart = i + 1u64
+        val eLen = semi - eStart
+        if (b[eStart] == 35u8 && eLen >= 2u64) { // Numeric entity &#...;
+          var ok = true
+          var cp = 0u32
+          if ((b[eStart + 1u64] == 120u8 || b[eStart + 1u64] == 88u8) && eLen >= 3u64) {
+            // Hex &#xHH;
+            var k = eStart + 2u64
+            while (k < semi) decreases (semi - k) {
+              val d = xmlHexVal(b[k])
+              if (d < 0i32 || cp > 0x10FFFFu32) { ok = false; break }
+              cp = (cp << 4u32) | d.truncU32()
+              k = k + 1u64
+            }
+          } else {
+            // Decimal &#NN;
+            var k = eStart + 1u64
+            while (k < semi) decreases (semi - k) {
+              val c = b[k]
+              if (c < 48u8 || c > 57u8 || cp > 0x10FFFFu32) { ok = false; break }
+              cp = cp * 10u32 + (c - 48u8).toU32()
+              k = k + 1u64
+            }
+          }
+          if (ok && xmlIsValidCodepoint(cp)) {
+            xmlBufPushChar(out, cp)
+            i = semi + 1u64
+          } else {
+            out.push(b[i])
+            i = i + 1u64
+          }
+        } else if (eLen == 3u64 && xmlMatchBytesAt(b, eStart, b"amp")) {
+          out.push(38u8)
+          i = semi + 1u64
+        } else if (eLen == 2u64 && xmlMatchBytesAt(b, eStart, b"lt")) {
+          out.push(60u8)
+          i = semi + 1u64
+        } else if (eLen == 2u64 && xmlMatchBytesAt(b, eStart, b"gt")) {
+          out.push(62u8)
+          i = semi + 1u64
+        } else if (eLen == 4u64 && xmlMatchBytesAt(b, eStart, b"quot")) {
+          out.push(34u8)
+          i = semi + 1u64
+        } else if (eLen == 4u64 && xmlMatchBytesAt(b, eStart, b"apos")) {
+          out.push(39u8)
+          i = semi + 1u64
+        } else {
+          // Unknown named entity: preserve literally
+          out.push(b[i])
+          i = i + 1u64
+        }
+      } else {
+        out.push(b[i])
+        i = i + 1u64
+      }
+    } else {
+      out.push(b[i])
+      i = i + 1u64
+    }
+  }
+  xmlBufToString(out)
+}
+
+fun xmlDecodeEntities(s: &String): String {
+  val b = s.utf8
+  xmlDecodeEntitiesRange(b, 0u64, b.len)
+}
+
+// E4X `esc_xelem` (AVM2 opcode 0x71) & element text serialization escaping.
+fun xmlEscapeElement(s: &String): String {
+  val b = s.utf8
+  var out = Buf<U8>()
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 38u8) { xmlBufPushBytes(out, b"&amp;") }
+    else if (c == 60u8) { xmlBufPushBytes(out, b"&lt;") }
+    else if (c == 62u8) { xmlBufPushBytes(out, b"&gt;") }
+    else { out.push(c) }
+  }
+  xmlBufToString(out)
+}
+
+// E4X `esc_xattr` (AVM2 opcode 0x72) & attribute value serialization escaping.
+fun xmlEscapeAttr(s: &String): String {
+  val b = s.utf8
+  var out = Buf<U8>()
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 38u8) { xmlBufPushBytes(out, b"&amp;") }
+    else if (c == 60u8) { xmlBufPushBytes(out, b"&lt;") }
+    else if (c == 62u8) { xmlBufPushBytes(out, b"&gt;") }
+    else if (c == 34u8) { xmlBufPushBytes(out, b"&quot;") }
+    else if (c == 9u8)  { xmlBufPushBytes(out, b"&#x9;") }
+    else if (c == 10u8) { xmlBufPushBytes(out, b"&#xA;") }
+    else if (c == 13u8) { xmlBufPushBytes(out, b"&#xD;") }
+    else { out.push(c) }
+  }
+  xmlBufToString(out)
+}
+
+// ---- Store & Node Allocation -----------------------------------------------
+
+fun xmlStoreNew(): VmXmlStore = VmXmlStore(Buf<VmXmlNode>())
+
+fun xmlNodeValid(store: &VmXmlStore, nodeId: U32): Bool {
+  val u = nodeId.toU64()
+  u < store.nodes.len && store.nodes[u].alive
+}
+
+fun xmlAllocNode(
+  store: &mut VmXmlStore,
+  kind: U8,
+  parentId: U32,
+  name: &String,
+  prefix: &String,
+  nsUri: &String,
+  textVal: &String
+): U32 {
+  if (store.nodes.len >= XML_MAX_NODES) { return XML_NO_NODE }
+  val id = store.nodes.len.truncU32()
+  store.nodes.push(
+    VmXmlNode(
+      true, kind, parentId, name.share(), prefix.share(), nsUri.share(),
+      textVal.share(), Buf<VmXmlAttr>(), Buf<U32>()
+    )
+  )
+  id
+}
+
+fun xmlNewElement(store: &mut VmXmlStore, name: &String): U32 {
+  val parts = xmlSplitQName(name)
+  xmlAllocNode(store, XML_NODE_ELEMENT, XML_NO_NODE, parts.local, parts.prefix, "", "")
+}
+
+fun xmlNewElementNs(store: &mut VmXmlStore, name: &String, prefix: &String, nsUri: &String): U32 =
+  xmlAllocNode(store, XML_NODE_ELEMENT, XML_NO_NODE, name, prefix, nsUri, "")
+
+fun xmlNewText(store: &mut VmXmlStore, textVal: &String): U32 =
+  xmlAllocNode(store, XML_NODE_TEXT, XML_NO_NODE, "", "", "", textVal)
+
+fun xmlNewComment(store: &mut VmXmlStore, textVal: &String): U32 =
+  xmlAllocNode(store, XML_NODE_COMMENT, XML_NO_NODE, "", "", "", textVal)
+
+fun xmlNewPi(store: &mut VmXmlStore, target: &String, textVal: &String): U32 =
+  xmlAllocNode(store, XML_NODE_PI, XML_NO_NODE, target, "", "", textVal)
+
+fun xmlNewAttrNode(store: &mut VmXmlStore, name: &String, nsUri: &String, value: &String): U32 =
+  xmlAllocNode(store, XML_NODE_ATTR, XML_NO_NODE, name, "", nsUri, value)
+
+// ---- Lexical Namespace Lookup Helper ---------------------------------------
+
+private fun xmlLookupNs(nsStack: &Buf<XmlNsBinding>, prefix: &String): String {
+  if (xmlStrEqLit(prefix, b"xml")) { return XML_XML_URI }
+  if (xmlStrEqLit(prefix, b"xmlns")) { return XML_XMLNS_URI }
+  var i = nsStack.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (xmlStrEq(nsStack[i].prefix, prefix)) {
+      return nsStack[i].uri.share()
+    }
+  }
+  ""
+}
+
+// ---- Parser Low-Level Scanning Helpers -------------------------------------
+
+private fun xmlSkipWs(b: &Bytes, cur: &mut XmlParseCur) {
+  var p = cur.pos
+  val n = b.len
+  while (p < n && xmlIsWs(b[p])) decreases (n - p) {
+    p = p + 1u64
+  }
+  cur = XmlParseCur(p)
+}
+
+private fun xmlReadName(b: &Bytes, cur: &mut XmlParseCur): String {
+  val start = cur.pos
+  val n = b.len
+  if (start >= n || !xmlIsNameStart(b[start])) { return "" }
+  var p = start + 1u64
+  while (p < n && xmlIsNameChar(b[p])) decreases (n - p) {
+    p = p + 1u64
+  }
+  cur = XmlParseCur(p)
+  xmlSliceStr(b, start, p)
+}
+
+private fun xmlSkipComment(b: &Bytes, cur: &mut XmlParseCur): Result<String, String> {
+  // Caller verified `<!--` starts at `cur.pos`
+  val n = b.len
+  val contentStart = cur.pos + 4u64
+  var p = contentStart
+  while (p + 2u64 < n) decreases (n - p) {
+    if (b[p] == 45u8 && b[p + 1u64] == 45u8 && b[p + 2u64] == 62u8) { // '-->'
+      val body = xmlSliceStr(b, contentStart, p)
+      cur = XmlParseCur(p + 3u64)
+      return Ok(body)
+    }
+    p = p + 1u64
+  }
+  Err("unterminated XML comment")
+}
+
+private fun xmlSkipPi(b: &Bytes, cur: &mut XmlParseCur): Result<VmXmlAttr, String> {
+  // Caller verified `<?` starts at `cur.pos`. Returns VmXmlAttr(target, "", data).
+  val n = b.len
+  cur = XmlParseCur(cur.pos + 2u64)
+  val target = xmlReadName(b, cur)
+  if (target.utf8.len == 0u64) {
+    return Err("invalid processing instruction target")
+  }
+  xmlSkipWs(b, cur)
+  val bodyStart = cur.pos
+  var p = bodyStart
+  while (p + 1u64 < n) decreases (n - p) {
+    if (b[p] == 63u8 && b[p + 1u64] == 62u8) { // '?>'
+      val body = xmlSliceStr(b, bodyStart, p)
+      cur = XmlParseCur(p + 2u64)
+      return Ok(VmXmlAttr(target, "", body))
+    }
+    p = p + 1u64
+  }
+  Err("unterminated processing instruction <?$target?>")
+}
+
+private fun xmlSkipCdata(b: &Bytes, cur: &mut XmlParseCur): Result<String, String> {
+  // Caller verified `<![CDATA[` (9 bytes) starts at `cur.pos`
+  val n = b.len
+  val contentStart = cur.pos + 9u64
+  var p = contentStart
+  while (p + 2u64 < n) decreases (n - p) {
+    if (b[p] == 93u8 && b[p + 1u64] == 93u8 && b[p + 2u64] == 62u8) { // ']]>'
+      val body = xmlSliceStr(b, contentStart, p)
+      cur = XmlParseCur(p + 3u64)
+      return Ok(body)
+    }
+    p = p + 1u64
+  }
+  Err("unterminated CDATA section")
+}
+
+private fun xmlSkipDoctype(b: &Bytes, cur: &mut XmlParseCur): Result<Bool, String> {
+  // Caller verified `<!DOCTYPE` starts at `cur.pos`
+  val n = b.len
+  var p = cur.pos + 9u64
+  var bracketDepth = 0u32
+  var quote = 0u8
+  while (p < n) decreases (n - p) {
+    val c = b[p]
+    if (quote != 0u8) {
+      if (c == quote) { quote = 0u8 }
+      p = p + 1u64
+    } else if (c == 34u8 || c == 39u8) {
+      quote = c
+      p = p + 1u64
+    } else if (xmlMatchBytesAt(b, p, b"<!--")) {
+      var tmpCur = XmlParseCur(p)
+      val cr = xmlSkipComment(b, tmpCur)
+      when (cr) {
+        is Ok -> { p = tmpCur.pos }
+        is Err -> return Err(cr.error.share())
+      }
+    } else if (c == 91u8) { // '['
+      bracketDepth = bracketDepth + 1u32
+      p = p + 1u64
+    } else if (c == 93u8) { // ']'
+      if (bracketDepth > 0u32) { bracketDepth = bracketDepth - 1u32 }
+      p = p + 1u64
+    } else if (c == 62u8 && bracketDepth == 0u32) { // '>'
+      cur = XmlParseCur(p + 1u64)
+      return Ok(true)
+    } else {
+      p = p + 1u64
+    }
+  }
+  Err("unterminated DOCTYPE declaration")
+}
+
+private fun xmlAppendTextToParent(
+  store: &mut VmXmlStore,
+  parentId: U32,
+  textStr: &String,
+  coalesce: Bool
+): Result<Bool, String> {
+  if (textStr.utf8.len == 0u64) { return Ok(true) }
+  val pu = parentId.toU64()
+  if (coalesce && store.nodes[pu].children.len > 0u64) {
+    val lastId = store.nodes[pu].children[store.nodes[pu].children.len - 1u64]
+    val lu = lastId.toU64()
+    if (lu < store.nodes.len && store.nodes[lu].alive && store.nodes[lu].kind == XML_NODE_TEXT) {
+      var sb = stringBuilder()
+      sb.add(store.nodes[lu].textVal)
+      sb.add(textStr)
+      val merged = store.nodes[lu].share().copy(textVal = sb.build())
+      store.nodes[lu] = merged
+      return Ok(true)
+    }
+  }
+  val tid = xmlAllocNode(store, XML_NODE_TEXT, parentId, "", "", "", textStr)
+  if (tid == XML_NO_NODE) { return Err("XML node limit exceeded") }
+  store.nodes[pu].children.push(tid)
+  Ok(true)
+}
+
+// ---- Core Iterative XML Parser ---------------------------------------------
+
+private fun xmlParseInternal(
+  store: &mut VmXmlStore,
+  input: &String,
+  ignoreWhitespace: Bool,
+  ignoreComments: Bool,
+  ignorePI: Bool,
+  allowMultipleRoots: Bool
+): Result<Buf<U32>, String> {
+  val b = input.utf8
+  val n = b.len
+  var cur = XmlParseCur(0u64)
+
+  // Skip optional UTF-8 BOM (EF BB BF)
+  if (n >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8) {
+    cur = XmlParseCur(3u64)
+  }
+
+  var roots = Buf<U32>()
+  var stack = Buf<XmlOpenFrame>()
+  var nsStack = Buf<XmlNsBinding>()
+
+  while (cur.pos < n) decreases (n - cur.pos) {
+    val startPos = cur.pos
+    val c = b[cur.pos]
+
+    if (c == 60u8) { // '<'
+      if (xmlMatchBytesAt(b, cur.pos, b"<!--")) {
+        val cmRes = xmlSkipComment(b, cur)
+        val cmBody = when (cmRes) {
+          is Ok -> cmRes.value.share()
+          is Err -> return Err(cmRes.error.share())
+        }
+        if (!ignoreComments) {
+          if (stack.len > 0u64) {
+            val pid = stack[stack.len - 1u64].nodeId
+            val cid = xmlAllocNode(store, XML_NODE_COMMENT, pid, "", "", "", cmBody)
+            if (cid == XML_NO_NODE) { return Err("XML node limit exceeded") }
+            store.nodes[pid.toU64()].children.push(cid)
+          } else if (allowMultipleRoots) {
+            val cid = xmlAllocNode(store, XML_NODE_COMMENT, XML_NO_NODE, "", "", "", cmBody)
+            if (cid == XML_NO_NODE) { return Err("XML node limit exceeded") }
+            roots.push(cid)
+          }
+        }
+      } else if (xmlMatchBytesAt(b, cur.pos, b"<![CDATA[")) {
+        if (stack.len == 0u64 && !allowMultipleRoots) {
+          return Err("CDATA section outside root element")
+        }
+        val cdRes = xmlSkipCdata(b, cur)
+        val cdBody = when (cdRes) {
+          is Ok -> cdRes.value.share()
+          is Err -> return Err(cdRes.error.share())
+        }
+        if (stack.len > 0u64) {
+          val pid = stack[stack.len - 1u64].nodeId
+          val ar = xmlAppendTextToParent(store, pid, cdBody, true)
+          when (ar) {
+            is Ok -> {}
+            is Err -> return Err(ar.error.share())
+          }
+        } else {
+          val tid = xmlAllocNode(store, XML_NODE_TEXT, XML_NO_NODE, "", "", "", cdBody)
+          if (tid == XML_NO_NODE) { return Err("XML node limit exceeded") }
+          roots.push(tid)
+        }
+      } else if (xmlMatchBytesAt(b, cur.pos, b"<!DOCTYPE") || xmlMatchBytesAt(b, cur.pos, b"<!doctype")) {
+        if (stack.len > 0u64) {
+          return Err("DOCTYPE declaration not allowed inside element")
+        }
+        val dr = xmlSkipDoctype(b, cur)
+        when (dr) {
+          is Ok -> {}
+          is Err -> return Err(dr.error.share())
+        }
+      } else if (xmlMatchBytesAt(b, cur.pos, b"<?")) {
+        val piRes = xmlSkipPi(b, cur)
+        val pi = when (piRes) {
+          is Ok -> piRes.value.share()
+          is Err -> return Err(piRes.error.share())
+        }
+        val isXmlDecl = xmlStrEqLit(pi.name.toLowerAscii(), b"xml")
+        if (!isXmlDecl && !ignorePI) {
+          if (stack.len > 0u64) {
+            val pid = stack[stack.len - 1u64].nodeId
+            val piId = xmlAllocNode(store, XML_NODE_PI, pid, pi.name, "", "", pi.value)
+            if (piId == XML_NO_NODE) { return Err("XML node limit exceeded") }
+            store.nodes[pid.toU64()].children.push(piId)
+          } else if (allowMultipleRoots) {
+            val piId = xmlAllocNode(store, XML_NODE_PI, XML_NO_NODE, pi.name, "", "", pi.value)
+            if (piId == XML_NO_NODE) { return Err("XML node limit exceeded") }
+            roots.push(piId)
+          }
+        }
+      } else if (xmlMatchBytesAt(b, cur.pos, b"</")) {
+        // Closing tag `</qname>`
+        cur = XmlParseCur(cur.pos + 2u64)
+        val closeName = xmlReadName(b, cur)
+        if (closeName.utf8.len == 0u64) {
+          return Err("invalid closing tag name")
+        }
+        xmlSkipWs(b, cur)
+        if (cur.pos >= n || b[cur.pos] != 62u8) { // '>'
+          return Err("expected '>' after closing tag </$closeName>")
+        }
+        cur = XmlParseCur(cur.pos + 1u64)
+        if (stack.len == 0u64) {
+          return Err("unexpected closing tag </$closeName>")
+        }
+        val top = stack[stack.len - 1u64].share()
+        if (!xmlStrEq(top.qname, closeName)) {
+          return Err("mismatched closing tag: expected </${top.qname}>, got </$closeName>")
+        }
+        stack.truncate(stack.len - 1u64)
+        nsStack.truncate(top.nsMark)
+      } else {
+        // Start tag `<qname ...>` or self-closing `<qname .../>`
+        if (stack.len == 0u64 && roots.len > 0u64 && !allowMultipleRoots) {
+          return Err("multiple root elements in XML document")
+        }
+        if (stack.len >= XML_MAX_DEPTH.toU64()) {
+          return Err("XML nesting depth limit exceeded")
+        }
+        cur = XmlParseCur(cur.pos + 1u64)
+        val qname = xmlReadName(b, cur)
+        if (qname.utf8.len == 0u64) {
+          return Err("invalid start tag name")
+        }
+
+        val nsMark = nsStack.len
+        var rawAttrs = Buf<VmXmlAttr>()
+        var selfClosing = false
+        var tagDone = false
+
+        while (cur.pos < n && !tagDone) decreases (n - cur.pos) {
+          val attrLoopPos = cur.pos
+          xmlSkipWs(b, cur)
+          if (cur.pos >= n) {
+            return Err("unterminated start tag <$qname>")
+          }
+          val tc = b[cur.pos]
+          if (tc == 62u8) { // '>'
+            cur = XmlParseCur(cur.pos + 1u64)
+            tagDone = true
+          } else if (tc == 47u8) { // '/>'
+            if (cur.pos + 1u64 >= n || b[cur.pos + 1u64] != 62u8) {
+              return Err("expected '>' after '/' in tag <$qname>")
+            }
+            cur = XmlParseCur(cur.pos + 2u64)
+            selfClosing = true
+            tagDone = true
+          } else {
+            val aName = xmlReadName(b, cur)
+            if (aName.utf8.len == 0u64) {
+              return Err("invalid attribute name in tag <$qname>")
+            }
+            xmlSkipWs(b, cur)
+            if (cur.pos >= n || b[cur.pos] != 61u8) { // '='
+              return Err("expected '=' after attribute '$aName' in tag <$qname>")
+            }
+            cur = XmlParseCur(cur.pos + 1u64)
+            xmlSkipWs(b, cur)
+            if (cur.pos >= n || (b[cur.pos] != 34u8 && b[cur.pos] != 39u8)) {
+              return Err("expected quoted value for attribute '$aName' in tag <$qname>")
+            }
+            val quote = b[cur.pos]
+            cur = XmlParseCur(cur.pos + 1u64)
+            val valStart = cur.pos
+            var p = valStart
+            var foundQuote = false
+            while (p < n) decreases (n - p) {
+              if (b[p] == quote) { foundQuote = true; break }
+              if (b[p] == 60u8) {
+                return Err("unescaped '<' in attribute '$aName' of tag <$qname>")
+              }
+              p = p + 1u64
+            }
+            if (!foundQuote) {
+              return Err("unterminated attribute value for '$aName' in tag <$qname>")
+            }
+            val decodedVal = xmlDecodeEntitiesRange(b, valStart, p)
+            cur = XmlParseCur(p + 1u64)
+
+            // Duplicate attribute check
+            for (ai in 0u64 until rawAttrs.len) {
+              if (xmlStrEq(rawAttrs[ai].name, aName)) {
+                return Err("duplicate attribute '$aName' in tag <$qname>")
+              }
+            }
+
+            // Record lexical namespace bindings (`xmlns` / `xmlns:prefix`)
+            if (xmlStrEqLit(aName, b"xmlns")) {
+              nsStack.push(XmlNsBinding("", decodedVal.share()))
+            } else {
+              val ap = xmlSplitQName(aName)
+              if (xmlStrEqLit(ap.prefix, b"xmlns") && ap.local.utf8.len > 0u64) {
+                nsStack.push(XmlNsBinding(ap.local.share(), decodedVal.share()))
+              }
+            }
+            rawAttrs.push(VmXmlAttr(aName, "", decodedVal))
+          }
+          if (cur.pos == attrLoopPos && !tagDone) {
+            return Err("malformed start tag <$qname>")
+          }
+        }
+        if (!tagDone) {
+          return Err("unterminated start tag <$qname>")
+        }
+
+        // Resolve element and attribute namespace URIs against the updated lexical scope
+        val elParts = xmlSplitQName(qname)
+        val elNsUri = xmlLookupNs(nsStack, elParts.prefix)
+        val parentId = if (stack.len > 0u64) { stack[stack.len - 1u64].nodeId } else { XML_NO_NODE }
+        val nodeId = xmlAllocNode(store, XML_NODE_ELEMENT, parentId, elParts.local, elParts.prefix, elNsUri, "")
+        if (nodeId == XML_NO_NODE) { return Err("XML node limit exceeded") }
+
+        val nu = nodeId.toU64()
+        for (ai in 0u64 until rawAttrs.len) {
+          val ra = rawAttrs[ai].share()
+          val aUri = if (xmlStrEqLit(ra.name, b"xmlns")) {
+            XML_XMLNS_URI
+          } else {
+            val ap = xmlSplitQName(ra.name)
+            if (ap.prefix.utf8.len == 0u64) {
+              "" // Per XML Namespaces 1.0, unprefixed attributes do not inherit default xmlns
+            } else if (xmlStrEqLit(ap.prefix, b"xmlns")) {
+              XML_XMLNS_URI
+            } else {
+              xmlLookupNs(nsStack, ap.prefix)
+            }
+          }
+          store.nodes[nu].attrs.push(VmXmlAttr(ra.name.share(), aUri, ra.value.share()))
+        }
+
+        if (parentId != XML_NO_NODE) {
+          store.nodes[parentId.toU64()].children.push(nodeId)
+        } else {
+          roots.push(nodeId)
+        }
+
+        if (selfClosing) {
+          nsStack.truncate(nsMark)
+        } else {
+          stack.push(XmlOpenFrame(nodeId, qname, nsMark))
+        }
+      }
+    } else {
+      // Text content up to next '<'
+      var p = cur.pos
+      while (p < n && b[p] != 60u8) decreases (n - p) {
+        p = p + 1u64
+      }
+      val allWs = xmlIsAllWsRange(b, cur.pos, p)
+      val textStart = cur.pos
+      cur = XmlParseCur(p)
+
+      if (stack.len == 0u64) {
+        if (!allWs) {
+          if (allowMultipleRoots) {
+            val decoded = xmlDecodeEntitiesRange(b, textStart, p)
+            val tid = xmlAllocNode(store, XML_NODE_TEXT, XML_NO_NODE, "", "", "", decoded)
+            if (tid == XML_NO_NODE) { return Err("XML node limit exceeded") }
+            roots.push(tid)
+          } else {
+            return Err("unexpected text outside root element")
+          }
+        }
+      } else {
+        if (!ignoreWhitespace || !allWs) {
+          val decoded = xmlDecodeEntitiesRange(b, textStart, p)
+          val pid = stack[stack.len - 1u64].nodeId
+          val ar = xmlAppendTextToParent(store, pid, decoded, true)
+          when (ar) {
+            is Ok -> {}
+            is Err -> return Err(ar.error.share())
+          }
+        }
+      }
+    }
+
+    if (cur.pos <= startPos) {
+      return Err("XML parser stalled")
+    }
+  }
+
+  if (stack.len > 0u64) {
+    val unclosed = stack[stack.len - 1u64].qname.share()
+    return Err("unclosed element <$unclosed>")
+  }
+  if (roots.len == 0u64 && !allowMultipleRoots) {
+    return Err("empty XML document")
+  }
+  Ok(roots)
+}
+
+fun xmlParseOpts(
+  store: &mut VmXmlStore,
+  input: &String,
+  ignoreWhitespace: Bool,
+  ignoreComments: Bool,
+  ignorePI: Bool
+): Result<U32, String> {
+  val res = xmlParseInternal(store, input, ignoreWhitespace, ignoreComments, ignorePI, false)
+  when (res) {
+    is Ok -> {
+      if (res.value.len == 0u64) { return Err("empty XML document") }
+      Ok(res.value[0u64])
+    }
+    is Err -> Err(res.error.share())
+  }
+}
+
+fun xmlParse(store: &mut VmXmlStore, input: &String): Result<U32, String> =
+  xmlParseOpts(store, input, true, false, false)
+
+fun xmlParseDoc(
+  store: &mut VmXmlStore,
+  input: &String,
+  ignoreWhitespace: Bool,
+  ignoreComments: Bool,
+  ignorePI: Bool
+): Result<VmXmlDoc, String> {
+  val r = xmlParseOpts(store, input, ignoreWhitespace, ignoreComments, ignorePI)
+  when (r) {
+    is Ok -> Ok(VmXmlDoc(r.value, ignoreWhitespace, ignoreComments, ignorePI))
+    is Err -> Err(r.error.share())
+  }
+}
+
+fun xmlParseList(
+  store: &mut VmXmlStore,
+  input: &String,
+  ignoreWhitespace: Bool
+): Result<Buf<U32>, String> =
+  xmlParseInternal(store, input, ignoreWhitespace, false, false, true)
+
+// ---- Node Metadata & Introspection -----------------------------------------
+
+fun xmlNodeKind(store: &VmXmlStore, nodeId: U32): String {
+  if (!xmlNodeValid(store, nodeId)) { return "" }
+  val k = store.nodes[nodeId.toU64()].kind
+  if (k == XML_NODE_ELEMENT) { return "element" }
+  if (k == XML_NODE_TEXT)    { return "text" }
+  if (k == XML_NODE_COMMENT) { return "comment" }
+  if (k == XML_NODE_PI)      { return "processing-instruction" }
+  if (k == XML_NODE_ATTR)    { return "attribute" }
+  ""
+}
+
+fun xmlLocalName(store: &VmXmlStore, nodeId: U32): String {
+  if (!xmlNodeValid(store, nodeId)) { return "" }
+  store.nodes[nodeId.toU64()].name.share()
+}
+
+fun xmlPrefix(store: &VmXmlStore, nodeId: U32): String {
+  if (!xmlNodeValid(store, nodeId)) { return "" }
+  store.nodes[nodeId.toU64()].prefix.share()
+}
+
+fun xmlNsUri(store: &VmXmlStore, nodeId: U32): String {
+  if (!xmlNodeValid(store, nodeId)) { return "" }
+  store.nodes[nodeId.toU64()].nsUri.share()
+}
+
+fun xmlName(store: &VmXmlStore, nodeId: U32): String {
+  if (!xmlNodeValid(store, nodeId)) { return "" }
+  val u = nodeId.toU64()
+  xmlJoinQName(store.nodes[u].prefix, store.nodes[u].name)
+}
+
+fun xmlParent(store: &VmXmlStore, nodeId: U32): U32 {
+  if (!xmlNodeValid(store, nodeId)) { return XML_NO_NODE }
+  store.nodes[nodeId.toU64()].parentId
+}
+
+private fun xmlCollectTextRec(store: &VmXmlStore, nodeId: U32, out: &mut Buf<U8>, depth: U32) decreases (depth) {
+  if (depth == 0u32 || !xmlNodeValid(store, nodeId)) { return }
+  val u = nodeId.toU64()
+  val k = store.nodes[u].kind
+  if (k == XML_NODE_TEXT || k == XML_NODE_ATTR || k == XML_NODE_COMMENT || k == XML_NODE_PI) {
+    xmlBufPushStr(out, store.nodes[u].textVal)
+    return
+  }
+  val n = store.nodes[u].children.len
+  for (i in 0u64 until n) {
+    val cid = store.nodes[u].children[i]
+    if (xmlNodeValid(store, cid)) {
+      val ck = store.nodes[cid.toU64()].kind
+      if (ck == XML_NODE_TEXT) {
+        xmlBufPushStr(out, store.nodes[cid.toU64()].textVal)
+      } else if (ck == XML_NODE_ELEMENT) {
+        xmlCollectTextRec(store, cid, out, depth - 1u32)
+      }
+    }
+  }
+}
+
+fun xmlTextContent(store: &VmXmlStore, nodeId: U32): String {
+  if (!xmlNodeValid(store, nodeId)) { return "" }
+  var out = Buf<U8>()
+  xmlCollectTextRec(store, nodeId, out, XML_MAX_DEPTH)
+  xmlBufToString(out)
+}
+
+// ---- Serialization (`xmlToXmlString` & E4X `xmlToString`) ------------------
+
+fun xmlHasSimpleContent(store: &VmXmlStore, nodeId: U32): Bool {
+  if (!xmlNodeValid(store, nodeId)) { return true }
+  val u = nodeId.toU64()
+  val k = store.nodes[u].kind
+  if (k == XML_NODE_COMMENT || k == XML_NODE_PI) { return false }
+  if (k == XML_NODE_TEXT || k == XML_NODE_ATTR) { return true }
+  val n = store.nodes[u].children.len
+  for (i in 0u64 until n) {
+    val cid = store.nodes[u].children[i]
+    if (xmlNodeValid(store, cid) && store.nodes[cid.toU64()].kind == XML_NODE_ELEMENT) {
+      return false
+    }
+  }
+  true
+}
+
+fun xmlHasComplexContent(store: &VmXmlStore, nodeId: U32): Bool {
+  if (!xmlNodeValid(store, nodeId)) { return false }
+  val u = nodeId.toU64()
+  if (store.nodes[u].kind != XML_NODE_ELEMENT) { return false }
+  !xmlHasSimpleContent(store, nodeId)
+}
+
+private fun xmlSerializeRec(store: &VmXmlStore, nodeId: U32, out: &mut Buf<U8>, depth: U32) decreases (depth) {
+  if (depth == 0u32 || !xmlNodeValid(store, nodeId)) { return }
+  val u = nodeId.toU64()
+  val k = store.nodes[u].kind
+
+  if (k == XML_NODE_TEXT) {
+    xmlBufPushStr(out, xmlEscapeElement(store.nodes[u].textVal))
+    return
+  }
+  if (k == XML_NODE_COMMENT) {
+    xmlBufPushBytes(out, b"<!--")
+    xmlBufPushStr(out, store.nodes[u].textVal)
+    xmlBufPushBytes(out, b"-->")
+    return
+  }
+  if (k == XML_NODE_PI) {
+    xmlBufPushBytes(out, b"<?")
+    xmlBufPushStr(out, store.nodes[u].name)
+    if (store.nodes[u].textVal.utf8.len > 0u64) {
+      out.push(32u8)
+      xmlBufPushStr(out, store.nodes[u].textVal)
+    }
+    xmlBufPushBytes(out, b"?>")
+    return
+  }
+  if (k == XML_NODE_ATTR) {
+    xmlBufPushStr(out, xmlEscapeAttr(store.nodes[u].textVal))
+    return
+  }
+
+  // XML_NODE_ELEMENT
+  val qname = xmlJoinQName(store.nodes[u].prefix, store.nodes[u].name)
+  out.push(60u8) // '<'
+  xmlBufPushStr(out, qname)
+
+  val aLen = store.nodes[u].attrs.len
+  for (ai in 0u64 until aLen) {
+    out.push(32u8) // ' '
+    xmlBufPushStr(out, store.nodes[u].attrs[ai].name)
+    xmlBufPushBytes(out, b"=\"")
+    xmlBufPushStr(out, xmlEscapeAttr(store.nodes[u].attrs[ai].value))
+    out.push(34u8) // '"'
+  }
+
+  val cLen = store.nodes[u].children.len
+  if (cLen == 0u64) {
+    xmlBufPushBytes(out, b"/>")
+    return
+  }
+  out.push(62u8) // '>'
+  for (ci in 0u64 until cLen) {
+    xmlSerializeRec(store, store.nodes[u].children[ci], out, depth - 1u32)
+  }
+  xmlBufPushBytes(out, b"</")
+  xmlBufPushStr(out, qname)
+  out.push(62u8) // '>'
+}
+
+fun xmlToXmlString(store: &VmXmlStore, nodeId: U32): String {
+  if (!xmlNodeValid(store, nodeId)) { return "" }
+  var out = Buf<U8>()
+  xmlSerializeRec(store, nodeId, out, XML_MAX_DEPTH)
+  xmlBufToString(out)
+}
+
+// E4X `XML.prototype.toString`: simple-content text vs full XML serialization.
+fun xmlToString(store: &VmXmlStore, nodeId: U32): String {
+  if (!xmlNodeValid(store, nodeId)) { return "" }
+  val u = nodeId.toU64()
+  val k = store.nodes[u].kind
+  if (k == XML_NODE_TEXT || k == XML_NODE_ATTR) {
+    return store.nodes[u].textVal.share()
+  }
+  if (k == XML_NODE_COMMENT || k == XML_NODE_PI) {
+    return xmlToXmlString(store, nodeId)
+  }
+  if (xmlHasSimpleContent(store, nodeId)) {
+    var out = Buf<U8>()
+    val cLen = store.nodes[u].children.len
+    for (i in 0u64 until cLen) {
+      val cid = store.nodes[u].children[i]
+      if (xmlNodeValid(store, cid) && store.nodes[cid.toU64()].kind == XML_NODE_TEXT) {
+        xmlBufPushStr(out, store.nodes[cid.toU64()].textVal)
+      }
+    }
+    return xmlBufToString(out)
+  }
+  xmlToXmlString(store, nodeId)
+}
+
+// ---- Attribute Operations --------------------------------------------------
+
+private fun xmlFindAttrIdx(store: &VmXmlStore, nodeId: U32, attrName: &String): U64 {
+  val u = nodeId.toU64()
+  val n = store.nodes[u].attrs.len
+  // 1. Exact qualified name match
+  for (i in 0u64 until n) {
+    if (xmlStrEq(store.nodes[u].attrs[i].name, attrName)) { return i }
+  }
+  // 2. If query has no ':', fall back to matching local name (excluding xmlns decls)
+  val qParts = xmlSplitQName(attrName)
+  if (qParts.prefix.utf8.len == 0u64 && !xmlStrEqLit(attrName, b"xmlns")) {
+    for (i in 0u64 until n) {
+      val aParts = xmlSplitQName(store.nodes[u].attrs[i].name)
+      if (!xmlStrEqLit(aParts.prefix, b"xmlns") && xmlStrEq(aParts.local, attrName)) {
+        return i
+      }
+    }
+  }
+  n
+}
+
+fun xmlGetAttr(store: &VmXmlStore, nodeId: U32, attrName: &String): String? {
+  if (!xmlNodeValid(store, nodeId)) { return null }
+  val u = nodeId.toU64()
+  val idx = xmlFindAttrIdx(store, nodeId, attrName)
+  if (idx >= store.nodes[u].attrs.len) { return null }
+  store.nodes[u].attrs[idx].value.share()
+}
+
+fun xmlHasAttr(store: &VmXmlStore, nodeId: U32, attrName: &String): Bool {
+  if (!xmlNodeValid(store, nodeId)) { return false }
+  val u = nodeId.toU64()
+  xmlFindAttrIdx(store, nodeId, attrName) < store.nodes[u].attrs.len
+}
+
+fun xmlSetAttrNs(store: &mut VmXmlStore, nodeId: U32, attrName: &String, nsUri: &String, valStr: &String) {
+  if (!xmlNodeValid(store, nodeId)) { return }
+  val u = nodeId.toU64()
+  val n = store.nodes[u].attrs.len
+  for (i in 0u64 until n) {
+    if (xmlStrEq(store.nodes[u].attrs[i].name, attrName)) {
+      store.nodes[u].attrs[i] = VmXmlAttr(attrName.share(), nsUri.share(), valStr.share())
+      return
+    }
+  }
+  store.nodes[u].attrs.push(VmXmlAttr(attrName.share(), nsUri.share(), valStr.share()))
+}
+
+fun xmlSetAttr(store: &mut VmXmlStore, nodeId: U32, attrName: &String, valStr: &String) {
+  xmlSetAttrNs(store, nodeId, attrName, "", valStr)
+}
+
+fun xmlRemoveAttr(store: &mut VmXmlStore, nodeId: U32, attrName: &String): Bool {
+  if (!xmlNodeValid(store, nodeId)) { return false }
+  val u = nodeId.toU64()
+  val n = store.nodes[u].attrs.len
+  val idx = xmlFindAttrIdx(store, nodeId, attrName)
+  if (idx >= n) { return false }
+  for (i in idx until n - 1u64) {
+    val nxt = store.nodes[u].attrs[i + 1u64].share()
+    store.nodes[u].attrs[i] = nxt
+  }
+  store.nodes[u].attrs.truncate(n - 1u64)
+  true
+}
+
+fun xmlAttrCount(store: &VmXmlStore, nodeId: U32): U32 {
+  if (!xmlNodeValid(store, nodeId)) { return 0u32 }
+  store.nodes[nodeId.toU64()].attrs.len.truncU32()
+}
+
+fun xmlAttrNames(store: &VmXmlStore, nodeId: U32): Buf<String> {
+  var out = Buf<String>()
+  if (!xmlNodeValid(store, nodeId)) { return out }
+  val u = nodeId.toU64()
+  for (i in 0u64 until store.nodes[u].attrs.len) {
+    out.push(store.nodes[u].attrs[i].name.share())
+  }
+  out
+}
+
+// ---- Tree Query API (`children`, `elements`, `descendants`) ----------------
+
+private fun xmlNodeMatchesFilter(store: &VmXmlStore, nodeId: U32, nameFilter: &String): Bool {
+  if (!xmlNodeValid(store, nodeId)) { return false }
+  val u = nodeId.toU64()
+  if (store.nodes[u].kind != XML_NODE_ELEMENT) { return false }
+  if (nameFilter.utf8.len == 0u64 || xmlStrEqLit(nameFilter, b"*")) { return true }
+  if (xmlStrEq(store.nodes[u].name, nameFilter)) { return true }
+  if (store.nodes[u].prefix.utf8.len > 0u64) {
+    val qn = xmlJoinQName(store.nodes[u].prefix, store.nodes[u].name)
+    if (xmlStrEq(qn, nameFilter)) { return true }
+  }
+  false
+}
+
+fun xmlChildren(store: &VmXmlStore, nodeId: U32): Buf<U32> {
+  var out = Buf<U32>()
+  if (!xmlNodeValid(store, nodeId)) { return out }
+  val u = nodeId.toU64()
+  for (i in 0u64 until store.nodes[u].children.len) {
+    val cid = store.nodes[u].children[i]
+    if (xmlNodeValid(store, cid)) {
+      out.push(cid)
+    }
+  }
+  out
+}
+
+fun xmlChildCount(store: &VmXmlStore, nodeId: U32): U32 {
+  if (!xmlNodeValid(store, nodeId)) { return 0u32 }
+  store.nodes[nodeId.toU64()].children.len.truncU32()
+}
+
+fun xmlElements(store: &VmXmlStore, nodeId: U32, nameFilter: &String): Buf<U32> {
+  var out = Buf<U32>()
+  if (!xmlNodeValid(store, nodeId)) { return out }
+  val u = nodeId.toU64()
+  for (i in 0u64 until store.nodes[u].children.len) {
+    val cid = store.nodes[u].children[i]
+    if (xmlNodeMatchesFilter(store, cid, nameFilter)) {
+      out.push(cid)
+    }
+  }
+  out
+}
+
+fun xmlTextNodes(store: &VmXmlStore, nodeId: U32): Buf<U32> {
+  var out = Buf<U32>()
+  if (!xmlNodeValid(store, nodeId)) { return out }
+  val u = nodeId.toU64()
+  for (i in 0u64 until store.nodes[u].children.len) {
+    val cid = store.nodes[u].children[i]
+    if (xmlNodeValid(store, cid) && store.nodes[cid.toU64()].kind == XML_NODE_TEXT) {
+      out.push(cid)
+    }
+  }
+  out
+}
+
+fun xmlComments(store: &VmXmlStore, nodeId: U32): Buf<U32> {
+  var out = Buf<U32>()
+  if (!xmlNodeValid(store, nodeId)) { return out }
+  val u = nodeId.toU64()
+  for (i in 0u64 until store.nodes[u].children.len) {
+    val cid = store.nodes[u].children[i]
+    if (xmlNodeValid(store, cid) && store.nodes[cid.toU64()].kind == XML_NODE_COMMENT) {
+      out.push(cid)
+    }
+  }
+  out
+}
+
+private fun xmlDescendantsRec(
+  store: &VmXmlStore,
+  nodeId: U32,
+  nameFilter: &String,
+  out: &mut Buf<U32>,
+  depth: U32
+) decreases (depth) {
+  if (depth == 0u32 || !xmlNodeValid(store, nodeId)) { return }
+  val u = nodeId.toU64()
+  val n = store.nodes[u].children.len
+  for (i in 0u64 until n) {
+    val cid = store.nodes[u].children[i]
+    if (xmlNodeValid(store, cid)) {
+      if (xmlNodeMatchesFilter(store, cid, nameFilter)) {
+        out.push(cid)
+      }
+      if (store.nodes[cid.toU64()].kind == XML_NODE_ELEMENT) {
+        xmlDescendantsRec(store, cid, nameFilter, out, depth - 1u32)
+      }
+    }
+  }
+}
+
+// E4X `..` recursive descendant element search (`"*"` or `""` = wildcard).
+fun xmlDescendants(store: &VmXmlStore, nodeId: U32, nameFilter: &String): Buf<U32> {
+  var out = Buf<U32>()
+  xmlDescendantsRec(store, nodeId, nameFilter, out, XML_MAX_DEPTH)
+  out
+}
+
+// ---- Tree Mutation API -----------------------------------------------------
+
+private fun xmlIsAncestor(store: &VmXmlStore, maybeAnc: U32, nodeId: U32): Bool {
+  var cur = nodeId
+  var steps = XML_MAX_DEPTH
+  while (cur != XML_NO_NODE && steps > 0u32 && xmlNodeValid(store, cur)) decreases (steps) {
+    if (cur == maybeAnc) { return true }
+    cur = store.nodes[cur.toU64()].parentId
+    steps = steps - 1u32
+  }
+  false
+}
+
+private fun xmlDetachFromParent(store: &mut VmXmlStore, childId: U32) {
+  if (!xmlNodeValid(store, childId)) { return }
+  val oldParent = store.nodes[childId.toU64()].parentId
+  if (oldParent != XML_NO_NODE && xmlNodeValid(store, oldParent)) {
+    val pu = oldParent.toU64()
+    val n = store.nodes[pu].children.len
+    var found = n
+    for (i in 0u64 until n) {
+      if (store.nodes[pu].children[i] == childId) { found = i; break }
+    }
+    if (found < n) {
+      for (i in found until n - 1u64) {
+        val nxt = store.nodes[pu].children[i + 1u64]
+        store.nodes[pu].children[i] = nxt
+      }
+      store.nodes[pu].children.truncate(n - 1u64)
+    }
+  }
+  val cleared = store.nodes[childId.toU64()].share().copy(parentId = XML_NO_NODE)
+  store.nodes[childId.toU64()] = cleared
+}
+
+fun xmlAppendChild(store: &mut VmXmlStore, parentId: U32, childId: U32): Bool {
+  if (!xmlNodeValid(store, parentId) || !xmlNodeValid(store, childId)) { return false }
+  if (store.nodes[parentId.toU64()].kind != XML_NODE_ELEMENT) { return false }
+  if (xmlIsAncestor(store, childId, parentId)) { return false }
+  xmlDetachFromParent(store, childId)
+  store.nodes[parentId.toU64()].children.push(childId)
+  val upd = store.nodes[childId.toU64()].share().copy(parentId = parentId)
+  store.nodes[childId.toU64()] = upd
+  true
+}
+
+fun xmlPrependChild(store: &mut VmXmlStore, parentId: U32, childId: U32): Bool {
+  if (!xmlNodeValid(store, parentId) || !xmlNodeValid(store, childId)) { return false }
+  if (store.nodes[parentId.toU64()].kind != XML_NODE_ELEMENT) { return false }
+  if (xmlIsAncestor(store, childId, parentId)) { return false }
+  xmlDetachFromParent(store, childId)
+  val pu = parentId.toU64()
+  val n = store.nodes[pu].children.len
+  store.nodes[pu].children.push(childId)
+  var i = n
+  while (i > 0u64) decreases (i) {
+    val prev = store.nodes[pu].children[i - 1u64]
+    store.nodes[pu].children[i] = prev
+    i = i - 1u64
+  }
+  store.nodes[pu].children[0u64] = childId
+  val upd = store.nodes[childId.toU64()].share().copy(parentId = parentId)
+  store.nodes[childId.toU64()] = upd
+  true
+}
+
+fun xmlRemoveChildAt(store: &mut VmXmlStore, parentId: U32, idx: U32): U32 {
+  if (!xmlNodeValid(store, parentId)) { return XML_NO_NODE }
+  val pu = parentId.toU64()
+  val n = store.nodes[pu].children.len
+  val iu = idx.toU64()
+  if (iu >= n) { return XML_NO_NODE }
+  val removed = store.nodes[pu].children[iu]
+  for (i in iu until n - 1u64) {
+    val nxt = store.nodes[pu].children[i + 1u64]
+    store.nodes[pu].children[i] = nxt
+  }
+  store.nodes[pu].children.truncate(n - 1u64)
+  if (xmlNodeValid(store, removed)) {
+    val upd = store.nodes[removed.toU64()].share().copy(parentId = XML_NO_NODE)
+    store.nodes[removed.toU64()] = upd
+  }
+  removed
+}
+
+fun xmlRemoveChild(store: &mut VmXmlStore, parentId: U32, childId: U32): Bool {
+  if (!xmlNodeValid(store, parentId)) { return false }
+  val pu = parentId.toU64()
+  val n = store.nodes[pu].children.len
+  for (i in 0u64 until n) {
+    if (store.nodes[pu].children[i] == childId) {
+      val _r = xmlRemoveChildAt(store, parentId, i.truncU32())
+      return true
+    }
+  }
+  false
+}
+
+fun xmlSetText(store: &mut VmXmlStore, nodeId: U32, textVal: &String) {
+  if (!xmlNodeValid(store, nodeId)) { return }
+  val u = nodeId.toU64()
+  val k = store.nodes[u].kind
+  if (k != XML_NODE_ELEMENT) {
+    val upd = store.nodes[u].share().copy(textVal = textVal.share())
+    store.nodes[u] = upd
+    return
+  }
+  // Detach existing children and set single text child (if non-empty)
+  val oldLen = store.nodes[u].children.len
+  for (i in 0u64 until oldLen) {
+    val cid = store.nodes[u].children[i]
+    if (xmlNodeValid(store, cid)) {
+      val cUpd = store.nodes[cid.toU64()].share().copy(parentId = XML_NO_NODE)
+      store.nodes[cid.toU64()] = cUpd
+    }
+  }
+  store.nodes[u].children.clear()
+  if (textVal.utf8.len > 0u64) {
+    val tid = xmlAllocNode(store, XML_NODE_TEXT, nodeId, "", "", "", textVal)
+    if (tid != XML_NO_NODE) {
+      store.nodes[u].children.push(tid)
+    }
+  }
+}
+
+// E4X `parent.tagName = text`: updates first matching child element or creates one.
+fun xmlSetChildText(store: &mut VmXmlStore, parentId: U32, tagName: &String, textVal: &String): U32 {
+  if (!xmlNodeValid(store, parentId)) { return XML_NO_NODE }
+  val pu = parentId.toU64()
+  if (store.nodes[pu].kind != XML_NODE_ELEMENT) { return XML_NO_NODE }
+  val n = store.nodes[pu].children.len
+  for (i in 0u64 until n) {
+    val cid = store.nodes[pu].children[i]
+    if (xmlNodeMatchesFilter(store, cid, tagName)) {
+      xmlSetText(store, cid, textVal)
+      return cid
+    }
+  }
+  val created = xmlNewElement(store, tagName)
+  if (created == XML_NO_NODE) { return XML_NO_NODE }
+  val _ok = xmlAppendChild(store, parentId, created)
+  xmlSetText(store, created, textVal)
+  created
+}
+
+private fun xmlCloneRec(store: &mut VmXmlStore, nodeId: U32, deep: Bool, depth: U32): U32 decreases (depth) {
+  if (depth == 0u32 || !xmlNodeValid(store, nodeId)) { return XML_NO_NODE }
+  val src = store.nodes[nodeId.toU64()].share()
+  val copyId = xmlAllocNode(store, src.kind, XML_NO_NODE, src.name, src.prefix, src.nsUri, src.textVal)
+  if (copyId == XML_NO_NODE) { return XML_NO_NODE }
+  val cu = copyId.toU64()
+  for (i in 0u64 until src.attrs.len) {
+    val a = src.attrs[i].share()
+    store.nodes[cu].attrs.push(VmXmlAttr(a.name.share(), a.nsUri.share(), a.value.share()))
+  }
+  if (deep) {
+    for (i in 0u64 until src.children.len) {
+      val cc = xmlCloneRec(store, src.children[i], true, depth - 1u32)
+      if (cc != XML_NO_NODE) {
+        val _ok = xmlAppendChild(store, copyId, cc)
+      }
+    }
+  }
+  copyId
+}
+
+fun xmlCloneNode(store: &mut VmXmlStore, nodeId: U32, deep: Bool): U32 =
+  xmlCloneRec(store, nodeId, deep, XML_MAX_DEPTH)
+
+// ---- E4X XMLList Operations ------------------------------------------------
+
+fun xmlListChildren(store: &VmXmlStore, list: &Buf<U32>, nameFilter: &String): Buf<U32> {
+  var out = Buf<U32>()
+  for (i in 0u64 until list.len) {
+    val sub = xmlElements(store, list[i], nameFilter)
+    for (j in 0u64 until sub.len) {
+      out.push(sub[j])
+    }
+  }
+  out
+}
+
+fun xmlListDescendants(store: &VmXmlStore, list: &Buf<U32>, nameFilter: &String): Buf<U32> {
+  var out = Buf<U32>()
+  for (i in 0u64 until list.len) {
+    val sub = xmlDescendants(store, list[i], nameFilter)
+    for (j in 0u64 until sub.len) {
+      out.push(sub[j])
+    }
+  }
+  out
+}
+
+fun xmlListAttr(store: &VmXmlStore, list: &Buf<U32>, attrName: &String): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until list.len) {
+    val av = xmlGetAttr(store, list[i], attrName)
+    if (av != null) {
+      out.push(av)
+    }
+  }
+  out
+}
+
+fun xmlListToXmlString(store: &VmXmlStore, list: &Buf<U32>): String {
+  var out = Buf<U8>()
+  var emitted = false
+  for (i in 0u64 until list.len) {
+    val nid = list[i]
+    if (xmlNodeValid(store, nid)) {
+      if (emitted) { out.push(10u8) } // '\n'
+      xmlSerializeRec(store, nid, out, XML_MAX_DEPTH)
+      emitted = true
+    }
+  }
+  xmlBufToString(out)
+}
+
+fun xmlListToString(store: &VmXmlStore, list: &Buf<U32>): String {
+  if (list.len == 0u64) { return "" }
+  // Per ECMA-357 §10.1.2: if every item has simple content, concatenate their
+  // string values (skipping comments/PIs); otherwise return `toXMLString()`.
+  var allSimple = true
+  var elemCount = 0u32
+  for (i in 0u64 until list.len) {
+    val nid = list[i]
+    if (xmlNodeValid(store, nid)) {
+      val k = store.nodes[nid.toU64()].kind
+      if (k == XML_NODE_ELEMENT) {
+        elemCount = elemCount + 1u32
+        if (!xmlHasSimpleContent(store, nid)) {
+          allSimple = false
+          break
+        }
+      }
+    }
+  }
+  if (allSimple && elemCount <= 1u32) {
+    var out = Buf<U8>()
+    for (i in 0u64 until list.len) {
+      val nid = list[i]
+      if (xmlNodeValid(store, nid)) {
+        val k = store.nodes[nid.toU64()].kind
+        if (k != XML_NODE_COMMENT && k != XML_NODE_PI) {
+          xmlBufPushStr(out, xmlToString(store, nid))
+        }
+      }
+    }
+    return xmlBufToString(out)
+  }
+  xmlListToXmlString(store, list)
+}

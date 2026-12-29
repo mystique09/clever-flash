@@ -1,0 +1,853 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import std.math.*
+
+// ============================================================================
+// CleverFlash — Dynamic ActionScript Graphics -> Loop-Blinn Compiler
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Supports BOTH AVM1 (`MovieClip.beginFill`, `beginGradientFill`, `lineStyle`,
+// `moveTo`, `lineTo`, `curveTo`, `endFill`, `clear`) AND AVM2 (`Graphics.*`
+// including `beginBitmapFill`, `drawRect`, `drawRoundRect`,
+// `drawRoundRectComplex`, `drawCircle`, `drawEllipse`).
+//
+// Compiles directly into standard `CompiledShape` (Loop-Blinn quadratic Bezier
+// fill batches + adaptive stroke batches) so procedural AS2/AS3 drawings render
+// identically on Desktop D3D11 and Browser WebGL2 with 4x MSAA!
+// ============================================================================
+
+// ---- Color / Math Helpers --------------------------------------------------
+
+private fun gfxRgbaFromRgbAlpha(rgb: U32, alphaIn: F32): SwfRgba {
+  val clamped = if (alphaIn <= 0.0f32) { 0.0f32 } else if (alphaIn >= 1.0f32) { 1.0f32 } else { alphaIn }
+  val a = (clamped * 255.0f32 + 0.5f32).truncI32()
+  val r = ((rgb >> 16u32) & 0xFFu32).truncU8()
+  val g = ((rgb >> 8u32) & 0xFFu32).truncU8()
+  val b = (rgb & 0xFFu32).truncU8()
+  SwfRgba(r, g, b, clampU8I32(a))
+}
+
+private fun gfxAbsF32(v: F32): F32 = if (v < 0.0f32) { 0.0f32 - v } else { v }
+private fun gfxMinF32(a: F32, b: F32): F32 = if (a < b) { a } else { b }
+private fun gfxMaxF32(a: F32, b: F32): F32 = if (a > b) { a } else { b }
+
+private fun gfxValid(heap: &VmHeap, gfxId: U32): Bool {
+  val u = gfxId.toU64()
+  u < heap.graphics.len && heap.graphics[u].alive
+}
+
+private fun gfxMarkDirty(heap: &mut VmHeap, gfxId: U32) {
+  val u = gfxId.toU64()
+  val nextVer = heap.graphics[u].version +% 1u32
+  val updated = heap.graphics[u].share().copy(dirty = true, version = nextVer)
+  heap.graphics[u] = updated
+}
+
+fun vmGfxIsDirty(heap: &VmHeap, gfxId: U32): Bool {
+  if (!gfxValid(heap, gfxId)) { return false }
+  heap.graphics[gfxId.toU64()].dirty
+}
+
+fun vmGfxClearDirty(heap: &mut VmHeap, gfxId: U32) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  val updated = heap.graphics[u].share().copy(dirty = false)
+  heap.graphics[u] = updated
+}
+
+fun vmGfxVersion(heap: &VmHeap, gfxId: U32): U32 {
+  if (!gfxValid(heap, gfxId)) { return 0u32 }
+  heap.graphics[gfxId.toU64()].version
+}
+
+// ---- Drawing Command Recording API (AVM1 + AVM2) ---------------------------
+
+fun vmGfxClear(heap: &mut VmHeap, gfxId: U32) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  val nextVer = heap.graphics[u].version +% 1u32
+  heap.graphics[u] = VmGraphicsState(
+    true, true, nextVer, 0.0f32, 0.0f32, false, false,
+    Buf<SwfFillStyle>(), Buf<SwfLineStyle>(), Buf<VmGfxCmd>()
+  )
+}
+
+fun vmGfxBeginFill(heap: &mut VmHeap, gfxId: U32, rgb: U32, alpha: F32) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  val col = gfxRgbaFromRgbAlpha(rgb, alpha)
+  val styleIdx = heap.graphics[u].fillStyles.len.truncU32()
+  heap.graphics[u].fillStyles.push(
+    SwfFillStyle(FILL_SOLID, SPREAD_PAD, col, affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false)
+  )
+  heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_BEGIN_FILL, styleIdx, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  val updated = heap.graphics[u].share().copy(hasFill = true)
+  heap.graphics[u] = updated
+  gfxMarkDirty(heap, gfxId)
+}
+
+fun vmGfxBeginGradientFill(
+  heap: &mut VmHeap,
+  gfxId: U32,
+  isRadial: Bool,
+  colors: &Buf<U32>,
+  alphas: &Buf<F32>,
+  ratios: &Buf<U8>,
+  matrix: Affine2D,
+  spread: U8,
+  focalPointIn: F32
+) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  var stops = Buf<SwfGradStop>()
+  val n = colors.len
+  for (i in 0u64 until n) {
+    val al = if (i < alphas.len) { alphas[i] } else { 1.0f32 }
+    val rt = if (i < ratios.len) { ratios[i] } else {
+      if (n <= 1u64) { 0u8 } else { ((i * 255u64) / (n - 1u64)).truncU8() }
+    }
+    stops.push(SwfGradStop(rt, gfxRgbaFromRgbAlpha(colors[i], al)))
+  }
+  var fp = focalPointIn
+  if (fp > 0.98f32) { fp = 0.98f32 }
+  if (fp < -0.98f32) { fp = -0.98f32 }
+  val kind = if (!isRadial) {
+    FILL_LINEAR_GRAD
+  } else if (gfxAbsF32(fp) > 0.001f32) {
+    FILL_FOCAL_GRAD
+  } else {
+    FILL_RADIAL_GRAD
+  }
+  val fallback = if (stops.len > 0u64) { stops[0u64].color } else { SwfRgba(128u8, 128u8, 128u8, 255u8) }
+  val styleIdx = heap.graphics[u].fillStyles.len.truncU32()
+  heap.graphics[u].fillStyles.push(SwfFillStyle(kind, spread, fallback, matrix, stops, fp, 0u16, false))
+  heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_BEGIN_GRAD_FILL, styleIdx, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  val updated = heap.graphics[u].share().copy(hasFill = true)
+  heap.graphics[u] = updated
+  gfxMarkDirty(heap, gfxId)
+}
+
+fun vmGfxBeginBitmapFill(
+  heap: &mut VmHeap,
+  gfxId: U32,
+  bitmapId: U16,
+  matrix: Affine2D,
+  repeat: Bool
+) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  // Scale linear part by 20.0 to match SWF bitmap MATRIX convention (bitmap px -> twips)
+  val swfMat = Affine2D(
+    matrix.a * 20.0f32, matrix.b * 20.0f32,
+    matrix.c * 20.0f32, matrix.d * 20.0f32,
+    matrix.tx, matrix.ty
+  )
+  val styleIdx = heap.graphics[u].fillStyles.len.truncU32()
+  heap.graphics[u].fillStyles.push(
+    SwfFillStyle(FILL_BITMAP, SPREAD_PAD, SwfRgba(255u8, 255u8, 255u8, 255u8), swfMat, Buf<SwfGradStop>(), 0.0f32, bitmapId, !repeat)
+  )
+  heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_BEGIN_BITMAP_FILL, styleIdx, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  val updated = heap.graphics[u].share().copy(hasFill = true)
+  heap.graphics[u] = updated
+  gfxMarkDirty(heap, gfxId)
+}
+
+fun vmGfxEndFill(heap: &mut VmHeap, gfxId: U32) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_END_FILL, NO_HANDLE, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  val updated = heap.graphics[u].share().copy(hasFill = false)
+  heap.graphics[u] = updated
+  gfxMarkDirty(heap, gfxId)
+}
+
+fun vmGfxLineStyle(
+  heap: &mut VmHeap,
+  gfxId: U32,
+  thickness: F32,
+  rgb: U32,
+  alpha: F32,
+  enabled: Bool
+) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  if (!enabled || thickness != thickness || thickness < 0.0f32) {
+    heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_LINE_STYLE, NO_HANDLE, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    val updated = heap.graphics[u].share().copy(hasStroke = false)
+    heap.graphics[u] = updated
+    gfxMarkDirty(heap, gfxId)
+    return
+  }
+  val widthPx = if (thickness < 0.75f32) { 1.0f32 } else { thickness }
+  val col = gfxRgbaFromRgbAlpha(rgb, alpha)
+  val styleIdx = heap.graphics[u].lineStyles.len.truncU32()
+  heap.graphics[u].lineStyles.push(SwfLineStyle(widthPx, col))
+  heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_LINE_STYLE, styleIdx, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  val updated = heap.graphics[u].share().copy(hasStroke = true)
+  heap.graphics[u] = updated
+  gfxMarkDirty(heap, gfxId)
+}
+
+fun vmGfxMoveTo(heap: &mut VmHeap, gfxId: U32, x: F32, y: F32) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_MOVE_TO, 0u32, x, y, 0.0f32, 0.0f32))
+  val updated = heap.graphics[u].share().copy(penX = x, penY = y)
+  heap.graphics[u] = updated
+  gfxMarkDirty(heap, gfxId)
+}
+
+fun vmGfxLineTo(heap: &mut VmHeap, gfxId: U32, x: F32, y: F32) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_LINE_TO, 0u32, x, y, 0.0f32, 0.0f32))
+  val updated = heap.graphics[u].share().copy(penX = x, penY = y)
+  heap.graphics[u] = updated
+  gfxMarkDirty(heap, gfxId)
+}
+
+fun vmGfxCurveTo(heap: &mut VmHeap, gfxId: U32, cx: F32, cy: F32, ax: F32, ay: F32) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_CURVE_TO, 0u32, cx, cy, ax, ay))
+  val updated = heap.graphics[u].share().copy(penX = ax, penY = ay)
+  heap.graphics[u] = updated
+  gfxMarkDirty(heap, gfxId)
+}
+
+// Subdivides a cubic Bezier (p0, c1, c2, p3) into two smooth quadratic Beziers via midpoint split.
+fun vmGfxCubicCurveTo(
+  heap: &mut VmHeap,
+  gfxId: U32,
+  c1x: F32, c1y: F32,
+  c2x: F32, c2y: F32,
+  ax: F32, ay: F32
+) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  val p0x = heap.graphics[u].penX
+  val p0y = heap.graphics[u].penY
+  // Split cubic at t = 0.5 via De Casteljau
+  val m01x = (p0x + c1x) * 0.5f32; val m01y = (p0y + c1y) * 0.5f32
+  val m12x = (c1x + c2x) * 0.5f32; val m12y = (c1y + c2y) * 0.5f32
+  val m23x = (c2x + ax) * 0.5f32;  val m23y = (c2y + ay) * 0.5f32
+  val q01x = (m01x + m12x) * 0.5f32; val q01y = (m01y + m12y) * 0.5f32
+  val q12x = (m12x + m23x) * 0.5f32; val q12y = (m12y + m23y) * 0.5f32
+  val midx = (q01x + q12x) * 0.5f32; val midy = (q01y + q12y) * 0.5f32
+  // Quadratic control points for each half: C = (3*(B1 + B2) - (B0 + B3)) / 4
+  val qc0x = (3.0f32 * (m01x + q01x) - (p0x + midx)) * 0.25f32
+  val qc0y = (3.0f32 * (m01y + q01y) - (p0y + midy)) * 0.25f32
+  val qc1x = (3.0f32 * (q12x + m23x) - (midx + ax)) * 0.25f32
+  val qc1y = (3.0f32 * (q12y + m23y) - (midy + ay)) * 0.25f32
+  vmGfxCurveTo(heap, gfxId, qc0x, qc0y, midx, midy)
+  vmGfxCurveTo(heap, gfxId, qc1x, qc1y, ax, ay)
+}
+
+// AS3 `Graphics.drawPath(commands, data, winding)`
+// Commands: 0=NO_OP, 1=MOVE_TO, 2=LINE_TO, 3=CURVE_TO, 4=WIDE_MOVE_TO, 5=WIDE_LINE_TO, 6=CUBIC_CURVE_TO
+fun vmGfxDrawPath(
+  heap: &mut VmHeap,
+  gfxId: U32,
+  commands: &Buf<I32>,
+  pathData: &Buf<F32>,
+  windingNonZero: Bool
+) {
+  if (!gfxValid(heap, gfxId)) { return }
+  val u = gfxId.toU64()
+  if (windingNonZero) {
+    heap.graphics[u].cmds.push(VmGfxCmd(GFX_CMD_SET_WINDING, 1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  }
+  var di = 0u64
+  for (ci in 0u64 until commands.len) {
+    val cmd = commands[ci]
+    if (cmd == 0i32) {
+      // NO_OP
+    } else if (cmd == 1i32) {
+      if (di + 2u64 <= pathData.len) {
+        vmGfxMoveTo(heap, gfxId, pathData[di], pathData[di + 1u64])
+        di = di + 2u64
+      }
+    } else if (cmd == 2i32) {
+      if (di + 2u64 <= pathData.len) {
+        vmGfxLineTo(heap, gfxId, pathData[di], pathData[di + 1u64])
+        di = di + 2u64
+      }
+    } else if (cmd == 3i32) {
+      if (di + 4u64 <= pathData.len) {
+        vmGfxCurveTo(heap, gfxId, pathData[di], pathData[di + 1u64], pathData[di + 2u64], pathData[di + 3u64])
+        di = di + 4u64
+      }
+    } else if (cmd == 4i32) {
+      if (di + 4u64 <= pathData.len) {
+        vmGfxMoveTo(heap, gfxId, pathData[di + 2u64], pathData[di + 3u64])
+        di = di + 4u64
+      }
+    } else if (cmd == 5i32) {
+      if (di + 4u64 <= pathData.len) {
+        vmGfxLineTo(heap, gfxId, pathData[di + 2u64], pathData[di + 3u64])
+        di = di + 4u64
+      }
+    } else if (cmd == 6i32) {
+      if (di + 6u64 <= pathData.len) {
+        vmGfxCubicCurveTo(
+          heap, gfxId,
+          pathData[di], pathData[di + 1u64],
+          pathData[di + 2u64], pathData[di + 3u64],
+          pathData[di + 4u64], pathData[di + 5u64]
+        )
+        di = di + 6u64
+      }
+    }
+  }
+}
+
+// AS3 `Graphics.drawTriangles(vertices, indices, uvtData, culling)`
+// culling: 0=NONE, 1=POSITIVE, 2=NEGATIVE
+fun vmGfxDrawTriangles(
+  heap: &mut VmHeap,
+  gfxId: U32,
+  verts: &Buf<F32>,
+  indices: &Buf<I32>,
+  _uvtData: &Buf<F32>,
+  culling: U8
+) {
+  if (!gfxValid(heap, gfxId) || verts.len < 6u64) { return }
+  val vertCount = verts.len / 2u64
+  val triCount = if (indices.len >= 3u64) { indices.len / 3u64 } else { vertCount / 3u64 }
+  for (ti in 0u64 until triCount) {
+    val idx0 = if (indices.len >= 3u64) { indices[ti * 3u64] } else { (ti * 3u64).truncI32() }
+    val idx1 = if (indices.len >= 3u64) { indices[ti * 3u64 + 1u64] } else { (ti * 3u64 + 1u64).truncI32() }
+    val idx2 = if (indices.len >= 3u64) { indices[ti * 3u64 + 2u64] } else { (ti * 3u64 + 2u64).truncI32() }
+    if (idx0 >= 0i32 && idx1 >= 0i32 && idx2 >= 0i32) {
+      val u0 = idx0.truncU32().toU64()
+      val u1 = idx1.truncU32().toU64()
+      val u2 = idx2.truncU32().toU64()
+      if (u0 < vertCount && u1 < vertCount && u2 < vertCount) {
+        val x0 = verts[u0 * 2u64]; val y0 = verts[u0 * 2u64 + 1u64]
+        val x1 = verts[u1 * 2u64]; val y1 = verts[u1 * 2u64 + 1u64]
+        val x2 = verts[u2 * 2u64]; val y2 = verts[u2 * 2u64 + 1u64]
+        val cross = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        val culled = (culling == 1u8 && cross > 0.0f32) || (culling == 2u8 && cross < 0.0f32)
+        if (!culled) {
+          vmGfxMoveTo(heap, gfxId, x0, y0)
+          vmGfxLineTo(heap, gfxId, x1, y1)
+          vmGfxLineTo(heap, gfxId, x2, y2)
+          vmGfxLineTo(heap, gfxId, x0, y0)
+        }
+      }
+    }
+  }
+}
+
+fun vmGfxCopyFrom(heap: &mut VmHeap, dstGfxId: U32, srcGfxId: U32) {
+  if (!gfxValid(heap, dstGfxId) || !gfxValid(heap, srcGfxId)) { return }
+  val su = srcGfxId.toU64()
+  val du = dstGfxId.toU64()
+  val nextVer = heap.graphics[du].version +% 1u32
+  val src = heap.graphics[su].share()
+  heap.graphics[du] = VmGraphicsState(
+    true, true, nextVer, src.penX, src.penY, src.hasFill, src.hasStroke,
+    src.fillStyles.share(), src.lineStyles.share(), src.cmds.share()
+  )
+}
+
+// ---- High-Level AS3 Shape Primitives ---------------------------------------
+
+fun vmGfxDrawRect(heap: &mut VmHeap, gfxId: U32, x: F32, y: F32, w: F32, h: F32) {
+  if (!gfxValid(heap, gfxId) || w == 0.0f32 || h == 0.0f32) { return }
+  vmGfxMoveTo(heap, gfxId, x, y)
+  vmGfxLineTo(heap, gfxId, x + w, y)
+  vmGfxLineTo(heap, gfxId, x + w, y + h)
+  vmGfxLineTo(heap, gfxId, x, y + h)
+  vmGfxLineTo(heap, gfxId, x, y)
+}
+
+fun vmGfxDrawRoundRectComplex(
+  heap: &mut VmHeap,
+  gfxId: U32,
+  x: F32,
+  y: F32,
+  w: F32,
+  h: F32,
+  tlIn: F32,
+  trIn: F32,
+  blIn: F32,
+  brIn: F32
+) {
+  if (!gfxValid(heap, gfxId) || w == 0.0f32 || h == 0.0f32) { return }
+  val x0 = if (w >= 0.0f32) { x } else { x + w }
+  val y0 = if (h >= 0.0f32) { y } else { y + h }
+  val aw = gfxAbsF32(w)
+  val ah = gfxAbsF32(h)
+  val x1 = x0 + aw
+  val y1 = y0 + ah
+  val maxR = gfxMinF32(aw, ah) * 0.5f32
+  val tl = gfxMinF32(gfxMaxF32(tlIn, 0.0f32), maxR)
+  val tr = gfxMinF32(gfxMaxF32(trIn, 0.0f32), maxR)
+  val bl = gfxMinF32(gfxMaxF32(blIn, 0.0f32), maxR)
+  val br = gfxMinF32(gfxMaxF32(brIn, 0.0f32), maxR)
+
+  vmGfxMoveTo(heap, gfxId, x0 + tl, y0)
+  vmGfxLineTo(heap, gfxId, x1 - tr, y0)
+  if (tr > 0.0f32) { vmGfxCurveTo(heap, gfxId, x1, y0, x1, y0 + tr) }
+  vmGfxLineTo(heap, gfxId, x1, y1 - br)
+  if (br > 0.0f32) { vmGfxCurveTo(heap, gfxId, x1, y1, x1 - br, y1) }
+  vmGfxLineTo(heap, gfxId, x0 + bl, y1)
+  if (bl > 0.0f32) { vmGfxCurveTo(heap, gfxId, x0, y1, x0, y1 - bl) }
+  vmGfxLineTo(heap, gfxId, x0, y0 + tl)
+  if (tl > 0.0f32) { vmGfxCurveTo(heap, gfxId, x0, y0, x0 + tl, y0) }
+}
+
+fun vmGfxDrawRoundRect(
+  heap: &mut VmHeap,
+  gfxId: U32,
+  x: F32,
+  y: F32,
+  w: F32,
+  h: F32,
+  ellipseW: F32,
+  ellipseHIn: F32
+) {
+  if (!gfxValid(heap, gfxId) || w == 0.0f32 || h == 0.0f32) { return }
+  val x0 = if (w >= 0.0f32) { x } else { x + w }
+  val y0 = if (h >= 0.0f32) { y } else { y + h }
+  val aw = gfxAbsF32(w)
+  val ah = gfxAbsF32(h)
+  val x1 = x0 + aw
+  val y1 = y0 + ah
+  val eh = if (ellipseHIn != ellipseHIn || ellipseHIn <= 0.0f32) { ellipseW } else { ellipseHIn }
+  val rx = gfxMinF32(gfxMaxF32(ellipseW * 0.5f32, 0.0f32), aw * 0.5f32)
+  val ry = gfxMinF32(gfxMaxF32(eh * 0.5f32, 0.0f32), ah * 0.5f32)
+  if (rx <= 0.0f32 || ry <= 0.0f32) {
+    vmGfxDrawRect(heap, gfxId, x0, y0, aw, ah)
+    return
+  }
+  vmGfxMoveTo(heap, gfxId, x0 + rx, y0)
+  vmGfxLineTo(heap, gfxId, x1 - rx, y0)
+  vmGfxCurveTo(heap, gfxId, x1, y0, x1, y0 + ry)
+  vmGfxLineTo(heap, gfxId, x1, y1 - ry)
+  vmGfxCurveTo(heap, gfxId, x1, y1, x1 - rx, y1)
+  vmGfxLineTo(heap, gfxId, x0 + rx, y1)
+  vmGfxCurveTo(heap, gfxId, x0, y1, x0, y1 - ry)
+  vmGfxLineTo(heap, gfxId, x0, y0 + ry)
+  vmGfxCurveTo(heap, gfxId, x0, y0, x0 + rx, y0)
+}
+
+// Emits an exact 8-arc quadratic Bezier ellipse (Loop-Blinn native!).
+fun vmGfxDrawEllipse(heap: &mut VmHeap, gfxId: U32, x: F32, y: F32, w: F32, h: F32) {
+  if (!gfxValid(heap, gfxId) || w == 0.0f32 || h == 0.0f32) { return }
+  val rx = gfxAbsF32(w) * 0.5f32
+  val ry = gfxAbsF32(h) * 0.5f32
+  val cx = x + w * 0.5f32
+  val cy = y + h * 0.5f32
+  val pi4 = 0.78539816f32
+  val invCosPi8 = 1.0f32 / (0.39269908f32).cos() // 1 / cos(pi/8) = 1.0823922
+  val crx = rx * invCosPi8
+  val cry = ry * invCosPi8
+
+  vmGfxMoveTo(heap, gfxId, cx + rx, cy)
+  for (i in 0u32 until 8u32) {
+    val a0 = i.toF32() * pi4
+    val a1 = (i + 1u32).toF32() * pi4
+    val midA = (a0 + a1) * 0.5f32
+    val ctrlX = cx + midA.cos() * crx
+    val ctrlY = cy + midA.sin() * cry
+    val endX = cx + a1.cos() * rx
+    val endY = cy + a1.sin() * ry
+    vmGfxCurveTo(heap, gfxId, ctrlX, ctrlY, endX, endY)
+  }
+}
+
+fun vmGfxDrawCircle(heap: &mut VmHeap, gfxId: U32, cx: F32, cy: F32, radius: F32) {
+  val r = gfxAbsF32(radius)
+  if (r <= 0.0f32) { return }
+  vmGfxDrawEllipse(heap, gfxId, cx - r, cy - r, r * 2.0f32, r * 2.0f32)
+}
+
+// ---- Loop-Blinn `CompiledShape` Compiler -----------------------------------
+
+private data GfxEdgeF32(
+  val x0: F32,
+  val y0: F32,
+  val cx: F32,
+  val cy: F32,
+  val x1: F32,
+  val y1: F32,
+  val isCurve: Bool
+)
+
+private fun gfxPushV4(v: &mut Buf<F32>, x: F32, y: F32, u: F32, w: F32) {
+  v.push(x); v.push(y); v.push(u); v.push(w)
+}
+
+private fun gfxPushV2(v: &mut Buf<F32>, x: F32, y: F32) {
+  v.push(x); v.push(y)
+}
+
+private fun gfxComputeInvFillMatrix(fill: &SwfFillStyle): Affine2D {
+  if (fill.kind == FILL_SOLID) { return affineIdentity() }
+  if (fill.kind == FILL_BITMAP) {
+    val mPx = Affine2D(
+      fill.matrix.a / 20.0f32, fill.matrix.b / 20.0f32,
+      fill.matrix.c / 20.0f32, fill.matrix.d / 20.0f32,
+      fill.matrix.tx, fill.matrix.ty
+    )
+    return affineInvert(mPx)
+  }
+  val s = 819.2f32
+  val mGrad = Affine2D(
+    fill.matrix.a * s, fill.matrix.b * s,
+    fill.matrix.c * s, fill.matrix.d * s,
+    fill.matrix.tx, fill.matrix.ty
+  )
+  affineInvert(mGrad)
+}
+
+private fun gfxCompileFillEdges(fill: SwfFillStyle, edges: &Buf<GfxEdgeF32>): CompiledFillBatch {
+  if (edges.len == 0u64) {
+    return CompiledFillBatch(fill, affineIdentity(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32, 0u32, Buf<F32>())
+  }
+  var minX = edges[0u64].x0
+  var maxX = minX
+  var minY = edges[0u64].y0
+  var maxY = minY
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    minX = gfxMinF32(minX, gfxMinF32(e.x0, e.x1))
+    maxX = gfxMaxF32(maxX, gfxMaxF32(e.x0, e.x1))
+    minY = gfxMinF32(minY, gfxMinF32(e.y0, e.y1))
+    maxY = gfxMaxF32(maxY, gfxMaxF32(e.y0, e.y1))
+    if (e.isCurve) {
+      minX = gfxMinF32(minX, e.cx)
+      maxX = gfxMaxF32(maxX, e.cx)
+      minY = gfxMinF32(minY, e.cy)
+      maxY = gfxMaxF32(maxY, e.cy)
+    }
+  }
+
+  val ox = minX
+  val oy = minY
+  var verts = Buf<F32>()
+  var tris = 0u32
+  var curves = 0u32
+
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    // 1. Chord fan triangle (O, P0, P1) with UV (0, 1) -> u^2 - v = -1 < 0
+    gfxPushV4(verts, ox, oy, 0.0f32, 1.0f32)
+    gfxPushV4(verts, e.x0, e.y0, 0.0f32, 1.0f32)
+    gfxPushV4(verts, e.x1, e.y1, 0.0f32, 1.0f32)
+    tris = tris + 1u32
+
+    // 2. Exact Loop-Blinn quadratic Bezier lens triangle (P0, Pc, P1)
+    if (e.isCurve) {
+      gfxPushV4(verts, e.x0, e.y0, 0.0f32, 0.0f32)
+      gfxPushV4(verts, e.cx, e.cy, 0.5f32, 0.0f32)
+      gfxPushV4(verts, e.x1, e.y1, 1.0f32, 1.0f32)
+      tris = tris + 1u32
+      curves = curves + 1u32
+    }
+  }
+
+  val invMat = gfxComputeInvFillMatrix(fill)
+  CompiledFillBatch(
+    fill, invMat,
+    minX - 1.5f32, minY - 1.5f32, maxX + 1.5f32, maxY + 1.5f32,
+    tris, curves, verts
+  )
+}
+
+private fun gfxEmitStrokeSeg(
+  verts: &mut Buf<F32>,
+  tris: &mut U32,
+  x0: F32,
+  y0: F32,
+  x1: F32,
+  y1: F32,
+  halfW: F32
+) {
+  val dx = x1 - x0
+  val dy = y1 - y0
+  val lenSq = dx * dx + dy * dy
+  if (lenSq < 0.000001f32) { return }
+  val invLen = 1.0f32 / lenSq.sqrt()
+  val nx = (0.0f32 - dy) * invLen * halfW
+  val ny = dx * invLen * halfW
+  val tx = dx * invLen * halfW * 0.35f32
+  val ty = dy * invLen * halfW * 0.35f32
+
+  val ax = x0 + nx; val ay = y0 + ny
+  val bx = x0 - nx; val by = y0 - ny
+  val cx = x1 - nx; val cy = y1 - ny
+  val dxp = x1 + nx; val dyp = y1 + ny
+
+  gfxPushV2(verts, ax, ay); gfxPushV2(verts, bx, by); gfxPushV2(verts, cx, cy)
+  gfxPushV2(verts, ax, ay); gfxPushV2(verts, cx, cy); gfxPushV2(verts, dxp, dyp)
+  tris = tris + 2u32
+
+  if (halfW >= 0.9f32) {
+    gfxPushV2(verts, ax, ay); gfxPushV2(verts, x0 - tx, y0 - ty); gfxPushV2(verts, bx, by)
+    gfxPushV2(verts, dxp, dyp); gfxPushV2(verts, cx, cy); gfxPushV2(verts, x1 + tx, y1 + ty)
+    tris = tris + 2u32
+  }
+}
+
+private fun gfxCompileStrokeEdges(
+  line: SwfLineStyle,
+  edges: &Buf<GfxEdgeF32>,
+  hasBounds: &mut Bool,
+  bMinX: &mut F32,
+  bMinY: &mut F32,
+  bMaxX: &mut F32,
+  bMaxY: &mut F32
+): CompiledStrokeBatch {
+  if (edges.len == 0u64 || line.color.a == 0u8) {
+    return CompiledStrokeBatch(line.color, line.widthPx, 0u32, Buf<F32>())
+  }
+  val halfW = line.widthPx * 0.5f32
+  var verts = Buf<F32>()
+  var tris = 0u32
+
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    val pad = halfW + 1.0f32
+    val ex0 = gfxMinF32(e.x0, e.x1) - pad
+    val ex1 = gfxMaxF32(e.x0, e.x1) + pad
+    val ey0 = gfxMinF32(e.y0, e.y1) - pad
+    val ey1 = gfxMaxF32(e.y0, e.y1) + pad
+    if (!hasBounds) {
+      bMinX = ex0; bMaxX = ex1; bMinY = ey0; bMaxY = ey1; hasBounds = true
+    } else {
+      bMinX = gfxMinF32(bMinX, ex0); bMaxX = gfxMaxF32(bMaxX, ex1)
+      bMinY = gfxMinF32(bMinY, ey0); bMaxY = gfxMaxF32(bMaxY, ey1)
+    }
+    if (!e.isCurve) {
+      gfxEmitStrokeSeg(verts, tris, e.x0, e.y0, e.x1, e.y1, halfW)
+    } else {
+      bMinX = gfxMinF32(bMinX, e.cx - pad); bMaxX = gfxMaxF32(bMaxX, e.cx + pad)
+      bMinY = gfxMinF32(bMinY, e.cy - pad); bMaxY = gfxMaxF32(bMaxY, e.cy + pad)
+      val mx = (e.x0 + e.x1) * 0.5f32
+      val my = (e.y0 + e.y1) * 0.5f32
+      val dev = gfxMaxF32(gfxAbsF32(e.cx - mx), gfxAbsF32(e.cy - my))
+      val steps = if (dev < 1.0f32) { 2u32 }
+                  else if (dev < 4.0f32) { 4u32 }
+                  else if (dev < 16.0f32) { 6u32 }
+                  else { 10u32 }
+      var px = e.x0
+      var py = e.y0
+      val invSteps = 1.0f32 / steps.toF32()
+      for (s in 1u32 until steps + 1u32) {
+        val t = s.toF32() * invSteps
+        val omt = 1.0f32 - t
+        val qx = omt * omt * e.x0 + 2.0f32 * omt * t * e.cx + t * t * e.x1
+        val qy = omt * omt * e.y0 + 2.0f32 * omt * t * e.cy + t * t * e.y1
+        gfxEmitStrokeSeg(verts, tris, px, py, qx, qy, halfW)
+        px = qx; py = qy
+      }
+    }
+  }
+  CompiledStrokeBatch(line.color, line.widthPx, tris, verts)
+}
+
+private fun gfxCloseSubpathIfOpen(
+  fillEdges: &mut Buf<GfxEdgeF32>,
+  fillActive: Bool,
+  subHasEdges: &mut Bool,
+  penX: F32,
+  penY: F32,
+  subStartX: F32,
+  subStartY: F32
+) {
+  if (fillActive && subHasEdges) {
+    val dx = gfxAbsF32(penX - subStartX)
+    val dy = gfxAbsF32(penY - subStartY)
+    if (dx > 0.0001f32 || dy > 0.0001f32) {
+      fillEdges.push(GfxEdgeF32(penX, penY, 0.0f32, 0.0f32, subStartX, subStartY, false))
+    }
+  }
+  subHasEdges = false
+}
+
+private fun gfxFlushCurrentFill(
+  g: &VmGraphicsState,
+  curFillIdx: U32,
+  fillEdges: &mut Buf<GfxEdgeF32>,
+  outFills: &mut Buf<CompiledFillBatch>,
+  totalTris: &mut U32,
+  totalCurves: &mut U32,
+  memBytes: &mut U64,
+  hasBounds: &mut Bool,
+  bMinX: &mut F32,
+  bMinY: &mut F32,
+  bMaxX: &mut F32,
+  bMaxY: &mut F32
+) {
+  if (curFillIdx != NO_HANDLE && curFillIdx.toU64() < g.fillStyles.len && fillEdges.len > 0u64) {
+    val batch = gfxCompileFillEdges(g.fillStyles[curFillIdx.toU64()].share(), fillEdges)
+    if (batch.triCount > 0u32) {
+      if (!hasBounds) {
+        bMinX = batch.minX; bMaxX = batch.maxX; bMinY = batch.minY; bMaxY = batch.maxY
+        hasBounds = true
+      } else {
+        bMinX = gfxMinF32(bMinX, batch.minX); bMaxX = gfxMaxF32(bMaxX, batch.maxX)
+        bMinY = gfxMinF32(bMinY, batch.minY); bMaxY = gfxMaxF32(bMaxY, batch.maxY)
+      }
+      totalTris = totalTris + batch.triCount
+      totalCurves = totalCurves + batch.curveCount
+      memBytes = memBytes + (batch.verts.len * 4u64) + 128u64
+      outFills.push(batch)
+    }
+  }
+  fillEdges.clear()
+}
+
+private fun gfxFlushCurrentStroke(
+  g: &VmGraphicsState,
+  curLineIdx: U32,
+  strokeEdges: &mut Buf<GfxEdgeF32>,
+  outStrokes: &mut Buf<CompiledStrokeBatch>,
+  totalTris: &mut U32,
+  memBytes: &mut U64,
+  hasBounds: &mut Bool,
+  bMinX: &mut F32,
+  bMinY: &mut F32,
+  bMaxX: &mut F32,
+  bMaxY: &mut F32
+) {
+  if (curLineIdx != NO_HANDLE && curLineIdx.toU64() < g.lineStyles.len && strokeEdges.len > 0u64) {
+    val sb = gfxCompileStrokeEdges(
+      g.lineStyles[curLineIdx.toU64()], strokeEdges,
+      hasBounds, bMinX, bMinY, bMaxX, bMaxY
+    )
+    if (sb.triCount > 0u32) {
+      totalTris = totalTris + sb.triCount
+      memBytes = memBytes + (sb.verts.len * 4u64) + 64u64
+      outStrokes.push(sb)
+    }
+  }
+  strokeEdges.clear()
+}
+
+// Compiles a `VmGraphicsState` into a GPU-ready Loop-Blinn `CompiledShape`.
+fun vmGfxCompileState(g: &VmGraphicsState, charId: U16): CompiledShape {
+  var layers = Buf<CompiledLayer>()
+  var curFills = Buf<CompiledFillBatch>()
+  var curStrokes = Buf<CompiledStrokeBatch>()
+  var fillEdges = Buf<GfxEdgeF32>()
+  var strokeEdges = Buf<GfxEdgeF32>()
+
+  var curFillIdx = NO_HANDLE
+  var curLineIdx = NO_HANDLE
+  var penX = 0.0f32
+  var penY = 0.0f32
+  var subStartX = 0.0f32
+  var subStartY = 0.0f32
+  var subHasEdges = false
+
+  var totalTris = 0u32
+  var totalCurves = 0u32
+  var memBytes = 128u64
+  var hasBounds = false
+  var bMinX = 0.0f32
+  var bMinY = 0.0f32
+  var bMaxX = 0.0f32
+  var bMaxY = 0.0f32
+  var usesNonZero = false
+
+  for (i in 0u64 until g.cmds.len) {
+    val cmd = g.cmds[i]
+    val op = cmd.op
+    if (op == GFX_CMD_SET_WINDING) {
+      if (cmd.styleIdx != 0u32) { usesNonZero = true }
+    } else if (op == GFX_CMD_BEGIN_FILL || op == GFX_CMD_BEGIN_GRAD_FILL || op == GFX_CMD_BEGIN_BITMAP_FILL) {
+      gfxCloseSubpathIfOpen(fillEdges, curFillIdx != NO_HANDLE, subHasEdges, penX, penY, subStartX, subStartY)
+      gfxFlushCurrentFill(
+        g, curFillIdx, fillEdges, curFills,
+        totalTris, totalCurves, memBytes, hasBounds, bMinX, bMinY, bMaxX, bMaxY
+      )
+      gfxFlushCurrentStroke(
+        g, curLineIdx, strokeEdges, curStrokes,
+        totalTris, memBytes, hasBounds, bMinX, bMinY, bMaxX, bMaxY
+      )
+      if (curFills.len > 0u64 || curStrokes.len > 0u64) {
+        layers.push(CompiledLayer(curFills, curStrokes))
+        curFills = Buf<CompiledFillBatch>()
+        curStrokes = Buf<CompiledStrokeBatch>()
+      }
+      curFillIdx = cmd.styleIdx
+      subStartX = penX
+      subStartY = penY
+      subHasEdges = false
+    } else if (op == GFX_CMD_END_FILL) {
+      gfxCloseSubpathIfOpen(fillEdges, curFillIdx != NO_HANDLE, subHasEdges, penX, penY, subStartX, subStartY)
+      gfxFlushCurrentFill(
+        g, curFillIdx, fillEdges, curFills,
+        totalTris, totalCurves, memBytes, hasBounds, bMinX, bMinY, bMaxX, bMaxY
+      )
+      gfxFlushCurrentStroke(
+        g, curLineIdx, strokeEdges, curStrokes,
+        totalTris, memBytes, hasBounds, bMinX, bMinY, bMaxX, bMaxY
+      )
+      if (curFills.len > 0u64 || curStrokes.len > 0u64) {
+        layers.push(CompiledLayer(curFills, curStrokes))
+        curFills = Buf<CompiledFillBatch>()
+        curStrokes = Buf<CompiledStrokeBatch>()
+      }
+      curFillIdx = NO_HANDLE
+    } else if (op == GFX_CMD_LINE_STYLE) {
+      gfxFlushCurrentStroke(
+        g, curLineIdx, strokeEdges, curStrokes,
+        totalTris, memBytes, hasBounds, bMinX, bMinY, bMaxX, bMaxY
+      )
+      curLineIdx = cmd.styleIdx
+    } else if (op == GFX_CMD_MOVE_TO) {
+      gfxCloseSubpathIfOpen(fillEdges, curFillIdx != NO_HANDLE, subHasEdges, penX, penY, subStartX, subStartY)
+      penX = cmd.x0
+      penY = cmd.y0
+      subStartX = penX
+      subStartY = penY
+      subHasEdges = false
+    } else if (op == GFX_CMD_LINE_TO) {
+      val e = GfxEdgeF32(penX, penY, 0.0f32, 0.0f32, cmd.x0, cmd.y0, false)
+      if (curFillIdx != NO_HANDLE) { fillEdges.push(e); subHasEdges = true }
+      if (curLineIdx != NO_HANDLE) { strokeEdges.push(e) }
+      penX = cmd.x0
+      penY = cmd.y0
+    } else if (op == GFX_CMD_CURVE_TO) {
+      val e = GfxEdgeF32(penX, penY, cmd.x0, cmd.y0, cmd.x1, cmd.y1, true)
+      if (curFillIdx != NO_HANDLE) { fillEdges.push(e); subHasEdges = true }
+      if (curLineIdx != NO_HANDLE) { strokeEdges.push(e) }
+      penX = cmd.x1
+      penY = cmd.y1
+    }
+  }
+
+  // Finalize any open fill or trailing strokes
+  gfxCloseSubpathIfOpen(fillEdges, curFillIdx != NO_HANDLE, subHasEdges, penX, penY, subStartX, subStartY)
+  gfxFlushCurrentFill(
+    g, curFillIdx, fillEdges, curFills,
+    totalTris, totalCurves, memBytes, hasBounds, bMinX, bMinY, bMaxX, bMaxY
+  )
+  gfxFlushCurrentStroke(
+    g, curLineIdx, strokeEdges, curStrokes,
+    totalTris, memBytes, hasBounds, bMinX, bMinY, bMaxX, bMaxY
+  )
+  if (curFills.len > 0u64 || curStrokes.len > 0u64) {
+    layers.push(CompiledLayer(curFills, curStrokes))
+  }
+
+  CompiledShape(
+    charId,
+    bMinX, bMinY, bMaxX, bMaxY,
+    usesNonZero, totalTris, totalCurves, memBytes, layers
+  )
+}
+
+fun vmGfxCompile(heap: &VmHeap, gfxId: U32, charId: U16): CompiledShape {
+  if (!gfxValid(heap, gfxId)) {
+    return CompiledShape(charId, 0.0f32, 0.0f32, 0.0f32, 0.0f32, false, 0u32, 0u32, 128u64, Buf<CompiledLayer>())
+  }
+  vmGfxCompileState(heap.graphics[gfxId.toU64()], charId)
+}

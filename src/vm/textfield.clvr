@@ -1,0 +1,1978 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — Interactive `TextField` Editor, Flash HTML Parser, CSS
+// `StyleSheet` Engine & Built-in Vector Loop-Blinn Glyph Compiler
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Features:
+//   - BV-provable unsigned caret & selection normalization helpers
+//   - Flash `StyleSheet` CSS parser (`a { color: #FF9900; font-weight: bold; }`)
+//   - Flash HTML text parser (`<b>`, `<i>`, `<u>`, `<font>`, `<p>`, `<br>`,
+//     `<a>`, `<span>`, `<li>`, entities `&amp; &lt; &gt; &quot; &apos; &nbsp;`)
+//   - Interactive `VmTextFieldState`: typing, selection, `restrict`, `maxChars`,
+//     `displayAsPassword`, Backspace/Delete/Left/Right/Home/End/Enter/Ctrl+A,
+//     mouse click focus & caret hit-testing
+//   - Built-in bitmap-free vector stroke glyphs for ALL printable ASCII 32..126
+//     compiled directly into GPU `CompiledShape` Loop-Blinn fills & strokes!
+// ============================================================================
+
+// ---- Alignment & Key Constants ---------------------------------------------
+
+const TF_ALIGN_LEFT: U8    = 0u8
+const TF_ALIGN_RIGHT: U8   = 1u8
+const TF_ALIGN_CENTER: U8  = 2u8
+const TF_ALIGN_JUSTIFY: U8 = 3u8
+
+const TF_KEY_BACKSPACE: U16 = 8u16
+const TF_KEY_ENTER: U16     = 13u16
+const TF_KEY_END: U16       = 35u16
+const TF_KEY_HOME: U16      = 36u16
+const TF_KEY_LEFT: U16      = 37u16
+const TF_KEY_RIGHT: U16     = 39u16
+const TF_KEY_DELETE: U16    = 46u16
+const TF_KEY_A: U16         = 65u16
+
+// ---- 1. Pure BV-Provable Caret & Selection Helpers -------------------------
+
+// Clamps caret index into `[0, textLen]` (provably `<= textLen`, idempotent, monotone).
+fun tfClampCaret(idx: U32, textLen: U32): U32 =
+  if (idx <= textLen) { idx } else { textLen }
+
+// Normalized selection start: `min(clamp(a, textLen), clamp(b, textLen))`.
+fun tfNormSelStart(a: U32, b: U32, textLen: U32): U32 =
+  if (tfClampCaret(a, textLen) <= tfClampCaret(b, textLen)) {
+    tfClampCaret(a, textLen)
+  } else {
+    tfClampCaret(b, textLen)
+  }
+
+// Normalized selection end: `max(clamp(a, textLen), clamp(b, textLen))`.
+// Provably `tfNormSelStart(a, b, n) <= tfNormSelEnd(a, b, n) <= n`.
+fun tfNormSelEnd(a: U32, b: U32, textLen: U32): U32 =
+  if (tfClampCaret(a, textLen) <= tfClampCaret(b, textLen)) {
+    tfClampCaret(b, textLen)
+  } else {
+    tfClampCaret(a, textLen)
+  }
+
+// ---- 2. UTF-8, ASCII & Color/Size Parsing Helpers --------------------------
+
+private fun tfIsWs(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+
+private fun tfToLowerByte(c: U8): U8 =
+  if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+
+private fun tfHexDigit(c: U8): I32 {
+  if (c >= 48u8 && c <= 57u8) { (c - 48u8).toI32() }
+  else if (c >= 65u8 && c <= 70u8) { (c - 55u8).toI32() }
+  else if (c >= 97u8 && c <= 102u8) { (c - 87u8).toI32() }
+  else { -1i32 }
+}
+
+private fun tfTrimAscii(s: &String): String {
+  val b = s.utf8
+  var lo = 0u64
+  while (lo < b.len && tfIsWs(b[lo])) decreases (b.len - lo) {
+    lo = lo + 1u64
+  }
+  var hi = b.len
+  while (hi > lo && tfIsWs(b[hi - 1u64])) decreases (hi - lo) {
+    hi = hi - 1u64
+  }
+  if (lo == 0u64 && hi == b.len) { return s.share() }
+  if (lo >= hi) { return "" }
+  fromUtf8Lossy(b.sub(lo, hi - lo))
+}
+
+private fun tfStripQuotes(s: &String): String {
+  val t = tfTrimAscii(s)
+  val b = t.utf8
+  if (b.len >= 2u64) {
+    val c0 = b[0u64]
+    val c1 = b[b.len - 1u64]
+    if ((c0 == 34u8 && c1 == 34u8) || (c0 == 39u8 && c1 == 39u8)) {
+      return fromUtf8Lossy(b.sub(1u64, b.len - 2u64))
+    }
+  }
+  t
+}
+
+private fun tfStrEqExact(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  if (ba.len != bb.len) { return false }
+  for (i in 0u64 until ba.len) {
+    if (ba[i] != bb[i]) { return false }
+  }
+  true
+}
+
+private fun tfStrEqNoCase(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  if (ba.len != bb.len) { return false }
+  for (i in 0u64 until ba.len) {
+    if (tfToLowerByte(ba[i]) != tfToLowerByte(bb[i])) { return false }
+  }
+  true
+}
+
+// Normalizes CSS property names for lookup: ignores ASCII case and hyphens so
+// `font-size` and `fontSize` (and `font-weight` / `fontWeight`) match identically.
+private fun tfPropNameEq(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  var ia = 0u64
+  var ib = 0u64
+  while (ia < ba.len || ib < bb.len) decreases ((ba.len - ia) + (bb.len - ib)) {
+    while (ia < ba.len && (ba[ia] == 45u8 || tfIsWs(ba[ia]))) decreases (ba.len - ia) {
+      ia = ia + 1u64
+    }
+    while (ib < bb.len && (bb[ib] == 45u8 || tfIsWs(bb[ib]))) decreases (bb.len - ib) {
+      ib = ib + 1u64
+    }
+    if (ia >= ba.len && ib >= bb.len) { return true }
+    if (ia >= ba.len || ib >= bb.len) { return false }
+    if (tfToLowerByte(ba[ia]) != tfToLowerByte(bb[ib])) { return false }
+    ia = ia + 1u64
+    ib = ib + 1u64
+  }
+  true
+}
+
+fun tfTextCharLen(s: &String): U32 {
+  val b = s.utf8
+  var count = 0u32
+  for (i in 0u64 until b.len) {
+    if ((b[i] & 0xC0u8) != 0x80u8) {
+      count = count + 1u32
+    }
+  }
+  count
+}
+
+private fun tfByteOffsetOfChar(b: &Bytes, charIdx: U32): U64 {
+  var c = 0u32
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    if ((b[i] & 0xC0u8) != 0x80u8) {
+      if (c == charIdx) { return i }
+      c = c + 1u32
+    }
+    i = i + 1u64
+  }
+  b.len
+}
+
+private fun tfSliceChars(s: &String, startChar: U32, endChar: U32): String {
+  if (startChar >= endChar) { return "" }
+  val b = s.utf8
+  val b0 = tfByteOffsetOfChar(b, startChar)
+  val b1 = tfByteOffsetOfChar(b, endChar)
+  if (b0 >= b1 || b0 >= b.len) { return "" }
+  fromUtf8Lossy(b.sub(b0, b1 - b0))
+}
+
+private fun tfPushCodepointUtf8(out: &mut Buf<U8>, cp: U32) {
+  if (cp <= 0x7Fu32) {
+    out.push(cp.truncU8())
+  } else if (cp <= 0x7FFu32) {
+    out.push((0xC0u32 | (cp >> 6u32)).truncU8())
+    out.push((0x80u32 | (cp & 0x3Fu32)).truncU8())
+  } else if (cp <= 0xFFFFu32) {
+    out.push((0xE0u32 | (cp >> 12u32)).truncU8())
+    out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).truncU8())
+    out.push((0x80u32 | (cp & 0x3Fu32)).truncU8())
+  } else if (cp <= 0x10FFFFu32) {
+    out.push((0xF0u32 | (cp >> 18u32)).truncU8())
+    out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).truncU8())
+    out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).truncU8())
+    out.push((0x80u32 | (cp & 0x3Fu32)).truncU8())
+  }
+}
+
+private fun tfEncodeCodepointUtf8(cp: U32): String {
+  var buf = Bytes.withCapacity(4u64)
+  tfPushCodepointUtf8(buf, cp)
+  fromUtf8Lossy(buf)
+}
+
+private fun tfDecodeUtf8Chars(s: &String): Buf<U32> {
+  val b = s.utf8
+  var out = Buf<U32>.withCapacity(b.len)
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val b0 = b[i]
+    if (b0 < 0x80u8) {
+      out.push(b0.toU32())
+      i = i + 1u64
+    } else if ((b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < b.len) {
+      val cp = ((b0 & 0x1Fu8).toU32() << 6u32) | (b[i + 1u64] & 0x3Fu8).toU32()
+      out.push(cp)
+      i = i + 2u64
+    } else if ((b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < b.len) {
+      val cp = ((b0 & 0x0Fu8).toU32() << 12u32) |
+               ((b[i + 1u64] & 0x3Fu8).toU32() << 6u32) |
+               (b[i + 2u64] & 0x3Fu8).toU32()
+      out.push(cp)
+      i = i + 3u64
+    } else if ((b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < b.len) {
+      val cp = ((b0 & 0x07u8).toU32() << 18u32) |
+               ((b[i + 1u64] & 0x3Fu8).toU32() << 12u32) |
+               ((b[i + 2u64] & 0x3Fu8).toU32() << 6u32) |
+               (b[i + 3u64] & 0x3Fu8).toU32()
+      out.push(cp)
+      i = i + 4u64
+    } else {
+      out.push(63u32)
+      i = i + 1u64
+    }
+  }
+  out
+}
+
+private fun tfParseColor(raw: &String, fallback: SwfRgba): SwfRgba {
+  val s = tfStripQuotes(raw)
+  val b = s.utf8
+  if (b.len == 0u64) { return fallback }
+
+  var hexStart = b.len
+  if (b[0u64] == 35u8) { // '#'
+    hexStart = 1u64
+  } else if (b.len >= 2u64 && b[0u64] == 48u8 && (b[1u64] == 120u8 || b[1u64] == 88u8)) { // "0x"
+    hexStart = 2u64
+  }
+
+  if (hexStart < b.len) {
+    val hexLen = b.len - hexStart
+    if (hexLen == 6u64 || hexLen == 8u64) {
+      val r0 = tfHexDigit(b[hexStart])
+      val r1 = tfHexDigit(b[hexStart + 1u64])
+      val g0 = tfHexDigit(b[hexStart + 2u64])
+      val g1 = tfHexDigit(b[hexStart + 3u64])
+      val b0 = tfHexDigit(b[hexStart + 4u64])
+      val b1 = tfHexDigit(b[hexStart + 5u64])
+      if (r0 >= 0i32 && r1 >= 0i32 && g0 >= 0i32 && g1 >= 0i32 && b0 >= 0i32 && b1 >= 0i32) {
+        val r = ((r0 * 16i32) + r1).truncU8()
+        val g = ((g0 * 16i32) + g1).truncU8()
+        val bl = ((b0 * 16i32) + b1).truncU8()
+        var a = 255u8
+        if (hexLen == 8u64) {
+          val a0 = tfHexDigit(b[hexStart + 6u64])
+          val a1 = tfHexDigit(b[hexStart + 7u64])
+          if (a0 >= 0i32 && a1 >= 0i32) {
+            a = ((a0 * 16i32) + a1).truncU8()
+          }
+        }
+        return SwfRgba(r, g, bl, a)
+      }
+    } else if (hexLen == 3u64) {
+      val r0 = tfHexDigit(b[hexStart])
+      val g0 = tfHexDigit(b[hexStart + 1u64])
+      val b0 = tfHexDigit(b[hexStart + 2u64])
+      if (r0 >= 0i32 && g0 >= 0i32 && b0 >= 0i32) {
+        return SwfRgba((r0 * 17i32).truncU8(), (g0 * 17i32).truncU8(), (b0 * 17i32).truncU8(), 255u8)
+      }
+    }
+    return fallback
+  }
+
+  if (tfStrEqNoCase(s, "black")) { return SwfRgba(0u8, 0u8, 0u8, 255u8) }
+  if (tfStrEqNoCase(s, "white")) { return SwfRgba(255u8, 255u8, 255u8, 255u8) }
+  if (tfStrEqNoCase(s, "red")) { return SwfRgba(255u8, 0u8, 0u8, 255u8) }
+  if (tfStrEqNoCase(s, "green")) { return SwfRgba(0u8, 128u8, 0u8, 255u8) }
+  if (tfStrEqNoCase(s, "lime")) { return SwfRgba(0u8, 255u8, 0u8, 255u8) }
+  if (tfStrEqNoCase(s, "blue")) { return SwfRgba(0u8, 0u8, 255u8, 255u8) }
+  if (tfStrEqNoCase(s, "yellow")) { return SwfRgba(255u8, 255u8, 0u8, 255u8) }
+  if (tfStrEqNoCase(s, "cyan") || tfStrEqNoCase(s, "aqua")) { return SwfRgba(0u8, 255u8, 255u8, 255u8) }
+  if (tfStrEqNoCase(s, "magenta") || tfStrEqNoCase(s, "fuchsia")) { return SwfRgba(255u8, 0u8, 255u8, 255u8) }
+  if (tfStrEqNoCase(s, "orange")) { return SwfRgba(255u8, 165u8, 0u8, 255u8) }
+  if (tfStrEqNoCase(s, "gold")) { return SwfRgba(255u8, 215u8, 0u8, 255u8) }
+  if (tfStrEqNoCase(s, "purple")) { return SwfRgba(128u8, 0u8, 128u8, 255u8) }
+  if (tfStrEqNoCase(s, "gray") || tfStrEqNoCase(s, "grey")) { return SwfRgba(128u8, 128u8, 128u8, 255u8) }
+  if (tfStrEqNoCase(s, "silver")) { return SwfRgba(192u8, 192u8, 192u8, 255u8) }
+  fallback
+}
+
+private fun tfParseSizePx(raw: &String, baseSize: F32): F32 {
+  val s = tfStripQuotes(raw)
+  val b = s.utf8
+  if (b.len == 0u64) { return baseSize }
+  var i = 0u64
+  var relSign = 0i32
+  if (b[0u64] == 43u8) { relSign = 1i32; i = 1u64 }
+  else if (b[0u64] == 45u8) { relSign = -1i32; i = 1u64 }
+
+  var intPart = 0.0f32
+  var hasDigits = false
+  while (i < b.len && b[i] >= 48u8 && b[i] <= 57u8) decreases (b.len - i) {
+    intPart = intPart * 10.0f32 + (b[i] - 48u8).toF32()
+    hasDigits = true
+    i = i + 1u64
+  }
+  var fracPart = 0.0f32
+  var fracScale = 0.1f32
+  if (i < b.len && b[i] == 46u8) {
+    i = i + 1u64
+    while (i < b.len && b[i] >= 48u8 && b[i] <= 57u8) decreases (b.len - i) {
+      fracPart = fracPart + (b[i] - 48u8).toF32() * fracScale
+      fracScale = fracScale * 0.1f32
+      hasDigits = true
+      i = i + 1u64
+    }
+  }
+  if (!hasDigits) { return baseSize }
+  val mag = intPart + fracPart
+  val out = if (relSign > 0i32) { baseSize + mag }
+            else if (relSign < 0i32) { baseSize - mag }
+            else { mag }
+  if (out < 4.0f32) { 4.0f32 } else if (out > 256.0f32) { 256.0f32 } else { out }
+}
+
+private fun tfParseAlign(raw: &String, fallback: U8): U8 {
+  val s = tfStripQuotes(raw)
+  if (tfStrEqNoCase(s, "left")) { TF_ALIGN_LEFT }
+  else if (tfStrEqNoCase(s, "right")) { TF_ALIGN_RIGHT }
+  else if (tfStrEqNoCase(s, "center")) { TF_ALIGN_CENTER }
+  else if (tfStrEqNoCase(s, "justify")) { TF_ALIGN_JUSTIFY }
+  else { fallback }
+}
+
+// ---- 3. CSS `StyleSheet` Engine --------------------------------------------
+
+data VmStyleProp(
+  val name: String,
+  val value: String
+)
+
+data VmStyleRule(
+  val selector: String,
+  val props: Buf<VmStyleProp>
+)
+
+data VmStyleSheet(
+  val rules: Buf<VmStyleRule>
+)
+
+fun styleSheetNew(): VmStyleSheet = VmStyleSheet(Buf<VmStyleRule>())
+
+fun styleSheetClear(ss: &mut VmStyleSheet) {
+  ss = VmStyleSheet(Buf<VmStyleRule>())
+}
+
+fun styleSheetNames(ss: &VmStyleSheet): Buf<String> {
+  var out = Buf<String>.withCapacity(ss.rules.len)
+  for (i in 0u64 until ss.rules.len) {
+    out.push(ss.rules[i].selector.share())
+  }
+  out
+}
+
+private fun ssFindRuleIdx(ss: &VmStyleSheet, selector: &String): U64 {
+  val key = tfTrimAscii(selector)
+  for (i in 0u64 until ss.rules.len) {
+    if (tfStrEqExact(ss.rules[i].selector, key)) { return i }
+  }
+  for (i in 0u64 until ss.rules.len) {
+    if (tfStrEqNoCase(ss.rules[i].selector, key)) { return i }
+  }
+  ss.rules.len
+}
+
+fun styleSheetSetStyle(
+  ss: &mut VmStyleSheet,
+  selector: &String,
+  propName: &String,
+  propValue: &String
+) {
+  val sel = tfTrimAscii(selector)
+  val pName = tfTrimAscii(propName)
+  val pVal = tfTrimAscii(propValue)
+  if (sel.utf8.len == 0u64 || pName.utf8.len == 0u64) { return }
+
+  val idx = ssFindRuleIdx(ss, sel)
+  if (idx < ss.rules.len) {
+    var rule = ss.rules[idx].share()
+    var props = rule.props.share()
+    ss.rules[idx] = VmStyleRule(rule.selector.share(), Buf<VmStyleProp>())
+    var found = false
+    for (pi in 0u64 until props.len) {
+      if (tfPropNameEq(props[pi].name, pName)) {
+        props[pi] = VmStyleProp(pName.share(), pVal.share())
+        found = true
+        break
+      }
+    }
+    if (!found) {
+      props.push(VmStyleProp(pName, pVal))
+    }
+    ss.rules[idx] = VmStyleRule(rule.selector.share(), props)
+  } else {
+    var props = Buf<VmStyleProp>()
+    props.push(VmStyleProp(pName, pVal))
+    ss.rules.push(VmStyleRule(sel, props))
+  }
+}
+
+fun styleSheetGetProp(ss: &VmStyleSheet, selector: &String, propName: &String): String {
+  val idx = ssFindRuleIdx(ss, selector)
+  if (idx >= ss.rules.len) { return "" }
+  val props = ss.rules[idx].props.share()
+  for (i in 0u64 until props.len) {
+    if (tfPropNameEq(props[i].name, propName)) {
+      return props[i].value.share()
+    }
+  }
+  ""
+}
+
+// Strips `/* ... */` CSS comments cleanly.
+private fun cssStripComments(cssText: &String): String {
+  val b = cssText.utf8
+  var out = Bytes.withCapacity(b.len)
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    if (i + 1u64 < b.len && b[i] == 47u8 && b[i + 1u64] == 42u8) { // "/*"
+      i = i + 2u64
+      while (i + 1u64 < b.len && !(b[i] == 42u8 && b[i + 1u64] == 47u8)) decreases (b.len - i) {
+        i = i + 1u64
+      }
+      if (i + 1u64 < b.len) { i = i + 2u64 } else { i = b.len }
+    } else {
+      out.push(b[i])
+      i = i + 1u64
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+private fun cssSplitSelectors(selText: &String): Buf<String> {
+  var out = Buf<String>()
+  val b = selText.utf8
+  var start = 0u64
+  var i = 0u64
+  while (i <= b.len) decreases (b.len + 1u64 - i) {
+    val atEnd = i == b.len
+    if (atEnd || b[i] == 44u8) { // ','
+      if (i > start) {
+        val part = tfTrimAscii(fromUtf8Lossy(b.sub(start, i - start)))
+        if (part.utf8.len > 0u64) { out.push(part) }
+      }
+      start = i + 1u64
+    }
+    i = i + 1u64
+  }
+  out
+}
+
+private fun cssParseDeclarations(
+  ss: &mut VmStyleSheet,
+  selectors: &Buf<String>,
+  body: &String
+) {
+  val b = body.utf8
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    while (i < b.len && (tfIsWs(b[i]) || b[i] == 59u8)) decreases (b.len - i) {
+      i = i + 1u64
+    }
+    if (i >= b.len) { break }
+    val nameStart = i
+    while (i < b.len && b[i] != 58u8 && b[i] != 59u8) decreases (b.len - i) {
+      i = i + 1u64
+    }
+    if (i >= b.len || b[i] != 58u8) {
+      if (i < b.len) { i = i + 1u64 }
+    } else {
+      val name = tfTrimAscii(fromUtf8Lossy(b.sub(nameStart, i - nameStart)))
+      i = i + 1u64 // skip ':'
+      val valStart = i
+      var inQuote = 0u8
+      while (i < b.len) decreases (b.len - i) {
+        val ch = b[i]
+        if (inQuote != 0u8) {
+          if (ch == inQuote) { inQuote = 0u8 }
+          i = i + 1u64
+        } else if (ch == 34u8 || ch == 39u8) {
+          inQuote = ch
+          i = i + 1u64
+        } else if (ch == 59u8) { // ';'
+          break
+        } else {
+          i = i + 1u64
+        }
+      }
+      val rawVal = tfTrimAscii(fromUtf8Lossy(b.sub(valStart, i - valStart)))
+      val cleanVal = tfStripQuotes(rawVal)
+      if (name.utf8.len > 0u64 && cleanVal.utf8.len > 0u64) {
+        for (si in 0u64 until selectors.len) {
+          styleSheetSetStyle(ss, selectors[si], name, cleanVal)
+        }
+      }
+      if (i < b.len && b[i] == 59u8) { i = i + 1u64 }
+    }
+  }
+}
+
+// Parses CSS stylesheet rules into `ss` (merging declarations per selector).
+fun styleSheetParseCss(ss: &mut VmStyleSheet, cssText: &String): Bool {
+  val cleaned = cssStripComments(cssText)
+  val b = cleaned.utf8
+  var i = 0u64
+  var ok = true
+  while (i < b.len) decreases (b.len - i) {
+    while (i < b.len && tfIsWs(b[i])) decreases (b.len - i) {
+      i = i + 1u64
+    }
+    if (i >= b.len) { break }
+    val selStart = i
+    while (i < b.len && b[i] != 123u8 && b[i] != 125u8) decreases (b.len - i) {
+      i = i + 1u64
+    }
+    if (i >= b.len || b[i] != 123u8) { // missing '{'
+      ok = false
+      break
+    }
+    val selStr = fromUtf8Lossy(b.sub(selStart, i - selStart))
+    i = i + 1u64 // skip '{'
+    val bodyStart = i
+    var inQuote = 0u8
+    while (i < b.len) decreases (b.len - i) {
+      val ch = b[i]
+      if (inQuote != 0u8) {
+        if (ch == inQuote) { inQuote = 0u8 }
+        i = i + 1u64
+      } else if (ch == 34u8 || ch == 39u8) {
+        inQuote = ch
+        i = i + 1u64
+      } else if (ch == 125u8) { // '}'
+        break
+      } else {
+        i = i + 1u64
+      }
+    }
+    if (i >= b.len || b[i] != 125u8) {
+      ok = false
+      break
+    }
+    val bodyStr = fromUtf8Lossy(b.sub(bodyStart, i - bodyStart))
+    i = i + 1u64 // skip '}'
+    val selectors = cssSplitSelectors(selStr)
+    if (selectors.len > 0u64) {
+      cssParseDeclarations(ss, selectors, bodyStr)
+    }
+  }
+  ok
+}
+
+// ---- 4. Flash HTML Text Parser ---------------------------------------------
+
+data VmTextSpan(
+  val text: String,
+  val color: SwfRgba,
+  val sizePx: F32,
+  val bold: Bool,
+  val italic: Bool,
+  val underline: Bool,
+  val align: U8,
+  val face: String,
+  val href: String,
+  val className: String
+)
+
+data ParsedHtmlText(
+  val spans: Buf<VmTextSpan>,
+  val plainText: String
+)
+
+private data HtmlStyleFrame(
+  val tagName: String,
+  val color: SwfRgba,
+  val sizePx: F32,
+  val bold: Bool,
+  val italic: Bool,
+  val underline: Bool,
+  val align: U8,
+  val face: String,
+  val href: String,
+  val className: String
+)
+
+private data HtmlAttr(
+  val name: String,
+  val value: String
+)
+
+private fun htmlDecodeEntities(b: &Bytes, start: U64, endPos: U64): String {
+  var out = Bytes.withCapacity(endPos - start)
+  var i = start
+  while (i < endPos) decreases (endPos - i) {
+    val ch = b[i]
+    if (ch == 38u8) { // '&'
+      var semi = i + 1u64
+      val lim = if (i + 12u64 < endPos) { i + 12u64 } else { endPos }
+      while (semi < lim && b[semi] != 59u8 && b[semi] != 38u8 && b[semi] != 60u8) decreases (lim - semi) {
+        semi = semi + 1u64
+      }
+      if (semi < lim && b[semi] == 59u8) {
+        val ent = fromUtf8Lossy(b.sub(i + 1u64, semi - (i + 1u64)))
+        if (tfStrEqNoCase(ent, "amp")) {
+          out.push(38u8); i = semi + 1u64
+        } else if (tfStrEqNoCase(ent, "lt")) {
+          out.push(60u8); i = semi + 1u64
+        } else if (tfStrEqNoCase(ent, "gt")) {
+          out.push(62u8); i = semi + 1u64
+        } else if (tfStrEqNoCase(ent, "quot")) {
+          out.push(34u8); i = semi + 1u64
+        } else if (tfStrEqNoCase(ent, "apos")) {
+          out.push(39u8); i = semi + 1u64
+        } else if (tfStrEqNoCase(ent, "nbsp")) {
+          out.push(32u8); i = semi + 1u64
+        } else {
+          val eb = ent.utf8
+          if (eb.len >= 2u64 && eb[0u64] == 35u8) {
+            var cp = 0u32
+            var validNum = false
+            if (eb.len >= 3u64 && (eb[1u64] == 120u8 || eb[1u64] == 88u8)) {
+              validNum = true
+              for (k in 2u64 until eb.len) {
+                val d = tfHexDigit(eb[k])
+                if (d < 0i32) { validNum = false; break }
+                cp = (cp << 4u32) | d.truncU32()
+              }
+            } else {
+              validNum = true
+              for (k in 1u64 until eb.len) {
+                if (eb[k] < 48u8 || eb[k] > 57u8) { validNum = false; break }
+                cp = cp * 10u32 + (eb[k] - 48u8).toU32()
+              }
+            }
+            if (validNum && cp > 0u32 && cp <= 0x10FFFFu32) {
+              tfPushCodepointUtf8(out, cp)
+              i = semi + 1u64
+            } else {
+              out.push(ch); i = i + 1u64
+            }
+          } else {
+            out.push(ch); i = i + 1u64
+          }
+        }
+      } else {
+        out.push(ch); i = i + 1u64
+      }
+    } else {
+      out.push(ch)
+      i = i + 1u64
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+private fun htmlParseAttrs(b: &Bytes, start: U64, endPos: U64): Buf<HtmlAttr> {
+  var attrs = Buf<HtmlAttr>()
+  var i = start
+  while (i < endPos) decreases (endPos - i) {
+    while (i < endPos && (tfIsWs(b[i]) || b[i] == 47u8)) decreases (endPos - i) {
+      i = i + 1u64
+    }
+    if (i >= endPos) { break }
+    val ns = i
+    while (i < endPos && !tfIsWs(b[i]) && b[i] != 61u8 && b[i] != 47u8) decreases (endPos - i) {
+      i = i + 1u64
+    }
+    val name = fromUtf8Lossy(b.sub(ns, i - ns))
+    while (i < endPos && tfIsWs(b[i])) decreases (endPos - i) { i = i + 1u64 }
+    var attrVal = ""
+    if (i < endPos && b[i] == 61u8) { // '='
+      i = i + 1u64
+      while (i < endPos && tfIsWs(b[i])) decreases (endPos - i) { i = i + 1u64 }
+      if (i < endPos && (b[i] == 34u8 || b[i] == 39u8)) {
+        val q = b[i]
+        i = i + 1u64
+        val vs = i
+        while (i < endPos && b[i] != q) decreases (endPos - i) { i = i + 1u64 }
+        attrVal = htmlDecodeEntities(b, vs, i)
+        if (i < endPos && b[i] == q) { i = i + 1u64 }
+      } else {
+        val vs = i
+        while (i < endPos && !tfIsWs(b[i]) && b[i] != 47u8) decreases (endPos - i) { i = i + 1u64 }
+        attrVal = htmlDecodeEntities(b, vs, i)
+      }
+    }
+    if (name.utf8.len > 0u64) {
+      attrs.push(HtmlAttr(name, attrVal))
+    }
+  }
+  attrs
+}
+
+private fun htmlGetAttr(attrs: &Buf<HtmlAttr>, name: &String): String {
+  for (i in 0u64 until attrs.len) {
+    if (tfStrEqNoCase(attrs[i].name, name)) {
+      return attrs[i].value.share()
+    }
+  }
+  ""
+}
+
+private fun htmlApplyStyleSheetRule(
+  frame: &HtmlStyleFrame,
+  ss: &VmStyleSheet,
+  selector: &String
+): HtmlStyleFrame {
+  val idx = ssFindRuleIdx(ss, selector)
+  if (idx >= ss.rules.len) { return frame.share() }
+  val props = ss.rules[idx].props.share()
+  var col = frame.color
+  var sz = frame.sizePx
+  var bold = frame.bold
+  var italic = frame.italic
+  var under = frame.underline
+  var align = frame.align
+  var face = frame.face.share()
+
+  for (i in 0u64 until props.len) {
+    val pn = props[i].name.share()
+    val pv = props[i].value.share()
+    if (tfPropNameEq(pn, "color")) {
+      col = tfParseColor(pv, col)
+    } else if (tfPropNameEq(pn, "font-size")) {
+      sz = tfParseSizePx(pv, sz)
+    } else if (tfPropNameEq(pn, "font-weight")) {
+      if (tfStrEqNoCase(pv, "bold") || tfStrEqNoCase(pv, "700") || tfStrEqNoCase(pv, "800")) {
+        bold = true
+      } else if (tfStrEqNoCase(pv, "normal") || tfStrEqNoCase(pv, "400")) {
+        bold = false
+      }
+    } else if (tfPropNameEq(pn, "font-style")) {
+      if (tfStrEqNoCase(pv, "italic") || tfStrEqNoCase(pv, "oblique")) {
+        italic = true
+      } else if (tfStrEqNoCase(pv, "normal")) {
+        italic = false
+      }
+    } else if (tfPropNameEq(pn, "text-decoration")) {
+      if (tfStrEqNoCase(pv, "underline")) {
+        under = true
+      } else if (tfStrEqNoCase(pv, "none")) {
+        under = false
+      }
+    } else if (tfPropNameEq(pn, "text-align")) {
+      align = tfParseAlign(pv, align)
+    } else if (tfPropNameEq(pn, "font-family")) {
+      face = pv.share()
+    }
+  }
+
+  HtmlStyleFrame(
+    frame.tagName.share(), col, sz, bold, italic, under, align,
+    face, frame.href.share(), frame.className.share()
+  )
+}
+
+private fun htmlEmitSpan(
+  spans: &mut Buf<VmTextSpan>,
+  plainBuf: &mut Buf<U8>,
+  text: &String,
+  frame: &HtmlStyleFrame
+) {
+  if (text.utf8.len == 0u64) { return }
+  spans.push(VmTextSpan(
+    text.share(), frame.color, frame.sizePx,
+    frame.bold, frame.italic, frame.underline, frame.align,
+    frame.face.share(), frame.href.share(), frame.className.share()
+  ))
+  plainBuf.append(text.utf8)
+}
+
+// Parses Flash HTML markup (`<b>`, `<i>`, `<u>`, `<font>`, `<p>`, `<br>`,
+// `<a href>`, `<span class>`, `<li>`, HTML entities) applying CSS `StyleSheet`
+// rules and returning flat styled `VmTextSpan` runs plus plain extracted text.
+fun parseFlashHtmlText(
+  html: &String,
+  baseColor: SwfRgba,
+  baseSize: F32,
+  ss: &VmStyleSheet
+): ParsedHtmlText {
+  val b = html.utf8
+  var spans = Buf<VmTextSpan>()
+  var plainBuf = Bytes.withCapacity(b.len)
+  var stack = Buf<HtmlStyleFrame>()
+
+  var root = HtmlStyleFrame("", baseColor, baseSize, false, false, false, TF_ALIGN_LEFT, "", "", "")
+  root = htmlApplyStyleSheetRule(root, ss, "body")
+  stack.push(root)
+
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    if (b[i] == 60u8) { // '<'
+      // Skip HTML comments `<!-- ... -->`
+      if (i + 3u64 < b.len && b[i + 1u64] == 33u8 && b[i + 2u64] == 45u8 && b[i + 3u64] == 45u8) {
+        i = i + 4u64
+        while (i + 2u64 < b.len && !(b[i] == 45u8 && b[i + 1u64] == 45u8 && b[i + 2u64] == 62u8)) decreases (b.len - i) {
+          i = i + 1u64
+        }
+        if (i + 2u64 < b.len) { i = i + 3u64 } else { i = b.len }
+      } else {
+        // Find matching '>' (ignoring '>' inside quoted attributes)
+        var close = i + 1u64
+        var inQ = 0u8
+        while (close < b.len) decreases (b.len - close) {
+          val ch = b[close]
+          if (inQ != 0u8) {
+            if (ch == inQ) { inQ = 0u8 }
+            close = close + 1u64
+          } else if (ch == 34u8 || ch == 39u8) {
+            inQ = ch
+            close = close + 1u64
+          } else if (ch == 62u8) { // '>'
+            break
+          } else {
+            close = close + 1u64
+          }
+        }
+        if (close >= b.len) {
+          // Malformed unclosed '<': treat remainder as literal text
+          val lit = htmlDecodeEntities(b, i, b.len)
+          val top = stack[stack.len - 1u64].share()
+          htmlEmitSpan(spans, plainBuf, lit, top)
+          break
+        }
+        var p = i + 1u64
+        while (p < close && tfIsWs(b[p])) decreases (close - p) { p = p + 1u64 }
+        var isClosing = false
+        if (p < close && b[p] == 47u8) { // '/'
+          isClosing = true
+          p = p + 1u64
+          while (p < close && tfIsWs(b[p])) decreases (close - p) { p = p + 1u64 }
+        }
+        val nameStart = p
+        while (p < close && !tfIsWs(b[p]) && b[p] != 47u8) decreases (close - p) {
+          p = p + 1u64
+        }
+        val tagName = fromUtf8Lossy(b.sub(nameStart, p - nameStart)).toLowerAscii()
+
+        // Check self-closing `.../>`
+        var endAttr = close
+        while (endAttr > p && tfIsWs(b[endAttr - 1u64])) decreases (endAttr - p) {
+          endAttr = endAttr - 1u64
+        }
+        var isSelfClose = false
+        if (endAttr > p && b[endAttr - 1u64] == 47u8) {
+          isSelfClose = true
+          endAttr = endAttr - 1u64
+        }
+
+        if (isClosing) {
+          // Pop back to matching open tag (never pop root at index 0)
+          var matchIdx = 0u64
+          var k = stack.len
+          while (k > 1u64) decreases (k) {
+            k = k - 1u64
+            if (tfStrEqExact(stack[k].tagName, tagName)) {
+              matchIdx = k
+              break
+            }
+          }
+          if (matchIdx > 0u64) {
+            stack.truncate(matchIdx)
+          }
+        } else if (tfStrEqExact(tagName, "br")) {
+          val top = stack[stack.len - 1u64].share()
+          htmlEmitSpan(spans, plainBuf, "\n", top)
+        } else {
+          val attrs = htmlParseAttrs(b, p, endAttr)
+          val parent = stack[stack.len - 1u64].share()
+
+          // Paragraph or list item inserts newline if preceding text does not already end with '\n'
+          if ((tfStrEqExact(tagName, "p") || tfStrEqExact(tagName, "li")) &&
+              plainBuf.len > 0u64 && plainBuf[plainBuf.len - 1u64] != 10u8) {
+            htmlEmitSpan(spans, plainBuf, "\n", parent)
+          }
+
+          var next = HtmlStyleFrame(
+            tagName.share(), parent.color, parent.sizePx,
+            parent.bold, parent.italic, parent.underline, parent.align,
+            parent.face.share(), parent.href.share(), parent.className.share()
+          )
+
+          // Apply tag CSS rule first
+          next = htmlApplyStyleSheetRule(next, ss, tagName)
+
+          // Apply class CSS rule (`.className`)
+          val cls = htmlGetAttr(attrs, "class")
+          if (cls.utf8.len > 0u64) {
+            next = next.copy(className = cls.share())
+            var dotBuf = Bytes.withCapacity(1u64 + cls.utf8.len)
+            dotBuf.push(46u8)
+            dotBuf.append(cls.utf8)
+            val dotSel = fromUtf8Lossy(dotBuf)
+            next = htmlApplyStyleSheetRule(next, ss, dotSel)
+          }
+
+          // Tag-specific intrinsic semantics & explicit HTML attributes
+          if (tfStrEqExact(tagName, "b") || tfStrEqExact(tagName, "strong")) {
+            next = next.copy(bold = true)
+          } else if (tfStrEqExact(tagName, "i") || tfStrEqExact(tagName, "em")) {
+            next = next.copy(italic = true)
+          } else if (tfStrEqExact(tagName, "u")) {
+            next = next.copy(underline = true)
+          } else if (tfStrEqExact(tagName, "font")) {
+            val cAttr = htmlGetAttr(attrs, "color")
+            if (cAttr.utf8.len > 0u64) {
+              next = next.copy(color = tfParseColor(cAttr, next.color))
+            }
+            val sAttr = htmlGetAttr(attrs, "size")
+            if (sAttr.utf8.len > 0u64) {
+              next = next.copy(sizePx = tfParseSizePx(sAttr, next.sizePx))
+            }
+            val fAttr = htmlGetAttr(attrs, "face")
+            if (fAttr.utf8.len > 0u64) {
+              next = next.copy(face = fAttr)
+            }
+          } else if (tfStrEqExact(tagName, "p")) {
+            val aAttr = htmlGetAttr(attrs, "align")
+            if (aAttr.utf8.len > 0u64) {
+              next = next.copy(align = tfParseAlign(aAttr, next.align))
+            }
+          } else if (tfStrEqExact(tagName, "a")) {
+            val hAttr = htmlGetAttr(attrs, "href")
+            if (hAttr.utf8.len > 0u64) {
+              next = next.copy(href = hAttr)
+            }
+          } else if (tfStrEqExact(tagName, "li")) {
+            htmlEmitSpan(spans, plainBuf, "* ", next)
+          }
+
+          if (!isSelfClose && stack.len < 64u64) {
+            stack.push(next)
+          }
+        }
+        i = close + 1u64
+      }
+    } else {
+      val txtStart = i
+      while (i < b.len && b[i] != 60u8) decreases (b.len - i) {
+        i = i + 1u64
+      }
+      val decoded = htmlDecodeEntities(b, txtStart, i)
+      val top = stack[stack.len - 1u64].share()
+      htmlEmitSpan(spans, plainBuf, decoded, top)
+    }
+  }
+
+  ParsedHtmlText(spans, fromUtf8Lossy(plainBuf))
+}
+
+// ---- 5. Interactive `VmTextFieldState` & Editing Operations ----------------
+
+data VmTextFieldState(
+  val alive: Bool,
+  val objId: U32,
+  val text: String,
+  val htmlText: String,
+  val isHtml: Bool,
+  val isInput: Bool,
+  val displayAsPassword: Bool,
+  val multiline: Bool,
+  val wordWrap: Bool,
+  val selectable: Bool,
+  val focused: Bool,
+  val maxChars: U32,
+  val restrict: String,
+  val caretIdx: U32,
+  val selAnchor: U32,
+  val scrollV: U32,
+  val scrollH: U32,
+  val widthPx: F32,
+  val heightPx: F32,
+  val fontSizePx: F32,
+  val textColor: SwfRgba,
+  val hasBg: Bool,
+  val bgColor: SwfRgba,
+  val hasBorder: Bool,
+  val borderColor: SwfRgba,
+  val align: U8,
+  val dirty: Bool,
+  val styleSheetIdx: U32
+)
+
+fun tfNew(objId: U32, widthPx: F32, heightPx: F32): VmTextFieldState =
+  VmTextFieldState(
+    true, objId, "", "",
+    false, false, false, false, false, true, false,
+    0u32, "", 0u32, 0u32, 1u32, 0u32,
+    widthPx, heightPx, 14.0f32,
+    SwfRgba(0u8, 0u8, 0u8, 255u8),
+    false, SwfRgba(255u8, 255u8, 255u8, 255u8),
+    false, SwfRgba(0u8, 0u8, 0u8, 255u8),
+    TF_ALIGN_LEFT, true, NO_HANDLE
+  )
+
+// Evaluates Flash `TextField.restrict` patterns (ranges like `A-Za-z0-9`,
+// `^` exclude-toggle, and backslash escapes `\-`, `\^`, `\\`).
+fun tfCharAllowedByRestrict(restrict: &String, cp: U32): Bool {
+  val chars = tfDecodeUtf8Chars(restrict)
+  if (chars.len == 0u64) { return true }
+
+  var i = 0u64
+  var excludeMode = false
+  var allowed = false
+  if (chars[0u64] == 94u32) { // starts with '^' => allow all except listed
+    allowed = true
+    excludeMode = true
+    i = 1u64
+  }
+
+  while (i < chars.len) decreases (chars.len - i) {
+    var ch = chars[i]
+    if (ch == 94u32) { // '^' toggles allow/exclude mode
+      excludeMode = !excludeMode
+      i = i + 1u64
+    } else {
+      if (ch == 92u32 && i + 1u64 < chars.len) { // '\' escape
+        i = i + 1u64
+        ch = chars[i]
+      }
+      var hi = ch
+      var step = i + 1u64
+      // Check range `lo-hi`
+      if (step + 1u64 < chars.len && chars[step] == 45u32) {
+        var nextIdx = step + 1u64
+        var endCh = chars[nextIdx]
+        if (endCh == 92u32 && nextIdx + 1u64 < chars.len) {
+          nextIdx = nextIdx + 1u64
+          endCh = chars[nextIdx]
+        }
+        hi = endCh
+        step = nextIdx + 1u64
+      }
+      val lo = if (ch <= hi) { ch } else { hi }
+      val top = if (ch <= hi) { hi } else { ch }
+      if (cp >= lo && cp <= top) {
+        allowed = !excludeMode
+      }
+      i = step
+    }
+  }
+  allowed
+}
+
+fun tfSetText(tf: &mut VmTextFieldState, s: &String) {
+  val len = tfTextCharLen(s)
+  val nc = tfClampCaret(tf.caretIdx, len)
+  val na = tfClampCaret(tf.selAnchor, len)
+  tf = tf.share().copy(
+    text = s.share(),
+    htmlText = s.share(),
+    isHtml = false,
+    caretIdx = nc,
+    selAnchor = na,
+    dirty = true
+  )
+}
+
+fun tfSetHtmlText(tf: &mut VmTextFieldState, html: &String, ss: &VmStyleSheet) {
+  val parsed = parseFlashHtmlText(html, tf.textColor, tf.fontSizePx, ss)
+  val len = tfTextCharLen(parsed.plainText)
+  val nc = tfClampCaret(tf.caretIdx, len)
+  val na = tfClampCaret(tf.selAnchor, len)
+  tf = tf.share().copy(
+    text = parsed.plainText.share(),
+    htmlText = html.share(),
+    isHtml = true,
+    caretIdx = nc,
+    selAnchor = na,
+    dirty = true
+  )
+}
+
+fun tfSetSelection(tf: &mut VmTextFieldState, begin: U32, end: U32) {
+  val len = tfTextCharLen(tf.text)
+  val a = tfClampCaret(begin, len)
+  val b = tfClampCaret(end, len)
+  tf = tf.share().copy(selAnchor = a, caretIdx = b, dirty = true)
+}
+
+fun tfReplaceText(tf: &mut VmTextFieldState, begin: U32, end: U32, s: &String) {
+  val len = tfTextCharLen(tf.text)
+  val s0 = tfNormSelStart(begin, end, len)
+  val s1 = tfNormSelEnd(begin, end, len)
+  val prefix = tfSliceChars(tf.text, 0u32, s0)
+  val suffix = tfSliceChars(tf.text, s1, len)
+  var nextBuf = Bytes.withCapacity(prefix.utf8.len + s.utf8.len + suffix.utf8.len)
+  nextBuf.append(prefix.utf8)
+  nextBuf.append(s.utf8)
+  nextBuf.append(suffix.utf8)
+  val nextText = fromUtf8Lossy(nextBuf)
+  val nextCaret = s0 + tfTextCharLen(s)
+  tf = tf.share().copy(
+    text = nextText.share(),
+    htmlText = nextText,
+    isHtml = false,
+    caretIdx = nextCaret,
+    selAnchor = nextCaret,
+    dirty = true
+  )
+}
+
+fun tfReplaceSelection(tf: &mut VmTextFieldState, s: &String) {
+  val len = tfTextCharLen(tf.text)
+  val s0 = tfNormSelStart(tf.selAnchor, tf.caretIdx, len)
+  val s1 = tfNormSelEnd(tf.selAnchor, tf.caretIdx, len)
+  tfReplaceText(tf, s0, s1, s)
+}
+
+// Handles keyboard editing and navigation for an interactive `TextField`:
+//   - Ctrl+A (`keyCode == 65`) selects all text
+//   - Left (`37`), Right (`39`), Home (`36`), End (`35`) with optional Shift selection
+//   - Backspace (`8`), Delete (`46`), Enter (`13` when multiline)
+//   - Printable ASCII (`32..126`) & UTF-8 typing with `restrict` & `maxChars` enforcement
+fun tfHandleKeyInput(
+  tf: &mut VmTextFieldState,
+  keyCode: U16,
+  charCode: U16,
+  shiftDown: Bool,
+  ctrlDown: Bool
+): Bool {
+  if (!tf.alive || !tf.focused) { return false }
+
+  val len = tfTextCharLen(tf.text)
+  val caret = tfClampCaret(tf.caretIdx, len)
+  val anchor = tfClampCaret(tf.selAnchor, len)
+  val sel0 = tfNormSelStart(anchor, caret, len)
+  val sel1 = tfNormSelEnd(anchor, caret, len)
+  val hasSel = sel0 != sel1
+
+  // Ctrl+A: Select All
+  if (ctrlDown && (keyCode == TF_KEY_A || charCode == 65u16 || charCode == 97u16 || charCode == 1u16)) {
+    if (!tf.selectable) { return false }
+    tf = tf.share().copy(selAnchor = 0u32, caretIdx = len, dirty = true)
+    return true
+  }
+
+  val isNavOrDel = charCode == 0u16 || charCode == 127u16
+
+  // Left Arrow (`37`)
+  if (keyCode == TF_KEY_LEFT && isNavOrDel) {
+    if (shiftDown) {
+      val nc = if (caret > 0u32) { caret - 1u32 } else { 0u32 }
+      tf = tf.share().copy(caretIdx = nc, selAnchor = anchor, dirty = true)
+    } else if (hasSel) {
+      tf = tf.share().copy(caretIdx = sel0, selAnchor = sel0, dirty = true)
+    } else {
+      val nc = if (caret > 0u32) { caret - 1u32 } else { 0u32 }
+      tf = tf.share().copy(caretIdx = nc, selAnchor = nc, dirty = true)
+    }
+    return true
+  }
+
+  // Right Arrow (`39`)
+  if (keyCode == TF_KEY_RIGHT && isNavOrDel) {
+    if (shiftDown) {
+      val nc = if (caret < len) { caret + 1u32 } else { len }
+      tf = tf.share().copy(caretIdx = nc, selAnchor = anchor, dirty = true)
+    } else if (hasSel) {
+      tf = tf.share().copy(caretIdx = sel1, selAnchor = sel1, dirty = true)
+    } else {
+      val nc = if (caret < len) { caret + 1u32 } else { len }
+      tf = tf.share().copy(caretIdx = nc, selAnchor = nc, dirty = true)
+    }
+    return true
+  }
+
+  // Home (`36`)
+  if (keyCode == TF_KEY_HOME && isNavOrDel) {
+    val nextAnchor = if (shiftDown) { anchor } else { 0u32 }
+    tf = tf.share().copy(caretIdx = 0u32, selAnchor = nextAnchor, dirty = true)
+    return true
+  }
+
+  // End (`35`)
+  if (keyCode == TF_KEY_END && isNavOrDel) {
+    val nextAnchor = if (shiftDown) { anchor } else { len }
+    tf = tf.share().copy(caretIdx = len, selAnchor = nextAnchor, dirty = true)
+    return true
+  }
+
+  // Mutating edits require `isInput == true`
+  if (!tf.isInput) { return false }
+
+  // Backspace (`8`)
+  if (keyCode == TF_KEY_BACKSPACE || charCode == 8u16) {
+    if (hasSel) {
+      tfReplaceText(tf, sel0, sel1, "")
+    } else if (caret > 0u32) {
+      tfReplaceText(tf, caret - 1u32, caret, "")
+    }
+    return true
+  }
+
+  // Delete (`46` with non-printable charCode, distinguishing from `.` charCode 46)
+  if (keyCode == TF_KEY_DELETE && isNavOrDel) {
+    if (hasSel) {
+      tfReplaceText(tf, sel0, sel1, "")
+    } else if (caret < len) {
+      tfReplaceText(tf, caret, caret + 1u32, "")
+    }
+    return true
+  }
+
+  // Enter (`13`) when multiline
+  if (keyCode == TF_KEY_ENTER || charCode == 13u16) {
+    if (!tf.multiline) { return false }
+    val nextLen = len - (sel1 - sel0) + 1u32
+    if (tf.maxChars > 0u32 && nextLen > tf.maxChars) { return false }
+    tfReplaceSelection(tf, "\n")
+    return true
+  }
+
+  // Printable ASCII (`32..126`) & UTF-8 typing
+  if (!ctrlDown && charCode >= 32u16 && charCode != 127u16) {
+    val cp = charCode.toU32()
+    if (!tfCharAllowedByRestrict(tf.restrict, cp)) { return false }
+    val nextLen = len - (sel1 - sel0) + 1u32
+    if (tf.maxChars > 0u32 && nextLen > tf.maxChars) { return false }
+    val chStr = tfEncodeCodepointUtf8(cp)
+    tfReplaceSelection(tf, chStr)
+    return true
+  }
+
+  false
+}
+
+// ---- 6. Text Layout Engine (Shared by Hit-Test & Loop-Blinn Compiler) ------
+
+private data TfStyledChar(
+  val cp: U32,
+  val charIdx: U32,
+  val color: SwfRgba,
+  val sizePx: F32,
+  val bold: Bool,
+  val italic: Bool,
+  val underline: Bool,
+  val align: U8,
+  val advPx: F32
+)
+
+private data TfVisualLine(
+  val startIdx: U64,
+  val endIdx: U64,
+  val widthPx: F32,
+  val maxSizePx: F32,
+  val lineHeightPx: F32,
+  val yTop: F32,
+  val align: U8,
+  val endsWithNewline: Bool
+)
+
+private fun tfCharAdvancePx(cp: U32, sizePx: F32, bold: Bool): F32 {
+  val base = if (cp == 10u32 || cp == 13u32) {
+    0.0f32
+  } else if (cp == 32u32) {
+    sizePx * 0.44f32
+  } else if (cp == 105u32 || cp == 108u32 || cp == 33u32 || cp == 46u32 || cp == 44u32 || cp == 58u32 || cp == 59u32 || cp == 124u32 || cp == 39u32) {
+    sizePx * 0.36f32
+  } else if (cp == 73u32 || cp == 106u32 || cp == 116u32 || cp == 102u32 || cp == 114u32 || cp == 40u32 || cp == 41u32 || cp == 91u32 || cp == 93u32) {
+    sizePx * 0.46f32
+  } else if (cp == 77u32 || cp == 87u32 || cp == 109u32 || cp == 119u32 || cp == 64u32) {
+    sizePx * 0.72f32
+  } else {
+    sizePx * 0.60f32
+  }
+  if (bold && base > 0.0f32) { base * 1.06f32 } else { base }
+}
+
+private fun tfBuildStyledChars(
+  tf: &VmTextFieldState,
+  ss: &VmStyleSheet
+): Buf<TfStyledChar> {
+  var chars = Buf<TfStyledChar>()
+  val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
+  var seq = 0u32
+
+  if (tf.isHtml) {
+    val parsed = parseFlashHtmlText(tf.htmlText, tf.textColor, baseSz, ss)
+    for (si in 0u64 until parsed.spans.len) {
+      val sp = parsed.spans[si].share()
+      val cps = tfDecodeUtf8Chars(sp.text)
+      val spSz = if (sp.sizePx >= 4.0f32) { sp.sizePx } else { baseSz }
+      for (ci in 0u64 until cps.len) {
+        val rawCp = cps[ci]
+        val dispCp = if (tf.displayAsPassword && rawCp != 10u32 && rawCp != 13u32) { 42u32 } else { rawCp }
+        val adv = tfCharAdvancePx(dispCp, spSz, sp.bold)
+        chars.push(TfStyledChar(dispCp, seq, sp.color, spSz, sp.bold, sp.italic, sp.underline, sp.align, adv))
+        seq = seq + 1u32
+      }
+    }
+  } else {
+    val cps = tfDecodeUtf8Chars(tf.text)
+    for (ci in 0u64 until cps.len) {
+      val rawCp = cps[ci]
+      val dispCp = if (tf.displayAsPassword && rawCp != 10u32 && rawCp != 13u32) { 42u32 } else { rawCp }
+      val adv = tfCharAdvancePx(dispCp, baseSz, false)
+      chars.push(TfStyledChar(dispCp, seq, tf.textColor, baseSz, false, false, false, tf.align, adv))
+      seq = seq + 1u32
+    }
+  }
+  chars
+}
+
+private fun tfLayoutLines(
+  chars: &Buf<TfStyledChar>,
+  innerW: F32,
+  wordWrap: Bool,
+  defaultSizePx: F32,
+  defaultAlign: U8,
+  padY: F32
+): Buf<TfVisualLine> {
+  var lines = Buf<TfVisualLine>()
+  val n = chars.len
+  var pos = 0u64
+  var curY = padY
+
+  if (n == 0u64) {
+    lines.push(TfVisualLine(0u64, 0u64, 0.0f32, defaultSizePx, defaultSizePx * 1.25f32, curY, defaultAlign, false))
+    return lines
+  }
+
+  while (pos < n) decreases (n - pos) {
+    var end = pos
+    var w = 0.0f32
+    var maxSz = defaultSizePx
+    val lineAlign = chars[pos].align
+    var lastSpace = n
+    var hitNl = false
+
+    while (end < n) decreases (n - end) {
+      val sc = chars[end]
+      if (sc.cp == 10u32 || sc.cp == 13u32) {
+        hitNl = true
+        break
+      }
+      if (wordWrap && end > pos && innerW > 4.0f32 && (w + sc.advPx) > innerW) {
+        if (lastSpace < n && lastSpace > pos) {
+          end = lastSpace
+        }
+        break
+      }
+      if (sc.cp == 32u32) { lastSpace = end }
+      w = w + sc.advPx
+      if (sc.sizePx > maxSz) { maxSz = sc.sizePx }
+      end = end + 1u64
+    }
+
+    // Recompute exact line width if we wrapped back to `lastSpace`
+    var actualW = 0.0f32
+    var actualMaxSz = defaultSizePx
+    for (k in pos until end) {
+      actualW = actualW + chars[k].advPx
+      if (chars[k].sizePx > actualMaxSz) { actualMaxSz = chars[k].sizePx }
+    }
+    val lh = actualMaxSz * 1.28f32
+    lines.push(TfVisualLine(pos, end, actualW, actualMaxSz, lh, curY, lineAlign, hitNl))
+    curY = curY + lh
+
+    var nextPos = end
+    if (hitNl && nextPos < n) {
+      if (chars[nextPos].cp == 13u32) {
+        nextPos = nextPos + 1u64
+        if (nextPos < n && chars[nextPos].cp == 10u32) { nextPos = nextPos + 1u64 }
+      } else {
+        nextPos = nextPos + 1u64
+      }
+    } else if (nextPos < n && chars[nextPos].cp == 32u32 && wordWrap) {
+      nextPos = nextPos + 1u64
+    }
+    if (nextPos <= pos) { nextPos = pos + 1u64 }
+    pos = nextPos
+  }
+
+  // Trailing newline opens an empty caret line below
+  if (lines.len > 0u64 && lines[lines.len - 1u64].endsWithNewline) {
+    lines.push(TfVisualLine(n, n, 0.0f32, defaultSizePx, defaultSizePx * 1.28f32, curY, defaultAlign, false))
+  }
+
+  lines
+}
+
+private fun tfLineStartX(padX: F32, innerW: F32, lineW: F32, align: U8): F32 =
+  if (align == TF_ALIGN_CENTER && lineW < innerW) {
+    padX + (innerW - lineW) * 0.5f32
+  } else if (align == TF_ALIGN_RIGHT && lineW < innerW) {
+    padX + (innerW - lineW)
+  } else {
+    padX
+  }
+
+// Focuses an input TextField (or unfocuses if clicked outside) and positions
+// the caret at the exact character column under `(localX, localY)`.
+fun tfHandleMouseClick(tf: &mut VmTextFieldState, localX: F32, localY: F32): Bool {
+  if (!tf.alive) { return false }
+  val w = if (tf.widthPx > 0.0f32) { tf.widthPx } else { 100.0f32 }
+  val h = if (tf.heightPx > 0.0f32) { tf.heightPx } else { 24.0f32 }
+  if (localX < 0.0f32 || localY < 0.0f32 || localX > w || localY > h) {
+    if (tf.focused) {
+      tf = tf.share().copy(focused = false, dirty = true)
+    }
+    return false
+  }
+  if (!tf.isInput && !tf.selectable) { return false }
+
+  val emptySs = styleSheetNew()
+  val chars = tfBuildStyledChars(tf, emptySs)
+  val padX = 4.0f32
+  val padY = 3.0f32
+  val innerW = if (w > padX * 2.0f32) { w - padX * 2.0f32 } else { w }
+  val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
+  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY)
+
+  // Pick line whose vertical span contains `localY` (clamped to first/last line)
+  var chosenLine = 0u64
+  for (li in 0u64 until lines.len) {
+    val ln = lines[li]
+    if (localY >= ln.yTop) { chosenLine = li }
+  }
+
+  val ln = lines[chosenLine]
+  var penX = tfLineStartX(padX, innerW, ln.widthPx, ln.align)
+  var bestIdx = if (ln.startIdx < chars.len) { chars[ln.startIdx].charIdx } else { tfTextCharLen(tf.text) }
+  var bestDist = if (localX >= penX) { localX - penX } else { penX - localX }
+
+  for (ci in ln.startIdx until ln.endIdx) {
+    penX = penX + chars[ci].advPx
+    val dist = if (localX >= penX) { localX - penX } else { penX - localX }
+    if (dist <= bestDist) {
+      bestDist = dist
+      bestIdx = chars[ci].charIdx + 1u32
+    }
+  }
+
+  val clamped = tfClampCaret(bestIdx, tfTextCharLen(tf.text))
+  val nextFocus = if (tf.isInput) { true } else { tf.focused }
+  tf = tf.share().copy(
+    focused = nextFocus,
+    caretIdx = clamped,
+    selAnchor = clamped,
+    dirty = true
+  )
+  true
+}
+
+// ---- 7. Built-in Bitmap-Free Vector Stroke Font (All Printable ASCII 32..126)
+//
+// Coordinates live on a crisp 8x12 typographic grid:
+//   x in [0..8]  (glyph width)
+//   y in [0..12] (0 = cap top, 4 = x-height, 10 = baseline, 12 = descender)
+// Every stroke segment is expanded into solid triangles with bevel caps inside
+// `CompiledStrokeBatch`, guaranteeing crisp 4x MSAA rendering at any font size
+// with ZERO even-odd intersection holes and ZERO external font dependencies!
+
+private fun tfPushV4(v: &mut Buf<F32>, x: F32, y: F32, u: F32, w: F32) {
+  v.push(x); v.push(y); v.push(u); v.push(w)
+}
+
+private fun tfPushV2(v: &mut Buf<F32>, x: F32, y: F32) {
+  v.push(x); v.push(y)
+}
+
+private fun tfPushRectFill(
+  verts: &mut Buf<F32>,
+  tris: &mut U32,
+  hasB: &mut Bool,
+  mnX: &mut F32,
+  mnY: &mut F32,
+  mxX: &mut F32,
+  mxY: &mut F32,
+  x0: F32,
+  y0: F32,
+  x1: F32,
+  y1: F32
+) {
+  if (x1 <= x0 || y1 <= y0) { return }
+  tfPushV4(verts, x0, y0, 0.0f32, 1.0f32)
+  tfPushV4(verts, x1, y0, 0.0f32, 1.0f32)
+  tfPushV4(verts, x1, y1, 0.0f32, 1.0f32)
+  tfPushV4(verts, x0, y0, 0.0f32, 1.0f32)
+  tfPushV4(verts, x1, y1, 0.0f32, 1.0f32)
+  tfPushV4(verts, x0, y1, 0.0f32, 1.0f32)
+  tris = tris + 2u32
+  if (!hasB) {
+    mnX = x0; mxX = x1; mnY = y0; mxY = y1; hasB = true
+  } else {
+    if (x0 < mnX) { mnX = x0 }
+    if (x1 > mxX) { mxX = x1 }
+    if (y0 < mnY) { mnY = y0 }
+    if (y1 > mxY) { mxY = y1 }
+  }
+}
+
+private fun tfEmitStrokeQuad(
+  verts: &mut Buf<F32>,
+  tris: &mut U32,
+  x0: F32,
+  y0: F32,
+  x1: F32,
+  y1: F32,
+  halfW: F32
+) {
+  val dx = x1 - x0
+  val dy = y1 - y0
+  val lenSq = dx * dx + dy * dy
+  if (lenSq < 0.00001f32) {
+    // Dot: crisp square quad centered at (x0, y0)
+    val r = halfW * 1.15f32
+    tfPushV2(verts, x0 - r, y0 - r); tfPushV2(verts, x0 + r, y0 - r); tfPushV2(verts, x0 + r, y0 + r)
+    tfPushV2(verts, x0 - r, y0 - r); tfPushV2(verts, x0 + r, y0 + r); tfPushV2(verts, x0 - r, y0 + r)
+    tris = tris + 2u32
+    return
+  }
+  val invLen = 1.0f32 / lenSq.sqrt()
+  val nx = (0.0f32 - dy) * invLen * halfW
+  val ny = dx * invLen * halfW
+  val ex = dx * invLen * halfW * 0.45f32
+  val ey = dy * invLen * halfW * 0.45f32
+
+  val ax = x0 - ex + nx; val ay = y0 - ey + ny
+  val bx = x0 - ex - nx; val by = y0 - ey - ny
+  val cx = x1 + ex - nx; val cy = y1 + ey - ny
+  val dxp = x1 + ex + nx; val dyp = y1 + ey + ny
+
+  tfPushV2(verts, ax, ay); tfPushV2(verts, bx, by); tfPushV2(verts, cx, cy)
+  tfPushV2(verts, ax, ay); tfPushV2(verts, cx, cy); tfPushV2(verts, dxp, dyp)
+  tris = tris + 2u32
+}
+
+private fun gSeg(
+  verts: &mut Buf<F32>,
+  tris: &mut U32,
+  ox: F32,
+  oy: F32,
+  sx: F32,
+  sy: F32,
+  shear: F32,
+  halfW: F32,
+  x0: I32,
+  y0: I32,
+  x1: I32,
+  y1: I32
+) {
+  val fx0 = ox + x0.toF32() * sx + (10.0f32 - y0.toF32()) * shear
+  val fy0 = oy + y0.toF32() * sy
+  val fx1 = ox + x1.toF32() * sx + (10.0f32 - y1.toF32()) * shear
+  val fy1 = oy + y1.toF32() * sy
+  tfEmitStrokeQuad(verts, tris, fx0, fy0, fx1, fy1, halfW)
+}
+
+private fun emitGlyphPunctDigits(
+  ch: U8,
+  v: &mut Buf<F32>,
+  t: &mut U32,
+  ox: F32, oy: F32, sx: F32, sy: F32, sh: F32, hw: F32
+) {
+  when (ch) {
+    33u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 4,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 4,10) } // !
+    34u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 2,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 6,3) } // "
+    35u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,1, 2,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,1, 6,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,3, 8,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,7, 8,7) } // #
+    36u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 4,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 2,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,2, 1,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 6,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,8, 1,8) } // $
+    37u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,9, 7,1); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,1, 2,1); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,1, 2,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,3, 1,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,3, 1,1); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,7, 7,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,7, 7,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,9, 6,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,9, 6,7) } // %
+    38u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,10, 1,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,3, 2,1); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,1, 5,1); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,1, 5,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,3, 1,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,7, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 7,6) } // &
+    39u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 4,3) } // '
+    40u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 3,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,3, 3,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,7, 6,10) } // (
+    41u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 5,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,3, 5,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,7, 2,10) } // )
+    42u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,2, 4,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,3, 7,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,7, 7,3) } // *
+    43u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,2, 4,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 7,5) } // +
+    44u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 3,12) } // ,
+    45u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 7,5) } // -
+    46u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 4,10) } // .
+    47u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 7,0) } // /
+    48u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 1,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,8, 6,2) } // 0
+    49u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,2, 4,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 4,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 6,10) } // 1
+    50u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 3,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 7,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 7,10) } // 2
+    51u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,1, 3,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 5,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,5, 5,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,5, 7,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,7, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 1,9) } // 3
+    52u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 1,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,6, 8,6) } // 4
+    53u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 1,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 6,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,4, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 1,10) } // 5
+    54u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 1,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,3, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 3,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,10, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 5,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,5, 1,5) } // 6
+    55u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 7,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 3,10) } // 7
+    56u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 6,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,5, 2,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,5, 1,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,5, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 6,5) } // 8
+    57u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 7,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,7, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 5,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,0, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 1,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 1,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 3,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,5, 7,5) } // 9
+    58u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,3, 4,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 4,10) } // :
+    59u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,3, 4,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 3,12) } // ;
+    60u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 1,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 7,8) } // <
+    61u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,3, 7,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,7, 7,7) } // =
+    62u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 7,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,5, 1,8) } // >
+    63u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 3,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 4,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,5, 4,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 4,10) } // ?
+    64u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 0,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,7, 0,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,3, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 8,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 8,3, 8,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 8,7, 5,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,7, 5,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,3, 3,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,3, 3,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,7, 5,7) } // @
+    else -> {}
+  }
+}
+
+private fun emitGlyphUpperMid(
+  ch: U8,
+  v: &mut Buf<F32>,
+  t: &mut U32,
+  ox: F32, oy: F32, sx: F32, sy: F32, sh: F32, hw: F32
+) {
+  when (ch) {
+    65u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,10, 4,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 8,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,6, 6,6) } // A
+    66u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 5,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 5,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 5,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,5, 7,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,7, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 1,10) } // B
+    67u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 5,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,0, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 1,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 7,8) } // C
+    68u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 5,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,0, 7,3); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,3, 7,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,7, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 1,10) } // D
+    69u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 1,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 7,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 6,5) } // E
+    70u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 1,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 6,5) } // F
+    71u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 5,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,0, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 1,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 7,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,5, 4,5) } // G
+    72u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 7,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 7,5) } // H
+    73u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 4,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 6,10) } // I
+    74u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 6,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,8, 4,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,10, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 1,8) } // J
+    75u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 1,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 7,10) } // K
+    76u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 7,10) } // L
+    77u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,10, 0,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,0, 4,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,6, 8,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 8,0, 8,10) } // M
+    78u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 1,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 7,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,10, 7,0) } // N
+    79u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 1,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 2,0) } // O
+    80u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 1,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 7,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 6,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,5, 1,5) } // P
+    81u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 1,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,7, 8,11) } // Q
+    82u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 1,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 6,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 7,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,2, 6,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,5, 1,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,5, 7,10) } // R
+    83u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,1, 5,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,0, 2,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 1,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,2, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 6,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,6, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 1,9) } // S
+    84u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,0, 8,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 4,10) } // T
+    85u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 3,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,10, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 7,0) } // U
+    86u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,0, 4,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,10, 8,0) } // V
+    87u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,0, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 4,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,4, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 8,0) } // W
+    88u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 7,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 1,10) } // X
+    89u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 4,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 4,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,5, 4,10) } // Y
+    90u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 7,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 7,10) } // Z
+    91u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 3,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,0, 3,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,10, 6,10) } // [
+    92u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 7,10) } // \
+    93u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 5,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,0, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 2,10) } // ]
+    94u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 4,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 7,4) } // ^
+    95u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,11, 8,11) } // _
+    96u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,0, 5,2) } // `
+    else -> {}
+  }
+}
+
+private fun emitGlyphLowerTail(
+  ch: U8,
+  v: &mut Buf<F32>,
+  t: &mut U32,
+  ox: F32, oy: F32, sx: F32, sy: F32, sh: F32, hw: F32
+) {
+  when (ch) {
+    97u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 6,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,4, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 7,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,7, 2,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,7, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 6,10) } // a
+    98u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 3,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,4, 6,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,4, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 1,10) } // b
+    99u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,5, 5,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,4, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 1,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,6, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 7,9) } // c
+    100u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,0, 7,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,5, 5,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,4, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 1,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,6, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 3,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,10, 7,10) } // d
+    101u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,7, 7,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,7, 7,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,5, 5,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,4, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 1,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,6, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 3,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,10, 6,10) } // e
+    102u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 4,0); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 3,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,2, 3,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 6,4) } // f
+    103u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 7,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,10, 5,12); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,12, 2,12); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,5, 5,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,4, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 1,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,6, 2,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,9, 5,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,9, 7,8) } // g
+    104u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 3,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,4, 6,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,4, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 7,10) } // h
+    105u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,1, 4,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,4, 4,10) } // i
+    106u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,1, 5,2); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,4, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 3,12); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,12, 1,12) } // j
+    107u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,0, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 1,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,6, 7,10) } // k
+    108u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 4,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 5,10) } // l
+    109u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,4, 0,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,5, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 4,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,5, 4,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,5, 6,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,4, 8,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 8,5, 8,10) } // m
+    110u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 3,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,4, 6,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,4, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 7,10) } // n
+    111u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 6,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,4, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 1,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,6, 2,4) } // o
+    112u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 1,12); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 3,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,4, 6,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,4, 7,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,6, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 1,10) } // p
+    113u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 7,12); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,5, 5,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,4, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 1,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,6, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 3,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,10, 7,10) } // q
+    114u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,6, 4,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,4, 6,4) } // r
+    115u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,5, 5,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,4, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 1,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,5, 2,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,7, 6,7); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,7, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,8, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 1,10) } // s
+    116u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,1, 3,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,9, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 6,4) } // t
+    117u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 1,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,8, 3,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,10, 5,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,10, 7,8); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 7,10) } // u
+    118u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 4,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,10, 7,4) } // v
+    119u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,4, 2,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,10, 4,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,6, 6,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,10, 8,4) } // w
+    120u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 7,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 1,10) } // x
+    121u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 4,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 3,12); gSeg(v,t,ox,oy,sx,sy,sh,hw, 3,12, 1,12) } // y
+    122u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,4, 7,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 7,4, 1,10); gSeg(v,t,ox,oy,sx,sy,sh,hw, 1,10, 7,10) } // z
+    123u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,0, 4,1); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,1, 4,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,4, 2,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,5, 4,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,6, 4,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 6,10) } // {
+    124u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,0, 4,11) } // |
+    125u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,0, 4,1); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,1, 4,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,4, 6,5); gSeg(v,t,ox,oy,sx,sy,sh,hw, 6,5, 4,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,6, 4,9); gSeg(v,t,ox,oy,sx,sy,sh,hw, 4,9, 2,10) } // }
+    126u8 -> { gSeg(v,t,ox,oy,sx,sy,sh,hw, 0,6, 2,4); gSeg(v,t,ox,oy,sx,sy,sh,hw, 2,4, 5,6); gSeg(v,t,ox,oy,sx,sy,sh,hw, 5,6, 8,4) } // ~
+    else -> {}
+  }
+}
+
+private fun emitBuiltinVectorGlyph(
+  cp: U32,
+  v: &mut Buf<F32>,
+  t: &mut U32,
+  ox: F32,
+  oy: F32,
+  glyphW: F32,
+  glyphH: F32,
+  bold: Bool,
+  italic: Bool
+) {
+  if (cp <= 32u32) { return }
+  val sx = glyphW / 8.0f32
+  val sy = glyphH / 12.0f32
+  val shear = if (italic) { sx * 0.22f32 } else { 0.0f32 }
+  val rawW = if (bold) { glyphH * 0.068f32 } else { glyphH * 0.044f32 }
+  val hw = if (rawW < 0.45f32) { 0.45f32 } else { rawW }
+
+  if (cp >= 33u32 && cp <= 64u32) {
+    emitGlyphPunctDigits(cp.truncU8(), v, t, ox, oy, sx, sy, shear, hw)
+  } else if (cp >= 65u32 && cp <= 96u32) {
+    emitGlyphUpperMid(cp.truncU8(), v, t, ox, oy, sx, sy, shear, hw)
+  } else if (cp >= 97u32 && cp <= 126u32) {
+    emitGlyphLowerTail(cp.truncU8(), v, t, ox, oy, sx, sy, shear, hw)
+  } else {
+    // Fallback tofu box for non-ASCII codepoints
+    gSeg(v,t,ox,oy,sx,sy,shear,hw, 1,1, 7,1)
+    gSeg(v,t,ox,oy,sx,sy,shear,hw, 7,1, 7,9)
+    gSeg(v,t,ox,oy,sx,sy,shear,hw, 7,9, 1,9)
+    gSeg(v,t,ox,oy,sx,sy,shear,hw, 1,9, 1,1)
+  }
+}
+
+// ---- 8. Loop-Blinn `CompiledShape` Compiler for `VmTextFieldState` ---------
+
+private data TfStrokeBucket(
+  val color: SwfRgba,
+  val widthPx: F32,
+  val tris: U32,
+  val verts: Buf<F32>
+)
+
+private fun tfFindOrAddStrokeBucket(
+  buckets: &mut Buf<TfStrokeBucket>,
+  col: SwfRgba,
+  widthPx: F32
+): U64 {
+  for (i in 0u64 until buckets.len) {
+    val c = buckets[i].color
+    if (c.r == col.r && c.g == col.g && c.b == col.b && c.a == col.a) {
+      return i
+    }
+  }
+  val idx = buckets.len
+  buckets.push(TfStrokeBucket(col, widthPx, 0u32, Buf<F32>()))
+  idx
+}
+
+// Compiles an interactive `VmTextFieldState` (honoring HTML spans, CSS
+// `StyleSheet`, word wrap, alignment, password masking, background, 1px border,
+// selection highlight, and vertical blinking caret) into a GPU-ready
+// `CompiledShape` with Loop-Blinn fills and crisp vector stroke glyphs!
+fun compileVmTextFieldToShapeWithSheet(
+  tf: &VmTextFieldState,
+  ss: &VmStyleSheet,
+  charId: U16,
+  showCaret: Bool
+): CompiledShape {
+  val w = if (tf.widthPx > 0.0f32) { tf.widthPx } else { 100.0f32 }
+  val h = if (tf.heightPx > 0.0f32) { tf.heightPx } else { 24.0f32 }
+  val padX = 4.0f32
+  val padY = 3.0f32
+  val innerW = if (w > padX * 2.0f32) { w - padX * 2.0f32 } else { w }
+  val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
+
+  val chars = tfBuildStyledChars(tf, ss)
+  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY)
+
+  val textLen = chars.len.truncU32()
+  val caretPos = tfClampCaret(tf.caretIdx, textLen)
+  val sel0 = tfNormSelStart(tf.selAnchor, tf.caretIdx, textLen)
+  val sel1 = tfNormSelEnd(tf.selAnchor, tf.caretIdx, textLen)
+  val hasSel = sel0 != sel1
+
+  var layers = Buf<CompiledLayer>()
+  var totalTris = 0u32
+  var memBytes = 128u64
+
+  // ---- Layer 0: Background Fill + Selection Highlight Fill + 1px Border ----
+  var bgFills = Buf<CompiledFillBatch>()
+  var bgStrokes = Buf<CompiledStrokeBatch>()
+
+  if (tf.hasBg && tf.bgColor.a > 0u8) {
+    var bv = Buf<F32>()
+    var bt = 0u32
+    var hb = false
+    var mnX = 0.0f32; var mnY = 0.0f32; var mxX = 0.0f32; var mxY = 0.0f32
+    tfPushRectFill(bv, bt, hb, mnX, mnY, mxX, mxY, 0.0f32, 0.0f32, w, h)
+    val fill = SwfFillStyle(FILL_SOLID, SPREAD_PAD, tf.bgColor, affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false)
+    totalTris = totalTris + bt
+    memBytes = memBytes + (bv.len * 4u64) + 128u64
+    bgFills.push(CompiledFillBatch(fill, affineIdentity(), mnX - 1.5f32, mnY - 1.5f32, mxX + 1.5f32, mxY + 1.5f32, bt, 0u32, bv))
+  }
+
+  // Selection highlight rectangles (translucent blue)
+  if (hasSel) {
+    var sv = Buf<F32>()
+    var st = 0u32
+    var hb = false
+    var mnX = 0.0f32; var mnY = 0.0f32; var mxX = 0.0f32; var mxY = 0.0f32
+    for (li in 0u64 until lines.len) {
+      val ln = lines[li]
+      var penX = tfLineStartX(padX, innerW, ln.widthPx, ln.align)
+      var spanOpen = false
+      var rx0 = 0.0f32
+      var rx1 = 0.0f32
+      for (ci in ln.startIdx until ln.endIdx) {
+        val sc = chars[ci]
+        val inSel = sc.charIdx >= sel0 && sc.charIdx < sel1
+        if (inSel) {
+          if (!spanOpen) { rx0 = penX; spanOpen = true }
+          rx1 = penX + sc.advPx
+        } else if (spanOpen) {
+          tfPushRectFill(sv, st, hb, mnX, mnY, mxX, mxY, rx0, ln.yTop, rx1, ln.yTop + ln.lineHeightPx)
+          spanOpen = false
+        }
+        penX = penX + sc.advPx
+      }
+      if (spanOpen) {
+        tfPushRectFill(sv, st, hb, mnX, mnY, mxX, mxY, rx0, ln.yTop, rx1, ln.yTop + ln.lineHeightPx)
+      }
+    }
+    if (st > 0u32) {
+      val selCol = SwfRgba(51u8, 153u8, 255u8, 110u8)
+      val fill = SwfFillStyle(FILL_SOLID, SPREAD_PAD, selCol, affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false)
+      totalTris = totalTris + st
+      memBytes = memBytes + (sv.len * 4u64) + 128u64
+      bgFills.push(CompiledFillBatch(fill, affineIdentity(), mnX - 1.5f32, mnY - 1.5f32, mxX + 1.5f32, mxY + 1.5f32, st, 0u32, sv))
+    }
+  }
+
+  // 1px Crisp Border
+  if (tf.hasBorder && tf.borderColor.a > 0u8) {
+    var brv = Buf<F32>()
+    var brt = 0u32
+    val hw = 0.5f32
+    tfEmitStrokeQuad(brv, brt, 0.5f32, 0.5f32, w - 0.5f32, 0.5f32, hw)
+    tfEmitStrokeQuad(brv, brt, w - 0.5f32, 0.5f32, w - 0.5f32, h - 0.5f32, hw)
+    tfEmitStrokeQuad(brv, brt, w - 0.5f32, h - 0.5f32, 0.5f32, h - 0.5f32, hw)
+    tfEmitStrokeQuad(brv, brt, 0.5f32, h - 0.5f32, 0.5f32, 0.5f32, hw)
+    totalTris = totalTris + brt
+    memBytes = memBytes + (brv.len * 4u64) + 64u64
+    bgStrokes.push(CompiledStrokeBatch(tf.borderColor, 1.0f32, brt, brv))
+  }
+
+  if (bgFills.len > 0u64 || bgStrokes.len > 0u64) {
+    layers.push(CompiledLayer(bgFills, bgStrokes))
+  }
+
+  // ---- Layer 1: Built-in Crisp Vector Stroke Glyphs & Underlines -----------
+  var glyphBuckets = Buf<TfStrokeBucket>()
+  var caretX = padX
+  var caretY = padY
+  var caretH = baseSz * 1.15f32
+  var caretPlaced = false
+
+  for (li in 0u64 until lines.len) {
+    val ln = lines[li]
+    var penX = tfLineStartX(padX, innerW, ln.widthPx, ln.align)
+    val baselineY = ln.yTop + ln.maxSizePx * 0.92f32
+
+    if (!caretPlaced && ln.startIdx < chars.len && caretPos == chars[ln.startIdx].charIdx) {
+      caretX = penX
+      caretY = ln.yTop + 1.0f32
+      caretH = ln.maxSizePx * 1.12f32
+      caretPlaced = true
+    }
+
+    for (ci in ln.startIdx until ln.endIdx) {
+      val sc = chars[ci]
+      if (!caretPlaced && caretPos == sc.charIdx) {
+        caretX = penX
+        caretY = ln.yTop + 1.0f32
+        caretH = sc.sizePx * 1.12f32
+        caretPlaced = true
+      }
+
+      if (sc.color.a > 0u8 && (sc.cp > 32u32 || sc.underline)) {
+        val bIdx = tfFindOrAddStrokeBucket(glyphBuckets, sc.color, sc.sizePx * 0.09f32)
+        var bk = glyphBuckets[bIdx].share()
+        var gv = bk.verts.share()
+        var gt = bk.tris
+        val bkCol = bk.color
+        val bkW = bk.widthPx
+        glyphBuckets[bIdx] = TfStrokeBucket(bkCol, bkW, 0u32, Buf<F32>())
+        bk = TfStrokeBucket(bkCol, bkW, 0u32, Buf<F32>())
+
+        val glyphH = sc.sizePx * 0.98f32
+        val glyphW = sc.advPx * 0.80f32
+        val glyphTopY = baselineY - (glyphH * (10.0f32 / 12.0f32))
+        val glyphLeftX = penX + sc.advPx * 0.08f32
+
+        if (sc.cp > 32u32) {
+          emitBuiltinVectorGlyph(sc.cp, gv, gt, glyphLeftX, glyphTopY, glyphW, glyphH, sc.bold, sc.italic)
+        }
+        if (sc.underline) {
+          val uY = baselineY + sc.sizePx * 0.10f32
+          val uHw = if (sc.sizePx * 0.04f32 < 0.45f32) { 0.45f32 } else { sc.sizePx * 0.04f32 }
+          tfEmitStrokeQuad(gv, gt, penX, uY, penX + sc.advPx, uY, uHw)
+        }
+
+        glyphBuckets[bIdx] = TfStrokeBucket(bkCol, bkW, gt, gv)
+      }
+
+      penX = penX + sc.advPx
+      if (!caretPlaced && caretPos == sc.charIdx + 1u32) {
+        caretX = penX
+        caretY = ln.yTop + 1.0f32
+        caretH = sc.sizePx * 1.12f32
+        caretPlaced = true
+      }
+    }
+
+    // Empty line or trailing caret at end of last line
+    if (!caretPlaced && li + 1u64 == lines.len) {
+      caretX = penX
+      caretY = ln.yTop + 1.0f32
+      caretH = ln.maxSizePx * 1.12f32
+      caretPlaced = true
+    }
+  }
+
+  var textStrokes = Buf<CompiledStrokeBatch>()
+  for (bi in 0u64 until glyphBuckets.len) {
+    val bk = glyphBuckets[bi].share()
+    if (bk.tris > 0u32) {
+      totalTris = totalTris + bk.tris
+      memBytes = memBytes + (bk.verts.len * 4u64) + 64u64
+      textStrokes.push(CompiledStrokeBatch(bk.color, bk.widthPx, bk.tris, bk.verts.share()))
+    }
+  }
+  if (textStrokes.len > 0u64) {
+    layers.push(CompiledLayer(Buf<CompiledFillBatch>(), textStrokes))
+  }
+
+  // ---- Layer 2: Crisp Vertical Blinking Caret Bar (Loop-Blinn Fill) --------
+  if (tf.focused && tf.isInput && showCaret) {
+    var cv = Buf<F32>()
+    var ct = 0u32
+    var hb = false
+    var mnX = 0.0f32; var mnY = 0.0f32; var mxX = 0.0f32; var mxY = 0.0f32
+    val cx0 = caretX
+    val cx1 = caretX + 1.5f32
+    val cy0 = caretY
+    val cy1 = caretY + caretH
+    tfPushRectFill(cv, ct, hb, mnX, mnY, mxX, mxY, cx0, cy0, cx1, cy1)
+    val cCol = if (tf.textColor.a > 0u8) { tf.textColor } else { SwfRgba(0u8, 0u8, 0u8, 255u8) }
+    val cFill = SwfFillStyle(FILL_SOLID, SPREAD_PAD, cCol, affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false)
+    var cFills = Buf<CompiledFillBatch>()
+    totalTris = totalTris + ct
+    memBytes = memBytes + (cv.len * 4u64) + 128u64
+    cFills.push(CompiledFillBatch(cFill, affineIdentity(), mnX - 1.5f32, mnY - 1.5f32, mxX + 1.5f32, mxY + 1.5f32, ct, 0u32, cv))
+    layers.push(CompiledLayer(cFills, Buf<CompiledStrokeBatch>()))
+  }
+
+  CompiledShape(
+    charId,
+    0.0f32, 0.0f32, w, h,
+    false, totalTris, 0u32, memBytes, layers
+  )
+}
+
+fun compileVmTextFieldToShape(
+  tf: &VmTextFieldState,
+  charId: U16,
+  showCaret: Bool
+): CompiledShape {
+  val emptySs = styleSheetNew()
+  compileVmTextFieldToShapeWithSheet(tf, emptySs, charId, showCaret)
+}

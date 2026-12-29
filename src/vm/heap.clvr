@@ -1,0 +1,1052 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — Shared Flat-Arena VM Heap (AVM1 + AVM2)
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Provides a memory-compact flat-arena substrate shared by both AVM1 (AS1/AS2)
+// and AVM2 (AS3):
+//   - O(1) FNV-1a open-addressed interned string pool + O(1) lowercase ID map
+//   - Flat `VmObject` pool with O(1) free-list reuse, prototype chains,
+//     property flags (DontEnum/DontDelete/ReadOnly), and dense Array/Vector elems
+//   - Auxiliary typed arenas: `ByteArray`, `Graphics`, `EventListener`,
+//     `Closure` (AVM1 + AVM2 + Native), and `BitmapData`
+//   - Bounded `trace()` ring buffer (256 lines) + deterministic xorshift32 RNG
+//   - Iterative BFS flat-array mark-and-sweep GC (total functions, 0 unsafe)
+// ============================================================================
+
+const NO_OBJ: U32    = 0xFFFFFFFFu32
+const NO_STR: U32    = 0xFFFFFFFFu32
+const NO_HANDLE: U32 = 0xFFFFFFFFu32
+const STR_EMPTY: U32 = 0u32
+
+// ---- Object Class Kinds ----------------------------------------------------
+
+const OBJ_PLAIN: U8      = 0u8
+const OBJ_ARRAY: U8      = 1u8
+const OBJ_FUNCTION: U8   = 2u8
+const OBJ_CLASS: U8      = 3u8
+const OBJ_DISPLAY: U8    = 4u8
+const OBJ_POINT: U8      = 5u8
+const OBJ_RECT: U8       = 6u8
+const OBJ_MATRIX: U8     = 7u8
+const OBJ_CXFORM: U8     = 8u8
+const OBJ_BYTEARRAY: U8  = 9u8
+const OBJ_GRAPHICS: U8   = 10u8
+const OBJ_EVENT: U8      = 11u8
+const OBJ_TEXTFIELD: U8  = 12u8
+const OBJ_DICTIONARY: U8 = 13u8
+const OBJ_TIMER: U8      = 14u8
+const OBJ_BITMAPDATA: U8 = 15u8
+const OBJ_ERROR: U8      = 16u8
+const OBJ_DATE: U8       = 17u8
+const OBJ_SOUND: U8      = 18u8
+const OBJ_URLREQ: U8     = 19u8
+const OBJ_SHAREDOBJ: U8  = 20u8
+const OBJ_VECTOR: U8     = 21u8
+const OBJ_XML: U8        = 22u8
+const OBJ_XMLLIST: U8    = 23u8
+const OBJ_REGEXP: U8     = 24u8
+const OBJ_STAGE3D: U8    = 25u8
+const OBJ_CONTEXT3D: U8  = 26u8
+const OBJ_VB3D: U8       = 27u8
+const OBJ_IB3D: U8       = 28u8
+const OBJ_TEX3D: U8      = 29u8
+const OBJ_PROG3D: U8     = 30u8
+const OBJ_STYLESHEET: U8 = 31u8
+const OBJ_FILTER: U8     = 32u8
+const OBJ_MAT3D: U8      = 33u8
+const OBJ_VEC3D: U8      = 34u8
+
+// ---- Property Attribute Flags (Flash ASSetPropFlags compatible) ------------
+
+const PROP_NONE: U8        = 0x00u8
+const PROP_DONT_ENUM: U8   = 0x01u8
+const PROP_DONT_DELETE: U8 = 0x02u8
+const PROP_READ_ONLY: U8   = 0x04u8
+
+// ---- Closure Kinds ---------------------------------------------------------
+
+const CLOSURE_NATIVE: U8 = 0u8
+const CLOSURE_AVM1: U8   = 1u8
+const CLOSURE_AVM2: U8   = 2u8
+
+// ---- Graphics Command Opcodes ----------------------------------------------
+
+const GFX_CMD_BEGIN_FILL: U8        = 1u8
+const GFX_CMD_BEGIN_GRAD_FILL: U8   = 2u8
+const GFX_CMD_BEGIN_BITMAP_FILL: U8 = 3u8
+const GFX_CMD_END_FILL: U8          = 4u8
+const GFX_CMD_LINE_STYLE: U8        = 5u8
+const GFX_CMD_MOVE_TO: U8           = 6u8
+const GFX_CMD_LINE_TO: U8           = 7u8
+const GFX_CMD_CURVE_TO: U8          = 8u8
+const GFX_CMD_SET_WINDING: U8       = 9u8
+
+// ---- Resource Limits -------------------------------------------------------
+
+const VM_TRACE_MAX: U64       = 256u64
+const VM_PROTO_MAX_DEPTH: U32 = 32u32
+const VM_MAX_ARRAY_LEN: U32   = 1048576u32
+const VM_MAX_BITMAP_DIM: U32  = 4096u32
+
+// ---- Heap Data Structures --------------------------------------------------
+
+data VmProp(
+  val keyStr: U32,
+  val val64: U64,
+  val flags: U8
+)
+
+data VmObject(
+  val alive: Bool,
+  val marked: Bool,
+  val classKind: U8,
+  val protoObj: U32,
+  val classNameStr: U32,
+  val nativeHandle: U32,
+  val props: Buf<VmProp>,
+  val elems: Buf<U64>
+)
+
+data VmByteArray(
+  val alive: Bool,
+  val buf: Buf<U8>,
+  val pos: U32,
+  val littleEndian: Bool
+)
+
+data VmGfxCmd(
+  val op: U8,
+  val styleIdx: U32,
+  val x0: F32,
+  val y0: F32,
+  val x1: F32,
+  val y1: F32
+)
+
+data VmGraphicsState(
+  val alive: Bool,
+  val dirty: Bool,
+  val version: U32,
+  val penX: F32,
+  val penY: F32,
+  val hasFill: Bool,
+  val hasStroke: Bool,
+  val fillStyles: Buf<SwfFillStyle>,
+  val lineStyles: Buf<SwfLineStyle>,
+  val cmds: Buf<VmGfxCmd>
+)
+
+data VmEventListener(
+  val alive: Bool,
+  val targetObj: U32,
+  val typeStr: U32,
+  val callbackVal: U64,
+  val thisVal: U64,
+  val useCapture: Bool,
+  val priority: I32
+)
+
+data VmClosure(
+  val alive: Bool,
+  val kind: U8,
+  val abcIdx: U32,
+  val methodIdx: U32,
+  val codeStart: U64,
+  val codeLen: U64,
+  val nameStr: U32,
+  val flags: U32,
+  val regCount: U8,
+  val paramNames: Buf<U32>,
+  val paramRegs: Buf<U8>,
+  val capturedScopes: Buf<U64>,
+  val boundThis: U64,
+  val baseClipObj: U32
+)
+
+data VmBitmapData(
+  val alive: Bool,
+  val width: U32,
+  val height: U32,
+  val transparent: Bool,
+  val pixels: Buf<U8>,
+  val dirty: Bool,
+  val gpuTexId: U16
+)
+
+data VmHeap(
+  val strings: Buf<String>,
+  val stringHashes: Buf<U32>,
+  val stringsLower: Buf<U32>,
+  val strBuckets: Buf<U32>,
+  val objs: Buf<VmObject>,
+  val freeObjs: Buf<U32>,
+  val byteArrays: Buf<VmByteArray>,
+  val graphics: Buf<VmGraphicsState>,
+  val listeners: Buf<VmEventListener>,
+  val closures: Buf<VmClosure>,
+  val bitmapDatas: Buf<VmBitmapData>,
+  val xmlStoreBuf: Buf<VmXmlStore>,
+  val xmlLists: Buf<Buf<U32>>,
+  val textFields: Buf<VmTextFieldState>,
+  val styleSheets: Buf<VmStyleSheet>,
+  val traces: Buf<String>,
+  val traceTotal: U32,
+  val rngState: U32,
+  val gcAllocSinceSweep: U32,
+  val gcCollections: U32
+)
+
+// ---- Heap Construction -----------------------------------------------------
+
+private fun makeEmptyBucketsU32(cap: U64): Buf<U32> {
+  var b = Buf<U32>.withCapacity(cap)
+  for (i in 0u64 until cap) {
+    b.push(NO_STR)
+  }
+  b
+}
+
+fun vmHashString(s: &String): U32 {
+  val b = s.utf8
+  var h = 2166136261u32
+  for (i in 0u64 until b.len) {
+    h = (h ^ b[i].toU32()) *% 16777619u32
+  }
+  h
+}
+
+fun vmHeapNew(): VmHeap {
+  var strings = Buf<String>()
+  var hashes = Buf<U32>()
+  var lowers = Buf<U32>()
+  var buckets = makeEmptyBucketsU32(64u64)
+
+  // Guarantee STR_EMPTY (0u32) == ""
+  val empty = ""
+  val h0 = vmHashString(empty)
+  strings.push(empty)
+  hashes.push(h0)
+  lowers.push(0u32)
+  buckets[(h0 & 63u32).toU64()] = 0u32
+
+  VmHeap(
+    strings,
+    hashes,
+    lowers,
+    buckets,
+    Buf<VmObject>(),
+    Buf<U32>(),
+    Buf<VmByteArray>(),
+    Buf<VmGraphicsState>(),
+    Buf<VmEventListener>(),
+    Buf<VmClosure>(),
+    Buf<VmBitmapData>(),
+    Buf<VmXmlStore>(),
+    Buf<Buf<U32>>(),
+    Buf<VmTextFieldState>(),
+    Buf<VmStyleSheet>(),
+    Buf<String>(),
+    0u32,
+    0x9E3779B9u32,
+    0u32,
+    0u32
+  )
+}
+
+// ---- Interned String Pool (O(1) Hash Table + Lowercase Map) ----------------
+
+private fun vmStrBytesEq(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  if (ba.len != bb.len) { return false }
+  for (i in 0u64 until ba.len) {
+    if (ba[i] != bb[i]) { return false }
+  }
+  true
+}
+
+private fun vmRehashStrings(heap: &mut VmHeap) {
+  val oldCap = heap.strBuckets.len
+  val newCap = if (oldCap < 64u64) { 64u64 } else { oldCap * 2u64 }
+  val mask = newCap - 1u64
+  var next = makeEmptyBucketsU32(newCap)
+  for (id in 0u64 until heap.strings.len) {
+    val h = heap.stringHashes[id].toU64()
+    var slot = h & mask
+    var steps = 0u64
+    while (next[slot] != NO_STR && steps < newCap) decreases (newCap - steps) {
+      slot = (slot + 1u64) & mask
+      steps = steps + 1u64
+    }
+    if (next[slot] == NO_STR) {
+      next[slot] = id.truncU32()
+    }
+  }
+  heap = heap.copy(strBuckets = next)
+}
+
+private fun vmInternRaw(heap: &mut VmHeap, s: &String): U32 {
+  val h = vmHashString(s)
+  if (heap.strBuckets.len == 0u64 || (heap.strings.len + 1u64) * 2u64 >= heap.strBuckets.len) {
+    vmRehashStrings(heap)
+  }
+  val cap = heap.strBuckets.len
+  val mask = cap - 1u64
+  var slot = h.toU64() & mask
+  var steps = 0u64
+  while (steps < cap) decreases (cap - steps) {
+    val cur = heap.strBuckets[slot]
+    if (cur == NO_STR) {
+      val newId = heap.strings.len.truncU32()
+      heap.strings.push(s.share())
+      heap.stringHashes.push(h)
+      heap.stringsLower.push(newId)
+      heap.strBuckets[slot] = newId
+      return newId
+    }
+    val cu = cur.toU64()
+    if (heap.stringHashes[cu] == h && vmStrBytesEq(heap.strings[cu], s)) {
+      return cur
+    }
+    slot = (slot + 1u64) & mask
+    steps = steps + 1u64
+  }
+  // Fallback if table unexpectedly full
+  val fallbackId = heap.strings.len.truncU32()
+  heap.strings.push(s.share())
+  heap.stringHashes.push(h)
+  heap.stringsLower.push(fallbackId)
+  vmRehashStrings(heap)
+  fallbackId
+}
+
+fun vmIntern(heap: &mut VmHeap, s: &String): U32 {
+  val id = vmInternRaw(heap, s)
+  val iu = id.toU64()
+  // Ensure lowercase mapping is populated on first insert
+  if (iu < heap.stringsLower.len && heap.stringsLower[iu] == id) {
+    val low = s.toLowerAscii()
+    if (!vmStrBytesEq(s, low)) {
+      val lowId = vmInternRaw(heap, low)
+      heap.stringsLower[iu] = lowId
+    }
+  }
+  id
+}
+
+fun vmInternLower(heap: &mut VmHeap, s: &String): U32 {
+  val low = s.toLowerAscii()
+  vmInternRaw(heap, low)
+}
+
+fun vmFindStr(heap: &VmHeap, s: &String): U32 {
+  val cap = heap.strBuckets.len
+  if (cap == 0u64) { return NO_STR }
+  val h = vmHashString(s)
+  val mask = cap - 1u64
+  var slot = h.toU64() & mask
+  var steps = 0u64
+  while (steps < cap) decreases (cap - steps) {
+    val cur = heap.strBuckets[slot]
+    if (cur == NO_STR) { return NO_STR }
+    val cu = cur.toU64()
+    if (heap.stringHashes[cu] == h && vmStrBytesEq(heap.strings[cu], s)) {
+      return cur
+    }
+    slot = (slot + 1u64) & mask
+    steps = steps + 1u64
+  }
+  NO_STR
+}
+
+fun vmGetStr(heap: &VmHeap, id: U32): String {
+  val u = id.toU64()
+  if (u >= heap.strings.len) { return "" }
+  heap.strings[u].share()
+}
+
+fun vmStrLowerId(heap: &VmHeap, id: U32): U32 {
+  val u = id.toU64()
+  if (u >= heap.stringsLower.len) { return id }
+  heap.stringsLower[u]
+}
+
+fun vmStrEq(heap: &VmHeap, a: U32, b: U32, caseInsensitive: Bool): Bool {
+  if (a == b) { return true }
+  if (!caseInsensitive) { return false }
+  vmStrLowerId(heap, a) == vmStrLowerId(heap, b)
+}
+
+// ---- Flat `VmObject` Pool --------------------------------------------------
+
+private fun makeDeadObj(): VmObject =
+  VmObject(false, false, OBJ_PLAIN, NO_OBJ, NO_STR, NO_HANDLE, Buf<VmProp>(), Buf<U64>())
+
+fun vmAllocObj(
+  heap: &mut VmHeap,
+  kind: U8,
+  proto: U32,
+  classNameStr: U32,
+  nativeHandle: U32
+): U32 {
+  val fresh = VmObject(true, false, kind, proto, classNameStr, nativeHandle, Buf<VmProp>(), Buf<U64>())
+  heap = heap.copy(gcAllocSinceSweep = heap.gcAllocSinceSweep +% 1u32)
+  val reused = heap.freeObjs.pop()
+  if (reused != null) {
+    val u = reused.toU64()
+    if (u < heap.objs.len) {
+      heap.objs[u] = fresh
+      return reused
+    }
+  }
+  val id = heap.objs.len.truncU32()
+  heap.objs.push(fresh)
+  id
+}
+
+fun vmObjValid(heap: &VmHeap, objId: U32): Bool {
+  val u = objId.toU64()
+  u < heap.objs.len && heap.objs[u].alive
+}
+
+fun vmObjKind(heap: &VmHeap, objId: U32): U8 {
+  if (!vmObjValid(heap, objId)) { return OBJ_PLAIN }
+  heap.objs[objId.toU64()].classKind
+}
+
+fun vmObjProto(heap: &VmHeap, objId: U32): U32 {
+  if (!vmObjValid(heap, objId)) { return NO_OBJ }
+  heap.objs[objId.toU64()].protoObj
+}
+
+fun vmObjSetProto(heap: &mut VmHeap, objId: U32, proto: U32) {
+  if (!vmObjValid(heap, objId)) { return }
+  val u = objId.toU64()
+  val updated = heap.objs[u].share().copy(protoObj = proto)
+  heap.objs[u] = updated
+}
+
+fun vmObjClassName(heap: &VmHeap, objId: U32): U32 {
+  if (!vmObjValid(heap, objId)) { return NO_STR }
+  heap.objs[objId.toU64()].classNameStr
+}
+
+fun vmObjNativeHandle(heap: &VmHeap, objId: U32): U32 {
+  if (!vmObjValid(heap, objId)) { return NO_HANDLE }
+  heap.objs[objId.toU64()].nativeHandle
+}
+
+fun vmObjSetNativeHandle(heap: &mut VmHeap, objId: U32, handle: U32) {
+  if (!vmObjValid(heap, objId)) { return }
+  val u = objId.toU64()
+  val updated = heap.objs[u].share().copy(nativeHandle = handle)
+  heap.objs[u] = updated
+}
+
+// ---- Properties & Prototype Chains -----------------------------------------
+
+private fun vmFindPropIdx(heap: &VmHeap, objId: U32, keyStr: U32, caseInsensitive: Bool): U64 {
+  val u = objId.toU64()
+  val n = heap.objs[u].props.len
+  if (!caseInsensitive) {
+    for (i in 0u64 until n) {
+      if (heap.objs[u].props[i].keyStr == keyStr) { return i }
+    }
+    return n
+  }
+  val targetLow = vmStrLowerId(heap, keyStr)
+  for (i in 0u64 until n) {
+    val k = heap.objs[u].props[i].keyStr
+    if (k == keyStr || vmStrLowerId(heap, k) == targetLow) {
+      return i
+    }
+  }
+  n
+}
+
+fun vmHasPropOwn(heap: &VmHeap, objId: U32, keyStr: U32, caseInsensitive: Bool): Bool {
+  if (!vmObjValid(heap, objId)) { return false }
+  val idx = vmFindPropIdx(heap, objId, keyStr, caseInsensitive)
+  idx < heap.objs[objId.toU64()].props.len
+}
+
+fun vmGetPropOwn(heap: &VmHeap, objId: U32, keyStr: U32, caseInsensitive: Bool): U64 {
+  if (!vmObjValid(heap, objId)) { return valUndefined() }
+  val u = objId.toU64()
+  val idx = vmFindPropIdx(heap, objId, keyStr, caseInsensitive)
+  if (idx < heap.objs[u].props.len) {
+    return heap.objs[u].props[idx].val64
+  }
+  valUndefined()
+}
+
+// Read-only lookup by raw string without interning (useful for &VmHeap readers).
+fun vmGetPropByName(heap: &VmHeap, objId: U32, name: &String, caseInsensitive: Bool): U64 {
+  if (!vmObjValid(heap, objId)) { return valUndefined() }
+  val keyId = if (caseInsensitive) { vmFindStr(heap, name.toLowerAscii()) } else { vmFindStr(heap, name) }
+  if (keyId != NO_STR) {
+    return vmGetProp(heap, objId, keyId, caseInsensitive)
+  }
+  // Fallback scan if case-insensitive original string wasn't interned in lowercase
+  if (!caseInsensitive) { return valUndefined() }
+  val targetLow = name.toLowerAscii()
+  var cur = objId
+  var depth = VM_PROTO_MAX_DEPTH
+  while (cur != NO_OBJ && depth > 0u32 && vmObjValid(heap, cur)) decreases (depth) {
+    depth = depth - 1u32
+    val u = cur.toU64()
+    for (i in 0u64 until heap.objs[u].props.len) {
+      val kStr = vmGetStr(heap, heap.objs[u].props[i].keyStr)
+      if (vmStrBytesEq(kStr.toLowerAscii(), targetLow)) {
+        return heap.objs[u].props[i].val64
+      }
+    }
+    cur = heap.objs[u].protoObj
+  }
+  valUndefined()
+}
+
+fun vmHasProp(heap: &VmHeap, objId: U32, keyStr: U32, caseInsensitive: Bool): Bool {
+  var cur = objId
+  var depth = VM_PROTO_MAX_DEPTH
+  while (cur != NO_OBJ && depth > 0u32 && vmObjValid(heap, cur)) decreases (depth) {
+    depth = depth - 1u32
+    if (vmHasPropOwn(heap, cur, keyStr, caseInsensitive)) { return true }
+    cur = heap.objs[cur.toU64()].protoObj
+  }
+  false
+}
+
+fun vmGetProp(heap: &VmHeap, objId: U32, keyStr: U32, caseInsensitive: Bool): U64 {
+  var cur = objId
+  var depth = VM_PROTO_MAX_DEPTH
+  while (cur != NO_OBJ && depth > 0u32 && vmObjValid(heap, cur)) decreases (depth) {
+    depth = depth - 1u32
+    val u = cur.toU64()
+    val idx = vmFindPropIdx(heap, cur, keyStr, caseInsensitive)
+    if (idx < heap.objs[u].props.len) {
+      return heap.objs[u].props[idx].val64
+    }
+    cur = heap.objs[u].protoObj
+  }
+  valUndefined()
+}
+
+fun vmSetProp(heap: &mut VmHeap, objId: U32, keyStr: U32, v: U64, caseInsensitive: Bool) {
+  if (!vmObjValid(heap, objId)) { return }
+  val u = objId.toU64()
+  val idx = vmFindPropIdx(heap, objId, keyStr, caseInsensitive)
+  if (idx < heap.objs[u].props.len) {
+    val existing = heap.objs[u].props[idx]
+    if ((existing.flags & PROP_READ_ONLY) != 0u8) { return }
+    heap.objs[u].props[idx] = VmProp(existing.keyStr, v, existing.flags)
+  } else {
+    heap.objs[u].props.push(VmProp(keyStr, v, PROP_NONE))
+  }
+}
+
+fun vmSetPropForce(
+  heap: &mut VmHeap,
+  objId: U32,
+  keyStr: U32,
+  v: U64,
+  flags: U8,
+  caseInsensitive: Bool
+) {
+  if (!vmObjValid(heap, objId)) { return }
+  val u = objId.toU64()
+  val idx = vmFindPropIdx(heap, objId, keyStr, caseInsensitive)
+  if (idx < heap.objs[u].props.len) {
+    val existing = heap.objs[u].props[idx]
+    heap.objs[u].props[idx] = VmProp(existing.keyStr, v, flags)
+  } else {
+    heap.objs[u].props.push(VmProp(keyStr, v, flags))
+  }
+}
+
+fun vmSetPropFlags(
+  heap: &mut VmHeap,
+  objId: U32,
+  keyStr: U32,
+  setMask: U8,
+  clearMask: U8,
+  caseInsensitive: Bool
+) {
+  if (!vmObjValid(heap, objId)) { return }
+  val u = objId.toU64()
+  val idx = vmFindPropIdx(heap, objId, keyStr, caseInsensitive)
+  if (idx < heap.objs[u].props.len) {
+    val existing = heap.objs[u].props[idx]
+    val nf = (existing.flags & (~clearMask)) | setMask
+    heap.objs[u].props[idx] = VmProp(existing.keyStr, existing.val64, nf)
+  }
+}
+
+fun vmDeleteProp(heap: &mut VmHeap, objId: U32, keyStr: U32, caseInsensitive: Bool): Bool {
+  if (!vmObjValid(heap, objId)) { return true }
+  val u = objId.toU64()
+  val idx = vmFindPropIdx(heap, objId, keyStr, caseInsensitive)
+  val n = heap.objs[u].props.len
+  if (idx >= n) { return true }
+  if ((heap.objs[u].props[idx].flags & PROP_DONT_DELETE) != 0u8) {
+    return false
+  }
+  for (i in idx until n - 1u64) {
+    val nxt = heap.objs[u].props[i + 1u64]
+    heap.objs[u].props[i] = nxt
+  }
+  heap.objs[u].props.truncate(n - 1u64)
+  true
+}
+
+fun vmGetPropStr(heap: &mut VmHeap, objId: U32, key: &String, caseInsensitive: Bool): U64 {
+  val k = vmIntern(heap, key)
+  vmGetProp(heap, objId, k, caseInsensitive)
+}
+
+fun vmSetPropStr(heap: &mut VmHeap, objId: U32, key: &String, v: U64, caseInsensitive: Bool) {
+  val k = vmIntern(heap, key)
+  vmSetProp(heap, objId, k, v, caseInsensitive)
+}
+
+// Enumerates all enumerable property keys (optionally walking prototype chain, deduplicated).
+fun vmEnumPropKeys(heap: &VmHeap, objId: U32, includeProto: Bool): Buf<U32> {
+  var out = Buf<U32>()
+  var cur = objId
+  var depth = if (includeProto) { VM_PROTO_MAX_DEPTH } else { 1u32 }
+  while (cur != NO_OBJ && depth > 0u32 && vmObjValid(heap, cur)) decreases (depth) {
+    depth = depth - 1u32
+    val u = cur.toU64()
+    val pLen = heap.objs[u].props.len
+    for (i in 0u64 until pLen) {
+      val p = heap.objs[u].props[i]
+      if ((p.flags & PROP_DONT_ENUM) == 0u8) {
+        var dup = false
+        for (j in 0u64 until out.len) {
+          if (out[j] == p.keyStr) { dup = true; break }
+        }
+        if (!dup) { out.push(p.keyStr) }
+      }
+    }
+    cur = heap.objs[u].protoObj
+  }
+  out
+}
+
+// ---- Dense Array / Vector Element Operations -------------------------------
+
+fun vmArrayLen(heap: &VmHeap, objId: U32): U32 {
+  if (!vmObjValid(heap, objId)) { return 0u32 }
+  heap.objs[objId.toU64()].elems.len.truncU32()
+}
+
+fun vmArraySetLen(heap: &mut VmHeap, objId: U32, newLen: U32) {
+  if (!vmObjValid(heap, objId)) { return }
+  val clamped = if (newLen > VM_MAX_ARRAY_LEN) { VM_MAX_ARRAY_LEN } else { newLen }
+  val u = objId.toU64()
+  val target = clamped.toU64()
+  val curLen = heap.objs[u].elems.len
+  if (target < curLen) {
+    heap.objs[u].elems.truncate(target)
+  } else {
+    for (i in curLen until target) {
+      heap.objs[u].elems.push(valUndefined())
+    }
+  }
+}
+
+fun vmGetElem(heap: &VmHeap, objId: U32, idx: U32): U64 {
+  if (!vmObjValid(heap, objId)) { return valUndefined() }
+  val u = objId.toU64()
+  val iu = idx.toU64()
+  if (iu >= heap.objs[u].elems.len) { return valUndefined() }
+  heap.objs[u].elems[iu]
+}
+
+fun vmSetElem(heap: &mut VmHeap, objId: U32, idx: U32, v: U64) {
+  if (!vmObjValid(heap, objId)) { return }
+  if (idx >= VM_MAX_ARRAY_LEN) { return }
+  val u = objId.toU64()
+  val iu = idx.toU64()
+  val curLen = heap.objs[u].elems.len
+  if (iu < curLen) {
+    heap.objs[u].elems[iu] = v
+  } else {
+    for (i in curLen until iu) {
+      heap.objs[u].elems.push(valUndefined())
+    }
+    heap.objs[u].elems.push(v)
+  }
+}
+
+fun vmArrayPush(heap: &mut VmHeap, objId: U32, v: U64): U32 {
+  if (!vmObjValid(heap, objId)) { return 0u32 }
+  val u = objId.toU64()
+  if (heap.objs[u].elems.len < VM_MAX_ARRAY_LEN.toU64()) {
+    heap.objs[u].elems.push(v)
+  }
+  heap.objs[u].elems.len.truncU32()
+}
+
+fun vmArrayPop(heap: &mut VmHeap, objId: U32): U64 {
+  if (!vmObjValid(heap, objId)) { return valUndefined() }
+  val u = objId.toU64()
+  val n = heap.objs[u].elems.len
+  if (n == 0u64) { return valUndefined() }
+  val last = heap.objs[u].elems[n - 1u64]
+  heap.objs[u].elems.truncate(n - 1u64)
+  last
+}
+
+fun vmArrayShift(heap: &mut VmHeap, objId: U32): U64 {
+  if (!vmObjValid(heap, objId)) { return valUndefined() }
+  val u = objId.toU64()
+  val n = heap.objs[u].elems.len
+  if (n == 0u64) { return valUndefined() }
+  val first = heap.objs[u].elems[0u64]
+  for (i in 0u64 until n - 1u64) {
+    val nxt = heap.objs[u].elems[i + 1u64]
+    heap.objs[u].elems[i] = nxt
+  }
+  heap.objs[u].elems.truncate(n - 1u64)
+  first
+}
+
+fun vmArrayUnshift(heap: &mut VmHeap, objId: U32, v: U64): U32 {
+  if (!vmObjValid(heap, objId)) { return 0u32 }
+  val u = objId.toU64()
+  val n = heap.objs[u].elems.len
+  if (n >= VM_MAX_ARRAY_LEN.toU64()) { return n.truncU32() }
+  heap.objs[u].elems.push(valUndefined())
+  var i = n
+  while (i > 0u64) decreases (i) {
+    val prev = heap.objs[u].elems[i - 1u64]
+    heap.objs[u].elems[i] = prev
+    i = i - 1u64
+  }
+  heap.objs[u].elems[0u64] = v
+  heap.objs[u].elems.len.truncU32()
+}
+
+// ---- Auxiliary Typed Arena Allocators --------------------------------------
+
+fun vmAllocByteArray(heap: &mut VmHeap): U32 {
+  // Flash ByteArray defaults to BIG_ENDIAN (`littleEndian = false`).
+  val fresh = VmByteArray(true, Buf<U8>(), 0u32, false)
+  for (i in 0u64 until heap.byteArrays.len) {
+    if (!heap.byteArrays[i].alive) {
+      heap.byteArrays[i] = fresh
+      return i.truncU32()
+    }
+  }
+  val id = heap.byteArrays.len.truncU32()
+  heap.byteArrays.push(fresh)
+  id
+}
+
+fun vmAllocGraphics(heap: &mut VmHeap): U32 {
+  val fresh = VmGraphicsState(
+    true, false, 1u32, 0.0f32, 0.0f32, false, false,
+    Buf<SwfFillStyle>(), Buf<SwfLineStyle>(), Buf<VmGfxCmd>()
+  )
+  for (i in 0u64 until heap.graphics.len) {
+    if (!heap.graphics[i].alive) {
+      heap.graphics[i] = fresh
+      return i.truncU32()
+    }
+  }
+  val id = heap.graphics.len.truncU32()
+  heap.graphics.push(fresh)
+  id
+}
+
+fun vmAllocClosure(heap: &mut VmHeap, c: VmClosure): U32 {
+  val fresh = c.share().copy(alive = true)
+  for (i in 0u64 until heap.closures.len) {
+    if (!heap.closures[i].alive) {
+      heap.closures[i] = fresh
+      return i.truncU32()
+    }
+  }
+  val id = heap.closures.len.truncU32()
+  heap.closures.push(fresh)
+  id
+}
+
+fun vmMakeNativeClosure(abcIdx: U32, methodIdx: U32, nameStr: U32, boundThis: U64): VmClosure =
+  VmClosure(
+    true, CLOSURE_NATIVE, abcIdx, methodIdx, 0u64, 0u64, nameStr,
+    0u32, 0u8, Buf<U32>(), Buf<U8>(), Buf<U64>(), boundThis, NO_OBJ
+  )
+
+fun vmAllocBitmapData(
+  heap: &mut VmHeap,
+  wIn: U32,
+  hIn: U32,
+  transparent: Bool,
+  fillArgb: U32
+): U32 {
+  val w = if (wIn > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { wIn }
+  val h = if (hIn > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { hIn }
+  val pixelCount = w.toU64() * h.toU64()
+  val r = ((fillArgb >> 16u32) & 0xFFu32).truncU8()
+  val g = ((fillArgb >> 8u32) & 0xFFu32).truncU8()
+  val b = (fillArgb & 0xFFu32).truncU8()
+  val a = if (transparent) { ((fillArgb >> 24u32) & 0xFFu32).truncU8() } else { 255u8 }
+  var px = Buf<U8>.withCapacity(pixelCount * 4u64)
+  for (i in 0u64 until pixelCount) {
+    px.push(r); px.push(g); px.push(b); px.push(a)
+  }
+  val fresh = VmBitmapData(true, w, h, transparent, px, true, 0u16)
+  for (i in 0u64 until heap.bitmapDatas.len) {
+    if (!heap.bitmapDatas[i].alive) {
+      heap.bitmapDatas[i] = fresh
+      return i.truncU32()
+    }
+  }
+  val id = heap.bitmapDatas.len.truncU32()
+  heap.bitmapDatas.push(fresh)
+  id
+}
+
+fun vmAllocXmlList(heap: &mut VmHeap, ids: Buf<U32>): U32 {
+  val id = heap.xmlLists.len.truncU32()
+  heap.xmlLists.push(ids)
+  id
+}
+
+fun vmGetXmlList(heap: &VmHeap, listId: U32): Buf<U32> {
+  val u = listId.toU64()
+  if (u >= heap.xmlLists.len) { return Buf<U32>() }
+  heap.xmlLists[u].share()
+}
+
+fun vmEnsureXmlStore(heap: &mut VmHeap) {
+  if (heap.xmlStoreBuf.len == 0u64) {
+    heap.xmlStoreBuf.push(xmlStoreNew())
+  }
+}
+
+fun vmGetXmlStore(heap: &VmHeap): VmXmlStore =
+  if (heap.xmlStoreBuf.len > 0u64) { heap.xmlStoreBuf[0u64].share() } else { xmlStoreNew() }
+
+fun vmAllocTextField(heap: &mut VmHeap, objId: U32, widthPx: F32, heightPx: F32): U32 {
+  val id = heap.textFields.len.truncU32()
+  heap.textFields.push(tfNew(objId, widthPx, heightPx))
+  id
+}
+
+fun vmTextFieldValid(heap: &VmHeap, tfId: U32): Bool =
+  tfId != NO_HANDLE && tfId.toU64() < heap.textFields.len
+
+fun vmAllocStyleSheet(heap: &mut VmHeap): U32 {
+  val id = heap.styleSheets.len.truncU32()
+  heap.styleSheets.push(styleSheetNew())
+  id
+}
+
+fun vmStyleSheetValid(heap: &VmHeap, ssId: U32): Bool =
+  ssId != NO_HANDLE && ssId.toU64() < heap.styleSheets.len
+
+// ---- Trace Ring Buffer & Deterministic xorshift32 RNG ----------------------
+
+fun vmTrace(heap: &mut VmHeap, msg: &String) {
+  if (heap.traces.len >= VM_TRACE_MAX) {
+    val n = heap.traces.len
+    for (i in 0u64 until n - 1u64) {
+      val nxt = heap.traces[i + 1u64].share()
+      heap.traces[i] = nxt
+    }
+    heap.traces[n - 1u64] = msg.share()
+  } else {
+    heap.traces.push(msg.share())
+  }
+  heap = heap.copy(traceTotal = heap.traceTotal +% 1u32)
+}
+
+fun vmTraceCount(heap: &VmHeap): U32 = heap.traces.len.truncU32()
+
+fun vmTraceGet(heap: &VmHeap, idx: U32): String {
+  val u = idx.toU64()
+  if (u >= heap.traces.len) { return "" }
+  heap.traces[u].share()
+}
+
+fun vmTraceClear(heap: &mut VmHeap) {
+  heap.traces.clear()
+}
+
+fun vmRandomU32(heap: &mut VmHeap): U32 {
+  var x = heap.rngState
+  if (x == 0u32) { x = 0x9E3779B9u32 }
+  x = x ^ (x << 13u32)
+  x = x ^ (x >> 17u32)
+  x = x ^ (x << 5u32)
+  heap = heap.copy(rngState = x)
+  x
+}
+
+// Returns a uniform F64 in [0.0, 1.0) for `Math.random()`.
+fun vmRandomF64(heap: &mut VmHeap): F64 {
+  val r = vmRandomU32(heap)
+  r.toF64() / 4294967296.0f64
+}
+
+// ---- Flat-Array Mark-and-Sweep GC (0 unsafe, total BFS worklist) -----------
+
+private fun gcTryEnqueueVal(heap: &mut VmHeap, queue: &mut Buf<U32>, v: U64) {
+  if (valTag(v) != VAL_TAG_OBJ) { return }
+  val id = valPayloadU32(v)
+  val u = id.toU64()
+  if (u < heap.objs.len && heap.objs[u].alive && !heap.objs[u].marked) {
+    val markedObj = heap.objs[u].share().copy(marked = true)
+    heap.objs[u] = markedObj
+    queue.push(id)
+  }
+}
+
+private fun gcTryEnqueueObj(heap: &mut VmHeap, queue: &mut Buf<U32>, objId: U32) {
+  if (objId == NO_OBJ) { return }
+  val u = objId.toU64()
+  if (u < heap.objs.len && heap.objs[u].alive && !heap.objs[u].marked) {
+    val markedObj = heap.objs[u].share().copy(marked = true)
+    heap.objs[u] = markedObj
+    queue.push(objId)
+  }
+}
+
+fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
+  val objCount = heap.objs.len
+  // 1. Clear mark bits
+  for (i in 0u64 until objCount) {
+    if (heap.objs[i].marked) {
+      val cleared = heap.objs[i].share().copy(marked = false)
+      heap.objs[i] = cleared
+    }
+  }
+
+  // 2. Seed BFS mark queue from roots (mark-on-enqueue guarantees queue.len <= objCount)
+  var queue = Buf<U32>()
+  for (i in 0u64 until roots.len) {
+    gcTryEnqueueVal(heap, queue, roots[i])
+  }
+
+  var qHead = 0u64
+  val maxSteps = objCount + 1u64
+  while (qHead < queue.len && qHead < maxSteps) decreases (maxSteps - qHead) {
+    val oid = queue[qHead]
+    qHead = qHead + 1u64
+    val u = oid.toU64()
+    if (u < heap.objs.len) {
+      val obj = heap.objs[u].share()
+      gcTryEnqueueObj(heap, queue, obj.protoObj)
+      for (pi in 0u64 until obj.props.len) {
+        gcTryEnqueueVal(heap, queue, obj.props[pi].val64)
+      }
+      for (ei in 0u64 until obj.elems.len) {
+        gcTryEnqueueVal(heap, queue, obj.elems[ei])
+      }
+      if (obj.classKind == OBJ_FUNCTION && obj.nativeHandle != NO_HANDLE) {
+        val cu = obj.nativeHandle.toU64()
+        if (cu < heap.closures.len && heap.closures[cu].alive) {
+          val cl = heap.closures[cu].share()
+          gcTryEnqueueVal(heap, queue, cl.boundThis)
+          gcTryEnqueueObj(heap, queue, cl.baseClipObj)
+          for (si in 0u64 until cl.capturedScopes.len) {
+            gcTryEnqueueVal(heap, queue, cl.capturedScopes[si])
+          }
+        }
+      }
+      // Keep event callbacks attached to live targets alive
+      for (li in 0u64 until heap.listeners.len) {
+        val ln = heap.listeners[li]
+        if (ln.alive && ln.targetObj == oid) {
+          gcTryEnqueueVal(heap, queue, ln.callbackVal)
+          gcTryEnqueueVal(heap, queue, ln.thisVal)
+        }
+      }
+    }
+  }
+
+  // 3. Track which auxiliary arena slots are still referenced by surviving objects
+  var baUsed = Buf<Bool>.withCapacity(heap.byteArrays.len)
+  for (i in 0u64 until heap.byteArrays.len) { baUsed.push(false) }
+  var gfxUsed = Buf<Bool>.withCapacity(heap.graphics.len)
+  for (i in 0u64 until heap.graphics.len) { gfxUsed.push(false) }
+  var clUsed = Buf<Bool>.withCapacity(heap.closures.len)
+  for (i in 0u64 until heap.closures.len) { clUsed.push(false) }
+  var bmpUsed = Buf<Bool>.withCapacity(heap.bitmapDatas.len)
+  for (i in 0u64 until heap.bitmapDatas.len) { bmpUsed.push(false) }
+
+  for (i in 0u64 until objCount) {
+    if (heap.objs[i].alive && heap.objs[i].marked) {
+      val k = heap.objs[i].classKind
+      val h = heap.objs[i].nativeHandle
+      if (h != NO_HANDLE) {
+        val hu = h.toU64()
+        if (k == OBJ_BYTEARRAY && hu < baUsed.len) { baUsed[hu] = true }
+        else if (k == OBJ_GRAPHICS && hu < gfxUsed.len) { gfxUsed[hu] = true }
+        else if (k == OBJ_FUNCTION && hu < clUsed.len) { clUsed[hu] = true }
+        else if (k == OBJ_BITMAPDATA && hu < bmpUsed.len) { bmpUsed[hu] = true }
+      }
+    }
+  }
+
+  // 4. Sweep unreachable objects & reclaim slots
+  var reclaimed = 0u32
+  for (i in 0u64 until objCount) {
+    if (heap.objs[i].alive && !heap.objs[i].marked) {
+      heap.objs[i] = makeDeadObj()
+      heap.freeObjs.push(i.truncU32())
+      reclaimed = reclaimed + 1u32
+    }
+  }
+
+  // Sweep dead listeners
+  for (i in 0u64 until heap.listeners.len) {
+    val ln = heap.listeners[i]
+    if (ln.alive && !vmObjValid(heap, ln.targetObj)) {
+      heap.listeners[i] = VmEventListener(false, NO_OBJ, NO_STR, valUndefined(), valUndefined(), false, 0i32)
+    }
+  }
+
+  // Sweep unreferenced auxiliary resources
+  for (i in 0u64 until heap.byteArrays.len) {
+    if (heap.byteArrays[i].alive && !baUsed[i]) {
+      heap.byteArrays[i] = VmByteArray(false, Buf<U8>(), 0u32, false)
+    }
+  }
+  for (i in 0u64 until heap.graphics.len) {
+    if (heap.graphics[i].alive && !gfxUsed[i]) {
+      heap.graphics[i] = VmGraphicsState(
+        false, false, 0u32, 0.0f32, 0.0f32, false, false,
+        Buf<SwfFillStyle>(), Buf<SwfLineStyle>(), Buf<VmGfxCmd>()
+      )
+    }
+  }
+  for (i in 0u64 until heap.closures.len) {
+    if (heap.closures[i].alive && !clUsed[i]) {
+      heap.closures[i] = VmClosure(
+        false, CLOSURE_NATIVE, 0u32, 0u32, 0u64, 0u64, NO_STR,
+        0u32, 0u8, Buf<U32>(), Buf<U8>(), Buf<U64>(), valUndefined(), NO_OBJ
+      )
+    }
+  }
+  for (i in 0u64 until heap.bitmapDatas.len) {
+    if (heap.bitmapDatas[i].alive && !bmpUsed[i]) {
+      heap.bitmapDatas[i] = VmBitmapData(false, 0u32, 0u32, false, Buf<U8>(), false, 0u16)
+    }
+  }
+
+  heap = heap.copy(
+    gcAllocSinceSweep = 0u32,
+    gcCollections = heap.gcCollections +% 1u32
+  )
+  reclaimed
+}

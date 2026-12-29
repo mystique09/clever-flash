@@ -1,0 +1,1667 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import std.math.*
+import std.strings.*
+import gzip.{INF_WS, inflateBlocks, isError}
+
+// ============================================================================
+// CleverFlash — Shared Built-In Core Library (AVM1 + AVM2)
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Reusable implementations shared by both `src/avm1/` and `src/avm2/`:
+//   1. `ByteArray` (big/little endian read/write, UTF, zlib & raw deflate)
+//   2. `flash.geom.*` (`Point`, `Rectangle`, `Matrix`, `ColorTransform`)
+//   3. `EventDispatcher` (priority-sorted snapshots, deduplication)
+//   4. `BitmapData` (get/setPixel[32], fillRect, copyPixels, dispose)
+//   5. `String`, `Array`, and `Math` standard helpers
+// ============================================================================
+
+const VM_MAX_BYTEARRAY_LEN: U32 = 33554432u32 // 32 MiB hard safety cap
+
+private fun i32ToU64(v: I32): U64 = v.truncU32().toU64()
+
+private fun baSetPos(heap: &mut VmHeap, u: U64, newPos: U32) {
+  val updated = heap.byteArrays[u].share().copy(pos = newPos)
+  heap.byteArrays[u] = updated
+}
+
+private fun bmpMarkDirty(heap: &mut VmHeap, u: U64) {
+  val updated = heap.bitmapDatas[u].share().copy(dirty = true)
+  heap.bitmapDatas[u] = updated
+}
+
+// ============================================================================
+// 1. ByteArray (flash.utils.ByteArray)
+// ============================================================================
+
+private fun baValid(heap: &VmHeap, baId: U32): Bool {
+  val u = baId.toU64()
+  u < heap.byteArrays.len && heap.byteArrays[u].alive
+}
+
+fun vmBaLength(heap: &VmHeap, baId: U32): U32 {
+  if (!baValid(heap, baId)) { return 0u32 }
+  heap.byteArrays[baId.toU64()].buf.len.truncU32()
+}
+
+fun vmBaSetLength(heap: &mut VmHeap, baId: U32, newLenIn: U32) {
+  if (!baValid(heap, baId)) { return }
+  val clamped = if (newLenIn > VM_MAX_BYTEARRAY_LEN) { VM_MAX_BYTEARRAY_LEN } else { newLenIn }
+  val u = baId.toU64()
+  val target = clamped.toU64()
+  val curLen = heap.byteArrays[u].buf.len
+  if (target < curLen) {
+    heap.byteArrays[u].buf.truncate(target)
+  } else {
+    for (i in curLen until target) {
+      heap.byteArrays[u].buf.push(0u8)
+    }
+  }
+  val curPos = heap.byteArrays[u].pos
+  if (curPos > clamped) {
+    baSetPos(heap, u, clamped)
+  }
+}
+
+fun vmBaPosition(heap: &VmHeap, baId: U32): U32 {
+  if (!baValid(heap, baId)) { return 0u32 }
+  heap.byteArrays[baId.toU64()].pos
+}
+
+fun vmBaSetPosition(heap: &mut VmHeap, baId: U32, pos: U32) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  baSetPos(heap, u, pos)
+}
+
+fun vmBaBytesAvailable(heap: &VmHeap, baId: U32): U32 {
+  if (!baValid(heap, baId)) { return 0u32 }
+  val u = baId.toU64()
+  satSubU32(heap.byteArrays[u].buf.len.truncU32(), heap.byteArrays[u].pos)
+}
+
+fun vmBaIsLittleEndian(heap: &VmHeap, baId: U32): Bool {
+  if (!baValid(heap, baId)) { return false }
+  heap.byteArrays[baId.toU64()].littleEndian
+}
+
+fun vmBaSetLittleEndian(heap: &mut VmHeap, baId: U32, le: Bool) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  val updated = heap.byteArrays[u].share().copy(littleEndian = le)
+  heap.byteArrays[u] = updated
+}
+
+fun vmBaClear(heap: &mut VmHeap, baId: U32) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  heap.byteArrays[u].buf.clear()
+  baSetPos(heap, u, 0u32)
+}
+
+fun vmBaGetByteAt(heap: &VmHeap, baId: U32, idx: U32): U8 {
+  if (!baValid(heap, baId)) { return 0u8 }
+  val u = baId.toU64()
+  val iu = idx.toU64()
+  if (iu >= heap.byteArrays[u].buf.len) { return 0u8 }
+  heap.byteArrays[u].buf[iu]
+}
+
+fun vmBaSetByteAt(heap: &mut VmHeap, baId: U32, idx: U32, v: U8) {
+  if (!baValid(heap, baId) || idx >= VM_MAX_BYTEARRAY_LEN) { return }
+  val u = baId.toU64()
+  val iu = idx.toU64()
+  val curLen = heap.byteArrays[u].buf.len
+  if (iu < curLen) {
+    heap.byteArrays[u].buf[iu] = v
+  } else {
+    for (i in curLen until iu) {
+      heap.byteArrays[u].buf.push(0u8)
+    }
+    heap.byteArrays[u].buf.push(v)
+  }
+}
+
+fun vmBaLoadBytes(heap: &mut VmHeap, baId: U32, src: &Bytes) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  heap.byteArrays[u].buf.clear()
+  val take = if (src.len > VM_MAX_BYTEARRAY_LEN.toU64()) { VM_MAX_BYTEARRAY_LEN.toU64() } else { src.len }
+  for (i in 0u64 until take) {
+    heap.byteArrays[u].buf.push(src[i])
+  }
+  baSetPos(heap, u, 0u32)
+}
+
+fun vmBaToBytes(heap: &VmHeap, baId: U32): Bytes {
+  if (!baValid(heap, baId)) { return Bytes() }
+  val u = baId.toU64()
+  val n = heap.byteArrays[u].buf.len
+  var out = Bytes.withCapacity(n)
+  for (i in 0u64 until n) {
+    out.push(heap.byteArrays[u].buf[i])
+  }
+  out
+}
+
+private fun baEnsureWriteCap(heap: &mut VmHeap, u: U64, endPos: U64): Bool {
+  if (endPos > VM_MAX_BYTEARRAY_LEN.toU64()) { return false }
+  val curLen = heap.byteArrays[u].buf.len
+  if (endPos > curLen) {
+    for (i in curLen until endPos) {
+      heap.byteArrays[u].buf.push(0u8)
+    }
+  }
+  true
+}
+
+// ---- ByteArray Reads -------------------------------------------------------
+
+fun vmBaReadUnsignedByte(heap: &mut VmHeap, baId: U32): U32 {
+  if (!baValid(heap, baId)) { return 0u32 }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (p >= heap.byteArrays[u].buf.len) { return 0u32 }
+  val v = heap.byteArrays[u].buf[p].toU32()
+  baSetPos(heap, u, (p + 1u64).truncU32())
+  v
+}
+
+fun vmBaReadBoolean(heap: &mut VmHeap, baId: U32): Bool =
+  vmBaReadUnsignedByte(heap, baId) != 0u32
+
+fun vmBaReadByte(heap: &mut VmHeap, baId: U32): I32 {
+  val b = vmBaReadUnsignedByte(heap, baId)
+  signExtendU32(b, 8u32)
+}
+
+fun vmBaReadUnsignedShort(heap: &mut VmHeap, baId: U32): U32 {
+  if (!baValid(heap, baId)) { return 0u32 }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (p + 2u64 > heap.byteArrays[u].buf.len) { return 0u32 }
+  val b0 = heap.byteArrays[u].buf[p].toU32()
+  val b1 = heap.byteArrays[u].buf[p + 1u64].toU32()
+  val le = heap.byteArrays[u].littleEndian
+  baSetPos(heap, u, (p + 2u64).truncU32())
+  if (le) { b0 | (b1 << 8u32) } else { (b0 << 8u32) | b1 }
+}
+
+fun vmBaReadShort(heap: &mut VmHeap, baId: U32): I32 =
+  signExtendU32(vmBaReadUnsignedShort(heap, baId), 16u32)
+
+fun vmBaReadUnsignedInt(heap: &mut VmHeap, baId: U32): U32 {
+  if (!baValid(heap, baId)) { return 0u32 }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (p + 4u64 > heap.byteArrays[u].buf.len) { return 0u32 }
+  val b0 = heap.byteArrays[u].buf[p].toU32()
+  val b1 = heap.byteArrays[u].buf[p + 1u64].toU32()
+  val b2 = heap.byteArrays[u].buf[p + 2u64].toU32()
+  val b3 = heap.byteArrays[u].buf[p + 3u64].toU32()
+  val le = heap.byteArrays[u].littleEndian
+  baSetPos(heap, u, (p + 4u64).truncU32())
+  if (le) {
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+  } else {
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+  }
+}
+
+fun vmBaReadInt(heap: &mut VmHeap, baId: U32): I32 =
+  vmBaReadUnsignedInt(heap, baId).truncI32()
+
+fun vmBaReadFloat(heap: &mut VmHeap, baId: U32): F32 =
+  F32.fromBits(vmBaReadUnsignedInt(heap, baId))
+
+fun vmBaReadDouble(heap: &mut VmHeap, baId: U32): F64 {
+  if (!baValid(heap, baId)) { return 0.0f64 }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (p + 8u64 > heap.byteArrays[u].buf.len) { return 0.0f64 }
+  val le = heap.byteArrays[u].littleEndian
+  var bits = 0u64
+  if (le) {
+    for (i in 0u64 until 8u64) {
+      bits = bits | (heap.byteArrays[u].buf[p + i].toU64() << (i * 8u64))
+    }
+  } else {
+    for (i in 0u64 until 8u64) {
+      bits = (bits << 8u64) | heap.byteArrays[u].buf[p + i].toU64()
+    }
+  }
+  baSetPos(heap, u, (p + 8u64).truncU32())
+  F64.fromBits(bits)
+}
+
+fun vmBaReadUTFBytes(heap: &mut VmHeap, baId: U32, len: U32): String {
+  if (!baValid(heap, baId) || len == 0u32) { return "" }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  val avail = if (p < heap.byteArrays[u].buf.len) { heap.byteArrays[u].buf.len - p } else { 0u64 }
+  val take = if (len.toU64() < avail) { len.toU64() } else { avail }
+  var tmp = Bytes.withCapacity(take)
+  for (i in 0u64 until take) {
+    tmp.push(heap.byteArrays[u].buf[p + i])
+  }
+  baSetPos(heap, u, (p + take).truncU32())
+  fromUtf8Lossy(tmp)
+}
+
+fun vmBaReadUTF(heap: &mut VmHeap, baId: U32): String {
+  val n = vmBaReadUnsignedShort(heap, baId)
+  vmBaReadUTFBytes(heap, baId, n)
+}
+
+fun vmBaReadBytes(heap: &mut VmHeap, srcId: U32, dstId: U32, offset: U32, lengthIn: U32) {
+  if (!baValid(heap, srcId) || !baValid(heap, dstId)) { return }
+  val su = srcId.toU64()
+  val p = heap.byteArrays[su].pos.toU64()
+  val avail = if (p < heap.byteArrays[su].buf.len) { heap.byteArrays[su].buf.len - p } else { 0u64 }
+  val take = if (lengthIn == 0u32 || lengthIn.toU64() > avail) { avail } else { lengthIn.toU64() }
+  if (take == 0u64) { return }
+  var copy = Bytes.withCapacity(take)
+  for (i in 0u64 until take) {
+    copy.push(heap.byteArrays[su].buf[p + i])
+  }
+  baSetPos(heap, su, (p + take).truncU32())
+  val du = dstId.toU64()
+  val endPos = offset.toU64() + take
+  if (!baEnsureWriteCap(heap, du, endPos)) { return }
+  for (i in 0u64 until take) {
+    heap.byteArrays[du].buf[offset.toU64() + i] = copy[i]
+  }
+}
+
+// ---- ByteArray Writes ------------------------------------------------------
+
+fun vmBaWriteByte(heap: &mut VmHeap, baId: U32, v: I32) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (!baEnsureWriteCap(heap, u, p + 1u64)) { return }
+  heap.byteArrays[u].buf[p] = (v.truncU32() & 0xFFu32).truncU8()
+  baSetPos(heap, u, (p + 1u64).truncU32())
+}
+
+fun vmBaWriteBoolean(heap: &mut VmHeap, baId: U32, v: Bool) {
+  vmBaWriteByte(heap, baId, if (v) { 1i32 } else { 0i32 })
+}
+
+fun vmBaWriteShort(heap: &mut VmHeap, baId: U32, v: I32) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (!baEnsureWriteCap(heap, u, p + 2u64)) { return }
+  val uv = v.truncU32()
+  val lo = (uv & 0xFFu32).truncU8()
+  val hi = ((uv >> 8u32) & 0xFFu32).truncU8()
+  if (heap.byteArrays[u].littleEndian) {
+    heap.byteArrays[u].buf[p] = lo
+    heap.byteArrays[u].buf[p + 1u64] = hi
+  } else {
+    heap.byteArrays[u].buf[p] = hi
+    heap.byteArrays[u].buf[p + 1u64] = lo
+  }
+  baSetPos(heap, u, (p + 2u64).truncU32())
+}
+
+fun vmBaWriteUnsignedInt(heap: &mut VmHeap, baId: U32, v: U32) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (!baEnsureWriteCap(heap, u, p + 4u64)) { return }
+  val b0 = (v & 0xFFu32).truncU8()
+  val b1 = ((v >> 8u32) & 0xFFu32).truncU8()
+  val b2 = ((v >> 16u32) & 0xFFu32).truncU8()
+  val b3 = ((v >> 24u32) & 0xFFu32).truncU8()
+  if (heap.byteArrays[u].littleEndian) {
+    heap.byteArrays[u].buf[p] = b0
+    heap.byteArrays[u].buf[p + 1u64] = b1
+    heap.byteArrays[u].buf[p + 2u64] = b2
+    heap.byteArrays[u].buf[p + 3u64] = b3
+  } else {
+    heap.byteArrays[u].buf[p] = b3
+    heap.byteArrays[u].buf[p + 1u64] = b2
+    heap.byteArrays[u].buf[p + 2u64] = b1
+    heap.byteArrays[u].buf[p + 3u64] = b0
+  }
+  baSetPos(heap, u, (p + 4u64).truncU32())
+}
+
+fun vmBaWriteInt(heap: &mut VmHeap, baId: U32, v: I32) {
+  vmBaWriteUnsignedInt(heap, baId, v.truncU32())
+}
+
+fun vmBaWriteFloat(heap: &mut VmHeap, baId: U32, v: F32) {
+  vmBaWriteUnsignedInt(heap, baId, v.toBits())
+}
+
+fun vmBaWriteDouble(heap: &mut VmHeap, baId: U32, v: F64) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (!baEnsureWriteCap(heap, u, p + 8u64)) { return }
+  val bits = v.toBits()
+  if (heap.byteArrays[u].littleEndian) {
+    for (i in 0u64 until 8u64) {
+      heap.byteArrays[u].buf[p + i] = ((bits >> (i * 8u64)) & 0xFFu64).truncU8()
+    }
+  } else {
+    for (i in 0u64 until 8u64) {
+      val sh = (7u64 - i) * 8u64
+      heap.byteArrays[u].buf[p + i] = ((bits >> sh) & 0xFFu64).truncU8()
+    }
+  }
+  baSetPos(heap, u, (p + 8u64).truncU32())
+}
+
+fun vmBaWriteUTFBytes(heap: &mut VmHeap, baId: U32, s: &String) {
+  if (!baValid(heap, baId)) { return }
+  val u = baId.toU64()
+  val sb = s.utf8
+  val p = heap.byteArrays[u].pos.toU64()
+  if (!baEnsureWriteCap(heap, u, p + sb.len)) { return }
+  for (i in 0u64 until sb.len) {
+    heap.byteArrays[u].buf[p + i] = sb[i]
+  }
+  baSetPos(heap, u, (p + sb.len).truncU32())
+}
+
+fun vmBaWriteUTF(heap: &mut VmHeap, baId: U32, s: &String) {
+  if (!baValid(heap, baId)) { return }
+  val sb = s.utf8
+  val take = if (sb.len > 65535u64) { 65535u64 } else { sb.len }
+  vmBaWriteShort(heap, baId, take.truncI32())
+  val u = baId.toU64()
+  val p = heap.byteArrays[u].pos.toU64()
+  if (!baEnsureWriteCap(heap, u, p + take)) { return }
+  for (i in 0u64 until take) {
+    heap.byteArrays[u].buf[p + i] = sb[i]
+  }
+  baSetPos(heap, u, (p + take).truncU32())
+}
+
+fun vmBaWriteBytes(heap: &mut VmHeap, dstId: U32, srcId: U32, offset: U32, lengthIn: U32) {
+  if (!baValid(heap, dstId) || !baValid(heap, srcId)) { return }
+  val su = srcId.toU64()
+  val sLen = heap.byteArrays[su].buf.len
+  val off = offset.toU64()
+  if (off >= sLen) { return }
+  val avail = sLen - off
+  val take = if (lengthIn == 0u32 || lengthIn.toU64() > avail) { avail } else { lengthIn.toU64() }
+  var copy = Bytes.withCapacity(take)
+  for (i in 0u64 until take) {
+    copy.push(heap.byteArrays[su].buf[off + i])
+  }
+  val du = dstId.toU64()
+  val p = heap.byteArrays[du].pos.toU64()
+  if (!baEnsureWriteCap(heap, du, p + take)) { return }
+  for (i in 0u64 until take) {
+    heap.byteArrays[du].buf[p + i] = copy[i]
+  }
+  baSetPos(heap, du, (p + take).truncU32())
+}
+
+// ---- ByteArray Zlib / Deflate Compression & Decompression ------------------
+
+private fun baAdler32(src: &Bytes): U32 {
+  var s1 = 1u32
+  var s2 = 0u32
+  var pos = 0u64
+  while (pos < src.len) decreases (src.len - pos) {
+    val rem = src.len - pos
+    val take = if (rem > 2048u64) { 2048u64 } else { rem }
+    for (i in pos until pos + take) {
+      s1 = s1 + src[i].toU32()
+      s2 = s2 + s1
+    }
+    s1 = s1 % 65521u32
+    s2 = s2 % 65521u32
+    pos = pos + take
+  }
+  (s2 << 16u32) | s1
+}
+
+fun vmBaCompress(heap: &mut VmHeap, baId: U32, rawDeflate: Bool): Bool {
+  if (!baValid(heap, baId)) { return false }
+  val raw = vmBaToBytes(heap, baId)
+  val n = raw.len
+  var out = Bytes.withCapacity(n + 64u64)
+  if (!rawDeflate) {
+    out.push(0x78u8); out.push(0x01u8) // Zlib header
+  }
+  if (n == 0u64) {
+    // Empty stored DEFLATE final block
+    out.push(0x01u8)
+    binPushU16(out, 0u16)
+    binPushU16(out, 0xFFFFu16)
+  } else {
+    var off = 0u64
+    while (off < n) decreases (n - off) {
+      val rem = n - off
+      val take = if (rem > 65535u64) { 65535u64 } else { rem }
+      val isLast = off + take >= n
+      out.push(if (isLast) { 0x01u8 } else { 0x00u8 })
+      val l16 = take.truncU16()
+      binPushU16(out, l16)
+      binPushU16(out, 0xFFFFu16 - l16)
+      out.append(raw.sub(off, take))
+      off = off + take
+    }
+  }
+  if (!rawDeflate) {
+    val ad = baAdler32(raw)
+    out.push(((ad >> 24u32) & 0xFFu32).truncU8())
+    out.push(((ad >> 16u32) & 0xFFu32).truncU8())
+    out.push(((ad >> 8u32) & 0xFFu32).truncU8())
+    out.push((ad & 0xFFu32).truncU8())
+  }
+  vmBaLoadBytes(heap, baId, out)
+  val u = baId.toU64()
+  // Flash ByteArray.compress leaves position at end of compressed bytes
+  baSetPos(heap, u, out.len.truncU32())
+  true
+}
+
+fun vmBaUncompress(heap: &mut VmHeap, baId: U32, rawDeflate: Bool): Bool {
+  if (!baValid(heap, baId)) { return false }
+  val src = vmBaToBytes(heap, baId)
+  var dStart = 0u64
+  var dEnd = src.len
+  if (!rawDeflate) {
+    if (src.len < 6u64) { return false }
+    val flg = src[1u64]
+    dStart = if ((flg & 0x20u8) != 0u8) { 6u64 } else { 2u64 }
+    if (dStart >= src.len) { return false }
+    if (src.len >= dStart + 4u64) { dEnd = src.len - 4u64 }
+  }
+  if (dStart > dEnd) { return false }
+
+  // Progressive output buffer sizing (64KB -> 512KB -> 4MB -> 16MB)
+  var cap = src.len * 4u64 + 65536u64
+  for (attempt in 0u32 until 4u32) {
+    if (cap > VM_MAX_BYTEARRAY_LEN.toU64()) { cap = VM_MAX_BYTEARRAY_LEN.toU64() }
+    var out = Bytes.zeros(cap)
+    var ws = Bytes.zeros(INF_WS)
+    val n = inflateBlocks(out, src, dStart, dEnd, ws, 32768u64)
+    if (!isError(n)) {
+      var trimmed = Bytes.withCapacity(n)
+      trimmed.append(out.sub(0u64, n))
+      vmBaLoadBytes(heap, baId, trimmed)
+      return true
+    }
+    if (!rawDeflate && dEnd < src.len) {
+      var ws2 = Bytes.zeros(INF_WS)
+      val n2 = inflateBlocks(out, src, dStart, src.len, ws2, 32768u64)
+      if (!isError(n2)) {
+        var trimmed2 = Bytes.withCapacity(n2)
+        trimmed2.append(out.sub(0u64, n2))
+        vmBaLoadBytes(heap, baId, trimmed2)
+        return true
+      }
+    }
+    cap = cap * 8u64
+  }
+  false
+}
+
+// ============================================================================
+// 2. flash.geom.* (`Point`, `Rectangle`, `Matrix`, `ColorTransform`)
+// ============================================================================
+
+// ---- Point -----------------------------------------------------------------
+
+data VmPoint(val x: F64, val y: F64)
+
+fun vmPointLength(p: VmPoint): F64 = (p.x * p.x + p.y * p.y).sqrt()
+
+fun vmPointAdd(a: VmPoint, b: VmPoint): VmPoint = VmPoint(a.x + b.x, a.y + b.y)
+
+fun vmPointSubtract(a: VmPoint, b: VmPoint): VmPoint = VmPoint(a.x - b.x, a.y - b.y)
+
+fun vmPointNormalize(p: VmPoint, thickness: F64): VmPoint {
+  val len = vmPointLength(p)
+  if (len == 0.0f64) { return VmPoint(0.0f64, 0.0f64) }
+  val s = thickness / len
+  VmPoint(p.x * s, p.y * s)
+}
+
+fun vmPointOffset(p: VmPoint, dx: F64, dy: F64): VmPoint = VmPoint(p.x + dx, p.y + dy)
+
+fun vmPointClone(p: VmPoint): VmPoint = VmPoint(p.x, p.y)
+
+fun vmPointEquals(a: VmPoint, b: VmPoint): Bool = a.x == b.x && a.y == b.y
+
+fun vmPointDistance(a: VmPoint, b: VmPoint): F64 {
+  val dx = a.x - b.x
+  val dy = a.y - b.y
+  (dx * dx + dy * dy).sqrt()
+}
+
+// Flash `Point.interpolate(pt1, pt2, f)`: f=1 -> pt1, f=0 -> pt2.
+fun vmPointInterpolate(pt1: VmPoint, pt2: VmPoint, f: F64): VmPoint =
+  VmPoint(pt2.x + f * (pt1.x - pt2.x), pt2.y + f * (pt1.y - pt2.y))
+
+fun vmPointPolar(len: F64, angle: F64): VmPoint =
+  VmPoint(len * angle.cos(), len * angle.sin())
+
+fun vmPointAlloc(heap: &mut VmHeap, proto: U32, x: F64, y: F64): U32 {
+  val cls = vmIntern(heap, "Point")
+  val oid = vmAllocObj(heap, OBJ_POINT, proto, cls, NO_HANDLE)
+  vmSetPropStr(heap, oid, "x", valFromF64(x), false)
+  vmSetPropStr(heap, oid, "y", valFromF64(y), false)
+  oid
+}
+
+fun vmPointRead(heap: &VmHeap, objId: U32): VmPoint {
+  val vx = vmGetPropByName(heap, objId, "x", false)
+  val vy = vmGetPropByName(heap, objId, "y", false)
+  val x = if (valTag(vx) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vx, VM_MODE_AS3) }
+  val y = if (valTag(vy) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vy, VM_MODE_AS3) }
+  VmPoint(x, y)
+}
+
+fun vmPointWrite(heap: &mut VmHeap, objId: U32, p: VmPoint) {
+  vmSetPropStr(heap, objId, "x", valFromF64(p.x), false)
+  vmSetPropStr(heap, objId, "y", valFromF64(p.y), false)
+}
+
+// ---- Rectangle -------------------------------------------------------------
+
+data VmRect(val x: F64, val y: F64, val width: F64, val height: F64)
+
+fun vmRectLeft(r: VmRect): F64 = r.x
+fun vmRectRight(r: VmRect): F64 = r.x + r.width
+fun vmRectTop(r: VmRect): F64 = r.y
+fun vmRectBottom(r: VmRect): F64 = r.y + r.height
+fun vmRectIsEmpty(r: VmRect): Bool = r.width <= 0.0f64 || r.height <= 0.0f64
+
+fun vmRectContains(r: VmRect, px: F64, py: F64): Bool =
+  px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height
+
+fun vmRectContainsPoint(r: VmRect, p: VmPoint): Bool = vmRectContains(r, p.x, p.y)
+
+fun vmRectContainsRect(a: VmRect, b: VmRect): Bool {
+  val br = b.x + b.width
+  val bb = b.y + b.height
+  val ar = a.x + a.width
+  val ab = a.y + a.height
+  b.x >= a.x && b.x < ar && br <= ar && br > a.x &&
+  b.y >= a.y && b.y < ab && bb <= ab && bb > a.y
+}
+
+fun vmRectIntersects(a: VmRect, b: VmRect): Bool {
+  if (vmRectIsEmpty(a) || vmRectIsEmpty(b)) { return false }
+  val l = vmMathMax(a.x, b.x)
+  val r = vmMathMin(a.x + a.width, b.x + b.width)
+  val t = vmMathMax(a.y, b.y)
+  val bt = vmMathMin(a.y + a.height, b.y + b.height)
+  r > l && bt > t
+}
+
+fun vmRectIntersection(a: VmRect, b: VmRect): VmRect {
+  if (vmRectIsEmpty(a) || vmRectIsEmpty(b)) { return VmRect(0.0f64, 0.0f64, 0.0f64, 0.0f64) }
+  val l = vmMathMax(a.x, b.x)
+  val r = vmMathMin(a.x + a.width, b.x + b.width)
+  val t = vmMathMax(a.y, b.y)
+  val bt = vmMathMin(a.y + a.height, b.y + b.height)
+  if (r <= l || bt <= t) { return VmRect(0.0f64, 0.0f64, 0.0f64, 0.0f64) }
+  VmRect(l, t, r - l, bt - t)
+}
+
+fun vmRectUnion(a: VmRect, b: VmRect): VmRect {
+  if (vmRectIsEmpty(a)) { return b }
+  if (vmRectIsEmpty(b)) { return a }
+  val l = vmMathMin(a.x, b.x)
+  val t = vmMathMin(a.y, b.y)
+  val r = vmMathMax(a.x + a.width, b.x + b.width)
+  val bt = vmMathMax(a.y + a.height, b.y + b.height)
+  VmRect(l, t, r - l, bt - t)
+}
+
+fun vmRectInflate(r: VmRect, dx: F64, dy: F64): VmRect =
+  VmRect(r.x - dx, r.y - dy, r.width + 2.0f64 * dx, r.height + 2.0f64 * dy)
+
+fun vmRectOffset(r: VmRect, dx: F64, dy: F64): VmRect =
+  VmRect(r.x + dx, r.y + dy, r.width, r.height)
+
+fun vmRectEquals(a: VmRect, b: VmRect): Bool =
+  a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+
+fun vmRectClone(r: VmRect): VmRect = VmRect(r.x, r.y, r.width, r.height)
+
+fun vmRectAlloc(heap: &mut VmHeap, proto: U32, x: F64, y: F64, w: F64, h: F64): U32 {
+  val cls = vmIntern(heap, "Rectangle")
+  val oid = vmAllocObj(heap, OBJ_RECT, proto, cls, NO_HANDLE)
+  vmSetPropStr(heap, oid, "x", valFromF64(x), false)
+  vmSetPropStr(heap, oid, "y", valFromF64(y), false)
+  vmSetPropStr(heap, oid, "width", valFromF64(w), false)
+  vmSetPropStr(heap, oid, "height", valFromF64(h), false)
+  oid
+}
+
+fun vmRectRead(heap: &VmHeap, objId: U32): VmRect {
+  val vx = vmGetPropByName(heap, objId, "x", false)
+  val vy = vmGetPropByName(heap, objId, "y", false)
+  val vw = vmGetPropByName(heap, objId, "width", false)
+  val vh = vmGetPropByName(heap, objId, "height", false)
+  val x = if (valTag(vx) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vx, VM_MODE_AS3) }
+  val y = if (valTag(vy) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vy, VM_MODE_AS3) }
+  val w = if (valTag(vw) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vw, VM_MODE_AS3) }
+  val h = if (valTag(vh) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vh, VM_MODE_AS3) }
+  VmRect(x, y, w, h)
+}
+
+fun vmRectWrite(heap: &mut VmHeap, objId: U32, r: VmRect) {
+  vmSetPropStr(heap, objId, "x", valFromF64(r.x), false)
+  vmSetPropStr(heap, objId, "y", valFromF64(r.y), false)
+  vmSetPropStr(heap, objId, "width", valFromF64(r.width), false)
+  vmSetPropStr(heap, objId, "height", valFromF64(r.height), false)
+}
+
+// ---- Matrix ----------------------------------------------------------------
+
+data VmMatrix(val a: F64, val b: F64, val c: F64, val d: F64, val tx: F64, val ty: F64)
+
+fun vmMatrixIdentity(): VmMatrix = VmMatrix(1.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64)
+
+// Exact Flash `lhs.concat(rhs)` = `rhs * lhs` (applies `lhs` first, then `rhs`).
+fun vmMatrixConcat(lhs: VmMatrix, rhs: VmMatrix): VmMatrix =
+  VmMatrix(
+    lhs.a * rhs.a + lhs.b * rhs.c,
+    lhs.a * rhs.b + lhs.b * rhs.d,
+    lhs.c * rhs.a + lhs.d * rhs.c,
+    lhs.c * rhs.b + lhs.d * rhs.d,
+    lhs.tx * rhs.a + lhs.ty * rhs.c + rhs.tx,
+    lhs.tx * rhs.b + lhs.ty * rhs.d + rhs.ty
+  )
+
+fun vmMatrixInvert(m: VmMatrix): VmMatrix {
+  val det = m.a * m.d - m.b * m.c
+  if (det == 0.0f64 || f64IsNaN(det)) { return vmMatrixIdentity() }
+  val inv = 1.0f64 / det
+  val na = m.d * inv
+  val nb = (0.0f64 - m.b) * inv
+  val nc = (0.0f64 - m.c) * inv
+  val nd = m.a * inv
+  val ntx = 0.0f64 - (na * m.tx + nc * m.ty)
+  val nty = 0.0f64 - (nb * m.tx + nd * m.ty)
+  VmMatrix(na, nb, nc, nd, ntx, nty)
+}
+
+fun vmMatrixTranslate(m: VmMatrix, dx: F64, dy: F64): VmMatrix =
+  VmMatrix(m.a, m.b, m.c, m.d, m.tx + dx, m.ty + dy)
+
+fun vmMatrixScale(m: VmMatrix, sx: F64, sy: F64): VmMatrix =
+  VmMatrix(m.a * sx, m.b * sy, m.c * sx, m.d * sy, m.tx * sx, m.ty * sy)
+
+fun vmMatrixRotate(m: VmMatrix, angle: F64): VmMatrix {
+  val cs = angle.cos()
+  val sn = angle.sin()
+  val rot = VmMatrix(cs, sn, 0.0f64 - sn, cs, 0.0f64, 0.0f64)
+  vmMatrixConcat(m, rot)
+}
+
+fun vmMatrixTransformPoint(m: VmMatrix, p: VmPoint): VmPoint =
+  VmPoint(m.a * p.x + m.c * p.y + m.tx, m.b * p.x + m.d * p.y + m.ty)
+
+fun vmMatrixDeltaTransformPoint(m: VmMatrix, p: VmPoint): VmPoint =
+  VmPoint(m.a * p.x + m.c * p.y, m.b * p.x + m.d * p.y)
+
+fun vmMatrixCreateBox(scaleX: F64, scaleY: F64, rotation: F64, tx: F64, ty: F64): VmMatrix {
+  val cs = rotation.cos()
+  val sn = rotation.sin()
+  VmMatrix(scaleX * cs, scaleX * sn, (0.0f64 - scaleY) * sn, scaleY * cs, tx, ty)
+}
+
+// Flash `Matrix.createGradientBox`: scales canonical [-819.2, 819.2] (1638.4px) to (width, height).
+fun vmMatrixCreateGradientBox(width: F64, height: F64, rotation: F64, tx: F64, ty: F64): VmMatrix =
+  vmMatrixCreateBox(width / 1638.4f64, height / 1638.4f64, rotation, tx + width * 0.5f64, ty + height * 0.5f64)
+
+fun vmMatrixToAffine2D(m: VmMatrix): Affine2D =
+  Affine2D(m.a.toF32(), m.b.toF32(), m.c.toF32(), m.d.toF32(), m.tx.toF32(), m.ty.toF32())
+
+fun vmMatrixFromAffine2D(m: &Affine2D): VmMatrix =
+  VmMatrix(m.a.toF64(), m.b.toF64(), m.c.toF64(), m.d.toF64(), m.tx.toF64(), m.ty.toF64())
+
+fun vmMatrixClone(m: VmMatrix): VmMatrix = VmMatrix(m.a, m.b, m.c, m.d, m.tx, m.ty)
+
+fun vmMatrixAlloc(heap: &mut VmHeap, proto: U32, m: VmMatrix): U32 {
+  val cls = vmIntern(heap, "Matrix")
+  val oid = vmAllocObj(heap, OBJ_MATRIX, proto, cls, NO_HANDLE)
+  vmMatrixWrite(heap, oid, m)
+  oid
+}
+
+fun vmMatrixRead(heap: &VmHeap, objId: U32): VmMatrix {
+  val va = vmGetPropByName(heap, objId, "a", false)
+  val vb = vmGetPropByName(heap, objId, "b", false)
+  val vc = vmGetPropByName(heap, objId, "c", false)
+  val vd = vmGetPropByName(heap, objId, "d", false)
+  val vtx = vmGetPropByName(heap, objId, "tx", false)
+  val vty = vmGetPropByName(heap, objId, "ty", false)
+  val a = if (valTag(va) == VAL_TAG_UNDEF) { 1.0f64 } else { vmToF64(heap, va, VM_MODE_AS3) }
+  val b = if (valTag(vb) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vb, VM_MODE_AS3) }
+  val c = if (valTag(vc) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vc, VM_MODE_AS3) }
+  val d = if (valTag(vd) == VAL_TAG_UNDEF) { 1.0f64 } else { vmToF64(heap, vd, VM_MODE_AS3) }
+  val tx = if (valTag(vtx) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vtx, VM_MODE_AS3) }
+  val ty = if (valTag(vty) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, vty, VM_MODE_AS3) }
+  VmMatrix(a, b, c, d, tx, ty)
+}
+
+fun vmMatrixWrite(heap: &mut VmHeap, objId: U32, m: VmMatrix) {
+  vmSetPropStr(heap, objId, "a", valFromF64(m.a), false)
+  vmSetPropStr(heap, objId, "b", valFromF64(m.b), false)
+  vmSetPropStr(heap, objId, "c", valFromF64(m.c), false)
+  vmSetPropStr(heap, objId, "d", valFromF64(m.d), false)
+  vmSetPropStr(heap, objId, "tx", valFromF64(m.tx), false)
+  vmSetPropStr(heap, objId, "ty", valFromF64(m.ty), false)
+}
+
+// ---- ColorTransform --------------------------------------------------------
+
+data VmColorTransform(
+  val redMultiplier: F64,
+  val greenMultiplier: F64,
+  val blueMultiplier: F64,
+  val alphaMultiplier: F64,
+  val redOffset: F64,
+  val greenOffset: F64,
+  val blueOffset: F64,
+  val alphaOffset: F64
+)
+
+fun vmCxIdentity(): VmColorTransform =
+  VmColorTransform(1.0f64, 1.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+
+fun vmCxGetColor(cx: VmColorTransform): U32 {
+  val r = vmF64ToUint32(cx.redOffset) & 0xFFu32
+  val g = vmF64ToUint32(cx.greenOffset) & 0xFFu32
+  val b = vmF64ToUint32(cx.blueOffset) & 0xFFu32
+  (r << 16u32) | (g << 8u32) | b
+}
+
+fun vmCxSetColor(cx: VmColorTransform, rgb: U32): VmColorTransform {
+  val r = ((rgb >> 16u32) & 0xFFu32).toF64()
+  val g = ((rgb >> 8u32) & 0xFFu32).toF64()
+  val b = (rgb & 0xFFu32).toF64()
+  VmColorTransform(0.0f64, 0.0f64, 0.0f64, cx.alphaMultiplier, r, g, b, cx.alphaOffset)
+}
+
+fun vmCxConcat(lhs: VmColorTransform, rhs: VmColorTransform): VmColorTransform =
+  VmColorTransform(
+    lhs.redMultiplier * rhs.redMultiplier,
+    lhs.greenMultiplier * rhs.greenMultiplier,
+    lhs.blueMultiplier * rhs.blueMultiplier,
+    lhs.alphaMultiplier * rhs.alphaMultiplier,
+    lhs.redOffset + lhs.redMultiplier * rhs.redOffset,
+    lhs.greenOffset + lhs.greenMultiplier * rhs.greenOffset,
+    lhs.blueOffset + lhs.blueMultiplier * rhs.blueOffset,
+    lhs.alphaOffset + lhs.alphaMultiplier * rhs.alphaOffset
+  )
+
+private fun cxF64ToI16(x: F64): I16 {
+  if (f64IsNaN(x)) { return 0i16 }
+  if (x <= -32768.0f64) { return -32768i16 }
+  if (x >= 32767.0f64) { return 32767i16 }
+  x.truncI32().truncI16()
+}
+
+fun vmCxToSwfCxform(cx: VmColorTransform): SwfCxform =
+  SwfCxform(
+    cxF64ToI16(cx.redMultiplier * 256.0f64),
+    cxF64ToI16(cx.greenMultiplier * 256.0f64),
+    cxF64ToI16(cx.blueMultiplier * 256.0f64),
+    cxF64ToI16(cx.alphaMultiplier * 256.0f64),
+    cxF64ToI16(cx.redOffset),
+    cxF64ToI16(cx.greenOffset),
+    cxF64ToI16(cx.blueOffset),
+    cxF64ToI16(cx.alphaOffset)
+  )
+
+fun vmCxFromSwfCxform(cx: &SwfCxform): VmColorTransform =
+  VmColorTransform(
+    cx.rMul.toF64() / 256.0f64,
+    cx.gMul.toF64() / 256.0f64,
+    cx.bMul.toF64() / 256.0f64,
+    cx.aMul.toF64() / 256.0f64,
+    cx.rAdd.toF64(),
+    cx.gAdd.toF64(),
+    cx.bAdd.toF64(),
+    cx.aAdd.toF64()
+  )
+
+fun vmCxAlloc(heap: &mut VmHeap, proto: U32, cx: VmColorTransform): U32 {
+  val cls = vmIntern(heap, "ColorTransform")
+  val oid = vmAllocObj(heap, OBJ_CXFORM, proto, cls, NO_HANDLE)
+  vmCxWrite(heap, oid, cx)
+  oid
+}
+
+fun vmCxRead(heap: &VmHeap, objId: U32): VmColorTransform {
+  val rm = vmGetPropByName(heap, objId, "redMultiplier", false)
+  val gm = vmGetPropByName(heap, objId, "greenMultiplier", false)
+  val bm = vmGetPropByName(heap, objId, "blueMultiplier", false)
+  val am = vmGetPropByName(heap, objId, "alphaMultiplier", false)
+  val ra = vmGetPropByName(heap, objId, "redOffset", false)
+  val ga = vmGetPropByName(heap, objId, "greenOffset", false)
+  val ba = vmGetPropByName(heap, objId, "blueOffset", false)
+  val aa = vmGetPropByName(heap, objId, "alphaOffset", false)
+  VmColorTransform(
+    if (valTag(rm) == VAL_TAG_UNDEF) { 1.0f64 } else { vmToF64(heap, rm, VM_MODE_AS3) },
+    if (valTag(gm) == VAL_TAG_UNDEF) { 1.0f64 } else { vmToF64(heap, gm, VM_MODE_AS3) },
+    if (valTag(bm) == VAL_TAG_UNDEF) { 1.0f64 } else { vmToF64(heap, bm, VM_MODE_AS3) },
+    if (valTag(am) == VAL_TAG_UNDEF) { 1.0f64 } else { vmToF64(heap, am, VM_MODE_AS3) },
+    if (valTag(ra) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, ra, VM_MODE_AS3) },
+    if (valTag(ga) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, ga, VM_MODE_AS3) },
+    if (valTag(ba) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, ba, VM_MODE_AS3) },
+    if (valTag(aa) == VAL_TAG_UNDEF) { 0.0f64 } else { vmToF64(heap, aa, VM_MODE_AS3) }
+  )
+}
+
+fun vmCxWrite(heap: &mut VmHeap, objId: U32, cx: VmColorTransform) {
+  vmSetPropStr(heap, objId, "redMultiplier", valFromF64(cx.redMultiplier), false)
+  vmSetPropStr(heap, objId, "greenMultiplier", valFromF64(cx.greenMultiplier), false)
+  vmSetPropStr(heap, objId, "blueMultiplier", valFromF64(cx.blueMultiplier), false)
+  vmSetPropStr(heap, objId, "alphaMultiplier", valFromF64(cx.alphaMultiplier), false)
+  vmSetPropStr(heap, objId, "redOffset", valFromF64(cx.redOffset), false)
+  vmSetPropStr(heap, objId, "greenOffset", valFromF64(cx.greenOffset), false)
+  vmSetPropStr(heap, objId, "blueOffset", valFromF64(cx.blueOffset), false)
+  vmSetPropStr(heap, objId, "alphaOffset", valFromF64(cx.alphaOffset), false)
+}
+
+// ============================================================================
+// 3. EventDispatcher (flash.events.EventDispatcher)
+// ============================================================================
+
+fun vmAddEventListener(
+  heap: &mut VmHeap,
+  targetObj: U32,
+  typeStr: U32,
+  callbackVal: U64,
+  thisVal: U64,
+  useCapture: Bool,
+  priority: I32
+) {
+  if (targetObj == NO_OBJ) { return }
+  // Deduplicate exact (target, type, callback, useCapture) per Flash spec
+  for (i in 0u64 until heap.listeners.len) {
+    val ln = heap.listeners[i]
+    if (ln.alive && ln.targetObj == targetObj && ln.typeStr == typeStr &&
+        ln.useCapture == useCapture && ln.callbackVal == callbackVal) {
+      return
+    }
+  }
+  val entry = VmEventListener(true, targetObj, typeStr, callbackVal, thisVal, useCapture, priority)
+  for (i in 0u64 until heap.listeners.len) {
+    if (!heap.listeners[i].alive) {
+      heap.listeners[i] = entry
+      return
+    }
+  }
+  heap.listeners.push(entry)
+}
+
+fun vmRemoveEventListener(
+  heap: &mut VmHeap,
+  targetObj: U32,
+  typeStr: U32,
+  callbackVal: U64,
+  useCapture: Bool
+): Bool {
+  for (i in 0u64 until heap.listeners.len) {
+    val ln = heap.listeners[i]
+    if (ln.alive && ln.targetObj == targetObj && ln.typeStr == typeStr &&
+        ln.useCapture == useCapture && ln.callbackVal == callbackVal) {
+      heap.listeners[i] = VmEventListener(false, NO_OBJ, NO_STR, valUndefined(), valUndefined(), false, 0i32)
+      return true
+    }
+  }
+  false
+}
+
+fun vmHasEventListener(heap: &VmHeap, targetObj: U32, typeStr: U32): Bool {
+  for (i in 0u64 until heap.listeners.len) {
+    val ln = heap.listeners[i]
+    if (ln.alive && ln.targetObj == targetObj && ln.typeStr == typeStr) {
+      return true
+    }
+  }
+  false
+}
+
+// Returns a snapshot of matching listeners stably sorted by descending `priority`.
+fun vmGetListenersForEvent(
+  heap: &VmHeap,
+  targetObj: U32,
+  typeStr: U32,
+  capturePhase: Bool
+): Buf<VmEventListener> {
+  var out = Buf<VmEventListener>()
+  for (i in 0u64 until heap.listeners.len) {
+    val ln = heap.listeners[i]
+    if (ln.alive && ln.targetObj == targetObj && ln.typeStr == typeStr && ln.useCapture == capturePhase) {
+      // Stable insertion sort descending by priority
+      out.push(ln)
+      var j = out.len - 1u64
+      while (j > 0u64 && out[j - 1u64].priority < out[j].priority) decreases (j) {
+        val tmp = out[j - 1u64]
+        val cur = out[j]
+        out[j - 1u64] = cur
+        out[j] = tmp
+        j = j - 1u64
+      }
+    }
+  }
+  out
+}
+
+fun vmRemoveAllListenersForTarget(heap: &mut VmHeap, targetObj: U32) {
+  for (i in 0u64 until heap.listeners.len) {
+    if (heap.listeners[i].alive && heap.listeners[i].targetObj == targetObj) {
+      heap.listeners[i] = VmEventListener(false, NO_OBJ, NO_STR, valUndefined(), valUndefined(), false, 0i32)
+    }
+  }
+}
+
+// ============================================================================
+// 4. BitmapData (flash.display.BitmapData)
+// ============================================================================
+
+private fun bmpValid(heap: &VmHeap, bmpId: U32): Bool {
+  val u = bmpId.toU64()
+  u < heap.bitmapDatas.len && heap.bitmapDatas[u].alive
+}
+
+fun vmBmpWidth(heap: &VmHeap, bmpId: U32): U32 {
+  if (!bmpValid(heap, bmpId)) { return 0u32 }
+  heap.bitmapDatas[bmpId.toU64()].width
+}
+
+fun vmBmpHeight(heap: &VmHeap, bmpId: U32): U32 {
+  if (!bmpValid(heap, bmpId)) { return 0u32 }
+  heap.bitmapDatas[bmpId.toU64()].height
+}
+
+fun vmBmpTransparent(heap: &VmHeap, bmpId: U32): Bool {
+  if (!bmpValid(heap, bmpId)) { return false }
+  heap.bitmapDatas[bmpId.toU64()].transparent
+}
+
+fun vmBmpGetPixel(heap: &VmHeap, bmpId: U32, x: I32, y: I32): U32 {
+  if (!bmpValid(heap, bmpId) || x < 0i32 || y < 0i32) { return 0u32 }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width
+  val h = heap.bitmapDatas[u].height
+  if (x.truncU32() >= w || y.truncU32() >= h) { return 0u32 }
+  val off = (i32ToU64(y) * w.toU64() + i32ToU64(x)) * 4u64
+  if (off + 3u64 >= heap.bitmapDatas[u].pixels.len) { return 0u32 }
+  val r = heap.bitmapDatas[u].pixels[off].toU32()
+  val g = heap.bitmapDatas[u].pixels[off + 1u64].toU32()
+  val b = heap.bitmapDatas[u].pixels[off + 2u64].toU32()
+  (r << 16u32) | (g << 8u32) | b
+}
+
+fun vmBmpGetPixel32(heap: &VmHeap, bmpId: U32, x: I32, y: I32): U32 {
+  if (!bmpValid(heap, bmpId) || x < 0i32 || y < 0i32) { return 0u32 }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width
+  val h = heap.bitmapDatas[u].height
+  if (x.truncU32() >= w || y.truncU32() >= h) { return 0u32 }
+  val off = (i32ToU64(y) * w.toU64() + i32ToU64(x)) * 4u64
+  if (off + 3u64 >= heap.bitmapDatas[u].pixels.len) { return 0u32 }
+  val r = heap.bitmapDatas[u].pixels[off].toU32()
+  val g = heap.bitmapDatas[u].pixels[off + 1u64].toU32()
+  val b = heap.bitmapDatas[u].pixels[off + 2u64].toU32()
+  val a = if (heap.bitmapDatas[u].transparent) {
+    heap.bitmapDatas[u].pixels[off + 3u64].toU32()
+  } else {
+    255u32
+  }
+  (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+fun vmBmpSetPixel(heap: &mut VmHeap, bmpId: U32, x: I32, y: I32, rgb: U32) {
+  if (!bmpValid(heap, bmpId) || x < 0i32 || y < 0i32) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width
+  val h = heap.bitmapDatas[u].height
+  if (x.truncU32() >= w || y.truncU32() >= h) { return }
+  val off = (i32ToU64(y) * w.toU64() + i32ToU64(x)) * 4u64
+  if (off + 3u64 >= heap.bitmapDatas[u].pixels.len) { return }
+  heap.bitmapDatas[u].pixels[off] = ((rgb >> 16u32) & 0xFFu32).truncU8()
+  heap.bitmapDatas[u].pixels[off + 1u64] = ((rgb >> 8u32) & 0xFFu32).truncU8()
+  heap.bitmapDatas[u].pixels[off + 2u64] = (rgb & 0xFFu32).truncU8()
+  if (!heap.bitmapDatas[u].transparent) {
+    heap.bitmapDatas[u].pixels[off + 3u64] = 255u8
+  }
+  bmpMarkDirty(heap, u)
+}
+
+fun vmBmpSetPixel32(heap: &mut VmHeap, bmpId: U32, x: I32, y: I32, argb: U32) {
+  if (!bmpValid(heap, bmpId) || x < 0i32 || y < 0i32) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width
+  val h = heap.bitmapDatas[u].height
+  if (x.truncU32() >= w || y.truncU32() >= h) { return }
+  val off = (i32ToU64(y) * w.toU64() + i32ToU64(x)) * 4u64
+  if (off + 3u64 >= heap.bitmapDatas[u].pixels.len) { return }
+  heap.bitmapDatas[u].pixels[off] = ((argb >> 16u32) & 0xFFu32).truncU8()
+  heap.bitmapDatas[u].pixels[off + 1u64] = ((argb >> 8u32) & 0xFFu32).truncU8()
+  heap.bitmapDatas[u].pixels[off + 2u64] = (argb & 0xFFu32).truncU8()
+  heap.bitmapDatas[u].pixels[off + 3u64] = if (heap.bitmapDatas[u].transparent) {
+    ((argb >> 24u32) & 0xFFu32).truncU8()
+  } else {
+    255u8
+  }
+  bmpMarkDirty(heap, u)
+}
+
+fun vmBmpFillRect(heap: &mut VmHeap, bmpId: U32, rx: I32, ry: I32, rw: I32, rh: I32, argb: U32) {
+  if (!bmpValid(heap, bmpId) || rw <= 0i32 || rh <= 0i32) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  val x0 = if (rx < 0i32) { 0i32 } else { rx }
+  val y0 = if (ry < 0i32) { 0i32 } else { ry }
+  val x1 = if (rx + rw > w) { w } else { rx + rw }
+  val y1 = if (ry + rh > h) { h } else { ry + rh }
+  if (x0 >= x1 || y0 >= y1) { return }
+
+  val r = ((argb >> 16u32) & 0xFFu32).truncU8()
+  val g = ((argb >> 8u32) & 0xFFu32).truncU8()
+  val b = (argb & 0xFFu32).truncU8()
+  val a = if (heap.bitmapDatas[u].transparent) { ((argb >> 24u32) & 0xFFu32).truncU8() } else { 255u8 }
+  val w64 = i32ToU64(w)
+  for (y in i32ToU64(y0) until i32ToU64(y1)) {
+    val rowOff = y * w64 * 4u64
+    for (x in i32ToU64(x0) until i32ToU64(x1)) {
+      val off = rowOff + x * 4u64
+      if (off + 3u64 < heap.bitmapDatas[u].pixels.len) {
+        heap.bitmapDatas[u].pixels[off] = r
+        heap.bitmapDatas[u].pixels[off + 1u64] = g
+        heap.bitmapDatas[u].pixels[off + 2u64] = b
+        heap.bitmapDatas[u].pixels[off + 3u64] = a
+      }
+    }
+  }
+  bmpMarkDirty(heap, u)
+}
+
+fun vmBmpCopyPixels(
+  heap: &mut VmHeap,
+  dstId: U32,
+  srcId: U32,
+  sxIn: I32,
+  syIn: I32,
+  swIn: I32,
+  shIn: I32,
+  dxIn: I32,
+  dyIn: I32,
+  mergeAlpha: Bool
+) {
+  if (!bmpValid(heap, dstId) || !bmpValid(heap, srcId) || swIn <= 0i32 || shIn <= 0i32) { return }
+  val su = srcId.toU64()
+  val du = dstId.toU64()
+  val sw = heap.bitmapDatas[su].width.truncI32()
+  val sh = heap.bitmapDatas[su].height.truncI32()
+  val dw = heap.bitmapDatas[du].width.truncI32()
+  val dh = heap.bitmapDatas[du].height.truncI32()
+
+  var sx = sxIn; var sy = syIn
+  var dx = dxIn; var dy = dyIn
+  var cw = swIn; var ch = shIn
+
+  if (sx < 0i32) { cw = cw + sx; dx = dx - sx; sx = 0i32 }
+  if (sy < 0i32) { ch = ch + sy; dy = dy - sy; sy = 0i32 }
+  if (dx < 0i32) { cw = cw + dx; sx = sx - dx; dx = 0i32 }
+  if (dy < 0i32) { ch = ch + dy; sy = sy - dy; dy = 0i32 }
+  if (sx + cw > sw) { cw = sw - sx }
+  if (sy + ch > sh) { ch = sh - sy }
+  if (dx + cw > dw) { cw = dw - dx }
+  if (dy + ch > dh) { ch = dh - dy }
+  if (cw <= 0i32 || ch <= 0i32) { return }
+
+  // Snapshot source rectangle so overlapping self-copy (dstId == srcId) is 100% safe
+  val cw64 = i32ToU64(cw)
+  val ch64 = i32ToU64(ch)
+  val sw64 = i32ToU64(sw)
+  val dw64 = i32ToU64(dw)
+  val sx64 = i32ToU64(sx)
+  val sy64 = i32ToU64(sy)
+  val dx64 = i32ToU64(dx)
+  val dy64 = i32ToU64(dy)
+  val srcTrans = heap.bitmapDatas[su].transparent
+  val dstTrans = heap.bitmapDatas[du].transparent
+  var snap = Bytes.withCapacity(cw64 * ch64 * 4u64)
+  for (y in 0u64 until ch64) {
+    val rowOff = (sy64 + y) * sw64 * 4u64
+    for (x in 0u64 until cw64) {
+      val off = rowOff + (sx64 + x) * 4u64
+      snap.push(heap.bitmapDatas[su].pixels[off])
+      snap.push(heap.bitmapDatas[su].pixels[off + 1u64])
+      snap.push(heap.bitmapDatas[su].pixels[off + 2u64])
+      snap.push(if (srcTrans) { heap.bitmapDatas[su].pixels[off + 3u64] } else { 255u8 })
+    }
+  }
+
+  for (y in 0u64 until ch64) {
+    val dstRow = (dy64 + y) * dw64 * 4u64
+    val snapRow = y * cw64 * 4u64
+    for (x in 0u64 until cw64) {
+      val so = snapRow + x * 4u64
+      val dOff = dstRow + (dx64 + x) * 4u64
+      val sr = snap[so].toU32()
+      val sg = snap[so + 1u64].toU32()
+      val sb = snap[so + 2u64].toU32()
+      val sa = snap[so + 3u64].toU32()
+      if (!mergeAlpha || sa == 255u32) {
+        heap.bitmapDatas[du].pixels[dOff] = sr.truncU8()
+        heap.bitmapDatas[du].pixels[dOff + 1u64] = sg.truncU8()
+        heap.bitmapDatas[du].pixels[dOff + 2u64] = sb.truncU8()
+        heap.bitmapDatas[du].pixels[dOff + 3u64] = if (dstTrans) { sa.truncU8() } else { 255u8 }
+      } else if (sa > 0u32) {
+        val dr = heap.bitmapDatas[du].pixels[dOff].toU32()
+        val dg = heap.bitmapDatas[du].pixels[dOff + 1u64].toU32()
+        val db = heap.bitmapDatas[du].pixels[dOff + 2u64].toU32()
+        val da = if (dstTrans) { heap.bitmapDatas[du].pixels[dOff + 3u64].toU32() } else { 255u32 }
+        val invA = 255u32 - sa
+        val or = (sr * sa + dr * invA) / 255u32
+        val og = (sg * sa + dg * invA) / 255u32
+        val ob = (sb * sa + db * invA) / 255u32
+        val oa = sa + (da * invA) / 255u32
+        heap.bitmapDatas[du].pixels[dOff] = clampU8U32(or)
+        heap.bitmapDatas[du].pixels[dOff + 1u64] = clampU8U32(og)
+        heap.bitmapDatas[du].pixels[dOff + 2u64] = clampU8U32(ob)
+        heap.bitmapDatas[du].pixels[dOff + 3u64] = if (dstTrans) { clampU8U32(oa) } else { 255u8 }
+      }
+    }
+  }
+  bmpMarkDirty(heap, du)
+}
+
+fun vmBmpDispose(heap: &mut VmHeap, bmpId: U32) {
+  if (!bmpValid(heap, bmpId)) { return }
+  val u = bmpId.toU64()
+  heap.bitmapDatas[u] = VmBitmapData(false, 0u32, 0u32, false, Buf<U8>(), false, 0u16)
+}
+
+// ============================================================================
+// 5. String Builtin Helpers (ActionScript UTF-8 Scalar Semantics)
+// ============================================================================
+
+private fun strDecodeScalars(s: &String): Buf<U32> {
+  val b = s.utf8
+  var out = Buf<U32>()
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val ch = utf8DecodeAt(b, i)
+    if (ch != null) {
+      out.push(ch.c)
+      i = i + ch.len
+    } else {
+      out.push(b[i].toU32())
+      i = i + 1u64
+    }
+  }
+  out
+}
+
+private fun strEncodeRange(chars: &Buf<U32>, from: U64, to: U64): String {
+  if (from >= to || from >= chars.len) { return "" }
+  val end = if (to > chars.len) { chars.len } else { to }
+  var sb = stringBuilder()
+  for (i in from until end) {
+    sb.addChar(chars[i])
+  }
+  sb.build()
+}
+
+fun strCharLen(s: &String): U32 = s.charCount().truncU32()
+
+fun strCharAt(s: &String, idx: I32): String {
+  if (idx < 0i32) { return "" }
+  val chars = strDecodeScalars(s)
+  val u = i32ToU64(idx)
+  if (u >= chars.len) { return "" }
+  var sb = stringBuilder()
+  sb.addChar(chars[u])
+  sb.build()
+}
+
+fun strCharCodeAt(s: &String, idx: I32): F64 {
+  if (idx < 0i32) { return f64NaN() }
+  val chars = strDecodeScalars(s)
+  val u = i32ToU64(idx)
+  if (u >= chars.len) { return f64NaN() }
+  chars[u].toF64()
+}
+
+fun strFromCharCode(codes: &Buf<U32>): String {
+  var sb = stringBuilder()
+  for (i in 0u64 until codes.len) {
+    sb.addChar(codes[i] & 0xFFFFu32)
+  }
+  sb.build()
+}
+
+fun strSlice(s: &String, startIn: I32, endIn: I32, hasEnd: Bool): String {
+  val chars = strDecodeScalars(s)
+  val len = chars.len.truncI32()
+  var st = if (startIn < 0i32) { len + startIn } else { startIn }
+  if (st < 0i32) { st = 0i32 }
+  if (st > len) { st = len }
+  var en = if (!hasEnd) { len } else if (endIn < 0i32) { len + endIn } else { endIn }
+  if (en < 0i32) { en = 0i32 }
+  if (en > len) { en = len }
+  if (en <= st) { return "" }
+  strEncodeRange(chars, i32ToU64(st), i32ToU64(en))
+}
+
+fun strSubstr(s: &String, startIn: I32, lenIn: I32, hasLen: Bool): String {
+  val chars = strDecodeScalars(s)
+  val n = chars.len.truncI32()
+  var st = if (startIn < 0i32) { n + startIn } else { startIn }
+  if (st < 0i32) { st = 0i32 }
+  if (st >= n) { return "" }
+  val rem = n - st
+  val take = if (!hasLen) { rem } else if (lenIn <= 0i32) { 0i32 } else if (lenIn > rem) { rem } else { lenIn }
+  if (take <= 0i32) { return "" }
+  strEncodeRange(chars, i32ToU64(st), i32ToU64(st + take))
+}
+
+fun strSubstring(s: &String, startIn: I32, endIn: I32, hasEnd: Bool): String {
+  val chars = strDecodeScalars(s)
+  val n = chars.len.truncI32()
+  var a = if (startIn < 0i32) { 0i32 } else if (startIn > n) { n } else { startIn }
+  var b = if (!hasEnd) { n } else if (endIn < 0i32) { 0i32 } else if (endIn > n) { n } else { endIn }
+  if (a > b) { val tmp = a; a = b; b = tmp }
+  strEncodeRange(chars, i32ToU64(a), i32ToU64(b))
+}
+
+fun strIndexOf(s: &String, needle: &String, fromIdx: I32): I32 {
+  val hay = strDecodeScalars(s)
+  val ndl = strDecodeScalars(needle)
+  val hLen = hay.len.truncI32()
+  val nLen = ndl.len.truncI32()
+  val st = if (fromIdx < 0i32) { 0i32 } else if (fromIdx > hLen) { hLen } else { fromIdx }
+  if (nLen == 0i32) { return st }
+  if (st + nLen > hLen) { return -1i32 }
+  val last = i32ToU64(hLen - nLen)
+  for (i in i32ToU64(st) until last + 1u64) {
+    var ok = true
+    for (j in 0u64 until ndl.len) {
+      if (hay[i + j] != ndl[j]) { ok = false; break }
+    }
+    if (ok) { return i.truncI32() }
+  }
+  -1i32
+}
+
+fun strLastIndexOf(s: &String, needle: &String, fromIdx: I32, hasFrom: Bool): I32 {
+  val hay = strDecodeScalars(s)
+  val ndl = strDecodeScalars(needle)
+  val hLen = hay.len.truncI32()
+  val nLen = ndl.len.truncI32()
+  if (nLen > hLen) { return -1i32 }
+  val maxStart = hLen - nLen
+  var st = if (!hasFrom) { maxStart } else if (fromIdx > maxStart) { maxStart } else { fromIdx }
+  if (st < 0i32) { return -1i32 }
+  if (nLen == 0i32) { return st }
+  var i = st
+  while (i >= 0i32) decreases ((i + 1i32).truncU32()) {
+    val iu = i32ToU64(i)
+    var ok = true
+    for (j in 0u64 until ndl.len) {
+      if (hay[iu + j] != ndl[j]) { ok = false; break }
+    }
+    if (ok) { return i }
+    i = i - 1i32
+  }
+  -1i32
+}
+
+fun strToLower(s: &String): String = s.toLowerAscii()
+
+fun strToUpper(s: &String): String = s.toUpperAscii()
+
+fun strSplit(s: &String, sep: &String, limit: U32, hasLimit: Bool): Buf<String> {
+  var out = Buf<String>()
+  if (hasLimit && limit == 0u32) { return out }
+  val lim = if (hasLimit) { limit.toU64() } else { 0xFFFFFFFFu64 }
+  val hay = strDecodeScalars(s)
+  val ndl = strDecodeScalars(sep)
+
+  if (ndl.len == 0u64) {
+    // Empty separator splits into individual characters
+    for (i in 0u64 until hay.len) {
+      if (out.len >= lim) { break }
+      var sb = stringBuilder()
+      sb.addChar(hay[i])
+      out.push(sb.build())
+    }
+    return out
+  }
+
+  var pos = 0u64
+  var segStart = 0u64
+  while (pos + ndl.len <= hay.len && out.len < lim) decreases (hay.len - pos + 1u64) {
+    var matched = true
+    for (j in 0u64 until ndl.len) {
+      if (hay[pos + j] != ndl[j]) { matched = false; break }
+    }
+    if (matched) {
+      out.push(strEncodeRange(hay, segStart, pos))
+      pos = pos + ndl.len
+      segStart = pos
+    } else {
+      pos = pos + 1u64
+    }
+  }
+  if (out.len < lim) {
+    out.push(strEncodeRange(hay, segStart, hay.len))
+  }
+  out
+}
+
+// ============================================================================
+// 6. Array Builtin Helpers (Operates Directly on `VmObject.elems`)
+// ============================================================================
+
+fun arrJoin(heap: &VmHeap, objId: U32, sep: &String, swfVer: U8): String {
+  if (!vmObjValid(heap, objId)) { return "" }
+  val u = objId.toU64()
+  val eLen = heap.objs[u].elems.len
+  var sb = stringBuilder()
+  for (i in 0u64 until eLen) {
+    if (i > 0u64) { sb.add(sep) }
+    val ev = heap.objs[u].elems[i]
+    val et = valTag(ev)
+    if (swfVer >= 9u8 && (et == VAL_TAG_UNDEF || et == VAL_TAG_NULL)) {
+      // AS3 turns null/undefined elements into ""
+    } else {
+      sb.add(vmToString(heap, ev, swfVer))
+    }
+  }
+  sb.build()
+}
+
+fun arrSlice(
+  heap: &mut VmHeap,
+  objId: U32,
+  startIn: I32,
+  endIn: I32,
+  hasEnd: Bool,
+  proto: U32
+): U32 {
+  val cls = vmIntern(heap, "Array")
+  val outId = vmAllocObj(heap, OBJ_ARRAY, proto, cls, NO_HANDLE)
+  if (!vmObjValid(heap, objId)) { return outId }
+  val n = heap.objs[objId.toU64()].elems.len.truncI32()
+  var st = if (startIn < 0i32) { n + startIn } else { startIn }
+  if (st < 0i32) { st = 0i32 }
+  if (st > n) { st = n }
+  var en = if (!hasEnd) { n } else if (endIn < 0i32) { n + endIn } else { endIn }
+  if (en < 0i32) { en = 0i32 }
+  if (en > n) { en = n }
+  if (en <= st) { return outId }
+  val su = objId.toU64()
+  val du = outId.toU64()
+  for (i in i32ToU64(st) until i32ToU64(en)) {
+    val v = heap.objs[su].elems[i]
+    heap.objs[du].elems.push(v)
+  }
+  outId
+}
+
+fun arrSplice(
+  heap: &mut VmHeap,
+  objId: U32,
+  startIn: I32,
+  deleteCountIn: I32,
+  hasDeleteCount: Bool,
+  insert: &Buf<U64>,
+  proto: U32
+): U32 {
+  val cls = vmIntern(heap, "Array")
+  val removedId = vmAllocObj(heap, OBJ_ARRAY, proto, cls, NO_HANDLE)
+  if (!vmObjValid(heap, objId)) { return removedId }
+  val su = objId.toU64()
+  val n = heap.objs[su].elems.len.truncI32()
+  var st = if (startIn < 0i32) { n + startIn } else { startIn }
+  if (st < 0i32) { st = 0i32 }
+  if (st > n) { st = n }
+  val rem = n - st
+  val del = if (!hasDeleteCount) { rem } else if (deleteCountIn <= 0i32) { 0i32 } else if (deleteCountIn > rem) { rem } else { deleteCountIn }
+
+  val stU = i32ToU64(st)
+  val delU = i32ToU64(del)
+  val ru = removedId.toU64()
+  for (i in 0u64 until delU) {
+    val v = heap.objs[su].elems[stU + i]
+    heap.objs[ru].elems.push(v)
+  }
+
+  var next = Buf<U64>()
+  for (i in 0u64 until stU) { next.push(heap.objs[su].elems[i]) }
+  for (i in 0u64 until insert.len) { next.push(insert[i]) }
+  for (i in stU + delU until heap.objs[su].elems.len) { next.push(heap.objs[su].elems[i]) }
+  val updated = heap.objs[su].share().copy(elems = next)
+  heap.objs[su] = updated
+  removedId
+}
+
+fun arrReverse(heap: &mut VmHeap, objId: U32) {
+  if (!vmObjValid(heap, objId)) { return }
+  val u = objId.toU64()
+  val n = heap.objs[u].elems.len
+  if (n < 2u64) { return }
+  var lo = 0u64
+  var hi = n - 1u64
+  while (lo < hi) decreases (hi - lo) {
+    val tmp = heap.objs[u].elems[lo]
+    val hiVal = heap.objs[u].elems[hi]
+    heap.objs[u].elems[lo] = hiVal
+    heap.objs[u].elems[hi] = tmp
+    lo = lo + 1u64
+    hi = hi - 1u64
+  }
+}
+
+fun arrConcat(heap: &mut VmHeap, objId: U32, args: &Buf<U64>, proto: U32): U32 {
+  val cls = vmIntern(heap, "Array")
+  val outId = vmAllocObj(heap, OBJ_ARRAY, proto, cls, NO_HANDLE)
+  val du = outId.toU64()
+  if (vmObjValid(heap, objId)) {
+    val su = objId.toU64()
+    for (i in 0u64 until heap.objs[su].elems.len) {
+      val v = heap.objs[su].elems[i]
+      heap.objs[du].elems.push(v)
+    }
+  }
+  for (ai in 0u64 until args.len) {
+    val av = args[ai]
+    if (valTag(av) == VAL_TAG_OBJ) {
+      val aoid = valPayloadU32(av)
+      if (vmObjValid(heap, aoid) && heap.objs[aoid.toU64()].classKind == OBJ_ARRAY) {
+        val au = aoid.toU64()
+        for (j in 0u64 until heap.objs[au].elems.len) {
+          val v = heap.objs[au].elems[j]
+          heap.objs[du].elems.push(v)
+        }
+      } else {
+        heap.objs[du].elems.push(av)
+      }
+    } else {
+      heap.objs[du].elems.push(av)
+    }
+  }
+  outId
+}
+
+fun arrIndexOf(heap: &VmHeap, objId: U32, search: U64, fromIdx: I32): I32 {
+  if (!vmObjValid(heap, objId)) { return -1i32 }
+  val u = objId.toU64()
+  val eLen = heap.objs[u].elems.len
+  val n = eLen.truncI32()
+  var st = if (fromIdx < 0i32) { n + fromIdx } else { fromIdx }
+  if (st < 0i32) { st = 0i32 }
+  if (st >= n) { return -1i32 }
+  for (i in i32ToU64(st) until eLen) {
+    if (vmStrictEq(heap, heap.objs[u].elems[i], search)) { return i.truncI32() }
+  }
+  -1i32
+}
+
+fun arrLastIndexOf(heap: &VmHeap, objId: U32, search: U64, fromIdx: I32, hasFrom: Bool): I32 {
+  if (!vmObjValid(heap, objId)) { return -1i32 }
+  val u = objId.toU64()
+  val n = heap.objs[u].elems.len.truncI32()
+  if (n == 0i32) { return -1i32 }
+  var st = if (!hasFrom) { n - 1i32 } else if (fromIdx < 0i32) { n + fromIdx } else { fromIdx }
+  if (st >= n) { st = n - 1i32 }
+  if (st < 0i32) { return -1i32 }
+  var i = st
+  while (i >= 0i32) decreases ((i + 1i32).truncU32()) {
+    if (vmStrictEq(heap, heap.objs[u].elems[i32ToU64(i)], search)) { return i }
+    i = i - 1i32
+  }
+  -1i32
+}
+
+// ============================================================================
+// 7. Math Constants & Unified Dispatcher (AS2 + AS3 `Math.*`)
+// ============================================================================
+
+const VM_MATH_E: F64       = 2.718281828459045f64
+const VM_MATH_LN10: F64    = 2.302585092994046f64
+const VM_MATH_LN2: F64     = 0.6931471805599453f64
+const VM_MATH_LOG10E: F64  = 0.4342944819032518f64
+const VM_MATH_LOG2E: F64   = 1.4426950408889634f64
+const VM_MATH_PI: F64      = 3.141592653589793f64
+const VM_MATH_SQRT1_2: F64 = 0.7071067811865476f64
+const VM_MATH_SQRT2: F64   = 1.4142135623730951f64
+
+private fun strEqLit(s: &String, lit: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len != lit.len) { return false }
+  for (i in 0u64 until b.len) {
+    if (b[i] != lit[i]) { return false }
+  }
+  true
+}
+
+fun vmMathCall(heap: &mut VmHeap, name: &String, args: &Buf<U64>, swfVer: U8): U64 {
+  if (strEqLit(name, b"random")) {
+    return valFromF64(vmRandomF64(heap))
+  }
+  val a0 = if (args.len > 0u64) { vmToF64(heap, args[0u64], swfVer) } else { f64NaN() }
+  if (strEqLit(name, b"abs"))   { return valFromF64(a0.fabs()) }
+  if (strEqLit(name, b"floor")) { return valFromF64(a0.floor()) }
+  if (strEqLit(name, b"ceil"))  { return valFromF64(a0.ceil()) }
+  if (strEqLit(name, b"round")) { return valFromF64(vmMathRound(a0)) }
+  if (strEqLit(name, b"sqrt"))  { return valFromF64(a0.sqrt()) }
+  if (strEqLit(name, b"sin"))   { return valFromF64(a0.sin()) }
+  if (strEqLit(name, b"cos"))   { return valFromF64(a0.cos()) }
+  if (strEqLit(name, b"tan"))   { return valFromF64(a0.tan()) }
+  if (strEqLit(name, b"asin"))  { return valFromF64(vmMathAsin(a0)) }
+  if (strEqLit(name, b"acos"))  { return valFromF64(vmMathAcos(a0)) }
+  if (strEqLit(name, b"atan"))  { return valFromF64(a0.atan()) }
+  if (strEqLit(name, b"exp"))   { return valFromF64(a0.exp()) }
+  if (strEqLit(name, b"log"))   { return valFromF64(a0.ln()) }
+
+  val a1 = if (args.len > 1u64) { vmToF64(heap, args[1u64], swfVer) } else { f64NaN() }
+  if (strEqLit(name, b"atan2")) { return valFromF64(a0.atan2(a1)) }
+  if (strEqLit(name, b"pow"))   { return valFromF64(vmMathPow(a0, a1)) }
+
+  if (strEqLit(name, b"min")) {
+    if (args.len == 0u64) { return valFromF64(f64PosInf()) }
+    var res = a0
+    for (i in 1u64 until args.len) {
+      res = vmMathMin(res, vmToF64(heap, args[i], swfVer))
+    }
+    return valFromF64(res)
+  }
+  if (strEqLit(name, b"max")) {
+    if (args.len == 0u64) { return valFromF64(f64NegInf()) }
+    var res = a0
+    for (i in 1u64 until args.len) {
+      res = vmMathMax(res, vmToF64(heap, args[i], swfVer))
+    }
+    return valFromF64(res)
+  }
+
+  valFromF64(f64NaN())
+}
+
+// ============================================================================
+// 8. Shared XML / E4X & RegExp Helpers (AVM1 + AVM2)
+// ============================================================================
+
+// Extended string conversion that formats `OBJ_XML` and `OBJ_XMLLIST` via the
+// live flat-arena `VmXmlStore` (without modifying `coerce.clvr`).
+fun vmValToStrEx(heap: &VmHeap, v: U64, swfVer: U8): String {
+  if (valTag(v) == VAL_TAG_OBJ) {
+    val oid = valPayloadU32(v)
+    if (vmObjValid(heap, oid)) {
+      val kind = heap.objs[oid.toU64()].classKind
+      val h = heap.objs[oid.toU64()].nativeHandle
+      if (kind == OBJ_XML) {
+        if (h == NO_HANDLE || h == XML_NO_NODE || heap.xmlStoreBuf.len == 0u64) { return "" }
+        return if (swfVer >= 9u8) { xmlToString(heap.xmlStoreBuf[0u64], h) } else { xmlToXmlString(heap.xmlStoreBuf[0u64], h) }
+      }
+      if (kind == OBJ_XMLLIST) {
+        if (h == NO_HANDLE || h.toU64() >= heap.xmlLists.len || heap.xmlStoreBuf.len == 0u64) { return "" }
+        return xmlListToString(heap.xmlStoreBuf[0u64], heap.xmlLists[h.toU64()])
+      }
+    }
+  }
+  vmToString(heap, v, swfVer)
+}
+
+// Parses `raw` into `heap.xmlStoreBuf[0]`, falling back to a text node on plain text.
+fun vmXmlParseOrText(heap: &mut VmHeap, raw: &String, ignoreWs: Bool): U32 {
+  vmEnsureXmlStore(heap)
+  var st = heap.xmlStoreBuf[0u64].share()
+  if (raw.utf8.len == 0u64) {
+    val tid = xmlNewText(st, "")
+    heap.xmlStoreBuf[0u64] = st
+    return tid
+  }
+  val res = xmlParseOpts(st, raw, ignoreWs, false, false)
+  val outId = when (res) {
+    is Ok -> res.value
+    is Err -> xmlNewText(st, raw)
+  }
+  heap.xmlStoreBuf[0u64] = st
+  outId
+}
+
+// Parses `raw` as an E4X XMLList (0..N root nodes) into `heap.xmlStoreBuf[0]`.
+fun vmXmlParseListOrEmpty(heap: &mut VmHeap, raw: &String, ignoreWs: Bool): Buf<U32> {
+  if (raw.utf8.len == 0u64) { return Buf<U32>() }
+  vmEnsureXmlStore(heap)
+  var st = heap.xmlStoreBuf[0u64].share()
+  val res = xmlParseList(st, raw, ignoreWs)
+  val out = when (res) {
+    is Ok -> res.value.share()
+    is Err -> {
+      var fallback = Buf<U32>()
+      val tid = xmlNewText(st, raw)
+      if (tid != XML_NO_NODE) { fallback.push(tid) }
+      fallback
+    }
+  }
+  heap.xmlStoreBuf[0u64] = st
+  out
+}
+
+// Compiles a `RegExp` VM object's `source` and `flags` properties into `RxProgram`.
+fun vmRxCompileFromObj(heap: &VmHeap, rxObjId: U32): Result<RxProgram, String> {
+  val pat = vmToString(heap, vmGetPropByName(heap, rxObjId, "source", false), VM_MODE_AS3)
+  val flg = vmToString(heap, vmGetPropByName(heap, rxObjId, "flags", false), VM_MODE_AS3)
+  rxCompile(pat, flg)
+}

@@ -1,0 +1,2251 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import std.math.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — Advanced `BitmapData` Software Pixel Engine (AVM1 + AVM2)
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Operates directly on `VmHeap.bitmapDatas` RGBA8 buffers (`[R, G, B, A, ...]`)
+// while exposing Flash ARGB32 (`0xAARRGGBB`) parameters & return semantics:
+//   - Loop-Blinn vector shape software rasterizer (`vmBmpDrawShape`)
+//   - Inverse-mapped affine bitmap blit (`vmBmpDrawBitmap`)
+//   - Separable box/Gaussian blur, 4x5 ColorMatrix, N×M Convolution, Glow/Shadow
+//   - Seeded 2D Perlin noise (tileable stitch + fractal/turbulence) & Noise
+//   - Iterative BFS floodFill, threshold, hitTest (point/rect/bitmap)
+//   - copyChannel, merge, colorTransform, paletteMap, scroll,
+//     getColorBoundsRect, compare, and Galois LFSR pixelDissolve.
+// ============================================================================
+
+const BMP_CHAN_RED: U32   = 1u32
+const BMP_CHAN_GREEN: U32 = 2u32
+const BMP_CHAN_BLUE: U32  = 4u32
+const BMP_CHAN_ALPHA: U32 = 8u32
+
+data BmpRect(
+  val x: I32,
+  val y: I32,
+  val w: I32,
+  val h: I32
+)
+
+private data BmpClipRect(
+  val sx: I32,
+  val sy: I32,
+  val dx: I32,
+  val dy: I32,
+  val w: I32,
+  val h: I32
+)
+
+// ---- Shared Internal Pixel / Clamping Helpers ------------------------------
+
+private fun bmpOpsValid(heap: &VmHeap, bmpId: U32): Bool {
+  val u = bmpId.toU64()
+  u < heap.bitmapDatas.len && heap.bitmapDatas[u].alive
+}
+
+private fun bmpOpsMarkDirty(heap: &mut VmHeap, u: U64) {
+  val upd = heap.bitmapDatas[u].share().copy(dirty = true)
+  heap.bitmapDatas[u] = upd
+}
+
+private fun bmpOpsI32ToU64(v: I32): U64 = v.truncU32().toU64()
+
+private fun bmpOpsMinI32(a: I32, b: I32): I32 = if (a < b) { a } else { b }
+private fun bmpOpsMaxI32(a: I32, b: I32): I32 = if (a > b) { a } else { b }
+private fun bmpOpsMinF32(a: F32, b: F32): F32 = if (a < b) { a } else { b }
+private fun bmpOpsMaxF32(a: F32, b: F32): F32 = if (a > b) { a } else { b }
+private fun bmpOpsAbsF32(v: F32): F32 = if (v < 0.0f32) { 0.0f32 - v } else { v }
+
+private fun bmpOpsRoundU8F64(v: F64): U8 {
+  if (f64IsNaN(v) || v <= 0.0f64) { return 0u8 }
+  if (v >= 255.0f64) { return 255u8 }
+  (v + 0.5f64).floor().truncI32().truncU8()
+}
+
+private fun bmpOpsRoundU8F32(v: F32): U8 = bmpOpsRoundU8F64(v.toF64())
+
+private fun bmpOpsFloorI32F32(v: F32): I32 {
+  val d = v.toF64()
+  if (f64IsNaN(d)) { return 0i32 }
+  if (d <= -2147483648.0f64) { return -2147483648i32 }
+  if (d >= 2147483647.0f64) { return 2147483647i32 }
+  d.floor().truncI32()
+}
+
+private fun bmpOpsCeilI32F32(v: F32): I32 {
+  val d = v.toF64()
+  if (f64IsNaN(d)) { return 0i32 }
+  if (d <= -2147483648.0f64) { return -2147483648i32 }
+  if (d >= 2147483647.0f64) { return 2147483647i32 }
+  d.ceil().truncI32()
+}
+
+private fun bmpOpsClipCopy(
+  sw: I32, sh: I32, dw: I32, dh: I32,
+  sxIn: I32, syIn: I32, cwIn: I32, chIn: I32,
+  dxIn: I32, dyIn: I32
+): BmpClipRect {
+  var sx = sxIn; var sy = syIn
+  var dx = dxIn; var dy = dyIn
+  var cw = cwIn; var ch = chIn
+  if (cw <= 0i32 || ch <= 0i32) { return BmpClipRect(0i32, 0i32, 0i32, 0i32, 0i32, 0i32) }
+  if (sx < 0i32) { cw = cw + sx; dx = dx - sx; sx = 0i32 }
+  if (sy < 0i32) { ch = ch + sy; dy = dy - sy; sy = 0i32 }
+  if (dx < 0i32) { cw = cw + dx; sx = sx - dx; dx = 0i32 }
+  if (dy < 0i32) { ch = ch + dy; sy = sy - dy; dy = 0i32 }
+  if (sx + cw > sw) { cw = sw - sx }
+  if (sy + ch > sh) { ch = sh - sy }
+  if (dx + cw > dw) { cw = dw - dx }
+  if (dy + ch > dh) { ch = dh - dy }
+  if (cw <= 0i32 || ch <= 0i32) { return BmpClipRect(0i32, 0i32, 0i32, 0i32, 0i32, 0i32) }
+  BmpClipRect(sx, sy, dx, dy, cw, ch)
+}
+
+private fun bmpOpsSnapshotRect(
+  heap: &VmHeap,
+  srcU: U64,
+  sx: I32,
+  sy: I32,
+  cw: I32,
+  ch: I32
+): Buf<U8> {
+  val sw64 = heap.bitmapDatas[srcU].width.toU64()
+  val sx64 = bmpOpsI32ToU64(sx)
+  val sy64 = bmpOpsI32ToU64(sy)
+  val cw64 = bmpOpsI32ToU64(cw)
+  val ch64 = bmpOpsI32ToU64(ch)
+  val srcTrans = heap.bitmapDatas[srcU].transparent
+  val pxLen = heap.bitmapDatas[srcU].pixels.len
+  var snap = Buf<U8>.withCapacity(cw64 * ch64 * 4u64)
+  for (y in 0u64 until ch64) {
+    val rowOff = (sy64 + y) * sw64 * 4u64
+    for (x in 0u64 until cw64) {
+      val off = rowOff + (sx64 + x) * 4u64
+      if (off + 3u64 < pxLen) {
+        snap.push(heap.bitmapDatas[srcU].pixels[off])
+        snap.push(heap.bitmapDatas[srcU].pixels[off + 1u64])
+        snap.push(heap.bitmapDatas[srcU].pixels[off + 2u64])
+        snap.push(if (srcTrans) { heap.bitmapDatas[srcU].pixels[off + 3u64] } else { 255u8 })
+      } else {
+        snap.push(0u8); snap.push(0u8); snap.push(0u8); snap.push(0u8)
+      }
+    }
+  }
+  snap
+}
+
+private fun bmpOpsSnapshotFull(heap: &VmHeap, u: U64): Buf<U8> {
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  bmpOpsSnapshotRect(heap, u, 0i32, 0i32, w, h)
+}
+
+// Exact straight-alpha Porter-Duff SrcOver blend into `dstPx[off..off+3]`.
+private fun bmpOpsBlendSrcOver(
+  dstPx: &mut Buf<U8>,
+  off: U64,
+  src: SwfRgba,
+  dstTransparent: Bool
+) {
+  if (src.a == 0u8 || off + 3u64 >= dstPx.len) { return }
+  if (src.a == 255u8) {
+    dstPx[off] = src.r
+    dstPx[off + 1u64] = src.g
+    dstPx[off + 2u64] = src.b
+    dstPx[off + 3u64] = 255u8
+    return
+  }
+  val dr = dstPx[off].toF64()
+  val dg = dstPx[off + 1u64].toF64()
+  val db = dstPx[off + 2u64].toF64()
+  val da = if (dstTransparent) { dstPx[off + 3u64].toF64() } else { 255.0f64 }
+
+  val fa = src.a.toF64() / 255.0f64
+  val fda = da / 255.0f64
+  val invA = 1.0f64 - fa
+  val outA = fa + fda * invA
+  if (outA <= 0.000001f64) {
+    dstPx[off] = 0u8
+    dstPx[off + 1u64] = 0u8
+    dstPx[off + 2u64] = 0u8
+    dstPx[off + 3u64] = if (dstTransparent) { 0u8 } else { 255u8 }
+    return
+  }
+  val invOutA = 1.0f64 / outA
+  val or = (src.r.toF64() * fa + dr * fda * invA) * invOutA
+  val og = (src.g.toF64() * fa + dg * fda * invA) * invOutA
+  val ob = (src.b.toF64() * fa + db * fda * invA) * invOutA
+  dstPx[off] = bmpOpsRoundU8F64(or)
+  dstPx[off + 1u64] = bmpOpsRoundU8F64(og)
+  dstPx[off + 2u64] = bmpOpsRoundU8F64(ob)
+  dstPx[off + 3u64] = if (dstTransparent) { bmpOpsRoundU8F64(outA * 255.0f64) } else { 255u8 }
+}
+
+private fun bmpOpsStrEqBytes(s: &String, lit: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len != lit.len) { return false }
+  for (i in 0u64 until b.len) {
+    if (b[i] != lit[i]) { return false }
+  }
+  true
+}
+
+// ============================================================================
+// 1. Software Loop-Blinn Vector Rasterizer (`vmBmpDrawShape`)
+// ============================================================================
+
+private fun bmpOpsSampleStops(stops: &Buf<SwfGradStop>, tIn: F32, fallback: SwfRgba): SwfRgba {
+  val n = stops.len
+  if (n == 0u64) { return fallback }
+  if (n == 1u64) { return stops[0u64].color }
+  val t = if (tIn <= 0.0f32) { 0.0f32 } else if (tIn >= 1.0f32) { 1.0f32 } else { tIn }
+  val t255 = t * 255.0f32
+  if (t255 <= stops[0u64].ratio.toF32()) { return stops[0u64].color }
+  val last = n - 1u64
+  if (t255 >= stops[last].ratio.toF32()) { return stops[last].color }
+
+  for (i in 0u64 until last) {
+    val r0 = stops[i].ratio.toF32()
+    val r1 = stops[i + 1u64].ratio.toF32()
+    if (t255 <= r1) {
+      val span = r1 - r0
+      val f = if (span <= 0.0001f32) { 0.0f64 } else { ((t255 - r0) / span).toF64() }
+      val c0 = stops[i].color
+      val c1 = stops[i + 1u64].color
+      return SwfRgba(
+        bmpOpsRoundU8F64(c0.r.toF64() + f * (c1.r.toF64() - c0.r.toF64())),
+        bmpOpsRoundU8F64(c0.g.toF64() + f * (c1.g.toF64() - c0.g.toF64())),
+        bmpOpsRoundU8F64(c0.b.toF64() + f * (c1.b.toF64() - c0.b.toF64())),
+        bmpOpsRoundU8F64(c0.a.toF64() + f * (c1.a.toF64() - c0.a.toF64()))
+      )
+    }
+  }
+  stops[last].color
+}
+
+private fun bmpOpsApplySpread(t: F32, spread: U8): F32 {
+  if (spread == SPREAD_REPEAT) {
+    val d = t.toF64()
+    return (d - d.floor()).toF32()
+  }
+  if (spread == SPREAD_REFLECT) {
+    val d = t.toF64()
+    val m2 = d - (d * 0.5f64).floor() * 2.0f64
+    return (if (m2 > 1.0f64) { 2.0f64 - m2 } else { m2 }).toF32()
+  }
+  if (t <= 0.0f32) { 0.0f32 } else if (t >= 1.0f32) { 1.0f32 } else { t }
+}
+
+private fun bmpOpsSampleFill(
+  fill: &SwfFillStyle,
+  invFillMat: &Affine2D,
+  lx: F32,
+  ly: F32
+): SwfRgba {
+  if (fill.kind == FILL_SOLID || fill.kind == FILL_BITMAP) {
+    return fill.solid
+  }
+  val gx = invFillMat.a * lx + invFillMat.c * ly + invFillMat.tx
+  val gy = invFillMat.b * lx + invFillMat.d * ly + invFillMat.ty
+  var rawT = 0.0f32
+  if (fill.kind == FILL_LINEAR_GRAD) {
+    rawT = (gx + 1.0f32) * 0.5f32
+  } else if (fill.kind == FILL_RADIAL_GRAD) {
+    rawT = (gx * gx + gy * gy).sqrt()
+  } else {
+    // Exact focal radial gradient (focal point at `(fp, 0)`, unit circle radius 1)
+    var fp = fill.focalPoint
+    if (fp > 0.98f32) { fp = 0.98f32 }
+    if (fp < -0.98f32) { fp = -0.98f32 }
+    val dx = gx - fp
+    val dy = gy
+    val denom = 1.0f32 - fp * fp
+    val b = fp * dx
+    val disc = b * b + (dx * dx + dy * dy) * denom
+    val sq = if (disc > 0.0f32) { disc.sqrt() } else { 0.0f32 }
+    rawT = (b + sq) / denom
+  }
+  val t = bmpOpsApplySpread(rawT, fill.spread)
+  bmpOpsSampleStops(fill.stops, t, fill.solid)
+}
+
+private fun bmpOpsIsTopLeft(px: F32, py: F32, qx: F32, qy: F32): Bool =
+  (qy < py) || (qy == py && qx > px)
+
+private fun bmpOpsRasterFillTri(
+  stencil: &mut Buf<I16>,
+  bx0: I32,
+  by0: I32,
+  bw: I32,
+  bh: I32,
+  x0In: F32, y0In: F32, u0In: F32, v0In: F32,
+  x1In: F32, y1In: F32, u1In: F32, v1In: F32,
+  x2In: F32, y2In: F32, u2In: F32, v2In: F32
+) {
+  var ax = x0In; var ay = y0In; var ua = u0In; var va = v0In
+  var bx = x1In; var by = y1In; var ub = u1In; var vb = v1In
+  var cx = x2In; var cy = y2In; var uc = u2In; var vc = v2In
+
+  var area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+  if (bmpOpsAbsF32(area2) < 1.0e-6f32) { return }
+
+  var winding = 1i16
+  if (area2 < 0.0f32) {
+    winding = -1i16
+    val tx = bx; bx = cx; cx = tx
+    val ty = by; by = cy; cy = ty
+    val tu = ub; ub = uc; uc = tu
+    val tv = vb; vb = vc; vc = tv
+    area2 = 0.0f32 - area2
+  }
+  val invArea2 = 1.0f32 / area2
+
+  val triMinX = bmpOpsMaxI32(bx0, bmpOpsFloorI32F32(bmpOpsMinF32(ax, bmpOpsMinF32(bx, cx))))
+  val triMaxX = bmpOpsMinI32(bx0 + bw, bmpOpsCeilI32F32(bmpOpsMaxF32(ax, bmpOpsMaxF32(bx, cx))) + 1i32)
+  val triMinY = bmpOpsMaxI32(by0, bmpOpsFloorI32F32(bmpOpsMinF32(ay, bmpOpsMinF32(by, cy))))
+  val triMaxY = bmpOpsMinI32(by0 + bh, bmpOpsCeilI32F32(bmpOpsMaxF32(ay, bmpOpsMaxF32(by, cy))) + 1i32)
+  if (triMinX >= triMaxX || triMinY >= triMaxY) { return }
+
+  val tl0 = bmpOpsIsTopLeft(bx, by, cx, cy)
+  val tl1 = bmpOpsIsTopLeft(cx, cy, ax, ay)
+  val tl2 = bmpOpsIsTopLeft(ax, ay, bx, by)
+
+  val isSolidFan = ua == 0.0f32 && va == 1.0f32 &&
+                   ub == 0.0f32 && vb == 1.0f32 &&
+                   uc == 0.0f32 && vc == 1.0f32
+
+  val bw64 = bmpOpsI32ToU64(bw)
+  val e0Dx = cx - bx; val e0Dy = cy - by
+  val e1Dx = ax - cx; val e1Dy = ay - cy
+  val e2Dx = bx - ax; val e2Dy = by - ay
+
+  var py = triMinY
+  while (py < triMaxY) decreases ((triMaxY - py).truncU32()) {
+    val sy = py.toF32() + 0.5f32
+    val rowIdx = bmpOpsI32ToU64(py - by0) * bw64
+    var px = triMinX
+    while (px < triMaxX) decreases ((triMaxX - px).truncU32()) {
+      val sx = px.toF32() + 0.5f32
+      val e0 = e0Dx * (sy - by) - e0Dy * (sx - bx)
+      val e1 = e1Dx * (sy - cy) - e1Dy * (sx - cx)
+      val e2 = e2Dx * (sy - ay) - e2Dy * (sx - ax)
+
+      val in0 = if (tl0) { e0 >= 0.0f32 } else { e0 > 0.0f32 }
+      val in1 = if (tl1) { e1 >= 0.0f32 } else { e1 > 0.0f32 }
+      val in2 = if (tl2) { e2 >= 0.0f32 } else { e2 > 0.0f32 }
+
+      if (in0 && in1 && in2) {
+        var keep = true
+        if (!isSolidFan) {
+          val w0 = e0 * invArea2
+          val w1 = e1 * invArea2
+          val w2 = e2 * invArea2
+          val u = w0 * ua + w1 * ub + w2 * uc
+          val v = w0 * va + w1 * vb + w2 * vc
+          keep = (u * u - v) < 0.0f32
+        }
+        if (keep) {
+          val idx = rowIdx + bmpOpsI32ToU64(px - bx0)
+          stencil[idx] = stencil[idx] +% winding
+        }
+      }
+      px = px + 1i32
+    }
+    py = py + 1i32
+  }
+}
+
+private fun bmpOpsRasterStrokeTri(
+  mask: &mut Buf<U8>,
+  bx0: I32,
+  by0: I32,
+  bw: I32,
+  bh: I32,
+  x0In: F32, y0In: F32,
+  x1In: F32, y1In: F32,
+  x2In: F32, y2In: F32
+) {
+  var ax = x0In; var ay = y0In
+  var bx = x1In; var by = y1In
+  var cx = x2In; var cy = y2In
+
+  val area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+  if (bmpOpsAbsF32(area2) < 1.0e-6f32) { return }
+  if (area2 < 0.0f32) {
+    val tx = bx; bx = cx; cx = tx
+    val ty = by; by = cy; cy = ty
+  }
+
+  val triMinX = bmpOpsMaxI32(bx0, bmpOpsFloorI32F32(bmpOpsMinF32(ax, bmpOpsMinF32(bx, cx))))
+  val triMaxX = bmpOpsMinI32(bx0 + bw, bmpOpsCeilI32F32(bmpOpsMaxF32(ax, bmpOpsMaxF32(bx, cx))) + 1i32)
+  val triMinY = bmpOpsMaxI32(by0, bmpOpsFloorI32F32(bmpOpsMinF32(ay, bmpOpsMinF32(by, cy))))
+  val triMaxY = bmpOpsMinI32(by0 + bh, bmpOpsCeilI32F32(bmpOpsMaxF32(ay, bmpOpsMaxF32(by, cy))) + 1i32)
+  if (triMinX >= triMaxX || triMinY >= triMaxY) { return }
+
+  val tl0 = bmpOpsIsTopLeft(bx, by, cx, cy)
+  val tl1 = bmpOpsIsTopLeft(cx, cy, ax, ay)
+  val tl2 = bmpOpsIsTopLeft(ax, ay, bx, by)
+
+  val bw64 = bmpOpsI32ToU64(bw)
+  val e0Dx = cx - bx; val e0Dy = cy - by
+  val e1Dx = ax - cx; val e1Dy = ay - cy
+  val e2Dx = bx - ax; val e2Dy = by - ay
+
+  var py = triMinY
+  while (py < triMaxY) decreases ((triMaxY - py).truncU32()) {
+    val sy = py.toF32() + 0.5f32
+    val rowIdx = bmpOpsI32ToU64(py - by0) * bw64
+    var px = triMinX
+    while (px < triMaxX) decreases ((triMaxX - px).truncU32()) {
+      val sx = px.toF32() + 0.5f32
+      val e0 = e0Dx * (sy - by) - e0Dy * (sx - bx)
+      val e1 = e1Dx * (sy - cy) - e1Dy * (sx - cx)
+      val e2 = e2Dx * (sy - ay) - e2Dy * (sx - ax)
+      val in0 = if (tl0) { e0 >= 0.0f32 } else { e0 > 0.0f32 }
+      val in1 = if (tl1) { e1 >= 0.0f32 } else { e1 > 0.0f32 }
+      val in2 = if (tl2) { e2 >= 0.0f32 } else { e2 > 0.0f32 }
+      if (in0 && in1 && in2) {
+        mask[rowIdx + bmpOpsI32ToU64(px - bx0)] = 1u8
+      }
+      px = px + 1i32
+    }
+    py = py + 1i32
+  }
+}
+
+// Draws a Loop-Blinn `CompiledShape` directly into `dstBmpId`'s RGBA8 buffer
+// with full solid/linear/radial/focal fill shading, strokes, CXFORM, and
+// Porter-Duff SrcOver alpha compositing.
+fun vmBmpDrawShape(
+  heap: &mut VmHeap,
+  dstBmpId: U32,
+  shape: &CompiledShape,
+  mat: &Affine2D,
+  cx: &SwfCxform
+) {
+  if (!bmpOpsValid(heap, dstBmpId)) { return }
+  val du = dstBmpId.toU64()
+  val dstW = heap.bitmapDatas[du].width.truncI32()
+  val dstH = heap.bitmapDatas[du].height.truncI32()
+  if (dstW <= 0i32 || dstH <= 0i32) { return }
+  val dstW64 = bmpOpsI32ToU64(dstW)
+  val dstTrans = heap.bitmapDatas[du].transparent
+  val invDrawMat = affineInvert(mat)
+  val nonZero = shape.usesNonZeroWinding
+
+  // Extract dst pixels cleanly so inner loops mutate an RC=1 buffer in place
+  var dstPx = heap.bitmapDatas[du].pixels.share()
+  val stub = heap.bitmapDatas[du].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[du] = stub
+
+  for (li in 0u64 until shape.layers.len) {
+    val layer = shape.layers[li].share()
+
+    // 1. Fill batches (Stencil Pass + Cover/Shade Pass)
+    for (fi in 0u64 until layer.fills.len) {
+      val fb = layer.fills[fi].share()
+      if (fb.triCount > 0u32 && fb.verts.len >= fb.triCount.toU64() * 12u64) {
+        // Transform cover bbox corners to destination pixel space
+        val c0x = mat.a * fb.minX + mat.c * fb.minY + mat.tx
+        val c0y = mat.b * fb.minX + mat.d * fb.minY + mat.ty
+        val c1x = mat.a * fb.maxX + mat.c * fb.minY + mat.tx
+        val c1y = mat.b * fb.maxX + mat.d * fb.minY + mat.ty
+        val c2x = mat.a * fb.maxX + mat.c * fb.maxY + mat.tx
+        val c2y = mat.b * fb.maxX + mat.d * fb.maxY + mat.ty
+        val c3x = mat.a * fb.minX + mat.c * fb.maxY + mat.tx
+        val c3y = mat.b * fb.minX + mat.d * fb.maxY + mat.ty
+
+        val dMinX = bmpOpsMinF32(bmpOpsMinF32(c0x, c1x), bmpOpsMinF32(c2x, c3x))
+        val dMaxX = bmpOpsMaxF32(bmpOpsMaxF32(c0x, c1x), bmpOpsMaxF32(c2x, c3x))
+        val dMinY = bmpOpsMinF32(bmpOpsMinF32(c0y, c1y), bmpOpsMinF32(c2y, c3y))
+        val dMaxY = bmpOpsMaxF32(bmpOpsMaxF32(c0y, c1y), bmpOpsMaxF32(c2y, c3y))
+
+        val bx0 = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(dMinX))
+        val by0 = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(dMinY))
+        val bx1 = bmpOpsMinI32(dstW, bmpOpsCeilI32F32(dMaxX) + 1i32)
+        val by1 = bmpOpsMinI32(dstH, bmpOpsCeilI32F32(dMaxY) + 1i32)
+
+        if (bx0 < bx1 && by0 < by1) {
+          val bw = bx1 - bx0
+          val bh = by1 - by0
+          val bw64 = bmpOpsI32ToU64(bw)
+          val bh64 = bmpOpsI32ToU64(bh)
+          var stencil = Buf<I16>.withCapacity(bw64 * bh64)
+          for (si in 0u64 until bw64 * bh64) { stencil.push(0i16) }
+
+          for (ti in 0u64 until fb.triCount.toU64()) {
+            val b = ti * 12u64
+            val lx0 = fb.verts[b];        val ly0 = fb.verts[b + 1u64]
+            val u0  = fb.verts[b + 2u64]; val v0  = fb.verts[b + 3u64]
+            val lx1 = fb.verts[b + 4u64]; val ly1 = fb.verts[b + 5u64]
+            val u1  = fb.verts[b + 6u64]; val v1  = fb.verts[b + 7u64]
+            val lx2 = fb.verts[b + 8u64]; val ly2 = fb.verts[b + 9u64]
+            val u2  = fb.verts[b + 10u64]; val v2 = fb.verts[b + 11u64]
+
+            val px0 = mat.a * lx0 + mat.c * ly0 + mat.tx
+            val py0 = mat.b * lx0 + mat.d * ly0 + mat.ty
+            val px1 = mat.a * lx1 + mat.c * ly1 + mat.tx
+            val py1 = mat.b * lx1 + mat.d * ly1 + mat.ty
+            val px2 = mat.a * lx2 + mat.c * ly2 + mat.tx
+            val py2 = mat.b * lx2 + mat.d * ly2 + mat.ty
+
+            bmpOpsRasterFillTri(
+              stencil, bx0, by0, bw, bh,
+              px0, py0, u0, v0,
+              px1, py1, u1, v1,
+              px2, py2, u2, v2
+            )
+          }
+
+          // Pass 2: Cover & shade every active stencil pixel
+          val isSolid = fb.fill.kind == FILL_SOLID
+          val solidCol = cxformApplyRgba(fb.fill.solid, cx)
+          for (ry in 0u64 until bh64) {
+            val py = by0 + ry.truncI32()
+            val sy = py.toF32() + 0.5f32
+            val dstRow = bmpOpsI32ToU64(py) * dstW64 * 4u64
+            val stRow = ry * bw64
+            for (rx in 0u64 until bw64) {
+              val wVal = stencil[stRow + rx]
+              val inside = if (nonZero) { wVal != 0i16 } else { (wVal & 1i16) != 0i16 }
+              if (inside) {
+                val px = bx0 + rx.truncI32()
+                val off = dstRow + bmpOpsI32ToU64(px) * 4u64
+                if (isSolid) {
+                  bmpOpsBlendSrcOver(dstPx, off, solidCol, dstTrans)
+                } else {
+                  val sx = px.toF32() + 0.5f32
+                  val lx = invDrawMat.a * sx + invDrawMat.c * sy + invDrawMat.tx
+                  val ly = invDrawMat.b * sx + invDrawMat.d * sy + invDrawMat.ty
+                  val rawCol = bmpOpsSampleFill(fb.fill, fb.invFillMat, lx, ly)
+                  val col = cxformApplyRgba(rawCol, cx)
+                  bmpOpsBlendSrcOver(dstPx, off, col, dstTrans)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Stroke batches (deduplicated coverage mask so overlapping bevel caps never double-blend)
+    for (si in 0u64 until layer.strokes.len) {
+      val sb = layer.strokes[si].share()
+      val sCol = cxformApplyRgba(sb.color, cx)
+      if (sCol.a > 0u8 && sb.triCount > 0u32 && sb.verts.len >= sb.triCount.toU64() * 6u64) {
+        val vCount = sb.triCount.toU64() * 3u64
+        var sMinX = 1.0e30f32; var sMaxX = -1.0e30f32
+        var sMinY = 1.0e30f32; var sMaxY = -1.0e30f32
+        for (vi in 0u64 until vCount) {
+          val lx = sb.verts[vi * 2u64]
+          val ly = sb.verts[vi * 2u64 + 1u64]
+          val tx = mat.a * lx + mat.c * ly + mat.tx
+          val ty = mat.b * lx + mat.d * ly + mat.ty
+          sMinX = bmpOpsMinF32(sMinX, tx); sMaxX = bmpOpsMaxF32(sMaxX, tx)
+          sMinY = bmpOpsMinF32(sMinY, ty); sMaxY = bmpOpsMaxF32(sMaxY, ty)
+        }
+        val bx0 = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(sMinX))
+        val by0 = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(sMinY))
+        val bx1 = bmpOpsMinI32(dstW, bmpOpsCeilI32F32(sMaxX) + 1i32)
+        val by1 = bmpOpsMinI32(dstH, bmpOpsCeilI32F32(sMaxY) + 1i32)
+        if (bx0 < bx1 && by0 < by1) {
+          val bw = bx1 - bx0
+          val bh = by1 - by0
+          val bw64 = bmpOpsI32ToU64(bw)
+          val bh64 = bmpOpsI32ToU64(bh)
+          var mask = Buf<U8>.withCapacity(bw64 * bh64)
+          for (mi in 0u64 until bw64 * bh64) { mask.push(0u8) }
+
+          for (ti in 0u64 until sb.triCount.toU64()) {
+            val b = ti * 6u64
+            val lx0 = sb.verts[b];        val ly0 = sb.verts[b + 1u64]
+            val lx1 = sb.verts[b + 2u64]; val ly1 = sb.verts[b + 3u64]
+            val lx2 = sb.verts[b + 4u64]; val ly2 = sb.verts[b + 5u64]
+            val px0 = mat.a * lx0 + mat.c * ly0 + mat.tx
+            val py0 = mat.b * lx0 + mat.d * ly0 + mat.ty
+            val px1 = mat.a * lx1 + mat.c * ly1 + mat.tx
+            val py1 = mat.b * lx1 + mat.d * ly1 + mat.ty
+            val px2 = mat.a * lx2 + mat.c * ly2 + mat.tx
+            val py2 = mat.b * lx2 + mat.d * ly2 + mat.ty
+            bmpOpsRasterStrokeTri(mask, bx0, by0, bw, bh, px0, py0, px1, py1, px2, py2)
+          }
+
+          for (ry in 0u64 until bh64) {
+            val py = by0 + ry.truncI32()
+            val dstRow = bmpOpsI32ToU64(py) * dstW64 * 4u64
+            val mRow = ry * bw64
+            for (rx in 0u64 until bw64) {
+              if (mask[mRow + rx] != 0u8) {
+                val px = bx0 + rx.truncI32()
+                val off = dstRow + bmpOpsI32ToU64(px) * 4u64
+                bmpOpsBlendSrcOver(dstPx, off, sCol, dstTrans)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  val restored = heap.bitmapDatas[du].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[du] = restored
+}
+
+// ============================================================================
+// 2. Inverse-Mapped Affine Bitmap Blit (`vmBmpDrawBitmap`)
+// ============================================================================
+
+fun vmBmpDrawBitmap(
+  heap: &mut VmHeap,
+  dstBmpId: U32,
+  srcBmpId: U32,
+  mat: &Affine2D,
+  cx: &SwfCxform
+) {
+  if (!bmpOpsValid(heap, dstBmpId) || !bmpOpsValid(heap, srcBmpId)) { return }
+  val det = mat.a * mat.d - mat.b * mat.c
+  if (bmpOpsAbsF32(det) < 1.0e-7f32) { return }
+
+  val su = srcBmpId.toU64()
+  val du = dstBmpId.toU64()
+  val srcW = heap.bitmapDatas[su].width.truncI32()
+  val srcH = heap.bitmapDatas[su].height.truncI32()
+  val dstW = heap.bitmapDatas[du].width.truncI32()
+  val dstH = heap.bitmapDatas[du].height.truncI32()
+  if (srcW <= 0i32 || srcH <= 0i32 || dstW <= 0i32 || dstH <= 0i32) { return }
+
+  // Snapshot source so self-draw (`dstBmpId == srcBmpId`) is always safe
+  val srcSnap = bmpOpsSnapshotFull(heap, su)
+  val srcWF = srcW.toF32()
+  val srcHF = srcH.toF32()
+  val srcW64 = bmpOpsI32ToU64(srcW)
+  val dstW64 = bmpOpsI32ToU64(dstW)
+  val dstTrans = heap.bitmapDatas[du].transparent
+
+  val c0x = mat.tx; val c0y = mat.ty
+  val c1x = mat.a * srcWF + mat.tx; val c1y = mat.b * srcWF + mat.ty
+  val c2x = mat.a * srcWF + mat.c * srcHF + mat.tx; val c2y = mat.b * srcWF + mat.d * srcHF + mat.ty
+  val c3x = mat.c * srcHF + mat.tx; val c3y = mat.d * srcHF + mat.ty
+
+  val minX = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(bmpOpsMinF32(bmpOpsMinF32(c0x, c1x), bmpOpsMinF32(c2x, c3x))))
+  val maxX = bmpOpsMinI32(dstW, bmpOpsCeilI32F32(bmpOpsMaxF32(bmpOpsMaxF32(c0x, c1x), bmpOpsMaxF32(c2x, c3x))) + 1i32)
+  val minY = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(bmpOpsMinF32(bmpOpsMinF32(c0y, c1y), bmpOpsMinF32(c2y, c3y))))
+  val maxY = bmpOpsMinI32(dstH, bmpOpsCeilI32F32(bmpOpsMaxF32(bmpOpsMaxF32(c0y, c1y), bmpOpsMaxF32(c2y, c3y))) + 1i32)
+  if (minX >= maxX || minY >= maxY) { return }
+
+  val inv = affineInvert(mat)
+
+  var dstPx = heap.bitmapDatas[du].pixels.share()
+  val stub = heap.bitmapDatas[du].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[du] = stub
+
+  var dy = minY
+  while (dy < maxY) decreases ((maxY - dy).truncU32()) {
+    val syC = dy.toF32() + 0.5f32
+    val dstRow = bmpOpsI32ToU64(dy) * dstW64 * 4u64
+    var dx = minX
+    while (dx < maxX) decreases ((maxX - dx).truncU32()) {
+      val sxC = dx.toF32() + 0.5f32
+      val lx = inv.a * sxC + inv.c * syC + inv.tx
+      val ly = inv.b * sxC + inv.d * syC + inv.ty
+      if (lx >= 0.0f32 && lx < srcWF && ly >= 0.0f32 && ly < srcHF) {
+        val ix = bmpOpsFloorI32F32(lx)
+        val iy = bmpOpsFloorI32F32(ly)
+        if (ix >= 0i32 && ix < srcW && iy >= 0i32 && iy < srcH) {
+          val sOff = (bmpOpsI32ToU64(iy) * srcW64 + bmpOpsI32ToU64(ix)) * 4u64
+          val raw = SwfRgba(srcSnap[sOff], srcSnap[sOff + 1u64], srcSnap[sOff + 2u64], srcSnap[sOff + 3u64])
+          val col = cxformApplyRgba(raw, cx)
+          bmpOpsBlendSrcOver(dstPx, dstRow + bmpOpsI32ToU64(dx) * 4u64, col, dstTrans)
+        }
+      }
+      dx = dx + 1i32
+    }
+    dy = dy + 1i32
+  }
+
+  val restored = heap.bitmapDatas[du].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[du] = restored
+}
+
+// ============================================================================
+// 3. Software Filters (Blur, ColorMatrix, Convolution, Glow/DropShadow)
+// ============================================================================
+
+private fun bmpOpsBoxBlurH(
+  src: &Buf<F64>,
+  dst: &mut Buf<F64>,
+  w: I32,
+  h: I32,
+  rad: I32,
+  padZero: Bool
+) {
+  if (rad <= 0i32) {
+    for (i in 0u64 until src.len) { dst[i] = src[i] }
+    return
+  }
+  val w64 = bmpOpsI32ToU64(w)
+  val h64 = bmpOpsI32ToU64(h)
+  val invK = 1.0f64 / (2i32 * rad + 1i32).toF64()
+  for (y in 0u64 until h64) {
+    val row = y * w64 * 4u64
+    var sumR = 0.0f64; var sumG = 0.0f64; var sumB = 0.0f64; var sumA = 0.0f64
+    var k = 0i32 - rad
+    while (k <= rad) decreases ((rad - k + 1i32).truncU32()) {
+      if (!padZero || (k >= 0i32 && k < w)) {
+        val cx = bmpOpsMaxI32(0i32, bmpOpsMinI32(w - 1i32, k))
+        val o = row + bmpOpsI32ToU64(cx) * 4u64
+        sumR = sumR + src[o]
+        sumG = sumG + src[o + 1u64]
+        sumB = sumB + src[o + 2u64]
+        sumA = sumA + src[o + 3u64]
+      }
+      k = k + 1i32
+    }
+    var x = 0i32
+    while (x < w) decreases ((w - x).truncU32()) {
+      val oDst = row + bmpOpsI32ToU64(x) * 4u64
+      dst[oDst] = sumR * invK
+      dst[oDst + 1u64] = sumG * invK
+      dst[oDst + 2u64] = sumB * invK
+      dst[oDst + 3u64] = sumA * invK
+
+      val remX = x - rad
+      val addX = x + rad + 1i32
+      if (!padZero || (remX >= 0i32 && remX < w)) {
+        val cx = bmpOpsMaxI32(0i32, bmpOpsMinI32(w - 1i32, remX))
+        val o = row + bmpOpsI32ToU64(cx) * 4u64
+        sumR = sumR - src[o]; sumG = sumG - src[o + 1u64]
+        sumB = sumB - src[o + 2u64]; sumA = sumA - src[o + 3u64]
+      }
+      if (!padZero || (addX >= 0i32 && addX < w)) {
+        val cx = bmpOpsMaxI32(0i32, bmpOpsMinI32(w - 1i32, addX))
+        val o = row + bmpOpsI32ToU64(cx) * 4u64
+        sumR = sumR + src[o]; sumG = sumG + src[o + 1u64]
+        sumB = sumB + src[o + 2u64]; sumA = sumA + src[o + 3u64]
+      }
+      x = x + 1i32
+    }
+  }
+}
+
+private fun bmpOpsBoxBlurV(
+  src: &Buf<F64>,
+  dst: &mut Buf<F64>,
+  w: I32,
+  h: I32,
+  rad: I32,
+  padZero: Bool
+) {
+  if (rad <= 0i32) {
+    for (i in 0u64 until src.len) { dst[i] = src[i] }
+    return
+  }
+  val w64 = bmpOpsI32ToU64(w)
+  val invK = 1.0f64 / (2i32 * rad + 1i32).toF64()
+  for (x in 0u64 until w64) {
+    var sumR = 0.0f64; var sumG = 0.0f64; var sumB = 0.0f64; var sumA = 0.0f64
+    var k = 0i32 - rad
+    while (k <= rad) decreases ((rad - k + 1i32).truncU32()) {
+      if (!padZero || (k >= 0i32 && k < h)) {
+        val cy = bmpOpsMaxI32(0i32, bmpOpsMinI32(h - 1i32, k))
+        val o = (bmpOpsI32ToU64(cy) * w64 + x) * 4u64
+        sumR = sumR + src[o]
+        sumG = sumG + src[o + 1u64]
+        sumB = sumB + src[o + 2u64]
+        sumA = sumA + src[o + 3u64]
+      }
+      k = k + 1i32
+    }
+    var y = 0i32
+    while (y < h) decreases ((h - y).truncU32()) {
+      val oDst = (bmpOpsI32ToU64(y) * w64 + x) * 4u64
+      dst[oDst] = sumR * invK
+      dst[oDst + 1u64] = sumG * invK
+      dst[oDst + 2u64] = sumB * invK
+      dst[oDst + 3u64] = sumA * invK
+
+      val remY = y - rad
+      val addY = y + rad + 1i32
+      if (!padZero || (remY >= 0i32 && remY < h)) {
+        val cy = bmpOpsMaxI32(0i32, bmpOpsMinI32(h - 1i32, remY))
+        val o = (bmpOpsI32ToU64(cy) * w64 + x) * 4u64
+        sumR = sumR - src[o]; sumG = sumG - src[o + 1u64]
+        sumB = sumB - src[o + 2u64]; sumA = sumA - src[o + 3u64]
+      }
+      if (!padZero || (addY >= 0i32 && addY < h)) {
+        val cy = bmpOpsMaxI32(0i32, bmpOpsMinI32(h - 1i32, addY))
+        val o = (bmpOpsI32ToU64(cy) * w64 + x) * 4u64
+        sumR = sumR + src[o]; sumG = sumG + src[o + 1u64]
+        sumB = sumB + src[o + 2u64]; sumA = sumA + src[o + 3u64]
+      }
+      y = y + 1i32
+    }
+  }
+}
+
+// Separable box/Gaussian blur in premultiplied alpha space (quality 1..3 passes).
+fun vmBmpApplyBlur(
+  heap: &mut VmHeap,
+  bmpId: U32,
+  blurX: F32,
+  blurY: F32,
+  quality: U32
+) {
+  if (!bmpOpsValid(heap, bmpId) || quality == 0u32) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  if (w <= 0i32 || h <= 0i32) { return }
+
+  val bx = if (blurX < 0.0f32) { 0.0f32 } else if (blurX > 255.0f32) { 255.0f32 } else { blurX }
+  val by = if (blurY < 0.0f32) { 0.0f32 } else if (blurY > 255.0f32) { 255.0f32 } else { blurY }
+  val radX = bmpOpsFloorI32F32(bx * 0.5f32)
+  val radY = bmpOpsFloorI32F32(by * 0.5f32)
+  if (radX <= 0i32 && radY <= 0i32) { return }
+
+  val passes = if (quality > 3u32) { 3u32 } else { quality }
+  val trans = heap.bitmapDatas[u].transparent
+  val nPx = bmpOpsI32ToU64(w) * bmpOpsI32ToU64(h)
+  var bufA = Buf<F64>.withCapacity(nPx * 4u64)
+  var bufB = Buf<F64>.withCapacity(nPx * 4u64)
+  for (i in 0u64 until nPx) {
+    val o = i * 4u64
+    val r = heap.bitmapDatas[u].pixels[o].toF64()
+    val g = heap.bitmapDatas[u].pixels[o + 1u64].toF64()
+    val b = heap.bitmapDatas[u].pixels[o + 2u64].toF64()
+    val a = if (trans) { heap.bitmapDatas[u].pixels[o + 3u64].toF64() } else { 255.0f64 }
+    val af = a / 255.0f64
+    bufA.push(r * af); bufA.push(g * af); bufA.push(b * af); bufA.push(a)
+    bufB.push(0.0f64); bufB.push(0.0f64); bufB.push(0.0f64); bufB.push(0.0f64)
+  }
+
+  for (p in 0u32 until passes) {
+    bmpOpsBoxBlurH(bufA, bufB, w, h, radX, trans)
+    bmpOpsBoxBlurV(bufB, bufA, w, h, radY, trans)
+  }
+
+  var outPx = Buf<U8>.withCapacity(nPx * 4u64)
+  for (i in 0u64 until nPx) {
+    val o = i * 4u64
+    val a = bufA[o + 3u64]
+    if (!trans) {
+      outPx.push(bmpOpsRoundU8F64(bufA[o]))
+      outPx.push(bmpOpsRoundU8F64(bufA[o + 1u64]))
+      outPx.push(bmpOpsRoundU8F64(bufA[o + 2u64]))
+      outPx.push(255u8)
+    } else if (a <= 0.0001f64) {
+      outPx.push(0u8); outPx.push(0u8); outPx.push(0u8); outPx.push(0u8)
+    } else {
+      val invA = 255.0f64 / a
+      outPx.push(bmpOpsRoundU8F64(bufA[o] * invA))
+      outPx.push(bmpOpsRoundU8F64(bufA[o + 1u64] * invA))
+      outPx.push(bmpOpsRoundU8F64(bufA[o + 2u64] * invA))
+      outPx.push(bmpOpsRoundU8F64(a))
+    }
+  }
+  val upd = heap.bitmapDatas[u].share().copy(pixels = outPx, dirty = true)
+  heap.bitmapDatas[u] = upd
+}
+
+// Exact 4x5 Flash `ColorMatrixFilter` (20 floats `matrix[0..19]`).
+fun vmBmpApplyColorMatrix(heap: &mut VmHeap, bmpId: U32, matrix: &Buf<F32>) {
+  if (!bmpOpsValid(heap, bmpId) || matrix.len < 20u64) { return }
+  val u = bmpId.toU64()
+  val trans = heap.bitmapDatas[u].transparent
+  val nPx = heap.bitmapDatas[u].width.toU64() * heap.bitmapDatas[u].height.toU64()
+  if (nPx == 0u64 || heap.bitmapDatas[u].pixels.len < nPx * 4u64) { return }
+
+  val m0 = matrix[0u64].toF64();  val m1 = matrix[1u64].toF64();  val m2 = matrix[2u64].toF64();  val m3 = matrix[3u64].toF64();  val m4 = matrix[4u64].toF64()
+  val m5 = matrix[5u64].toF64();  val m6 = matrix[6u64].toF64();  val m7 = matrix[7u64].toF64();  val m8 = matrix[8u64].toF64();  val m9 = matrix[9u64].toF64()
+  val m10 = matrix[10u64].toF64(); val m11 = matrix[11u64].toF64(); val m12 = matrix[12u64].toF64(); val m13 = matrix[13u64].toF64(); val m14 = matrix[14u64].toF64()
+  val m15 = matrix[15u64].toF64(); val m16 = matrix[16u64].toF64(); val m17 = matrix[17u64].toF64(); val m18 = matrix[18u64].toF64(); val m19 = matrix[19u64].toF64()
+
+  var dstPx = heap.bitmapDatas[u].pixels.share()
+  val stub = heap.bitmapDatas[u].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[u] = stub
+
+  for (i in 0u64 until nPx) {
+    val o = i * 4u64
+    val r = dstPx[o].toF64()
+    val g = dstPx[o + 1u64].toF64()
+    val b = dstPx[o + 2u64].toF64()
+    val a = if (trans) { dstPx[o + 3u64].toF64() } else { 255.0f64 }
+    dstPx[o] = bmpOpsRoundU8F64(m0 * r + m1 * g + m2 * b + m3 * a + m4)
+    dstPx[o + 1u64] = bmpOpsRoundU8F64(m5 * r + m6 * g + m7 * b + m8 * a + m9)
+    dstPx[o + 2u64] = bmpOpsRoundU8F64(m10 * r + m11 * g + m12 * b + m13 * a + m14)
+    dstPx[o + 3u64] = if (trans) { bmpOpsRoundU8F64(m15 * r + m16 * g + m17 * b + m18 * a + m19) } else { 255u8 }
+  }
+
+  val restored = heap.bitmapDatas[u].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[u] = restored
+}
+
+// Arbitrary N×M Flash `ConvolutionFilter` (`divisor`, `bias`, `preserveAlpha`, `clamp`, `fillArgb`).
+fun vmBmpApplyConvolution(
+  heap: &mut VmHeap,
+  bmpId: U32,
+  matrixX: U32,
+  matrixY: U32,
+  matrix: &Buf<F32>,
+  divisor: F32,
+  bias: F32,
+  preserveAlpha: Bool,
+  clamp: Bool,
+  fillArgb: U32
+) {
+  if (!bmpOpsValid(heap, bmpId) || matrixX == 0u32 || matrixY == 0u32) { return }
+  val kx = if (matrixX > 15u32) { 15u32 } else { matrixX }
+  val ky = if (matrixY > 15u32) { 15u32 } else { matrixY }
+  val kLen = kx.toU64() * ky.toU64()
+  if (matrix.len < kLen) { return }
+
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  if (w <= 0i32 || h <= 0i32) { return }
+  val w64 = bmpOpsI32ToU64(w)
+  val trans = heap.bitmapDatas[u].transparent
+
+  val src = bmpOpsSnapshotFull(heap, u)
+  var effDiv = divisor.toF64()
+  if (effDiv == 0.0f64 || f64IsNaN(effDiv)) {
+    var wSum = 0.0f64
+    for (i in 0u64 until kLen) { wSum = wSum + matrix[i].toF64() }
+    effDiv = if (wSum.fabs() < 1.0e-12f64) { 1.0f64 } else { wSum }
+  }
+  val invDiv = 1.0f64 / effDiv
+  val biasD = bias.toF64()
+
+  val fillR = ((fillArgb >> 16u32) & 0xFFu32).toF64()
+  val fillG = ((fillArgb >> 8u32) & 0xFFu32).toF64()
+  val fillB = (fillArgb & 0xFFu32).toF64()
+  val fillA = if (trans) { ((fillArgb >> 24u32) & 0xFFu32).toF64() } else { 255.0f64 }
+
+  val halfX = (kx / 2u32).truncI32()
+  val halfY = (ky / 2u32).truncI32()
+  val kxI = kx.truncI32()
+  val kyI = ky.truncI32()
+
+  var outPx = Buf<U8>.withCapacity(w64 * bmpOpsI32ToU64(h) * 4u64)
+  var y = 0i32
+  while (y < h) decreases ((h - y).truncU32()) {
+    var x = 0i32
+    while (x < w) decreases ((w - x).truncU32()) {
+      var sr = 0.0f64; var sg = 0.0f64; var sb = 0.0f64; var sa = 0.0f64
+      var my = 0i32
+      while (my < kyI) decreases ((kyI - my).truncU32()) {
+        val sy = y + my - halfY
+        val mRow = bmpOpsI32ToU64(my) * kx.toU64()
+        var mx = 0i32
+        while (mx < kxI) decreases ((kxI - mx).truncU32()) {
+          val sx = x + mx - halfX
+          val weight = matrix[mRow + bmpOpsI32ToU64(mx)].toF64()
+          if (sx >= 0i32 && sx < w && sy >= 0i32 && sy < h) {
+            val o = (bmpOpsI32ToU64(sy) * w64 + bmpOpsI32ToU64(sx)) * 4u64
+            sr = sr + weight * src[o].toF64()
+            sg = sg + weight * src[o + 1u64].toF64()
+            sb = sb + weight * src[o + 2u64].toF64()
+            sa = sa + weight * src[o + 3u64].toF64()
+          } else if (clamp) {
+            val csx = bmpOpsMaxI32(0i32, bmpOpsMinI32(w - 1i32, sx))
+            val csy = bmpOpsMaxI32(0i32, bmpOpsMinI32(h - 1i32, sy))
+            val o = (bmpOpsI32ToU64(csy) * w64 + bmpOpsI32ToU64(csx)) * 4u64
+            sr = sr + weight * src[o].toF64()
+            sg = sg + weight * src[o + 1u64].toF64()
+            sb = sb + weight * src[o + 2u64].toF64()
+            sa = sa + weight * src[o + 3u64].toF64()
+          } else {
+            sr = sr + weight * fillR
+            sg = sg + weight * fillG
+            sb = sb + weight * fillB
+            sa = sa + weight * fillA
+          }
+          mx = mx + 1i32
+        }
+        my = my + 1i32
+      }
+      val origOff = (bmpOpsI32ToU64(y) * w64 + bmpOpsI32ToU64(x)) * 4u64
+      outPx.push(bmpOpsRoundU8F64(sr * invDiv + biasD))
+      outPx.push(bmpOpsRoundU8F64(sg * invDiv + biasD))
+      outPx.push(bmpOpsRoundU8F64(sb * invDiv + biasD))
+      if (!trans) {
+        outPx.push(255u8)
+      } else if (preserveAlpha) {
+        outPx.push(src[origOff + 3u64])
+      } else {
+        outPx.push(bmpOpsRoundU8F64(sa * invDiv + biasD))
+      }
+      x = x + 1i32
+    }
+    y = y + 1i32
+  }
+
+  val upd = heap.bitmapDatas[u].share().copy(pixels = outPx, dirty = true)
+  heap.bitmapDatas[u] = upd
+}
+
+private fun bmpOpsAlphaBlurH(src: &Buf<F64>, dst: &mut Buf<F64>, w: I32, h: I32, rad: I32, outsideVal: F64) {
+  if (rad <= 0i32) {
+    for (i in 0u64 until src.len) { dst[i] = src[i] }
+    return
+  }
+  val w64 = bmpOpsI32ToU64(w)
+  val h64 = bmpOpsI32ToU64(h)
+  val invK = 1.0f64 / (2i32 * rad + 1i32).toF64()
+  for (y in 0u64 until h64) {
+    val row = y * w64
+    var sum = 0.0f64
+    var k = 0i32 - rad
+    while (k <= rad) decreases ((rad - k + 1i32).truncU32()) {
+      sum = sum + (if (k >= 0i32 && k < w) { src[row + bmpOpsI32ToU64(k)] } else { outsideVal })
+      k = k + 1i32
+    }
+    var x = 0i32
+    while (x < w) decreases ((w - x).truncU32()) {
+      dst[row + bmpOpsI32ToU64(x)] = sum * invK
+      val rx = x - rad
+      val ax = x + rad + 1i32
+      sum = sum - (if (rx >= 0i32 && rx < w) { src[row + bmpOpsI32ToU64(rx)] } else { outsideVal })
+      sum = sum + (if (ax >= 0i32 && ax < w) { src[row + bmpOpsI32ToU64(ax)] } else { outsideVal })
+      x = x + 1i32
+    }
+  }
+}
+
+private fun bmpOpsAlphaBlurV(src: &Buf<F64>, dst: &mut Buf<F64>, w: I32, h: I32, rad: I32, outsideVal: F64) {
+  if (rad <= 0i32) {
+    for (i in 0u64 until src.len) { dst[i] = src[i] }
+    return
+  }
+  val w64 = bmpOpsI32ToU64(w)
+  val invK = 1.0f64 / (2i32 * rad + 1i32).toF64()
+  for (x in 0u64 until w64) {
+    var sum = 0.0f64
+    var k = 0i32 - rad
+    while (k <= rad) decreases ((rad - k + 1i32).truncU32()) {
+      sum = sum + (if (k >= 0i32 && k < h) { src[bmpOpsI32ToU64(k) * w64 + x] } else { outsideVal })
+      k = k + 1i32
+    }
+    var y = 0i32
+    while (y < h) decreases ((h - y).truncU32()) {
+      dst[bmpOpsI32ToU64(y) * w64 + x] = sum * invK
+      val ry = y - rad
+      val ay = y + rad + 1i32
+      sum = sum - (if (ry >= 0i32 && ry < h) { src[bmpOpsI32ToU64(ry) * w64 + x] } else { outsideVal })
+      sum = sum + (if (ay >= 0i32 && ay < h) { src[bmpOpsI32ToU64(ay) * w64 + x] } else { outsideVal })
+      y = y + 1i32
+    }
+  }
+}
+
+// Software `GlowFilter` (`distX=0, distY=0`) & `DropShadowFilter` (inner/outer, knockout).
+fun vmBmpApplyGlowShadow(
+  heap: &mut VmHeap,
+  bmpId: U32,
+  distX: F32,
+  distY: F32,
+  colorRgb: U32,
+  alpha: F32,
+  blurX: F32,
+  blurY: F32,
+  strength: F32,
+  quality: U32,
+  inner: Bool,
+  knockout: Bool
+) {
+  if (!bmpOpsValid(heap, bmpId)) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  if (w <= 0i32 || h <= 0i32) { return }
+  val w64 = bmpOpsI32ToU64(w)
+  val nPx = w64 * bmpOpsI32ToU64(h)
+  val trans = heap.bitmapDatas[u].transparent
+
+  val src = bmpOpsSnapshotFull(heap, u)
+  val offX = bmpOpsFloorI32F32(distX + 0.5f32)
+  val offY = bmpOpsFloorI32F32(distY + 0.5f32)
+  val outsideA = if (inner) { 1.0f64 } else { 0.0f64 }
+
+  var maskA = Buf<F64>.withCapacity(nPx)
+  var maskB = Buf<F64>.withCapacity(nPx)
+  var y = 0i32
+  while (y < h) decreases ((h - y).truncU32()) {
+    var x = 0i32
+    while (x < w) decreases ((w - x).truncU32()) {
+      val sx = x - offX
+      val sy = y - offY
+      var a = outsideA
+      if (sx >= 0i32 && sx < w && sy >= 0i32 && sy < h) {
+        val o = (bmpOpsI32ToU64(sy) * w64 + bmpOpsI32ToU64(sx)) * 4u64
+        val sa = src[o + 3u64].toF64() / 255.0f64
+        a = if (inner) { 1.0f64 - sa } else { sa }
+      }
+      maskA.push(a)
+      maskB.push(0.0f64)
+      x = x + 1i32
+    }
+    y = y + 1i32
+  }
+
+  val radX = bmpOpsFloorI32F32(bmpOpsMaxF32(0.0f32, bmpOpsMinF32(255.0f32, blurX)) * 0.5f32)
+  val radY = bmpOpsFloorI32F32(bmpOpsMaxF32(0.0f32, bmpOpsMinF32(255.0f32, blurY)) * 0.5f32)
+  val passes = if (quality > 3u32) { 3u32 } else { quality }
+  for (p in 0u32 until passes) {
+    bmpOpsAlphaBlurH(maskA, maskB, w, h, radX, outsideA)
+    bmpOpsAlphaBlurV(maskB, maskA, w, h, radY, outsideA)
+  }
+
+  val gr = ((colorRgb >> 16u32) & 0xFFu32).truncU8()
+  val gg = ((colorRgb >> 8u32) & 0xFFu32).truncU8()
+  val gb = (colorRgb & 0xFFu32).truncU8()
+  val str = if (strength < 0.0f32) { 0.0f64 } else { strength.toF64() }
+  val al = if (alpha < 0.0f32) { 0.0f64 } else if (alpha > 1.0f32) { 1.0f64 } else { alpha.toF64() }
+
+  var outPx = Buf<U8>.withCapacity(nPx * 4u64)
+  for (i in 0u64 until nPx * 4u64) { outPx.push(0u8) }
+
+  for (i in 0u64 until nPx) {
+    val o = i * 4u64
+    val orig = SwfRgba(src[o], src[o + 1u64], src[o + 2u64], src[o + 3u64])
+    var gaF = maskA[i] * str * al
+    if (gaF > 1.0f64) { gaF = 1.0f64 }
+    if (gaF < 0.0f64) { gaF = 0.0f64 }
+
+    if (!inner) {
+      if (knockout) {
+        val koA = gaF * (1.0f64 - orig.a.toF64() / 255.0f64)
+        outPx[o] = gr; outPx[o + 1u64] = gg; outPx[o + 2u64] = gb
+        outPx[o + 3u64] = if (trans) { bmpOpsRoundU8F64(koA * 255.0f64) } else { 255u8 }
+      } else {
+        outPx[o] = gr; outPx[o + 1u64] = gg; outPx[o + 2u64] = gb
+        outPx[o + 3u64] = bmpOpsRoundU8F64(gaF * 255.0f64)
+        bmpOpsBlendSrcOver(outPx, o, orig, trans)
+      }
+    } else {
+      val innerA = gaF * (orig.a.toF64() / 255.0f64)
+      val glowCol = SwfRgba(gr, gg, gb, bmpOpsRoundU8F64(innerA * 255.0f64))
+      if (knockout) {
+        outPx[o] = glowCol.r; outPx[o + 1u64] = glowCol.g; outPx[o + 2u64] = glowCol.b
+        outPx[o + 3u64] = if (trans) { glowCol.a } else { 255u8 }
+      } else {
+        outPx[o] = orig.r; outPx[o + 1u64] = orig.g; outPx[o + 2u64] = orig.b
+        outPx[o + 3u64] = if (trans) { orig.a } else { 255u8 }
+        bmpOpsBlendSrcOver(outPx, o, glowCol, trans)
+      }
+    }
+  }
+
+  val upd = heap.bitmapDatas[u].share().copy(pixels = outPx, dirty = true)
+  heap.bitmapDatas[u] = upd
+}
+
+// ============================================================================
+// 4. Deterministic 2D Perlin Noise & White Noise
+// ============================================================================
+
+private fun bmpOpsSeedRngStep(state: &mut U32): U32 {
+  var x = state
+  if (x == 0u32) { x = 0x6D2B79F5u32 }
+  x = x ^ (x << 13u32)
+  x = x ^ (x >> 17u32)
+  x = x ^ (x << 5u32)
+  state = x
+  x
+}
+
+private fun bmpOpsBuildPerm(seed: U32): Buf<U8> {
+  var p = Buf<U8>.withCapacity(256u64)
+  for (i in 0u32 until 256u32) { p.push(i.truncU8()) }
+  var rng = seed ^ 0x9E3779B9u32
+  if (rng == 0u32) { rng = 0x12345678u32 }
+  var i = 255u32
+  while (i > 0u32) decreases (i) {
+    val j = bmpOpsSeedRngStep(rng) % (i + 1u32)
+    val ti = p[i.toU64()]
+    val tj = p[j.toU64()]
+    p[i.toU64()] = tj
+    p[j.toU64()] = ti
+    i = i - 1u32
+  }
+  p
+}
+
+private fun bmpOpsPerlinFade(t: F64): F64 =
+  t * t * t * (t * (t * 6.0f64 - 15.0f64) + 10.0f64)
+
+private fun bmpOpsGrad2D(hash: U8, dx: F64, dy: F64): F64 {
+  val h = hash & 7u8
+  if (h == 0u8) { return dx + dy }
+  if (h == 1u8) { return (0.0f64 - dx) + dy }
+  if (h == 2u8) { return dx - dy }
+  if (h == 3u8) { return (0.0f64 - dx) - dy }
+  if (h == 4u8) { return dx * 1.4142135623730951f64 }
+  if (h == 5u8) { return (0.0f64 - dx) * 1.4142135623730951f64 }
+  if (h == 6u8) { return dy * 1.4142135623730951f64 }
+  (0.0f64 - dy) * 1.4142135623730951f64
+}
+
+private fun bmpOpsModPos(a: I32, m: I32): I32 {
+  val r = a % m
+  if (r < 0i32) { r + m } else { r }
+}
+
+private fun bmpOpsPerlinSample(
+  perm: &Buf<U8>,
+  x: F64,
+  y: F64,
+  stitch: Bool,
+  periodX: I32,
+  periodY: I32
+): F64 {
+  val xFl = x.floor()
+  val yFl = y.floor()
+  val fx = x - xFl
+  val fy = y - yFl
+  val xi = xFl.truncI32()
+  val yi = yFl.truncI32()
+
+  var ix0 = 0u64; var ix1 = 0u64
+  var iy0 = 0u64; var iy1 = 0u64
+  if (stitch) {
+    ix0 = (bmpOpsModPos(xi, periodX).truncU32() & 255u32).toU64()
+    ix1 = (bmpOpsModPos(xi + 1i32, periodX).truncU32() & 255u32).toU64()
+    iy0 = (bmpOpsModPos(yi, periodY).truncU32() & 255u32).toU64()
+    iy1 = (bmpOpsModPos(yi + 1i32, periodY).truncU32() & 255u32).toU64()
+  } else {
+    ix0 = (xi.truncU32() & 255u32).toU64()
+    ix1 = ((xi + 1i32).truncU32() & 255u32).toU64()
+    iy0 = (yi.truncU32() & 255u32).toU64()
+    iy1 = ((yi + 1i32).truncU32() & 255u32).toU64()
+  }
+
+  val aa = perm[(perm[ix0].toU64() + iy0) & 255u64]
+  val ba = perm[(perm[ix1].toU64() + iy0) & 255u64]
+  val ab = perm[(perm[ix0].toU64() + iy1) & 255u64]
+  val bb = perm[(perm[ix1].toU64() + iy1) & 255u64]
+
+  val u = bmpOpsPerlinFade(fx)
+  val v = bmpOpsPerlinFade(fy)
+
+  val n00 = bmpOpsGrad2D(aa, fx, fy)
+  val n10 = bmpOpsGrad2D(ba, fx - 1.0f64, fy)
+  val n01 = bmpOpsGrad2D(ab, fx, fy - 1.0f64)
+  val n11 = bmpOpsGrad2D(bb, fx - 1.0f64, fy - 1.0f64)
+
+  val nx0 = n00 + u * (n10 - n00)
+  val nx1 = n01 + u * (n11 - n01)
+  nx0 + v * (nx1 - nx0)
+}
+
+private fun bmpOpsPerlinEvalChannel(
+  perm: &Buf<U8>,
+  px: F64,
+  py: F64,
+  wF: F64,
+  hF: F64,
+  baseX: F64,
+  baseY: F64,
+  pX0: I32,
+  pY0: I32,
+  octaves: U32,
+  stitch: Bool,
+  fractalNoise: Bool
+): U8 {
+  var freq = 1.0f64
+  var freqI = 1i32
+  var amp = 1.0f64
+  var sum = 0.0f64
+  var ampSum = 0.0f64
+  for (oct in 0u32 until octaves) {
+    var nx = 0.0f64
+    var ny = 0.0f64
+    var perX = 256i32
+    var perY = 256i32
+    if (stitch) {
+      perX = bmpOpsMaxI32(1i32, pX0 * freqI)
+      perY = bmpOpsMaxI32(1i32, pY0 * freqI)
+      nx = (px / wF) * perX.toF64()
+      ny = (py / hF) * perY.toF64()
+    } else {
+      nx = (px / baseX) * freq
+      ny = (py / baseY) * freq
+    }
+    val n = bmpOpsPerlinSample(perm, nx, ny, stitch, perX, perY)
+    if (fractalNoise) {
+      sum = sum + n * amp
+    } else {
+      sum = sum + n.fabs() * amp
+    }
+    ampSum = ampSum + amp
+    freq = freq * 2.0f64
+    freqI = freqI * 2i32
+    amp = amp * 0.5f64
+  }
+  val norm = if (ampSum > 0.0f64) { sum / ampSum } else { 0.0f64 }
+  val scaled = if (fractalNoise) { norm * 0.5f64 + 0.5f64 } else { norm }
+  bmpOpsRoundU8F64(scaled * 255.0f64)
+}
+
+// Deterministic seeded 2D gradient Perlin noise (`stitch` periodic tiling,
+// `fractalNoise` vs `abs` turbulence, RGB/A channel mask + grayscale).
+fun vmBmpPerlinNoise(
+  heap: &mut VmHeap,
+  bmpId: U32,
+  baseXIn: F64,
+  baseYIn: F64,
+  numOctavesIn: U32,
+  randomSeed: I32,
+  stitch: Bool,
+  fractalNoise: Bool,
+  channelOptions: U32,
+  grayScale: Bool
+) {
+  if (!bmpOpsValid(heap, bmpId) || numOctavesIn == 0u32) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  if (w <= 0i32 || h <= 0i32) { return }
+  val trans = heap.bitmapDatas[u].transparent
+
+  val baseX = if (baseXIn <= 0.0001f64 || f64IsNaN(baseXIn)) { 1.0f64 } else { baseXIn }
+  val baseY = if (baseYIn <= 0.0001f64 || f64IsNaN(baseYIn)) { 1.0f64 } else { baseYIn }
+  val octaves = if (numOctavesIn > 12u32) { 12u32 } else { numOctavesIn }
+
+  val wF = w.toF64()
+  val hF = h.toF64()
+  val pX0 = bmpOpsMaxI32(1i32, (wF / baseX + 0.5f64).floor().truncI32())
+  val pY0 = bmpOpsMaxI32(1i32, (hF / baseY + 0.5f64).floor().truncI32())
+
+  val seedU = randomSeed.truncU32()
+  val permR = bmpOpsBuildPerm(seedU)
+  val permG = bmpOpsBuildPerm(seedU +% 0x9E3779B9u32)
+  val permB = bmpOpsBuildPerm(seedU +% 0x3C6EF372u32)
+  val permA = bmpOpsBuildPerm(seedU +% 0xDAA66D2Bu32)
+
+  val wantR = (channelOptions & BMP_CHAN_RED) != 0u32
+  val wantG = (channelOptions & BMP_CHAN_GREEN) != 0u32
+  val wantB = (channelOptions & BMP_CHAN_BLUE) != 0u32
+  val wantA = trans && ((channelOptions & BMP_CHAN_ALPHA) != 0u32)
+
+  var outPx = Buf<U8>.withCapacity(bmpOpsI32ToU64(w) * bmpOpsI32ToU64(h) * 4u64)
+  var y = 0i32
+  while (y < h) decreases ((h - y).truncU32()) {
+    val py = y.toF64()
+    var x = 0i32
+    while (x < w) decreases ((w - x).truncU32()) {
+      val px = x.toF64()
+      if (grayScale) {
+        val v = bmpOpsPerlinEvalChannel(permR, px, py, wF, hF, baseX, baseY, pX0, pY0, octaves, stitch, fractalNoise)
+        val a = if (wantA) {
+          bmpOpsPerlinEvalChannel(permA, px, py, wF, hF, baseX, baseY, pX0, pY0, octaves, stitch, fractalNoise)
+        } else {
+          255u8
+        }
+        outPx.push(v); outPx.push(v); outPx.push(v); outPx.push(a)
+      } else {
+        val r = if (wantR) { bmpOpsPerlinEvalChannel(permR, px, py, wF, hF, baseX, baseY, pX0, pY0, octaves, stitch, fractalNoise) } else { 0u8 }
+        val g = if (wantG) { bmpOpsPerlinEvalChannel(permG, px, py, wF, hF, baseX, baseY, pX0, pY0, octaves, stitch, fractalNoise) } else { 0u8 }
+        val b = if (wantB) { bmpOpsPerlinEvalChannel(permB, px, py, wF, hF, baseX, baseY, pX0, pY0, octaves, stitch, fractalNoise) } else { 0u8 }
+        val a = if (wantA) { bmpOpsPerlinEvalChannel(permA, px, py, wF, hF, baseX, baseY, pX0, pY0, octaves, stitch, fractalNoise) } else { 255u8 }
+        outPx.push(r); outPx.push(g); outPx.push(b); outPx.push(a)
+      }
+      x = x + 1i32
+    }
+    y = y + 1i32
+  }
+
+  val upd = heap.bitmapDatas[u].share().copy(pixels = outPx, dirty = true)
+  heap.bitmapDatas[u] = upd
+}
+
+fun vmBmpNoise(
+  heap: &mut VmHeap,
+  bmpId: U32,
+  randomSeed: I32,
+  lowIn: U32,
+  highIn: U32,
+  channelOptions: U32,
+  grayScale: Bool
+) {
+  if (!bmpOpsValid(heap, bmpId)) { return }
+  val u = bmpId.toU64()
+  val nPx = heap.bitmapDatas[u].width.toU64() * heap.bitmapDatas[u].height.toU64()
+  if (nPx == 0u64) { return }
+  val trans = heap.bitmapDatas[u].transparent
+
+  val lo = if (lowIn > 255u32) { 255u32 } else { lowIn }
+  val hiRaw = if (highIn > 255u32) { 255u32 } else { highIn }
+  val hi = if (hiRaw < lo) { lo } else { hiRaw }
+  val span = hi - lo + 1u32
+
+  var rng = randomSeed.truncU32() ^ 0xA5A55A5Au32
+  if (rng == 0u32) { rng = 0x9E3779B9u32 }
+
+  val wantR = (channelOptions & BMP_CHAN_RED) != 0u32
+  val wantG = (channelOptions & BMP_CHAN_GREEN) != 0u32
+  val wantB = (channelOptions & BMP_CHAN_BLUE) != 0u32
+  val wantA = trans && ((channelOptions & BMP_CHAN_ALPHA) != 0u32)
+
+  var outPx = Buf<U8>.withCapacity(nPx * 4u64)
+  for (i in 0u64 until nPx) {
+    if (grayScale) {
+      val v = (lo + (bmpOpsSeedRngStep(rng) % span)).truncU8()
+      val a = if (wantA) { (lo + (bmpOpsSeedRngStep(rng) % span)).truncU8() } else { 255u8 }
+      outPx.push(v); outPx.push(v); outPx.push(v); outPx.push(a)
+    } else {
+      val r = if (wantR) { (lo + (bmpOpsSeedRngStep(rng) % span)).truncU8() } else { 0u8 }
+      val g = if (wantG) { (lo + (bmpOpsSeedRngStep(rng) % span)).truncU8() } else { 0u8 }
+      val b = if (wantB) { (lo + (bmpOpsSeedRngStep(rng) % span)).truncU8() } else { 0u8 }
+      val a = if (wantA) { (lo + (bmpOpsSeedRngStep(rng) % span)).truncU8() } else { 255u8 }
+      outPx.push(r); outPx.push(g); outPx.push(b); outPx.push(a)
+    }
+  }
+
+  val upd = heap.bitmapDatas[u].share().copy(pixels = outPx, dirty = true)
+  heap.bitmapDatas[u] = upd
+}
+
+// ============================================================================
+// 5. Iterative BFS Flood Fill (`vmBmpFloodFill`)
+// ============================================================================
+
+private fun bmpOpsTryEnqueueFlood(
+  px: &mut Buf<U8>,
+  queue: &mut Buf<U32>,
+  w: U32,
+  nx: U32,
+  ny: U32,
+  tr: U8, tg: U8, tb: U8, ta: U8,
+  fr: U8, fg: U8, fb: U8, fa: U8,
+  trans: Bool
+) {
+  val off = (ny.toU64() * w.toU64() + nx.toU64()) * 4u64
+  if (off + 3u64 >= px.len) { return }
+  val pa = if (trans) { px[off + 3u64] } else { 255u8 }
+  if (px[off] == tr && px[off + 1u64] == tg && px[off + 2u64] == tb && pa == ta) {
+    px[off] = fr
+    px[off + 1u64] = fg
+    px[off + 2u64] = fb
+    px[off + 3u64] = fa
+    queue.push((ny << 16u32) | nx)
+  }
+}
+
+// Iterative mark-on-enqueue BFS flood fill (zero recursion, bounded by w*h).
+fun vmBmpFloodFill(heap: &mut VmHeap, bmpId: U32, x: I32, y: I32, fillArgb: U32) {
+  if (!bmpOpsValid(heap, bmpId) || x < 0i32 || y < 0i32) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width
+  val h = heap.bitmapDatas[u].height
+  val xu = x.truncU32()
+  val yu = y.truncU32()
+  if (xu >= w || yu >= h) { return }
+  val trans = heap.bitmapDatas[u].transparent
+
+  val startOff = (yu.toU64() * w.toU64() + xu.toU64()) * 4u64
+  if (startOff + 3u64 >= heap.bitmapDatas[u].pixels.len) { return }
+
+  val tr = heap.bitmapDatas[u].pixels[startOff]
+  val tg = heap.bitmapDatas[u].pixels[startOff + 1u64]
+  val tb = heap.bitmapDatas[u].pixels[startOff + 2u64]
+  val ta = if (trans) { heap.bitmapDatas[u].pixels[startOff + 3u64] } else { 255u8 }
+
+  val fr = ((fillArgb >> 16u32) & 0xFFu32).truncU8()
+  val fg = ((fillArgb >> 8u32) & 0xFFu32).truncU8()
+  val fb = (fillArgb & 0xFFu32).truncU8()
+  val fa = if (trans) { ((fillArgb >> 24u32) & 0xFFu32).truncU8() } else { 255u8 }
+
+  if (tr == fr && tg == fg && tb == fb && ta == fa) { return }
+
+  var px = heap.bitmapDatas[u].pixels.share()
+  val stub = heap.bitmapDatas[u].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[u] = stub
+
+  px[startOff] = fr
+  px[startOff + 1u64] = fg
+  px[startOff + 2u64] = fb
+  px[startOff + 3u64] = fa
+
+  var queue = Buf<U32>()
+  queue.push((yu << 16u32) | xu)
+
+  val maxPixels = w.toU64() * h.toU64()
+  var head = 0u64
+  while (head < queue.len && head < maxPixels) decreases (maxPixels - head) {
+    val packed = queue[head]
+    head = head + 1u64
+    val cx = packed & 0xFFFFu32
+    val cy = (packed >> 16u32) & 0xFFFFu32
+    if (cx > 0u32) {
+      bmpOpsTryEnqueueFlood(px, queue, w, cx - 1u32, cy, tr, tg, tb, ta, fr, fg, fb, fa, trans)
+    }
+    if (cx + 1u32 < w) {
+      bmpOpsTryEnqueueFlood(px, queue, w, cx + 1u32, cy, tr, tg, tb, ta, fr, fg, fb, fa, trans)
+    }
+    if (cy > 0u32) {
+      bmpOpsTryEnqueueFlood(px, queue, w, cx, cy - 1u32, tr, tg, tb, ta, fr, fg, fb, fa, trans)
+    }
+    if (cy + 1u32 < h) {
+      bmpOpsTryEnqueueFlood(px, queue, w, cx, cy + 1u32, tr, tg, tb, ta, fr, fg, fb, fa, trans)
+    }
+  }
+
+  val restored = heap.bitmapDatas[u].share().copy(pixels = px, dirty = true)
+  heap.bitmapDatas[u] = restored
+}
+
+// ============================================================================
+// 6. Threshold, HitTest, CopyChannel, Merge, ColorTransform, PaletteMap
+// ============================================================================
+
+// Flash `BitmapData.threshold`: compares `(srcArgb & mask) <op> (threshold & mask)`.
+// Returns count of pixels that satisfied the threshold condition.
+fun vmBmpThreshold(
+  heap: &mut VmHeap,
+  dstId: U32,
+  srcId: U32,
+  sx: I32,
+  sy: I32,
+  sw: I32,
+  sh: I32,
+  dx: I32,
+  dy: I32,
+  opStr: &String,
+  thresholdArgb: U32,
+  colorArgb: U32,
+  maskArgb: U32,
+  copySource: Bool
+): U32 {
+  if (!bmpOpsValid(heap, dstId) || !bmpOpsValid(heap, srcId)) { return 0u32 }
+  var op = 255u8
+  if (bmpOpsStrEqBytes(opStr, b"==")) { op = 0u8 }
+  else if (bmpOpsStrEqBytes(opStr, b"!=")) { op = 1u8 }
+  else if (bmpOpsStrEqBytes(opStr, b"<")) { op = 2u8 }
+  else if (bmpOpsStrEqBytes(opStr, b"<=")) { op = 3u8 }
+  else if (bmpOpsStrEqBytes(opStr, b">")) { op = 4u8 }
+  else if (bmpOpsStrEqBytes(opStr, b">=")) { op = 5u8 }
+  if (op == 255u8) { return 0u32 }
+
+  val su = srcId.toU64()
+  val du = dstId.toU64()
+  val clip = bmpOpsClipCopy(
+    heap.bitmapDatas[su].width.truncI32(), heap.bitmapDatas[su].height.truncI32(),
+    heap.bitmapDatas[du].width.truncI32(), heap.bitmapDatas[du].height.truncI32(),
+    sx, sy, sw, sh, dx, dy
+  )
+  if (clip.w <= 0i32 || clip.h <= 0i32) { return 0u32 }
+
+  val snap = bmpOpsSnapshotRect(heap, su, clip.sx, clip.sy, clip.w, clip.h)
+  val dstTrans = heap.bitmapDatas[du].transparent
+  val dstW64 = heap.bitmapDatas[du].width.toU64()
+  val cw64 = bmpOpsI32ToU64(clip.w)
+  val ch64 = bmpOpsI32ToU64(clip.h)
+  val dx64 = bmpOpsI32ToU64(clip.dx)
+  val dy64 = bmpOpsI32ToU64(clip.dy)
+
+  val rhs = thresholdArgb & maskArgb
+  val cr = ((colorArgb >> 16u32) & 0xFFu32).truncU8()
+  val cg = ((colorArgb >> 8u32) & 0xFFu32).truncU8()
+  val cb = (colorArgb & 0xFFu32).truncU8()
+  val ca = if (dstTrans) { ((colorArgb >> 24u32) & 0xFFu32).truncU8() } else { 255u8 }
+
+  var dstPx = heap.bitmapDatas[du].pixels.share()
+  val stub = heap.bitmapDatas[du].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[du] = stub
+
+  var hits = 0u32
+  for (y in 0u64 until ch64) {
+    val sRow = y * cw64 * 4u64
+    val dRow = (dy64 + y) * dstW64 * 4u64
+    for (x in 0u64 until cw64) {
+      val so = sRow + x * 4u64
+      val dOff = dRow + (dx64 + x) * 4u64
+      val sr = snap[so]
+      val sg = snap[so + 1u64]
+      val sb = snap[so + 2u64]
+      val sa = snap[so + 3u64]
+      val argb = (sa.toU32() << 24u32) | (sr.toU32() << 16u32) | (sg.toU32() << 8u32) | sb.toU32()
+      val lhs = argb & maskArgb
+      var matched = false
+      if (op == 0u8) { matched = lhs == rhs }
+      else if (op == 1u8) { matched = lhs != rhs }
+      else if (op == 2u8) { matched = lhs < rhs }
+      else if (op == 3u8) { matched = lhs <= rhs }
+      else if (op == 4u8) { matched = lhs > rhs }
+      else { matched = lhs >= rhs }
+
+      if (matched) {
+        dstPx[dOff] = cr
+        dstPx[dOff + 1u64] = cg
+        dstPx[dOff + 2u64] = cb
+        dstPx[dOff + 3u64] = ca
+        hits = hits + 1u32
+      } else if (copySource) {
+        dstPx[dOff] = sr
+        dstPx[dOff + 1u64] = sg
+        dstPx[dOff + 2u64] = sb
+        dstPx[dOff + 3u64] = if (dstTrans) { sa } else { 255u8 }
+      }
+    }
+  }
+
+  val restored = heap.bitmapDatas[du].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[du] = restored
+  hits
+}
+
+fun vmBmpHitTestPoint(
+  heap: &VmHeap,
+  bmpId: U32,
+  firstX: I32,
+  firstY: I32,
+  alphaThresh: U32,
+  ptX: I32,
+  ptY: I32
+): Bool {
+  if (!bmpOpsValid(heap, bmpId)) { return false }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  val lx = ptX - firstX
+  val ly = ptY - firstY
+  if (lx < 0i32 || ly < 0i32 || lx >= w || ly >= h) { return false }
+  if (!heap.bitmapDatas[u].transparent) { return 255u32 >= alphaThresh }
+  val off = (bmpOpsI32ToU64(ly) * bmpOpsI32ToU64(w) + bmpOpsI32ToU64(lx)) * 4u64
+  if (off + 3u64 >= heap.bitmapDatas[u].pixels.len) { return false }
+  heap.bitmapDatas[u].pixels[off + 3u64].toU32() >= alphaThresh
+}
+
+fun vmBmpHitTestRect(
+  heap: &VmHeap,
+  bmpId: U32,
+  firstX: I32,
+  firstY: I32,
+  alphaThresh: U32,
+  rx: I32,
+  ry: I32,
+  rw: I32,
+  rh: I32
+): Bool {
+  if (!bmpOpsValid(heap, bmpId) || rw <= 0i32 || rh <= 0i32) { return false }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  val lx0 = bmpOpsMaxI32(0i32, rx - firstX)
+  val ly0 = bmpOpsMaxI32(0i32, ry - firstY)
+  val lx1 = bmpOpsMinI32(w, rx + rw - firstX)
+  val ly1 = bmpOpsMinI32(h, ry + rh - firstY)
+  if (lx0 >= lx1 || ly0 >= ly1) { return false }
+  if (!heap.bitmapDatas[u].transparent) { return 255u32 >= alphaThresh }
+  val w64 = bmpOpsI32ToU64(w)
+  for (y in bmpOpsI32ToU64(ly0) until bmpOpsI32ToU64(ly1)) {
+    val row = y * w64 * 4u64
+    for (x in bmpOpsI32ToU64(lx0) until bmpOpsI32ToU64(lx1)) {
+      val off = row + x * 4u64 + 3u64
+      if (off < heap.bitmapDatas[u].pixels.len && heap.bitmapDatas[u].pixels[off].toU32() >= alphaThresh) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fun vmBmpHitTestBitmap(
+  heap: &VmHeap,
+  bmpA: U32,
+  ax: I32,
+  ay: I32,
+  alphaThreshA: U32,
+  bmpB: U32,
+  bx: I32,
+  by: I32,
+  alphaThreshB: U32
+): Bool {
+  if (!bmpOpsValid(heap, bmpA) || !bmpOpsValid(heap, bmpB)) { return false }
+  val ua = bmpA.toU64()
+  val ub = bmpB.toU64()
+  val wa = heap.bitmapDatas[ua].width.truncI32()
+  val ha = heap.bitmapDatas[ua].height.truncI32()
+  val wb = heap.bitmapDatas[ub].width.truncI32()
+  val hb = heap.bitmapDatas[ub].height.truncI32()
+
+  val x0 = bmpOpsMaxI32(ax, bx)
+  val y0 = bmpOpsMaxI32(ay, by)
+  val x1 = bmpOpsMinI32(ax + wa, bx + wb)
+  val y1 = bmpOpsMinI32(ay + ha, by + hb)
+  if (x0 >= x1 || y0 >= y1) { return false }
+
+  val transA = heap.bitmapDatas[ua].transparent
+  val transB = heap.bitmapDatas[ub].transparent
+  val wa64 = bmpOpsI32ToU64(wa)
+  val wb64 = bmpOpsI32ToU64(wb)
+  var gy = y0
+  while (gy < y1) decreases ((y1 - gy).truncU32()) {
+    val rowA = bmpOpsI32ToU64(gy - ay) * wa64 * 4u64
+    val rowB = bmpOpsI32ToU64(gy - by) * wb64 * 4u64
+    var gx = x0
+    while (gx < x1) decreases ((x1 - gx).truncU32()) {
+      val oA = rowA + bmpOpsI32ToU64(gx - ax) * 4u64 + 3u64
+      val oB = rowB + bmpOpsI32ToU64(gx - bx) * 4u64 + 3u64
+      val aA = if (transA) { heap.bitmapDatas[ua].pixels[oA].toU32() } else { 255u32 }
+      val aB = if (transB) { heap.bitmapDatas[ub].pixels[oB].toU32() } else { 255u32 }
+      if (aA >= alphaThreshA && aB >= alphaThreshB) { return true }
+      gx = gx + 1i32
+    }
+    gy = gy + 1i32
+  }
+  false
+}
+
+// Copies channel (`1=R, 2=G, 4=B, 8=A`) from `srcId` to destination channel bitmask.
+fun vmBmpCopyChannel(
+  heap: &mut VmHeap,
+  dstId: U32,
+  srcId: U32,
+  sx: I32,
+  sy: I32,
+  sw: I32,
+  sh: I32,
+  dx: I32,
+  dy: I32,
+  srcChanMask: U32,
+  dstChanMask: U32
+) {
+  if (!bmpOpsValid(heap, dstId) || !bmpOpsValid(heap, srcId)) { return }
+  var srcIdx = 4u64
+  if (srcChanMask == BMP_CHAN_RED) { srcIdx = 0u64 }
+  else if (srcChanMask == BMP_CHAN_GREEN) { srcIdx = 1u64 }
+  else if (srcChanMask == BMP_CHAN_BLUE) { srcIdx = 2u64 }
+  else if (srcChanMask == BMP_CHAN_ALPHA) { srcIdx = 3u64 }
+  if (srcIdx >= 4u64) { return }
+
+  val su = srcId.toU64()
+  val du = dstId.toU64()
+  val clip = bmpOpsClipCopy(
+    heap.bitmapDatas[su].width.truncI32(), heap.bitmapDatas[su].height.truncI32(),
+    heap.bitmapDatas[du].width.truncI32(), heap.bitmapDatas[du].height.truncI32(),
+    sx, sy, sw, sh, dx, dy
+  )
+  if (clip.w <= 0i32 || clip.h <= 0i32) { return }
+
+  val snap = bmpOpsSnapshotRect(heap, su, clip.sx, clip.sy, clip.w, clip.h)
+  val dstTrans = heap.bitmapDatas[du].transparent
+  val dstW64 = heap.bitmapDatas[du].width.toU64()
+  val cw64 = bmpOpsI32ToU64(clip.w)
+  val ch64 = bmpOpsI32ToU64(clip.h)
+  val dx64 = bmpOpsI32ToU64(clip.dx)
+  val dy64 = bmpOpsI32ToU64(clip.dy)
+
+  val toR = (dstChanMask & BMP_CHAN_RED) != 0u32
+  val toG = (dstChanMask & BMP_CHAN_GREEN) != 0u32
+  val toB = (dstChanMask & BMP_CHAN_BLUE) != 0u32
+  val toA = dstTrans && ((dstChanMask & BMP_CHAN_ALPHA) != 0u32)
+
+  var dstPx = heap.bitmapDatas[du].pixels.share()
+  val stub = heap.bitmapDatas[du].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[du] = stub
+
+  for (y in 0u64 until ch64) {
+    val sRow = y * cw64 * 4u64
+    val dRow = (dy64 + y) * dstW64 * 4u64
+    for (x in 0u64 until cw64) {
+      val val8 = snap[sRow + x * 4u64 + srcIdx]
+      val dOff = dRow + (dx64 + x) * 4u64
+      if (toR) { dstPx[dOff] = val8 }
+      if (toG) { dstPx[dOff + 1u64] = val8 }
+      if (toB) { dstPx[dOff + 2u64] = val8 }
+      if (toA) { dstPx[dOff + 3u64] = val8 }
+    }
+  }
+
+  val restored = heap.bitmapDatas[du].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[du] = restored
+}
+
+// Per-channel weighted blend: `((src * mult) + (dst * (256 - mult))) / 256`.
+fun vmBmpMerge(
+  heap: &mut VmHeap,
+  dstId: U32,
+  srcId: U32,
+  sx: I32,
+  sy: I32,
+  sw: I32,
+  sh: I32,
+  dx: I32,
+  dy: I32,
+  rMultIn: U32,
+  gMultIn: U32,
+  bMultIn: U32,
+  aMultIn: U32
+) {
+  if (!bmpOpsValid(heap, dstId) || !bmpOpsValid(heap, srcId)) { return }
+  val su = srcId.toU64()
+  val du = dstId.toU64()
+  val clip = bmpOpsClipCopy(
+    heap.bitmapDatas[su].width.truncI32(), heap.bitmapDatas[su].height.truncI32(),
+    heap.bitmapDatas[du].width.truncI32(), heap.bitmapDatas[du].height.truncI32(),
+    sx, sy, sw, sh, dx, dy
+  )
+  if (clip.w <= 0i32 || clip.h <= 0i32) { return }
+
+  val rm = if (rMultIn > 256u32) { 256u32 } else { rMultIn }
+  val gm = if (gMultIn > 256u32) { 256u32 } else { gMultIn }
+  val bm = if (bMultIn > 256u32) { 256u32 } else { bMultIn }
+  val am = if (aMultIn > 256u32) { 256u32 } else { aMultIn }
+
+  val snap = bmpOpsSnapshotRect(heap, su, clip.sx, clip.sy, clip.w, clip.h)
+  val dstTrans = heap.bitmapDatas[du].transparent
+  val dstW64 = heap.bitmapDatas[du].width.toU64()
+  val cw64 = bmpOpsI32ToU64(clip.w)
+  val ch64 = bmpOpsI32ToU64(clip.h)
+  val dx64 = bmpOpsI32ToU64(clip.dx)
+  val dy64 = bmpOpsI32ToU64(clip.dy)
+
+  var dstPx = heap.bitmapDatas[du].pixels.share()
+  val stub = heap.bitmapDatas[du].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[du] = stub
+
+  for (y in 0u64 until ch64) {
+    val sRow = y * cw64 * 4u64
+    val dRow = (dy64 + y) * dstW64 * 4u64
+    for (x in 0u64 until cw64) {
+      val so = sRow + x * 4u64
+      val dOff = dRow + (dx64 + x) * 4u64
+      val nr = (snap[so].toU32() * rm + dstPx[dOff].toU32() * (256u32 - rm)) >> 8u32
+      val ng = (snap[so + 1u64].toU32() * gm + dstPx[dOff + 1u64].toU32() * (256u32 - gm)) >> 8u32
+      val nb = (snap[so + 2u64].toU32() * bm + dstPx[dOff + 2u64].toU32() * (256u32 - bm)) >> 8u32
+      val na = if (dstTrans) {
+        (snap[so + 3u64].toU32() * am + dstPx[dOff + 3u64].toU32() * (256u32 - am)) >> 8u32
+      } else {
+        255u32
+      }
+      dstPx[dOff] = clampU8U32(nr)
+      dstPx[dOff + 1u64] = clampU8U32(ng)
+      dstPx[dOff + 2u64] = clampU8U32(nb)
+      dstPx[dOff + 3u64] = clampU8U32(na)
+    }
+  }
+
+  val restored = heap.bitmapDatas[du].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[du] = restored
+}
+
+fun vmBmpColorTransform(
+  heap: &mut VmHeap,
+  bmpId: U32,
+  rx: I32,
+  ry: I32,
+  rw: I32,
+  rh: I32,
+  cx: &SwfCxform
+) {
+  if (!bmpOpsValid(heap, bmpId) || rw <= 0i32 || rh <= 0i32) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  val x0 = bmpOpsMaxI32(0i32, rx)
+  val y0 = bmpOpsMaxI32(0i32, ry)
+  val x1 = bmpOpsMinI32(w, rx + rw)
+  val y1 = bmpOpsMinI32(h, ry + rh)
+  if (x0 >= x1 || y0 >= y1) { return }
+
+  val trans = heap.bitmapDatas[u].transparent
+  val w64 = bmpOpsI32ToU64(w)
+
+  var dstPx = heap.bitmapDatas[u].pixels.share()
+  val stub = heap.bitmapDatas[u].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[u] = stub
+
+  for (y in bmpOpsI32ToU64(y0) until bmpOpsI32ToU64(y1)) {
+    val row = y * w64 * 4u64
+    for (x in bmpOpsI32ToU64(x0) until bmpOpsI32ToU64(x1)) {
+      val off = row + x * 4u64
+      dstPx[off] = cxformApplyChannelFixed(dstPx[off], cx.rMul, cx.rAdd)
+      dstPx[off + 1u64] = cxformApplyChannelFixed(dstPx[off + 1u64], cx.gMul, cx.gAdd)
+      dstPx[off + 2u64] = cxformApplyChannelFixed(dstPx[off + 2u64], cx.bMul, cx.bAdd)
+      dstPx[off + 3u64] = if (trans) {
+        cxformApplyChannelFixed(dstPx[off + 3u64], cx.aMul, cx.aAdd)
+      } else {
+        255u8
+      }
+    }
+  }
+
+  val restored = heap.bitmapDatas[u].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[u] = restored
+}
+
+fun vmBmpPaletteMap(
+  heap: &mut VmHeap,
+  dstId: U32,
+  srcId: U32,
+  sx: I32,
+  sy: I32,
+  sw: I32,
+  sh: I32,
+  dx: I32,
+  dy: I32,
+  rTab: &Buf<U32>,
+  gTab: &Buf<U32>,
+  bTab: &Buf<U32>,
+  aTab: &Buf<U32>
+) {
+  if (!bmpOpsValid(heap, dstId) || !bmpOpsValid(heap, srcId)) { return }
+  val su = srcId.toU64()
+  val du = dstId.toU64()
+  val clip = bmpOpsClipCopy(
+    heap.bitmapDatas[su].width.truncI32(), heap.bitmapDatas[su].height.truncI32(),
+    heap.bitmapDatas[du].width.truncI32(), heap.bitmapDatas[du].height.truncI32(),
+    sx, sy, sw, sh, dx, dy
+  )
+  if (clip.w <= 0i32 || clip.h <= 0i32) { return }
+
+  val snap = bmpOpsSnapshotRect(heap, su, clip.sx, clip.sy, clip.w, clip.h)
+  val dstTrans = heap.bitmapDatas[du].transparent
+  val dstW64 = heap.bitmapDatas[du].width.toU64()
+  val cw64 = bmpOpsI32ToU64(clip.w)
+  val ch64 = bmpOpsI32ToU64(clip.h)
+  val dx64 = bmpOpsI32ToU64(clip.dx)
+  val dy64 = bmpOpsI32ToU64(clip.dy)
+
+  var dstPx = heap.bitmapDatas[du].pixels.share()
+  val stub = heap.bitmapDatas[du].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[du] = stub
+
+  for (y in 0u64 until ch64) {
+    val sRow = y * cw64 * 4u64
+    val dRow = (dy64 + y) * dstW64 * 4u64
+    for (x in 0u64 until cw64) {
+      val so = sRow + x * 4u64
+      val dOff = dRow + (dx64 + x) * 4u64
+      val sr = snap[so].toU64()
+      val sg = snap[so + 1u64].toU64()
+      val sb = snap[so + 2u64].toU64()
+      val sa = snap[so + 3u64].toU64()
+
+      val vR = if (rTab.len > 0u64) {
+        if (sr < rTab.len) { rTab[sr] } else { 0u32 }
+      } else {
+        sr.truncU32() << 16u32
+      }
+      val vG = if (gTab.len > 0u64) {
+        if (sg < gTab.len) { gTab[sg] } else { 0u32 }
+      } else {
+        sg.truncU32() << 8u32
+      }
+      val vB = if (bTab.len > 0u64) {
+        if (sb < bTab.len) { bTab[sb] } else { 0u32 }
+      } else {
+        sb.truncU32()
+      }
+      val vA = if (aTab.len > 0u64) {
+        if (sa < aTab.len) { aTab[sa] } else { 0u32 }
+      } else {
+        sa.truncU32() << 24u32
+      }
+
+      val outA = ((vR >> 24u32) & 0xFFu32) + ((vG >> 24u32) & 0xFFu32) + ((vB >> 24u32) & 0xFFu32) + ((vA >> 24u32) & 0xFFu32)
+      val outR = ((vR >> 16u32) & 0xFFu32) + ((vG >> 16u32) & 0xFFu32) + ((vB >> 16u32) & 0xFFu32) + ((vA >> 16u32) & 0xFFu32)
+      val outG = ((vR >> 8u32) & 0xFFu32) + ((vG >> 8u32) & 0xFFu32) + ((vB >> 8u32) & 0xFFu32) + ((vA >> 8u32) & 0xFFu32)
+      val outB = (vR & 0xFFu32) + (vG & 0xFFu32) + (vB & 0xFFu32) + (vA & 0xFFu32)
+
+      dstPx[dOff] = clampU8U32(outR)
+      dstPx[dOff + 1u64] = clampU8U32(outG)
+      dstPx[dOff + 2u64] = clampU8U32(outB)
+      dstPx[dOff + 3u64] = if (dstTrans) { clampU8U32(outA) } else { 255u8 }
+    }
+  }
+
+  val restored = heap.bitmapDatas[du].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[du] = restored
+}
+
+// ============================================================================
+// 7. Scroll, GetColorBoundsRect, Compare, and LFSR PixelDissolve
+// ============================================================================
+
+// Flash `BitmapData.scroll(dx, dy)`: shifts pixels by `(dx, dy)` leaving
+// un-overwritten edge strips intact.
+fun vmBmpScroll(heap: &mut VmHeap, bmpId: U32, dx: I32, dy: I32) {
+  if (!bmpOpsValid(heap, bmpId) || (dx == 0i32 && dy == 0i32)) { return }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  if (w <= 0i32 || h <= 0i32) { return }
+
+  val clip = bmpOpsClipCopy(w, h, w, h, 0i32, 0i32, w, h, dx, dy)
+  if (clip.w <= 0i32 || clip.h <= 0i32) { return }
+
+  val snap = bmpOpsSnapshotRect(heap, u, clip.sx, clip.sy, clip.w, clip.h)
+  val w64 = bmpOpsI32ToU64(w)
+  val cw64 = bmpOpsI32ToU64(clip.w)
+  val ch64 = bmpOpsI32ToU64(clip.h)
+  val dx64 = bmpOpsI32ToU64(clip.dx)
+  val dy64 = bmpOpsI32ToU64(clip.dy)
+
+  var dstPx = heap.bitmapDatas[u].pixels.share()
+  val stub = heap.bitmapDatas[u].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[u] = stub
+
+  for (y in 0u64 until ch64) {
+    val sRow = y * cw64 * 4u64
+    val dRow = (dy64 + y) * w64 * 4u64
+    for (x in 0u64 until cw64) {
+      val so = sRow + x * 4u64
+      val dOff = dRow + (dx64 + x) * 4u64
+      dstPx[dOff] = snap[so]
+      dstPx[dOff + 1u64] = snap[so + 1u64]
+      dstPx[dOff + 2u64] = snap[so + 2u64]
+      dstPx[dOff + 3u64] = snap[so + 3u64]
+    }
+  }
+
+  val restored = heap.bitmapDatas[u].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[u] = restored
+}
+
+fun vmBmpGetColorBoundsRect(
+  heap: &VmHeap,
+  bmpId: U32,
+  maskArgb: U32,
+  colorArgb: U32,
+  findColor: Bool
+): BmpRect {
+  if (!bmpOpsValid(heap, bmpId)) { return BmpRect(0i32, 0i32, 0i32, 0i32) }
+  val u = bmpId.toU64()
+  val w = heap.bitmapDatas[u].width.truncI32()
+  val h = heap.bitmapDatas[u].height.truncI32()
+  if (w <= 0i32 || h <= 0i32) { return BmpRect(0i32, 0i32, 0i32, 0i32) }
+  val w64 = bmpOpsI32ToU64(w)
+  val trans = heap.bitmapDatas[u].transparent
+  val target = colorArgb & maskArgb
+
+  var found = false
+  var minX = w; var minY = h
+  var maxX = 0i32; var maxY = 0i32
+
+  var y = 0i32
+  while (y < h) decreases ((h - y).truncU32()) {
+    val row = bmpOpsI32ToU64(y) * w64 * 4u64
+    var x = 0i32
+    while (x < w) decreases ((w - x).truncU32()) {
+      val o = row + bmpOpsI32ToU64(x) * 4u64
+      val r = heap.bitmapDatas[u].pixels[o].toU32()
+      val g = heap.bitmapDatas[u].pixels[o + 1u64].toU32()
+      val b = heap.bitmapDatas[u].pixels[o + 2u64].toU32()
+      val a = if (trans) { heap.bitmapDatas[u].pixels[o + 3u64].toU32() } else { 255u32 }
+      val argb = (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+      val eq = (argb & maskArgb) == target
+      val hit = if (findColor) { eq } else { !eq }
+      if (hit) {
+        if (!found) {
+          minX = x; maxX = x; minY = y; maxY = y; found = true
+        } else {
+          if (x < minX) { minX = x }
+          if (x > maxX) { maxX = x }
+          if (y < minY) { minY = y }
+          if (y > maxY) { maxY = y }
+        }
+      }
+      x = x + 1i32
+    }
+    y = y + 1i32
+  }
+
+  if (!found) { return BmpRect(0i32, 0i32, 0i32, 0i32) }
+  BmpRect(minX, minY, maxX - minX + 1i32, maxY - minY + 1i32)
+}
+
+// Flash `BitmapData.compare`:
+//   - Returns `0` if identical
+//   - Returns `-3` if widths differ
+//   - Returns `-4` if heights differ
+//   - Otherwise allocates a transparent diff `BitmapData` handle `>= 1`!
+fun vmBmpCompare(heap: &mut VmHeap, bmpA: U32, bmpB: U32): I32 {
+  if (!bmpOpsValid(heap, bmpA) || !bmpOpsValid(heap, bmpB)) { return -1i32 }
+  val ua = bmpA.toU64()
+  val ub = bmpB.toU64()
+  val wa = heap.bitmapDatas[ua].width
+  val ha = heap.bitmapDatas[ua].height
+  val wb = heap.bitmapDatas[ub].width
+  val hb = heap.bitmapDatas[ub].height
+  if (wa != wb) { return -3i32 }
+  if (ha != hb) { return -4i32 }
+
+  val transA = heap.bitmapDatas[ua].transparent
+  val transB = heap.bitmapDatas[ub].transparent
+  val nPx = wa.toU64() * ha.toU64()
+
+  var hasDiff = false
+  var diffPx = Buf<U8>.withCapacity(nPx * 4u64)
+  for (i in 0u64 until nPx) {
+    val o = i * 4u64
+    val rA = heap.bitmapDatas[ua].pixels[o]
+    val gA = heap.bitmapDatas[ua].pixels[o + 1u64]
+    val bA = heap.bitmapDatas[ua].pixels[o + 2u64]
+    val aA = if (transA) { heap.bitmapDatas[ua].pixels[o + 3u64] } else { 255u8 }
+
+    val rB = heap.bitmapDatas[ub].pixels[o]
+    val gB = heap.bitmapDatas[ub].pixels[o + 1u64]
+    val bB = heap.bitmapDatas[ub].pixels[o + 2u64]
+    val aB = if (transB) { heap.bitmapDatas[ub].pixels[o + 3u64] } else { 255u8 }
+
+    if (rA != rB || gA != gB || bA != bB) {
+      hasDiff = true
+      diffPx.push(rA -% rB)
+      diffPx.push(gA -% gB)
+      diffPx.push(bA -% bB)
+      diffPx.push(255u8)
+    } else if (aA != aB) {
+      hasDiff = true
+      diffPx.push(255u8)
+      diffPx.push(255u8)
+      diffPx.push(255u8)
+      diffPx.push(aA -% aB)
+    } else {
+      diffPx.push(0u8); diffPx.push(0u8); diffPx.push(0u8); diffPx.push(0u8)
+    }
+  }
+
+  if (!hasDiff) { return 0i32 }
+
+  // Allocate diff bitmap guaranteed at handle >= 1 (never colliding with 0 = identical)
+  val fresh = VmBitmapData(true, wa, ha, true, diffPx, true, 0u16)
+  for (i in 1u64 until heap.bitmapDatas.len) {
+    if (!heap.bitmapDatas[i].alive) {
+      heap.bitmapDatas[i] = fresh
+      return i.truncU32().truncI32()
+    }
+  }
+  val id = heap.bitmapDatas.len.truncU32()
+  heap.bitmapDatas.push(fresh)
+  id.truncI32()
+}
+
+private fun bmpOpsLfsrMask(bits: U32): U32 {
+  if (bits <= 1u32) { return 0x1u32 }
+  if (bits == 2u32) { return 0x3u32 }
+  if (bits == 3u32) { return 0x6u32 }
+  if (bits == 4u32) { return 0xCu32 }
+  if (bits == 5u32) { return 0x14u32 }
+  if (bits == 6u32) { return 0x30u32 }
+  if (bits == 7u32) { return 0x60u32 }
+  if (bits == 8u32) { return 0xB8u32 }
+  if (bits == 9u32) { return 0x110u32 }
+  if (bits == 10u32) { return 0x240u32 }
+  if (bits == 11u32) { return 0x500u32 }
+  if (bits == 12u32) { return 0xE08u32 }
+  if (bits == 13u32) { return 0x1C80u32 }
+  if (bits == 14u32) { return 0x3802u32 }
+  if (bits == 15u32) { return 0x6000u32 }
+  if (bits == 16u32) { return 0xB400u32 }
+  if (bits == 17u32) { return 0x12000u32 }
+  if (bits == 18u32) { return 0x20400u32 }
+  if (bits == 19u32) { return 0x72000u32 }
+  if (bits == 20u32) { return 0x90000u32 }
+  if (bits == 21u32) { return 0x140000u32 }
+  if (bits == 22u32) { return 0x300000u32 }
+  if (bits == 23u32) { return 0x420000u32 }
+  0xE10000u32
+}
+
+// Deterministic Galois LFSR pixel dissolve returning the next LFSR seed.
+// When `dstId == srcId`, fills dissolved pixels with `fillArgb`; otherwise
+// copies them from `srcId`.
+fun vmBmpPixelDissolve(
+  heap: &mut VmHeap,
+  dstId: U32,
+  srcId: U32,
+  sx: I32,
+  sy: I32,
+  sw: I32,
+  sh: I32,
+  dx: I32,
+  dy: I32,
+  seed: I32,
+  numPixels: U32,
+  fillArgb: U32
+): U32 {
+  if (!bmpOpsValid(heap, dstId) || !bmpOpsValid(heap, srcId)) { return 0u32 }
+  val su = srcId.toU64()
+  val du = dstId.toU64()
+  val clip = bmpOpsClipCopy(
+    heap.bitmapDatas[su].width.truncI32(), heap.bitmapDatas[su].height.truncI32(),
+    heap.bitmapDatas[du].width.truncI32(), heap.bitmapDatas[du].height.truncI32(),
+    sx, sy, sw, sh, dx, dy
+  )
+  if (clip.w <= 0i32 || clip.h <= 0i32) { return 0u32 }
+  if (numPixels == 0u32) { return seed.truncU32() }
+
+  val cwU = clip.w.truncU32()
+  val chU = clip.h.truncU32()
+  val total = cwU * chU
+  val dstTrans = heap.bitmapDatas[du].transparent
+  val dstW64 = heap.bitmapDatas[du].width.toU64()
+  val dx64 = bmpOpsI32ToU64(clip.dx)
+  val dy64 = bmpOpsI32ToU64(clip.dy)
+  val isSelf = dstId == srcId
+
+  val fr = ((fillArgb >> 16u32) & 0xFFu32).truncU8()
+  val fg = ((fillArgb >> 8u32) & 0xFFu32).truncU8()
+  val fb = (fillArgb & 0xFFu32).truncU8()
+  val fa = if (dstTrans) { ((fillArgb >> 24u32) & 0xFFu32).truncU8() } else { 255u8 }
+
+  val snap = if (isSelf) { Buf<U8>() } else { bmpOpsSnapshotRect(heap, su, clip.sx, clip.sy, clip.w, clip.h) }
+
+  var bits = 1u32
+  while (bits < 24u32 && ((1u32 << bits) - 1u32) < total) decreases (24u32 - bits) {
+    bits = bits + 1u32
+  }
+  val stateMask = (1u32 << bits) - 1u32
+  val lfsrTap = bmpOpsLfsrMask(bits)
+  var st = seed.truncU32() & stateMask
+  if (st == 0u32) { st = 1u32 }
+
+  val target = if (numPixels > total) { total } else { numPixels }
+  val maxSteps = (1u32 << bits) + target + 2u32
+
+  var dstPx = heap.bitmapDatas[du].pixels.share()
+  val stub = heap.bitmapDatas[du].share().copy(pixels = Buf<U8>())
+  heap.bitmapDatas[du] = stub
+
+  val cw64 = cwU.toU64()
+  var done = 0u32
+  var steps = 0u32
+  while (done < target && steps < maxSteps) decreases (maxSteps - steps) {
+    steps = steps + 1u32
+    if (st >= 1u32 && st <= total) {
+      val idx = st - 1u32
+      val lx = (idx % cwU).toU64()
+      val ly = (idx / cwU).toU64()
+      val dOff = ((dy64 + ly) * dstW64 + (dx64 + lx)) * 4u64
+      if (isSelf) {
+        dstPx[dOff] = fr
+        dstPx[dOff + 1u64] = fg
+        dstPx[dOff + 2u64] = fb
+        dstPx[dOff + 3u64] = fa
+      } else {
+        val so = (ly * cw64 + lx) * 4u64
+        dstPx[dOff] = snap[so]
+        dstPx[dOff + 1u64] = snap[so + 1u64]
+        dstPx[dOff + 2u64] = snap[so + 2u64]
+        dstPx[dOff + 3u64] = if (dstTrans) { snap[so + 3u64] } else { 255u8 }
+      }
+      done = done + 1u32
+    }
+    val lsb = st & 1u32
+    st = st >> 1u32
+    if (lsb != 0u32) { st = st ^ lfsrTap }
+    if (st == 0u32) { st = 1u32 }
+  }
+
+  val restored = heap.bitmapDatas[du].share().copy(pixels = dstPx, dirty = true)
+  heap.bitmapDatas[du] = restored
+  st
+}

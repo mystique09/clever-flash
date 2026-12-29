@@ -1,0 +1,812 @@
+package clever_flash
+
+import self.core.*
+import std.math.*
+
+// ============================================================================
+// CleverFlash — Complete Flash 3D Math (`flash.geom.*` 3D)
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Implements:
+//   - `Vec3d` (`flash.geom.Vector3D`)
+//   - `Mat3d` (`flash.geom.Matrix3D`, 16 column-major F64 elements)
+//   - `PerspectiveProj` (`flash.geom.PerspectiveProjection`)
+//   - `Utils3D` (`utils3dProjectVector`, `utils3dProjectVectors`)
+// ============================================================================
+
+const ORIENT_EULER_ANGLES: U8 = 0u8
+const ORIENT_AXIS_ANGLE: U8   = 1u8
+const ORIENT_QUATERNION: U8   = 2u8
+
+const G3D_DEG_TO_RAD: F64 = 0.017453292519943295f64
+const G3D_RAD_TO_DEG: F64 = 57.29577951308232f64
+
+// ---- 1. Vector3D (`Vec3d`) -------------------------------------------------
+
+data Vec3d(
+  val x: F64,
+  val y: F64,
+  val z: F64,
+  val w: F64
+)
+
+fun vec3Zero(): Vec3d = Vec3d(0.0f64, 0.0f64, 0.0f64, 0.0f64)
+fun vec3XAxis(): Vec3d = Vec3d(1.0f64, 0.0f64, 0.0f64, 0.0f64)
+fun vec3YAxis(): Vec3d = Vec3d(0.0f64, 1.0f64, 0.0f64, 0.0f64)
+fun vec3ZAxis(): Vec3d = Vec3d(0.0f64, 0.0f64, 1.0f64, 0.0f64)
+
+fun vec3Add(a: Vec3d, b: Vec3d): Vec3d =
+  Vec3d(a.x + b.x, a.y + b.y, a.z + b.z, 0.0f64)
+
+fun vec3Sub(a: Vec3d, b: Vec3d): Vec3d =
+  Vec3d(a.x - b.x, a.y - b.y, a.z - b.z, 0.0f64)
+
+fun vec3Scale(v: Vec3d, s: F64): Vec3d =
+  Vec3d(v.x * s, v.y * s, v.z * s, v.w)
+
+fun vec3Dot(a: Vec3d, b: Vec3d): F64 =
+  a.x * b.x + a.y * b.y + a.z * b.z
+
+// Flash `Vector3D.crossProduct`: returns perpendicular vector with `w = 1.0`.
+fun vec3Cross(a: Vec3d, b: Vec3d): Vec3d =
+  Vec3d(
+    a.y * b.z - a.z * b.y,
+    a.z * b.x - a.x * b.z,
+    a.x * b.y - a.y * b.x,
+    1.0f64
+  )
+
+fun vec3LengthSq(v: Vec3d): F64 =
+  v.x * v.x + v.y * v.y + v.z * v.z
+
+fun vec3Length(v: Vec3d): F64 =
+  vec3LengthSq(v).sqrt()
+
+fun vec3Normalize(v: Vec3d): Vec3d {
+  val len = vec3Length(v)
+  if (len == 0.0f64 || f64IsNaN(len)) {
+    return Vec3d(0.0f64, 0.0f64, 0.0f64, v.w)
+  }
+  val inv = 1.0f64 / len
+  Vec3d(v.x * inv, v.y * inv, v.z * inv, v.w)
+}
+
+fun vec3Negate(v: Vec3d): Vec3d =
+  Vec3d(0.0f64 - v.x, 0.0f64 - v.y, 0.0f64 - v.z, v.w)
+
+fun vec3Project(v: Vec3d): Vec3d {
+  if (v.w == 0.0f64) { return v }
+  val invW = 1.0f64 / v.w
+  Vec3d(v.x * invW, v.y * invW, v.z * invW, v.w)
+}
+
+fun vec3Distance(a: Vec3d, b: Vec3d): F64 {
+  val dx = a.x - b.x
+  val dy = a.y - b.y
+  val dz = a.z - b.z
+  (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+// Numerically stable angle in radians in `[0, pi]` via `atan2(|a x b|, a . b)`.
+fun vec3AngleBetween(a: Vec3d, b: Vec3d): F64 {
+  val la = vec3Length(a)
+  val lb = vec3Length(b)
+  if (la == 0.0f64 || lb == 0.0f64) { return 0.0f64 }
+  val cr = vec3Cross(a, b)
+  val sinMag = vec3Length(cr)
+  val dotVal = vec3Dot(a, b)
+  sinMag.atan2(dotVal)
+}
+
+fun vec3Equals(a: Vec3d, b: Vec3d, allFour: Bool): Bool =
+  a.x == b.x && a.y == b.y && a.z == b.z && (!allFour || a.w == b.w)
+
+fun vec3NearEquals(a: Vec3d, b: Vec3d, tolerance: F64, allFour: Bool): Bool =
+  (a.x - b.x).fabs() <= tolerance &&
+  (a.y - b.y).fabs() <= tolerance &&
+  (a.z - b.z).fabs() <= tolerance &&
+  (!allFour || (a.w - b.w).fabs() <= tolerance)
+
+// ---- 2. Matrix3D (`Mat3d`, 16 Column-Major Elements) -----------------------
+//
+// Column-major storage matching Flash `Matrix3D.rawData`:
+//   Col 0: m[0],  m[1],  m[2],  m[3]
+//   Col 1: m[4],  m[5],  m[6],  m[7]
+//   Col 2: m[8],  m[9],  m[10], m[11]
+//   Col 3: m[12], m[13], m[14], m[15]   (translation = m[12], m[13], m[14])
+
+data Mat3d(val m: Buf<F64>)
+
+data Mat3dInvertResult(val ok: Bool, val mat: Mat3d)
+
+data Mat3dDecomp(val pos: Vec3d, val rot: Vec3d, val scl: Vec3d)
+
+private fun g3dGet(m: &Mat3d, idx: U64): F64 {
+  if (idx < m.m.len) { return m.m[idx] }
+  if (idx == 0u64 || idx == 5u64 || idx == 10u64 || idx == 15u64) { 1.0f64 } else { 0.0f64 }
+}
+
+private fun g3dClampF64(v: F64, lo: F64, hi: F64): F64 =
+  if (v < lo) { lo } else if (v > hi) { hi } else { v }
+
+fun mat3dIdentity(): Mat3d {
+  var b = Buf<F64>.withCapacity(16u64)
+  b.push(1.0f64); b.push(0.0f64); b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(1.0f64); b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(0.0f64); b.push(1.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(0.0f64); b.push(0.0f64); b.push(1.0f64)
+  Mat3d(b)
+}
+
+fun mat3dFromRaw(raw: &Buf<F64>): Mat3d {
+  var b = Buf<F64>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) {
+    if (i < raw.len) {
+      b.push(raw[i])
+    } else if (i == 0u64 || i == 5u64 || i == 10u64 || i == 15u64) {
+      b.push(1.0f64)
+    } else {
+      b.push(0.0f64)
+    }
+  }
+  Mat3d(b)
+}
+
+fun mat3dClone(m: &Mat3d): Mat3d {
+  var b = Buf<F64>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) {
+    b.push(g3dGet(m, i))
+  }
+  Mat3d(b)
+}
+
+fun mat3dPosition(m: &Mat3d): Vec3d =
+  Vec3d(g3dGet(m, 12u64), g3dGet(m, 13u64), g3dGet(m, 14u64), 0.0f64)
+
+fun mat3dSetPosition(m: &Mat3d, pos: Vec3d): Mat3d {
+  var b = Buf<F64>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) { b.push(g3dGet(m, i)) }
+  b[12u64] = pos.x
+  b[13u64] = pos.y
+  b[14u64] = pos.z
+  Mat3d(b)
+}
+
+fun mat3dTranspose(m: &Mat3d): Mat3d {
+  var b = Buf<F64>.withCapacity(16u64)
+  for (col in 0u64 until 4u64) {
+    for (row in 0u64 until 4u64) {
+      b.push(g3dGet(m, row * 4u64 + col))
+    }
+  }
+  Mat3d(b)
+}
+
+fun mat3dDeterminant(m: &Mat3d): F64 {
+  val a00 = g3dGet(m, 0u64);  val a01 = g3dGet(m, 4u64);  val a02 = g3dGet(m, 8u64);  val a03 = g3dGet(m, 12u64)
+  val a10 = g3dGet(m, 1u64);  val a11 = g3dGet(m, 5u64);  val a12 = g3dGet(m, 9u64);  val a13 = g3dGet(m, 13u64)
+  val a20 = g3dGet(m, 2u64);  val a21 = g3dGet(m, 6u64);  val a22 = g3dGet(m, 10u64); val a23 = g3dGet(m, 14u64)
+  val a30 = g3dGet(m, 3u64);  val a31 = g3dGet(m, 7u64);  val a32 = g3dGet(m, 11u64); val a33 = g3dGet(m, 15u64)
+
+  val s0 = a00 * a11 - a10 * a01
+  val s1 = a00 * a12 - a10 * a02
+  val s2 = a00 * a13 - a10 * a03
+  val s3 = a01 * a12 - a11 * a02
+  val s4 = a01 * a13 - a11 * a03
+  val s5 = a02 * a13 - a12 * a03
+
+  val c5 = a22 * a33 - a32 * a23
+  val c4 = a21 * a33 - a31 * a23
+  val c3 = a21 * a32 - a31 * a22
+  val c2 = a20 * a33 - a30 * a23
+  val c1 = a20 * a32 - a30 * a22
+  val c0 = a20 * a31 - a30 * a21
+
+  s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+}
+
+// Full 4x4 cofactor/adjugate inversion returning `(ok, invMat)`.
+fun mat3dInvert(m: &Mat3d): Mat3dInvertResult {
+  val a00 = g3dGet(m, 0u64);  val a01 = g3dGet(m, 4u64);  val a02 = g3dGet(m, 8u64);  val a03 = g3dGet(m, 12u64)
+  val a10 = g3dGet(m, 1u64);  val a11 = g3dGet(m, 5u64);  val a12 = g3dGet(m, 9u64);  val a13 = g3dGet(m, 13u64)
+  val a20 = g3dGet(m, 2u64);  val a21 = g3dGet(m, 6u64);  val a22 = g3dGet(m, 10u64); val a23 = g3dGet(m, 14u64)
+  val a30 = g3dGet(m, 3u64);  val a31 = g3dGet(m, 7u64);  val a32 = g3dGet(m, 11u64); val a33 = g3dGet(m, 15u64)
+
+  val s0 = a00 * a11 - a10 * a01
+  val s1 = a00 * a12 - a10 * a02
+  val s2 = a00 * a13 - a10 * a03
+  val s3 = a01 * a12 - a11 * a02
+  val s4 = a01 * a13 - a11 * a03
+  val s5 = a02 * a13 - a12 * a03
+
+  val c5 = a22 * a33 - a32 * a23
+  val c4 = a21 * a33 - a31 * a23
+  val c3 = a21 * a32 - a31 * a22
+  val c2 = a20 * a33 - a30 * a23
+  val c1 = a20 * a32 - a30 * a22
+  val c0 = a20 * a31 - a30 * a21
+
+  val det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+  if (det.fabs() < 1.0e-15f64 || f64IsNaN(det)) {
+    return Mat3dInvertResult(false, mat3dClone(m))
+  }
+  val inv = 1.0f64 / det
+
+  var b = Buf<F64>.withCapacity(16u64)
+  // Column 0 of inv (b00, b10, b20, b30)
+  b.push((a11 * c5 - a12 * c4 + a13 * c3) * inv)
+  b.push(((0.0f64 - a10) * c5 + a12 * c2 - a13 * c1) * inv)
+  b.push((a10 * c4 - a11 * c2 + a13 * c0) * inv)
+  b.push(((0.0f64 - a10) * c3 + a11 * c1 - a12 * c0) * inv)
+
+  // Column 1 of inv (b01, b11, b21, b31)
+  b.push(((0.0f64 - a01) * c5 + a02 * c4 - a03 * c3) * inv)
+  b.push((a00 * c5 - a02 * c2 + a03 * c1) * inv)
+  b.push(((0.0f64 - a00) * c4 + a01 * c2 - a03 * c0) * inv)
+  b.push((a00 * c3 - a01 * c1 + a02 * c0) * inv)
+
+  // Column 2 of inv (b02, b12, b22, b32)
+  b.push((a31 * s5 - a32 * s4 + a33 * s3) * inv)
+  b.push(((0.0f64 - a30) * s5 + a32 * s2 - a33 * s1) * inv)
+  b.push((a30 * s4 - a31 * s2 + a33 * s0) * inv)
+  b.push(((0.0f64 - a30) * s3 + a31 * s1 - a32 * s0) * inv)
+
+  // Column 3 of inv (b03, b13, b23, b33)
+  b.push(((0.0f64 - a21) * s5 + a22 * s4 - a23 * s3) * inv)
+  b.push((a20 * s5 - a22 * s2 + a23 * s1) * inv)
+  b.push(((0.0f64 - a20) * s4 + a21 * s2 - a23 * s0) * inv)
+  b.push((a20 * s3 - a21 * s1 + a22 * s0) * inv)
+
+  Mat3dInvertResult(true, Mat3d(b))
+}
+
+// Standard algebraic column-major matrix product `C = A * B`.
+fun mat3dMul(a: &Mat3d, b: &Mat3d): Mat3d {
+  var out = Buf<F64>.withCapacity(16u64)
+  for (col in 0u64 until 4u64) {
+    for (row in 0u64 until 4u64) {
+      val s = g3dGet(a, row) * g3dGet(b, col * 4u64) +
+              g3dGet(a, 4u64 + row) * g3dGet(b, col * 4u64 + 1u64) +
+              g3dGet(a, 8u64 + row) * g3dGet(b, col * 4u64 + 2u64) +
+              g3dGet(a, 12u64 + row) * g3dGet(b, col * 4u64 + 3u64)
+      out.push(s)
+    }
+  }
+  Mat3d(out)
+}
+
+// Flash `cur.append(lhs)` = `lhs * cur` (applies `cur` first, then `lhs`).
+fun mat3dAppend(cur: &Mat3d, lhs: &Mat3d): Mat3d = mat3dMul(lhs, cur)
+
+// Flash `cur.prepend(rhs)` = `cur * rhs` (applies `rhs` first, then `cur`).
+fun mat3dPrepend(cur: &Mat3d, rhs: &Mat3d): Mat3d = mat3dMul(cur, rhs)
+
+fun mat3dTranslation(tx: F64, ty: F64, tz: F64): Mat3d {
+  var b = Buf<F64>.withCapacity(16u64)
+  b.push(1.0f64); b.push(0.0f64); b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(1.0f64); b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(0.0f64); b.push(1.0f64); b.push(0.0f64)
+  b.push(tx);     b.push(ty);     b.push(tz);     b.push(1.0f64)
+  Mat3d(b)
+}
+
+fun mat3dScale(sx: F64, sy: F64, sz: F64): Mat3d {
+  var b = Buf<F64>.withCapacity(16u64)
+  b.push(sx);     b.push(0.0f64); b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(sy);     b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(0.0f64); b.push(sz);     b.push(0.0f64)
+  b.push(0.0f64); b.push(0.0f64); b.push(0.0f64); b.push(1.0f64)
+  Mat3d(b)
+}
+
+private fun g3dRotationAxisRad(angleRad: F64, axis: Vec3d): Mat3d {
+  val len = vec3Length(axis)
+  if (len < 1.0e-12f64) { return mat3dIdentity() }
+  val ax = axis.x / len
+  val ay = axis.y / len
+  val az = axis.z / len
+  val co = angleRad.cos()
+  val si = angleRad.sin()
+  val t = 1.0f64 - co
+
+  var b = Buf<F64>.withCapacity(16u64)
+  // Col 0
+  b.push(t * ax * ax + co)
+  b.push(t * ax * ay + si * az)
+  b.push(t * ax * az - si * ay)
+  b.push(0.0f64)
+  // Col 1
+  b.push(t * ax * ay - si * az)
+  b.push(t * ay * ay + co)
+  b.push(t * ay * az + si * ax)
+  b.push(0.0f64)
+  // Col 2
+  b.push(t * ax * az + si * ay)
+  b.push(t * ay * az - si * ax)
+  b.push(t * az * az + co)
+  b.push(0.0f64)
+  // Col 3
+  b.push(0.0f64); b.push(0.0f64); b.push(0.0f64); b.push(1.0f64)
+  Mat3d(b)
+}
+
+// Rotation by `angleDeg` degrees around `axis`, optionally pivoted at `pivot`.
+fun mat3dRotationAxis(angleDeg: F64, axis: Vec3d, pivot: Vec3d): Mat3d {
+  val rot = g3dRotationAxisRad(angleDeg * G3D_DEG_TO_RAD, axis)
+  if (pivot.x == 0.0f64 && pivot.y == 0.0f64 && pivot.z == 0.0f64) {
+    return rot
+  }
+  val tNeg = mat3dTranslation(0.0f64 - pivot.x, 0.0f64 - pivot.y, 0.0f64 - pivot.z)
+  val tPos = mat3dTranslation(pivot.x, pivot.y, pivot.z)
+  val tmp = mat3dMul(rot, tNeg)
+  mat3dMul(tPos, tmp)
+}
+
+fun mat3dAppendTranslation(m: &Mat3d, tx: F64, ty: F64, tz: F64): Mat3d {
+  val t = mat3dTranslation(tx, ty, tz)
+  mat3dMul(t, m)
+}
+
+fun mat3dPrependTranslation(m: &Mat3d, tx: F64, ty: F64, tz: F64): Mat3d {
+  val t = mat3dTranslation(tx, ty, tz)
+  mat3dMul(m, t)
+}
+
+fun mat3dAppendScale(m: &Mat3d, sx: F64, sy: F64, sz: F64): Mat3d {
+  val s = mat3dScale(sx, sy, sz)
+  mat3dMul(s, m)
+}
+
+fun mat3dPrependScale(m: &Mat3d, sx: F64, sy: F64, sz: F64): Mat3d {
+  val s = mat3dScale(sx, sy, sz)
+  mat3dMul(m, s)
+}
+
+fun mat3dAppendRotation(m: &Mat3d, angleDeg: F64, axis: Vec3d, pivot: Vec3d): Mat3d {
+  val r = mat3dRotationAxis(angleDeg, axis, pivot)
+  mat3dMul(r, m)
+}
+
+fun mat3dPrependRotation(m: &Mat3d, angleDeg: F64, axis: Vec3d, pivot: Vec3d): Mat3d {
+  val r = mat3dRotationAxis(angleDeg, axis, pivot)
+  mat3dMul(m, r)
+}
+
+// Flash `Matrix3D.transformVector(v)`: treats input as `(v.x, v.y, v.z, 1.0)`.
+fun mat3dTransformVector(m: &Mat3d, v: Vec3d): Vec3d {
+  val ox = g3dGet(m, 0u64) * v.x + g3dGet(m, 4u64) * v.y + g3dGet(m, 8u64) * v.z  + g3dGet(m, 12u64)
+  val oy = g3dGet(m, 1u64) * v.x + g3dGet(m, 5u64) * v.y + g3dGet(m, 9u64) * v.z  + g3dGet(m, 13u64)
+  val oz = g3dGet(m, 2u64) * v.x + g3dGet(m, 6u64) * v.y + g3dGet(m, 10u64) * v.z + g3dGet(m, 14u64)
+  val ow = g3dGet(m, 3u64) * v.x + g3dGet(m, 7u64) * v.y + g3dGet(m, 11u64) * v.z + g3dGet(m, 15u64)
+  Vec3d(ox, oy, oz, ow)
+}
+
+// Flash `Matrix3D.deltaTransformVector(v)`: ignores translation (treats `v.w = 0`).
+fun mat3dDeltaTransformVector(m: &Mat3d, v: Vec3d): Vec3d {
+  val ox = g3dGet(m, 0u64) * v.x + g3dGet(m, 4u64) * v.y + g3dGet(m, 8u64) * v.z
+  val oy = g3dGet(m, 1u64) * v.x + g3dGet(m, 5u64) * v.y + g3dGet(m, 9u64) * v.z
+  val oz = g3dGet(m, 2u64) * v.x + g3dGet(m, 6u64) * v.y + g3dGet(m, 10u64) * v.z
+  val ow = g3dGet(m, 3u64) * v.x + g3dGet(m, 7u64) * v.y + g3dGet(m, 11u64) * v.z
+  Vec3d(ox, oy, oz, ow)
+}
+
+// ---- 3. Decompose, Recompose, PointAt, Interpolate & Projection ------------
+
+// Converts a 3x3 orthogonal rotation matrix (`r00..r22`, row-major notation)
+// to a unit quaternion `Vec3d(qx, qy, qz, qw)` via Shepperd's method.
+private fun g3dRotMatToQuat(
+  r00: F64, r01: F64, r02: F64,
+  r10: F64, r11: F64, r12: F64,
+  r20: F64, r21: F64, r22: F64
+): Vec3d {
+  val trace = r00 + r11 + r22
+  var qx = 0.0f64
+  var qy = 0.0f64
+  var qz = 0.0f64
+  var qw = 1.0f64
+  if (trace > 0.0f64) {
+    val s = 2.0f64 * (trace + 1.0f64).sqrt()
+    val invS = 1.0f64 / s
+    qw = 0.25f64 * s
+    qx = (r21 - r12) * invS
+    qy = (r02 - r20) * invS
+    qz = (r10 - r01) * invS
+  } else if (r00 > r11 && r00 > r22) {
+    val s = 2.0f64 * (1.0f64 + r00 - r11 - r22).sqrt()
+    val invS = 1.0f64 / s
+    qw = (r21 - r12) * invS
+    qx = 0.25f64 * s
+    qy = (r01 + r10) * invS
+    qz = (r02 + r20) * invS
+  } else if (r11 > r22) {
+    val s = 2.0f64 * (1.0f64 + r11 - r00 - r22).sqrt()
+    val invS = 1.0f64 / s
+    qw = (r02 - r20) * invS
+    qx = (r01 + r10) * invS
+    qy = 0.25f64 * s
+    qz = (r12 + r21) * invS
+  } else {
+    val s = 2.0f64 * (1.0f64 + r22 - r00 - r11).sqrt()
+    val invS = 1.0f64 / s
+    qw = (r10 - r01) * invS
+    qx = (r02 + r20) * invS
+    qy = (r12 + r21) * invS
+    qz = 0.25f64 * s
+  }
+  val norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt()
+  if (norm < 1.0e-15f64) {
+    return Vec3d(0.0f64, 0.0f64, 0.0f64, 1.0f64)
+  }
+  val invN = 1.0f64 / norm
+  Vec3d(qx * invN, qy * invN, qz * invN, qw * invN)
+}
+
+private fun g3dQuatToMat3d(q: Vec3d): Mat3d {
+  val norm = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+  if (norm < 1.0e-15f64) { return mat3dIdentity() }
+  val invN = 1.0f64 / norm
+  val x = q.x * invN
+  val y = q.y * invN
+  val z = q.z * invN
+  val w = q.w * invN
+
+  val xx = x * x; val yy = y * y; val zz = z * z
+  val xy = x * y; val xz = x * z; val yz = y * z
+  val wx = w * x; val wy = w * y; val wz = w * z
+
+  var b = Buf<F64>.withCapacity(16u64)
+  // Col 0
+  b.push(1.0f64 - 2.0f64 * (yy + zz))
+  b.push(2.0f64 * (xy + wz))
+  b.push(2.0f64 * (xz - wy))
+  b.push(0.0f64)
+  // Col 1
+  b.push(2.0f64 * (xy - wz))
+  b.push(1.0f64 - 2.0f64 * (xx + zz))
+  b.push(2.0f64 * (yz + wx))
+  b.push(0.0f64)
+  // Col 2
+  b.push(2.0f64 * (xz + wy))
+  b.push(2.0f64 * (yz - wx))
+  b.push(1.0f64 - 2.0f64 * (xx + yy))
+  b.push(0.0f64)
+  // Col 3
+  b.push(0.0f64); b.push(0.0f64); b.push(0.0f64); b.push(1.0f64)
+  Mat3d(b)
+}
+
+// Decomposes `m` into `(pos, rot, scl)` under `ORIENT_EULER_ANGLES (0)`,
+// `ORIENT_AXIS_ANGLE (1)`, or `ORIENT_QUATERNION (2)`.
+fun mat3dDecompose(m: &Mat3d, orientationStyle: U8): Mat3dDecomp {
+  val pos = Vec3d(g3dGet(m, 12u64), g3dGet(m, 13u64), g3dGet(m, 14u64), 0.0f64)
+
+  val c0x = g3dGet(m, 0u64); val c0y = g3dGet(m, 1u64); val c0z = g3dGet(m, 2u64)
+  val c1x = g3dGet(m, 4u64); val c1y = g3dGet(m, 5u64); val c1z = g3dGet(m, 6u64)
+  val c2x = g3dGet(m, 8u64); val c2y = g3dGet(m, 9u64); val c2z = g3dGet(m, 10u64)
+
+  var sx = (c0x * c0x + c0y * c0y + c0z * c0z).sqrt()
+  var sy = (c1x * c1x + c1y * c1y + c1z * c1z).sqrt()
+  var sz = (c2x * c2x + c2y * c2y + c2z * c2z).sqrt()
+
+  // Handle reflection (negative 3x3 determinant) by flipping `sz` so R stays in SO(3)
+  val det3 = c0x * (c1y * c2z - c1z * c2y) -
+             c1x * (c0y * c2z - c0z * c2y) +
+             c2x * (c0y * c1z - c0z * c1y)
+  if (det3 < 0.0f64) {
+    sz = 0.0f64 - sz
+  }
+
+  val r00 = if (sx != 0.0f64) { c0x / sx } else { 1.0f64 }
+  val r10 = if (sx != 0.0f64) { c0y / sx } else { 0.0f64 }
+  val r20 = if (sx != 0.0f64) { c0z / sx } else { 0.0f64 }
+
+  val r01 = if (sy != 0.0f64) { c1x / sy } else { 0.0f64 }
+  val r11 = if (sy != 0.0f64) { c1y / sy } else { 1.0f64 }
+  val r21 = if (sy != 0.0f64) { c1z / sy } else { 0.0f64 }
+
+  val r02 = if (sz != 0.0f64) { c2x / sz } else { 0.0f64 }
+  val r12 = if (sz != 0.0f64) { c2y / sz } else { 0.0f64 }
+  val r22 = if (sz != 0.0f64) { c2z / sz } else { 1.0f64 }
+
+  val scl = Vec3d(sx, sy, sz, 0.0f64)
+
+  if (orientationStyle == ORIENT_QUATERNION) {
+    val q = g3dRotMatToQuat(r00, r01, r02, r10, r11, r12, r20, r21, r22)
+    return Mat3dDecomp(pos, q, scl)
+  }
+
+  if (orientationStyle == ORIENT_AXIS_ANGLE) {
+    var q = g3dRotMatToQuat(r00, r01, r02, r10, r11, r12, r20, r21, r22)
+    if (q.w < 0.0f64) {
+      q = Vec3d(0.0f64 - q.x, 0.0f64 - q.y, 0.0f64 - q.z, 0.0f64 - q.w)
+    }
+    val s = (q.x * q.x + q.y * q.y + q.z * q.z).sqrt()
+    val angle = 2.0f64 * s.atan2(q.w)
+    if (s < 1.0e-12f64) {
+      return Mat3dDecomp(pos, Vec3d(0.0f64, 0.0f64, 1.0f64, 0.0f64), scl)
+    }
+    return Mat3dDecomp(pos, Vec3d(q.x / s, q.y / s, q.z / s, angle), scl)
+  }
+
+  // ORIENT_EULER_ANGLES: R = Rz(rz) * Ry(ry) * Rx(rx) (radians)
+  val sinY = g3dClampF64(0.0f64 - r20, -1.0f64, 1.0f64)
+  val ry = vmMathAsin(sinY)
+  var rx = 0.0f64
+  var rz = 0.0f64
+  if (r20.fabs() < 0.9999999f64) {
+    rx = r21.atan2(r22)
+    rz = r10.atan2(r00)
+  } else if (r20 < 0.0f64) {
+    // ry == +pi/2
+    rz = 0.0f64
+    rx = r01.atan2(r11)
+  } else {
+    // ry == -pi/2
+    rz = 0.0f64
+    rx = (0.0f64 - r01).atan2(r11)
+  }
+  Mat3dDecomp(pos, Vec3d(rx, ry, rz, 0.0f64), scl)
+}
+
+// Recomposes `M = T(pos) * R(rot) * S(scl)` under `orientationStyle`.
+fun mat3dRecompose(pos: Vec3d, rot: Vec3d, scl: Vec3d, orientationStyle: U8): Mat3d {
+  var rMat = mat3dIdentity()
+  if (orientationStyle == ORIENT_QUATERNION) {
+    rMat = g3dQuatToMat3d(rot)
+  } else if (orientationStyle == ORIENT_AXIS_ANGLE) {
+    rMat = g3dRotationAxisRad(rot.w, rot)
+  } else {
+    // ORIENT_EULER_ANGLES: R = Rz(rot.z) * Ry(rot.y) * Rx(rot.x)
+    val cx = rot.x.cos(); val sx = rot.x.sin()
+    val cy = rot.y.cos(); val sy = rot.y.sin()
+    val cz = rot.z.cos(); val sz = rot.z.sin()
+    var rb = Buf<F64>.withCapacity(16u64)
+    // Col 0
+    rb.push(cz * cy)
+    rb.push(sz * cy)
+    rb.push(0.0f64 - sy)
+    rb.push(0.0f64)
+    // Col 1
+    rb.push(cz * sy * sx - sz * cx)
+    rb.push(sz * sy * sx + cz * cx)
+    rb.push(cy * sx)
+    rb.push(0.0f64)
+    // Col 2
+    rb.push(cz * sy * cx + sz * sx)
+    rb.push(sz * sy * cx - cz * sx)
+    rb.push(cy * cx)
+    rb.push(0.0f64)
+    // Col 3
+    rb.push(0.0f64); rb.push(0.0f64); rb.push(0.0f64); rb.push(1.0f64)
+    rMat = Mat3d(rb)
+  }
+
+  var b = Buf<F64>.withCapacity(16u64)
+  // Col 0 scaled by scl.x
+  b.push(g3dGet(rMat, 0u64) * scl.x)
+  b.push(g3dGet(rMat, 1u64) * scl.x)
+  b.push(g3dGet(rMat, 2u64) * scl.x)
+  b.push(0.0f64)
+  // Col 1 scaled by scl.y
+  b.push(g3dGet(rMat, 4u64) * scl.y)
+  b.push(g3dGet(rMat, 5u64) * scl.y)
+  b.push(g3dGet(rMat, 6u64) * scl.y)
+  b.push(0.0f64)
+  // Col 2 scaled by scl.z
+  b.push(g3dGet(rMat, 8u64) * scl.z)
+  b.push(g3dGet(rMat, 9u64) * scl.z)
+  b.push(g3dGet(rMat, 10u64) * scl.z)
+  b.push(0.0f64)
+  // Col 3 = pos
+  b.push(pos.x); b.push(pos.y); b.push(pos.z); b.push(1.0f64)
+  Mat3d(b)
+}
+
+private fun g3dOrthoFrame(fwdIn: Vec3d, upHintIn: Vec3d): Mat3d {
+  val fwd = vec3Normalize(fwdIn)
+  var upHint = vec3Normalize(upHintIn)
+  if (vec3LengthSq(upHint) < 1.0e-12f64 || vec3Dot(fwd, upHint).fabs() > 0.999999f64) {
+    upHint = if (fwd.y.fabs() < 0.9f64) {
+      Vec3d(0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    } else {
+      Vec3d(0.0f64, 0.0f64, -1.0f64, 0.0f64)
+    }
+  }
+  val right = vec3Normalize(vec3Cross(upHint, fwd))
+  val up = vec3Cross(fwd, right)
+  var b = Buf<F64>.withCapacity(16u64)
+  b.push(right.x); b.push(right.y); b.push(right.z); b.push(0.0f64)
+  b.push(up.x);    b.push(up.y);    b.push(up.z);    b.push(0.0f64)
+  b.push(fwd.x);   b.push(fwd.y);   b.push(fwd.z);   b.push(0.0f64)
+  b.push(0.0f64);  b.push(0.0f64);  b.push(0.0f64);  b.push(1.0f64)
+  Mat3d(b)
+}
+
+// Flash `Matrix3D.pointAt(pos, at, up)`: orients `m` at its current translation
+// (preserving its scale) so its local `at` axis points toward world `pos` with
+// world up `up`.
+fun mat3dPointAt(m: &Mat3d, pos: Vec3d, at: Vec3d, up: Vec3d): Mat3d {
+  val eye = mat3dPosition(m)
+  val dir = vec3Sub(pos, eye)
+  if (vec3LengthSq(dir) < 1.0e-15f64) { return mat3dClone(m) }
+
+  val c0 = Vec3d(g3dGet(m, 0u64), g3dGet(m, 1u64), g3dGet(m, 2u64), 0.0f64)
+  val c1 = Vec3d(g3dGet(m, 4u64), g3dGet(m, 5u64), g3dGet(m, 6u64), 0.0f64)
+  val c2 = Vec3d(g3dGet(m, 8u64), g3dGet(m, 9u64), g3dGet(m, 10u64), 0.0f64)
+  val sx = vec3Length(c0)
+  val sy = vec3Length(c1)
+  val sz = vec3Length(c2)
+
+  val wFrame = g3dOrthoFrame(dir, up)
+  val atAxis = if (vec3LengthSq(at) < 1.0e-12f64) { Vec3d(0.0f64, 0.0f64, 1.0f64, 0.0f64) } else { at }
+  val lFrame = g3dOrthoFrame(atAxis, Vec3d(0.0f64, 1.0f64, 0.0f64, 0.0f64))
+  val lTrans = mat3dTranspose(lFrame)
+  val rot = mat3dMul(wFrame, lTrans)
+
+  var b = Buf<F64>.withCapacity(16u64)
+  b.push(g3dGet(rot, 0u64) * sx); b.push(g3dGet(rot, 1u64) * sx); b.push(g3dGet(rot, 2u64) * sx); b.push(0.0f64)
+  b.push(g3dGet(rot, 4u64) * sy); b.push(g3dGet(rot, 5u64) * sy); b.push(g3dGet(rot, 6u64) * sy); b.push(0.0f64)
+  b.push(g3dGet(rot, 8u64) * sz); b.push(g3dGet(rot, 9u64) * sz); b.push(g3dGet(rot, 10u64) * sz); b.push(0.0f64)
+  b.push(eye.x); b.push(eye.y); b.push(eye.z); b.push(1.0f64)
+  Mat3d(b)
+}
+
+// Left-handed camera view matrix looking from `eye` toward `target` with `up`.
+fun mat3dLookAtLH(eye: Vec3d, target: Vec3d, up: Vec3d): Mat3d {
+  val zAxis = vec3Normalize(vec3Sub(target, eye))
+  val xAxis = vec3Normalize(vec3Cross(up, zAxis))
+  val yAxis = vec3Cross(zAxis, xAxis)
+  var b = Buf<F64>.withCapacity(16u64)
+  b.push(xAxis.x); b.push(yAxis.x); b.push(zAxis.x); b.push(0.0f64)
+  b.push(xAxis.y); b.push(yAxis.y); b.push(zAxis.y); b.push(0.0f64)
+  b.push(xAxis.z); b.push(yAxis.z); b.push(zAxis.z); b.push(0.0f64)
+  b.push(0.0f64 - vec3Dot(xAxis, eye))
+  b.push(0.0f64 - vec3Dot(yAxis, eye))
+  b.push(0.0f64 - vec3Dot(zAxis, eye))
+  b.push(1.0f64)
+  Mat3d(b)
+}
+
+private fun g3dSlerpQuat(qa: Vec3d, qbIn: Vec3d, t: F64): Vec3d {
+  var qb = qbIn
+  var dot = qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w
+  if (dot < 0.0f64) {
+    dot = 0.0f64 - dot
+    qb = Vec3d(0.0f64 - qb.x, 0.0f64 - qb.y, 0.0f64 - qb.z, 0.0f64 - qb.w)
+  }
+  if (dot > 0.999999f64) {
+    val rx = qa.x + t * (qb.x - qa.x)
+    val ry = qa.y + t * (qb.y - qa.y)
+    val rz = qa.z + t * (qb.z - qa.z)
+    val rw = qa.w + t * (qb.w - qa.w)
+    val n = (rx * rx + ry * ry + rz * rz + rw * rw).sqrt()
+    if (n < 1.0e-15f64) { return Vec3d(0.0f64, 0.0f64, 0.0f64, 1.0f64) }
+    val inv = 1.0f64 / n
+    return Vec3d(rx * inv, ry * inv, rz * inv, rw * inv)
+  }
+  val theta = vmMathAcos(g3dClampF64(dot, -1.0f64, 1.0f64))
+  val sinT = theta.sin()
+  val w0 = ((1.0f64 - t) * theta).sin() / sinT
+  val w1 = (t * theta).sin() / sinT
+  Vec3d(
+    w0 * qa.x + w1 * qb.x,
+    w0 * qa.y + w1 * qb.y,
+    w0 * qa.z + w1 * qb.z,
+    w0 * qa.w + w1 * qb.w
+  )
+}
+
+// Flash `Matrix3D.interpolate(a, b, percent)`: LERP pos & scale, SLERP rotation.
+fun mat3dInterpolate(a: &Mat3d, b: &Mat3d, percent: F64): Mat3d {
+  val da = mat3dDecompose(a, ORIENT_QUATERNION)
+  val db = mat3dDecompose(b, ORIENT_QUATERNION)
+  val pos = Vec3d(
+    da.pos.x + percent * (db.pos.x - da.pos.x),
+    da.pos.y + percent * (db.pos.y - da.pos.y),
+    da.pos.z + percent * (db.pos.z - da.pos.z),
+    0.0f64
+  )
+  val scl = Vec3d(
+    da.scl.x + percent * (db.scl.x - da.scl.x),
+    da.scl.y + percent * (db.scl.y - da.scl.y),
+    da.scl.z + percent * (db.scl.z - da.scl.z),
+    0.0f64
+  )
+  val rot = g3dSlerpQuat(da.rot, db.rot, percent)
+  mat3dRecompose(pos, rot, scl, ORIENT_QUATERNION)
+}
+
+// Left-handed Stage3D/Direct3D perspective projection (`fovDeg` in degrees,
+// maps `z in [zNear, zFar]` to NDC `z in [0, 1]`).
+fun mat3dPerspectiveFovLH(fovDeg: F64, aspect: F64, zNear: F64, zFar: F64): Mat3d {
+  val halfFov = (fovDeg * G3D_DEG_TO_RAD) * 0.5f64
+  val sn = halfFov.sin()
+  val yScale = if (sn.fabs() < 1.0e-12f64) { 1.0f64 } else { halfFov.cos() / sn }
+  val xScale = if (aspect.fabs() < 1.0e-12f64) { yScale } else { yScale / aspect }
+  val zSpan = if ((zFar - zNear).fabs() < 1.0e-12f64) { 1.0f64 } else { zFar - zNear }
+
+  var b = Buf<F64>.withCapacity(16u64)
+  b.push(xScale); b.push(0.0f64); b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(yScale); b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64); b.push(0.0f64); b.push(zFar / zSpan); b.push(1.0f64)
+  b.push(0.0f64); b.push(0.0f64); b.push((0.0f64 - zNear * zFar) / zSpan); b.push(0.0f64)
+  Mat3d(b)
+}
+
+// ---- 4. PerspectiveProjection (`flash.geom.PerspectiveProjection`) ---------
+
+data PerspectiveProj(
+  val fieldOfView: F64,
+  val focalLength: F64,
+  val projectionCenterX: F64,
+  val projectionCenterY: F64
+)
+
+fun perspProjNew(stageWidth: F64, stageHeight: F64, fovDeg: F64): PerspectiveProj {
+  val fov = g3dClampF64(fovDeg, 0.1f64, 179.9f64)
+  val halfRad = (fov * G3D_DEG_TO_RAD) * 0.5f64
+  val tn = halfRad.tan()
+  val fl = if (tn.fabs() < 1.0e-12f64) { stageWidth * 0.5f64 } else { (stageWidth * 0.5f64) / tn }
+  PerspectiveProj(fov, fl, stageWidth * 0.5f64, stageHeight * 0.5f64)
+}
+
+fun perspProjSetFov(p: PerspectiveProj, fovDeg: F64, stageWidth: F64): PerspectiveProj {
+  val fov = g3dClampF64(fovDeg, 0.1f64, 179.9f64)
+  val halfRad = (fov * G3D_DEG_TO_RAD) * 0.5f64
+  val tn = halfRad.tan()
+  val fl = if (tn.fabs() < 1.0e-12f64) { stageWidth * 0.5f64 } else { (stageWidth * 0.5f64) / tn }
+  PerspectiveProj(fov, fl, p.projectionCenterX, p.projectionCenterY)
+}
+
+fun perspProjSetFocalLength(p: PerspectiveProj, focalLength: F64, stageWidth: F64): PerspectiveProj {
+  val fl = if (focalLength <= 1.0e-6f64) { 1.0e-6f64 } else { focalLength }
+  val fov = 2.0f64 * ((stageWidth * 0.5f64).atan2(fl)) * G3D_RAD_TO_DEG
+  PerspectiveProj(fov, fl, p.projectionCenterX, p.projectionCenterY)
+}
+
+fun perspProjToMatrix3D(p: PerspectiveProj): Mat3d {
+  var b = Buf<F64>.withCapacity(16u64)
+  b.push(p.focalLength); b.push(0.0f64);        b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64);        b.push(p.focalLength); b.push(0.0f64); b.push(0.0f64)
+  b.push(0.0f64);        b.push(0.0f64);        b.push(1.0f64); b.push(1.0f64)
+  b.push(0.0f64);        b.push(0.0f64);        b.push(0.0f64); b.push(0.0f64)
+  Mat3d(b)
+}
+
+// ---- 5. Utils3D (`flash.geom.Utils3D`) -------------------------------------
+
+data ProjectedVerts(
+  val uv: Buf<F64>, // 2*N projected screen coordinates [u0, v0, u1, v1, ...]
+  val t: Buf<F64>   // N perspective `1/w` values [t0, t1, ...]
+)
+
+// Flash `Utils3D.projectVector(m, v)`: transforms `(v.x, v.y, v.z, 1)` by `m`,
+// divides `(x, y, z)` by `w'`, and stores `w'` in `.w`.
+fun utils3dProjectVector(m: &Mat3d, v: Vec3d): Vec3d {
+  val p = mat3dTransformVector(m, v)
+  vec3Project(p)
+}
+
+// Flash `Utils3D.projectVectors(m, vertsIn)`: projects packed `[x, y, z, ...]`
+// triples into projected `(u, v)` pairs and `t = 1/w` depth scalars.
+fun utils3dProjectVectors(m: &Mat3d, vertsIn: &Buf<F64>): ProjectedVerts {
+  val n = vertsIn.len / 3u64
+  var uv = Buf<F64>.withCapacity(n * 2u64)
+  var ts = Buf<F64>.withCapacity(n)
+  for (i in 0u64 until n) {
+    val base = i * 3u64
+    val v = Vec3d(vertsIn[base], vertsIn[base + 1u64], vertsIn[base + 2u64], 1.0f64)
+    val p = mat3dTransformVector(m, v)
+    if (p.w != 0.0f64) {
+      val invW = 1.0f64 / p.w
+      uv.push(p.x * invW)
+      uv.push(p.y * invW)
+      ts.push(invW)
+    } else {
+      uv.push(0.0f64)
+      uv.push(0.0f64)
+      ts.push(0.0f64)
+    }
+  }
+  ProjectedVerts(uv, ts)
+}

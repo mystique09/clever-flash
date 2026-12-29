@@ -1,0 +1,576 @@
+package clever_flash
+
+import self.core.*
+import std.math.*
+import std.strings.*
+
+// ============================================================================
+// CleverFlash — ActionScript Coercion, Comparison, Parsing & Math Semantics
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// SWF version (`swfVer`) convention:
+//   - `swfVer <= 6u8`:       AVM1 SWF v4-v6 (undefined->0, null->0, ""->0,
+//                            undefined->"", case-insensitive string ==,
+//                            Boolean("0") == false)
+//   - `swfVer == 7..8u8`:    AVM1 SWF v7-v8 (undefined->NaN, null->NaN,
+//                            ""->NaN, undefined->"undefined", typeof(null)=="null")
+//   - `swfVer >= 9u8`:       AVM2 / AS3     (undefined->NaN, null->0, ""->0,
+//                            undefined->"undefined", typeof(null)=="object")
+// (AVM1 SWFs with header version >= 9 should clamp to `8u8` when calling into
+//  these helpers; AVM2 should pass `VM_MODE_AS3 = 9u8` or the SWF version.)
+// ============================================================================
+
+const VM_MODE_AS3: U8 = 9u8
+
+// ---- IEEE-754 Special Value Helpers ----------------------------------------
+
+fun f64NaN(): F64 = F64.fromBits(0x7FF8000000000000u64)
+fun f64PosInf(): F64 = F64.fromBits(0x7FF0000000000000u64)
+fun f64NegInf(): F64 = F64.fromBits(0xFFF0000000000000u64)
+
+fun f64IsNaN(x: F64): Bool = x != x
+
+fun f64IsInf(x: F64): Bool =
+  (x.toBits() & 0x7FFFFFFFFFFFFFFFu64) == 0x7FF0000000000000u64
+
+fun f64IsFinite(x: F64): Bool =
+  (x.toBits() & 0x7FF0000000000000u64) != 0x7FF0000000000000u64
+
+fun f64IsNegZero(x: F64): Bool = x.toBits() == 0x8000000000000000u64
+
+fun vmValIsNumeric(v: U64): Bool {
+  val t = valTag(v)
+  t == VAL_TAG_NUM || t == VAL_TAG_INT32
+}
+
+// ---- Exact Bit-Level ECMA-262 / AS2 / AS3 ToUint32 & ToInt32 ---------------
+
+// Bit-exact `ToUint32(x)` for ALL IEEE-754 F64 values (NaN/Inf/+-0 -> 0;
+// arbitrary magnitudes wrapped mod 2^32 with ZERO float-to-int overflow UB).
+fun vmF64ToUint32(x: F64): U32 {
+  val bits = x.toBits()
+  val neg = (bits >> 63u64) != 0u64
+  val expRaw = ((bits >> 52u64) & 0x7FFu64).truncI32()
+  if (expRaw == 0x7FFi32) { return 0u32 } // NaN or Infinity
+  val exp = expRaw - 1023i32
+  if (exp < 0i32) { return 0u32 }        // |x| < 1.0
+  if (exp >= 84i32) { return 0u32 }      // exact multiple of 2^32 -> 0 mod 2^32
+  val mant = (bits & 0x000FFFFFFFFFFFFFu64) | 0x0010000000000000u64
+  val u = if (exp <= 52i32) {
+    val sh = (52i32 - exp).truncU32().toU64()
+    ((mant >> sh) & 0xFFFFFFFFu64).truncU32()
+  } else {
+    val sh = (exp - 52i32).truncU32().toU64()
+    ((mant << sh) & 0xFFFFFFFFu64).truncU32()
+  }
+  if (neg) { 0u32 -% u } else { u }
+}
+
+fun vmF64ToInt32(x: F64): I32 = vmF64ToUint32(x).truncI32()
+
+// ---- String Parsing (`parseInt`, `parseFloat`, `ToNumber`) -----------------
+
+private fun isAsciiWs(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+
+private fun digitValAscii(c: U8): I32 {
+  if (c >= 48u8 && c <= 57u8) { return (c - 48u8).toI32() }
+  if (c >= 65u8 && c <= 90u8) { return (c - 55u8).toI32() }
+  if (c >= 97u8 && c <= 122u8) { return (c - 87u8).toI32() }
+  -1i32
+}
+
+private fun matchLiteralAt(b: &Bytes, start: U64, end: U64, lit: &Bytes): Bool {
+  if (end - start != lit.len) { return false }
+  for (i in 0u64 until lit.len) {
+    if (b[start + i] != lit[i]) { return false }
+  }
+  true
+}
+
+private fun matchPrefixAt(b: &Bytes, start: U64, end: U64, lit: &Bytes): Bool {
+  if (end - start < lit.len) { return false }
+  for (i in 0u64 until lit.len) {
+    if (b[start + i] != lit[i]) { return false }
+  }
+  true
+}
+
+fun vmParseInt(s: &String, radixIn: I32): F64 {
+  val b = s.utf8
+  val n = b.len
+  var p = 0u64
+  while (p < n && isAsciiWs(b[p])) decreases (n - p) { p = p + 1u64 }
+  if (p >= n) { return f64NaN() }
+
+  var neg = false
+  if (b[p] == 45u8) { neg = true; p = p + 1u64 }
+  else if (b[p] == 43u8) { p = p + 1u64 }
+  if (p >= n) { return f64NaN() }
+
+  var radix = radixIn
+  if (radix != 0i32 && (radix < 2i32 || radix > 36i32)) {
+    return f64NaN()
+  }
+
+  var stripHex = radix == 0i32 || radix == 16i32
+  if (stripHex && p + 2u64 <= n && b[p] == 48u8 && (b[p + 1u64] == 120u8 || b[p + 1u64] == 88u8)) {
+    p = p + 2u64
+    radix = 16i32
+  } else if (radix == 0i32) {
+    // Flash / ES3 octal detection for leading '0' followed by octal digits
+    if (b[p] == 48u8 && p + 1u64 < n && b[p + 1u64] >= 48u8 && b[p + 1u64] <= 55u8) {
+      radix = 8i32
+    } else {
+      radix = 10i32
+    }
+  }
+
+  var acc = 0.0f64
+  var count = 0u32
+  val rF = radix.toF64()
+  while (p < n) decreases (n - p) {
+    val d = digitValAscii(b[p])
+    if (d < 0i32 || d >= radix) { break }
+    acc = acc * rF + d.toF64()
+    count = count + 1u32
+    p = p + 1u64
+  }
+  if (count == 0u32) { return f64NaN() }
+  if (neg) { 0.0f64 - acc } else { acc }
+}
+
+fun vmParseFloat(s: &String): F64 {
+  val b = s.utf8
+  val n = b.len
+  var p = 0u64
+  while (p < n && isAsciiWs(b[p])) decreases (n - p) { p = p + 1u64 }
+  if (p >= n) { return f64NaN() }
+
+  var neg = false
+  if (b[p] == 45u8) { neg = true; p = p + 1u64 }
+  else if (b[p] == 43u8) { p = p + 1u64 }
+  if (p >= n) { return f64NaN() }
+
+  if (matchPrefixAt(b, p, n, b"Infinity")) {
+    return if (neg) { f64NegInf() } else { f64PosInf() }
+  }
+
+  // Scan longest valid decimal floating-point prefix `[numStart, numEnd)`
+  val numStart = p
+  var hasDigits = false
+  while (p < n && b[p] >= 48u8 && b[p] <= 57u8) decreases (n - p) {
+    hasDigits = true
+    p = p + 1u64
+  }
+  if (p < n && b[p] == 46u8) {
+    p = p + 1u64
+    while (p < n && b[p] >= 48u8 && b[p] <= 57u8) decreases (n - p) {
+      hasDigits = true
+      p = p + 1u64
+    }
+  }
+  if (!hasDigits) { return f64NaN() }
+
+  // Optional exponent `[eE][+-]?[0-9]+` (only consume if at least 1 exp digit exists)
+  val afterMant = p
+  if (p < n && (b[p] == 101u8 || b[p] == 69u8)) {
+    var ep = p + 1u64
+    if (ep < n && (b[ep] == 43u8 || b[ep] == 45u8)) { ep = ep + 1u64 }
+    var expDigits = 0u32
+    while (ep < n && b[ep] >= 48u8 && b[ep] <= 57u8) decreases (n - ep) {
+      expDigits = expDigits + 1u32
+      ep = ep + 1u64
+    }
+    if (expDigits > 0u32) {
+      p = ep
+    } else {
+      p = afterMant
+    }
+  }
+
+  val parsed = parseF64In(b, numStart, p)
+  when (parsed) {
+    is Ok -> {
+      val v = parsed.value
+      if (neg) { 0.0f64 - v } else { v }
+    }
+    is Err -> f64NaN()
+  }
+}
+
+fun vmStrToF64(s: &String, swfVer: U8): F64 {
+  val b = s.utf8
+  val n = b.len
+  var start = 0u64
+  while (start < n && isAsciiWs(b[start])) decreases (n - start) { start = start + 1u64 }
+  var end = n
+  while (end > start && isAsciiWs(b[end - 1u64])) decreases (end - start) { end = end - 1u64 }
+
+  if (start >= end) {
+    // AVM1 SWF 7-8: "" -> NaN; SWF <= 6 and AS3 (>= 9): "" -> 0.0
+    return if (swfVer == 7u8 || swfVer == 8u8) { f64NaN() } else { 0.0f64 }
+  }
+
+  var p = start
+  var neg = false
+  if (b[p] == 45u8) { neg = true; p = p + 1u64 }
+  else if (b[p] == 43u8) { p = p + 1u64 }
+  if (p >= end) { return f64NaN() }
+
+  if (matchLiteralAt(b, p, end, b"Infinity")) {
+    return if (neg) { f64NegInf() } else { f64PosInf() }
+  }
+
+  // Hex integer literal `0x...` / `0X...`
+  if (p + 2u64 <= end && b[p] == 48u8 && (b[p + 1u64] == 120u8 || b[p + 1u64] == 88u8)) {
+    var hp = p + 2u64
+    if (hp >= end) { return f64NaN() }
+    var acc = 0.0f64
+    while (hp < end) decreases (end - hp) {
+      val d = digitValAscii(b[hp])
+      if (d < 0i32 || d >= 16i32) { return f64NaN() }
+      acc = acc * 16.0f64 + d.toF64()
+      hp = hp + 1u64
+    }
+    return if (neg) { 0.0f64 - acc } else { acc }
+  }
+
+  // Exact decimal float covering the entire trimmed span
+  val parsed = parseF64In(b, p, end)
+  when (parsed) {
+    is Ok -> {
+      val v = parsed.value
+      if (neg) { 0.0f64 - v } else { v }
+    }
+    is Err -> f64NaN()
+  }
+}
+
+// ---- Value64 Coercions -----------------------------------------------------
+
+fun vmToBool(heap: &VmHeap, v: U64): Bool {
+  val t = valTag(v)
+  if (t == VAL_TAG_UNDEF || t == VAL_TAG_NULL) { return false }
+  if (t == VAL_TAG_BOOL) { return valPayloadBool(v) }
+  if (t == VAL_TAG_INT32) { return valPayloadI32(v) != 0i32 }
+  if (t == VAL_TAG_NUM) {
+    val x = valAsF64(v)
+    return x != 0.0f64 && !f64IsNaN(x)
+  }
+  if (t == VAL_TAG_STR) {
+    return vmGetStr(heap, valPayloadU32(v)).utf8.len > 0u64
+  }
+  true
+}
+
+// Version-aware ToBoolean: SWF <= 6 converts strings to numbers before checking != 0.
+fun vmToBoolVer(heap: &VmHeap, v: U64, swfVer: U8): Bool {
+  if (swfVer <= 6u8 && valTag(v) == VAL_TAG_STR) {
+    val x = vmStrToF64(vmGetStr(heap, valPayloadU32(v)), swfVer)
+    return x != 0.0f64 && !f64IsNaN(x)
+  }
+  vmToBool(heap, v)
+}
+
+fun vmToF64(heap: &VmHeap, v: U64, swfVer: U8): F64 {
+  val t = valTag(v)
+  if (t == VAL_TAG_NUM) { return valAsF64(v) }
+  if (t == VAL_TAG_INT32) { return valPayloadI32(v).toF64() }
+  if (t == VAL_TAG_BOOL) { return if (valPayloadBool(v)) { 1.0f64 } else { 0.0f64 } }
+  if (t == VAL_TAG_UNDEF) {
+    return if (swfVer <= 6u8) { 0.0f64 } else { f64NaN() }
+  }
+  if (t == VAL_TAG_NULL) {
+    return if (swfVer == 7u8 || swfVer == 8u8) { f64NaN() } else { 0.0f64 }
+  }
+  if (t == VAL_TAG_STR) {
+    return vmStrToF64(vmGetStr(heap, valPayloadU32(v)), swfVer)
+  }
+  if (t == VAL_TAG_OBJ) {
+    val oid = valPayloadU32(v)
+    if (vmObjValid(heap, oid) && vmObjKind(heap, oid) == OBJ_DATE) {
+      val tv = vmGetPropByName(heap, oid, "__time", false)
+      if (vmValIsNumeric(tv)) {
+        return if (valTag(tv) == VAL_TAG_INT32) { valPayloadI32(tv).toF64() } else { valAsF64(tv) }
+      }
+    }
+  }
+  f64NaN()
+}
+
+fun vmToInt32(heap: &VmHeap, v: U64): I32 {
+  val t = valTag(v)
+  if (t == VAL_TAG_INT32) { return valPayloadI32(v) }
+  if (t == VAL_TAG_BOOL) { return if (valPayloadBool(v)) { 1i32 } else { 0i32 } }
+  if (t == VAL_TAG_UNDEF || t == VAL_TAG_NULL) { return 0i32 }
+  vmF64ToInt32(vmToF64(heap, v, VM_MODE_AS3))
+}
+
+fun vmToUint32(heap: &VmHeap, v: U64): U32 {
+  val t = valTag(v)
+  if (t == VAL_TAG_INT32) { return valPayloadU32(v) }
+  if (t == VAL_TAG_BOOL) { return if (valPayloadBool(v)) { 1u32 } else { 0u32 } }
+  if (t == VAL_TAG_UNDEF || t == VAL_TAG_NULL) { return 0u32 }
+  vmF64ToUint32(vmToF64(heap, v, VM_MODE_AS3))
+}
+
+// ---- Exact ActionScript Number & Value -> String Formatting ----------------
+
+fun vmF64ToString(x: F64): String {
+  if (f64IsNaN(x)) { return "NaN" }
+  if (x == 0.0f64) { return "0" } // ActionScript formats -0.0 as "0"
+  var sb = stringBuilder()
+  sb.addF64(x)
+  sb.build()
+}
+
+private fun vmObjFieldNumStr(heap: &VmHeap, oid: U32, field: &String, defVal: F64): String {
+  val v = vmGetPropByName(heap, oid, field, false)
+  if (valTag(v) == VAL_TAG_UNDEF) { return vmF64ToString(defVal) }
+  vmF64ToString(vmToF64(heap, v, VM_MODE_AS3))
+}
+
+private fun vmToStringDepth(heap: &VmHeap, v: U64, swfVer: U8, depth: U32): String decreases (depth) {
+  val t = valTag(v)
+  if (t == VAL_TAG_UNDEF) {
+    return if (swfVer <= 6u8) { "" } else { "undefined" }
+  }
+  if (t == VAL_TAG_NULL) { return "null" }
+  if (t == VAL_TAG_BOOL) { return if (valPayloadBool(v)) { "true" } else { "false" } }
+  if (t == VAL_TAG_INT32) {
+    var sb = stringBuilder()
+    sb.addI64(valPayloadI32(v).toI64())
+    return sb.build()
+  }
+  if (t == VAL_TAG_NUM) { return vmF64ToString(valAsF64(v)) }
+  if (t == VAL_TAG_STR) { return vmGetStr(heap, valPayloadU32(v)) }
+  if (t == VAL_TAG_DISPLAY) { return "[object MovieClip]" }
+
+  // VAL_TAG_OBJ
+  val oid = valPayloadU32(v)
+  if (!vmObjValid(heap, oid)) { return "[object Object]" }
+  val kind = heap.objs[oid.toU64()].classKind
+
+  if ((kind == OBJ_ARRAY || kind == OBJ_VECTOR) && depth > 0u32) {
+    val ou = oid.toU64()
+    val eLen = heap.objs[ou].elems.len
+    var sb = stringBuilder()
+    for (i in 0u64 until eLen) {
+      if (i > 0u64) { sb.add(",") }
+      val ev = heap.objs[ou].elems[i]
+      val et = valTag(ev)
+      if (swfVer >= 9u8 && (et == VAL_TAG_UNDEF || et == VAL_TAG_NULL)) {
+        // AS3 / ECMA Array.toString turns null/undefined elements into ""
+      } else {
+        sb.add(vmToStringDepth(heap, ev, swfVer, depth - 1u32))
+      }
+    }
+    return sb.build()
+  }
+
+  if (kind == OBJ_POINT) {
+    var sb = stringBuilder()
+    sb.add("(x="); sb.add(vmObjFieldNumStr(heap, oid, "x", 0.0f64))
+    sb.add(", y="); sb.add(vmObjFieldNumStr(heap, oid, "y", 0.0f64))
+    sb.add(")")
+    return sb.build()
+  }
+  if (kind == OBJ_RECT) {
+    var sb = stringBuilder()
+    sb.add("(x="); sb.add(vmObjFieldNumStr(heap, oid, "x", 0.0f64))
+    sb.add(", y="); sb.add(vmObjFieldNumStr(heap, oid, "y", 0.0f64))
+    sb.add(", w="); sb.add(vmObjFieldNumStr(heap, oid, "width", 0.0f64))
+    sb.add(", h="); sb.add(vmObjFieldNumStr(heap, oid, "height", 0.0f64))
+    sb.add(")")
+    return sb.build()
+  }
+  if (kind == OBJ_MATRIX) {
+    var sb = stringBuilder()
+    sb.add("(a="); sb.add(vmObjFieldNumStr(heap, oid, "a", 1.0f64))
+    sb.add(", b="); sb.add(vmObjFieldNumStr(heap, oid, "b", 0.0f64))
+    sb.add(", c="); sb.add(vmObjFieldNumStr(heap, oid, "c", 0.0f64))
+    sb.add(", d="); sb.add(vmObjFieldNumStr(heap, oid, "d", 1.0f64))
+    sb.add(", tx="); sb.add(vmObjFieldNumStr(heap, oid, "tx", 0.0f64))
+    sb.add(", ty="); sb.add(vmObjFieldNumStr(heap, oid, "ty", 0.0f64))
+    sb.add(")")
+    return sb.build()
+  }
+  if (kind == OBJ_CXFORM) {
+    var sb = stringBuilder()
+    sb.add("(redMultiplier="); sb.add(vmObjFieldNumStr(heap, oid, "redMultiplier", 1.0f64))
+    sb.add(", greenMultiplier="); sb.add(vmObjFieldNumStr(heap, oid, "greenMultiplier", 1.0f64))
+    sb.add(", blueMultiplier="); sb.add(vmObjFieldNumStr(heap, oid, "blueMultiplier", 1.0f64))
+    sb.add(", alphaMultiplier="); sb.add(vmObjFieldNumStr(heap, oid, "alphaMultiplier", 1.0f64))
+    sb.add(", redOffset="); sb.add(vmObjFieldNumStr(heap, oid, "redOffset", 0.0f64))
+    sb.add(", greenOffset="); sb.add(vmObjFieldNumStr(heap, oid, "greenOffset", 0.0f64))
+    sb.add(", blueOffset="); sb.add(vmObjFieldNumStr(heap, oid, "blueOffset", 0.0f64))
+    sb.add(", alphaOffset="); sb.add(vmObjFieldNumStr(heap, oid, "alphaOffset", 0.0f64))
+    sb.add(")")
+    return sb.build()
+  }
+  if (kind == OBJ_FUNCTION) {
+    return if (swfVer >= 9u8) { "function Function() {}" } else { "[type Function]" }
+  }
+
+  val clsStrId = heap.objs[oid.toU64()].classNameStr
+  if (clsStrId != NO_STR && clsStrId != STR_EMPTY) {
+    var sb = stringBuilder()
+    sb.add("[object ")
+    sb.add(vmGetStr(heap, clsStrId))
+    sb.add("]")
+    return sb.build()
+  }
+  "[object Object]"
+}
+
+fun vmToString(heap: &VmHeap, v: U64, swfVer: U8): String =
+  vmToStringDepth(heap, v, swfVer, 8u32)
+
+// ---- Equality, Relational Ordering & typeof --------------------------------
+
+private fun vmNumericF64(v: U64): F64 =
+  if (valTag(v) == VAL_TAG_INT32) { valPayloadI32(v).toF64() } else { valAsF64(v) }
+
+fun vmStrictEq(heap: &VmHeap, a: U64, b: U64): Bool {
+  val ta = valTag(a)
+  val tb = valTag(b)
+  if (vmValIsNumeric(a) && vmValIsNumeric(b)) {
+    return vmNumericF64(a) == vmNumericF64(b)
+  }
+  if (ta != tb) { return false }
+  if (ta == VAL_TAG_UNDEF || ta == VAL_TAG_NULL) { return true }
+  if (ta == VAL_TAG_BOOL) { return valPayloadBool(a) == valPayloadBool(b) }
+  if (ta == VAL_TAG_STR) {
+    val pa = valPayloadU32(a)
+    val pb = valPayloadU32(b)
+    if (pa == pb) { return true }
+    val sa = vmGetStr(heap, pa).utf8
+    val sb = vmGetStr(heap, pb).utf8
+    if (sa.len != sb.len) { return false }
+    for (i in 0u64 until sa.len) {
+      if (sa[i] != sb[i]) { return false }
+    }
+    return true
+  }
+  valPayloadU32(a) == valPayloadU32(b)
+}
+
+private fun vmAbstractEqDepth(heap: &VmHeap, a: U64, b: U64, swfVer: U8, depth: U32): Bool decreases (depth) {
+  if (depth == 0u32) { return false }
+  val ta = valTag(a)
+  val tb = valTag(b)
+
+  // Both numeric
+  if (vmValIsNumeric(a) && vmValIsNumeric(b)) {
+    return vmNumericF64(a) == vmNumericF64(b)
+  }
+  // Same type
+  if (ta == tb) {
+    if (ta == VAL_TAG_STR && swfVer <= 6u8) {
+      return vmStrEq(heap, valPayloadU32(a), valPayloadU32(b), true)
+    }
+    return vmStrictEq(heap, a, b)
+  }
+  // null == undefined
+  if ((ta == VAL_TAG_NULL && tb == VAL_TAG_UNDEF) || (ta == VAL_TAG_UNDEF && tb == VAL_TAG_NULL)) {
+    return true
+  }
+  // Bool converts to Number (0 or 1) and re-compares
+  if (ta == VAL_TAG_BOOL) {
+    val na = valFromF64(if (valPayloadBool(a)) { 1.0f64 } else { 0.0f64 })
+    return vmAbstractEqDepth(heap, na, b, swfVer, depth - 1u32)
+  }
+  if (tb == VAL_TAG_BOOL) {
+    val nb = valFromF64(if (valPayloadBool(b)) { 1.0f64 } else { 0.0f64 })
+    return vmAbstractEqDepth(heap, a, nb, swfVer, depth - 1u32)
+  }
+  // Number vs String
+  if (vmValIsNumeric(a) && tb == VAL_TAG_STR) {
+    return vmNumericF64(a) == vmStrToF64(vmGetStr(heap, valPayloadU32(b)), swfVer)
+  }
+  if (ta == VAL_TAG_STR && vmValIsNumeric(b)) {
+    return vmStrToF64(vmGetStr(heap, valPayloadU32(a)), swfVer) == vmNumericF64(b)
+  }
+  false
+}
+
+fun vmAbstractEq(heap: &VmHeap, a: U64, b: U64, swfVer: U8): Bool =
+  vmAbstractEqDepth(heap, a, b, swfVer, 4u32)
+
+// Returns: -1 (undefined/NaN), 0 (false), 1 (true).
+fun vmRelationalLt(heap: &VmHeap, a: U64, b: U64, swfVer: U8): I32 {
+  val ta = valTag(a)
+  val tb = valTag(b)
+  if (ta == VAL_TAG_STR && tb == VAL_TAG_STR) {
+    val sa = vmGetStr(heap, valPayloadU32(a)).utf8
+    val sb = vmGetStr(heap, valPayloadU32(b)).utf8
+    val minLen = if (sa.len < sb.len) { sa.len } else { sb.len }
+    for (i in 0u64 until minLen) {
+      if (sa[i] < sb[i]) { return 1i32 }
+      if (sa[i] > sb[i]) { return 0i32 }
+    }
+    return if (sa.len < sb.len) { 1i32 } else { 0i32 }
+  }
+  val na = vmToF64(heap, a, swfVer)
+  val nb = vmToF64(heap, b, swfVer)
+  if (f64IsNaN(na) || f64IsNaN(nb)) { return -1i32 }
+  if (na < nb) { 1i32 } else { 0i32 }
+}
+
+fun vmTypeOfVer(heap: &VmHeap, v: U64, swfVer: U8): String {
+  val t = valTag(v)
+  if (t == VAL_TAG_UNDEF) { return "undefined" }
+  if (t == VAL_TAG_NULL) { return if (swfVer <= 8u8) { "null" } else { "object" } }
+  if (t == VAL_TAG_BOOL) { return "boolean" }
+  if (t == VAL_TAG_NUM || t == VAL_TAG_INT32) { return "number" }
+  if (t == VAL_TAG_STR) { return "string" }
+  if (t == VAL_TAG_DISPLAY) { return if (swfVer <= 8u8) { "movieclip" } else { "object" } }
+  val oid = valPayloadU32(v)
+  if (vmObjValid(heap, oid) && heap.objs[oid.toU64()].classKind == OBJ_FUNCTION) {
+    return "function"
+  }
+  "object"
+}
+
+fun vmTypeOf(heap: &VmHeap, v: U64): String = vmTypeOfVer(heap, v, VM_MODE_AS3)
+
+// ---- ActionScript Math Helpers ---------------------------------------------
+
+fun vmMathAsin(x: F64): F64 {
+  if (f64IsNaN(x) || x < -1.0f64 || x > 1.0f64) { return f64NaN() }
+  x.atan2((1.0f64 - x * x).sqrt())
+}
+
+fun vmMathAcos(x: F64): F64 {
+  if (f64IsNaN(x) || x < -1.0f64 || x > 1.0f64) { return f64NaN() }
+  (1.0f64 - x * x).sqrt().atan2(x)
+}
+
+// Exact ActionScript `Math.round`: rounds half toward +Infinity (e.g. round(-0.5) == 0).
+fun vmMathRound(x: F64): F64 {
+  if (f64IsNaN(x) || f64IsInf(x) || x == 0.0f64) { return x }
+  if (x >= -0.5f64 && x < 0.0f64) { return 0.0f64 }
+  (x + 0.5f64).floor()
+}
+
+fun vmMathMin(a: F64, b: F64): F64 {
+  if (f64IsNaN(a) || f64IsNaN(b)) { return f64NaN() }
+  if (a < b) { a } else if (b < a) { b }
+  else if (f64IsNegZero(a)) { a } else { b }
+}
+
+fun vmMathMax(a: F64, b: F64): F64 {
+  if (f64IsNaN(a) || f64IsNaN(b)) { return f64NaN() }
+  if (a > b) { a } else if (b > a) { b }
+  else if (f64IsNegZero(b)) { a } else { b }
+}
+
+// ActionScript / ECMA-262 `Math.pow(x, y)`: `pow(+-1, +-Infinity) == NaN`.
+fun vmMathPow(x: F64, y: F64): F64 {
+  if (f64IsNaN(y)) { return f64NaN() }
+  if (y == 0.0f64) { return 1.0f64 }
+  if (f64IsNaN(x)) { return f64NaN() }
+  if (f64IsInf(y) && (x == 1.0f64 || x == -1.0f64)) { return f64NaN() }
+  x.pow(y)
+}
