@@ -8167,9 +8167,14 @@ fun avm2CallNativeMethod(
         avm2PushIoReq(vm, hostIoReqHttp(rid, req.method, IO_OWNER_LOADER, oid, req.url, req.contentType, req.body))
         return Avm2PropResult(true, valUndefined())
       }
-      if (avm2StrEqLit(methodName, b"loadBytes") && args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_OBJ) {
-        val baObj = valPayloadU32(args[0u64])
-        if (vmObjKind(vm.heap, baObj) == OBJ_BYTEARRAY) {
+      if (avm2StrEqLit(methodName, b"loadBytes")) {
+        val arg0Tag = if (args.len >= 1u64) { valTag(args[0u64]) } else { 255u32 }
+        val arg0Oid = if (args.len >= 1u64 && arg0Tag == VAL_TAG_OBJ) { valPayloadU32(args[0u64]) } else { NO_OBJ }
+        val arg0Kind = if (arg0Oid != NO_OBJ && vmObjValid(vm.heap, arg0Oid)) { vmObjKind(vm.heap, arg0Oid) } else { 255u8 }
+        var baLen = 0u64
+        var loadOk = false
+        if (args.len >= 1u64 && arg0Tag == VAL_TAG_OBJ && arg0Kind == OBJ_BYTEARRAY) {
+          val baObj = arg0Oid
           // Copy `LoaderContext.parameters` (if provided) onto `loader.contentLoaderInfo.parameters` BEFORE child boot!
           if (args.len >= 2u64 && valTag(args[1u64]) == VAL_TAG_OBJ) {
             val ctxObj = valPayloadU32(args[1u64])
@@ -8193,7 +8198,37 @@ fun avm2CallNativeMethod(
             }
           }
           val raw = vmBaToBytes(vm.heap, vmObjNativeHandle(vm.heap, baObj))
-          val _ok = avm2LoadChildSwfBytes(vm, swfBody, oid, "bytes://child", raw, depth - 1u32)
+          baLen = raw.len
+          loadOk = avm2LoadChildSwfBytes(vm, swfBody, oid, "bytes://child", raw, depth - 1u32)
+        } else if (vmDiagEnabled(vm.heap)) {
+          var wsb = stringBuilder()
+          wsb.add("Loader.loadBytes ignored: oid=")
+          wsb.addU64(oid.toU64())
+          wsb.add(" argsLen=")
+          wsb.addU64(args.len)
+          wsb.add(" arg0Tag=")
+          wsb.addU64(arg0Tag.toU64())
+          wsb.add(" arg0Kind=")
+          wsb.addU64(arg0Kind.toU64())
+          val wmsg = wsb.build()
+          vmDiagWarn(vm.heap, "IO", wmsg)
+        }
+        if (vmDiagVerbose(vm.heap)) {
+          var isb = stringBuilder()
+          isb.add("Loader.loadBytes oid=")
+          isb.addU64(oid.toU64())
+          isb.add(" argsLen=")
+          isb.addU64(args.len)
+          isb.add(" arg0Tag=")
+          isb.addU64(arg0Tag.toU64())
+          isb.add(" arg0Kind=")
+          isb.addU64(arg0Kind.toU64())
+          isb.add(" baLen=")
+          isb.addU64(baLen)
+          isb.add(" ok=")
+          if (loadOk) { isb.add("true") } else { isb.add("false") }
+          val imsg = isb.build()
+          vmDiagInfo(vm.heap, "IO", imsg)
         }
         return Avm2PropResult(true, valUndefined())
       }

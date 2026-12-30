@@ -329,8 +329,8 @@ fun avm2VmNew(): Avm2Vm {
   classHashMeta.push(0u32)
   var nativeClassMap = Buf<I32>.withCapacity(256u64)
   for (ni in 0u64 until 256u64) { nativeClassMap.push(-1i32) }
-  var swfDictBuilt = Buf<U8>.withCapacity(17u64)
-  for (di in 0u64 until 17u64) { swfDictBuilt.push(0u8) }
+  var swfDictBuilt = Buf<U8>.withCapacity(65u64)
+  for (di in 0u64 until 65u64) { swfDictBuilt.push(0u8) }
 
   var vm = Avm2Vm(
     heap,
@@ -933,6 +933,21 @@ fun avm2ThrowReferenceError(vm: &mut Avm2Vm, msg: &String) {
   avm2SetPropStrVal(vm, errObj, "name", "ReferenceError")
   avm2SetPropStrVal(vm, errObj, "message", msg)
   vm = vm.copy(heap = vm.heap.share(), hasException = true, lastException = valObj(errObj))
+}
+
+fun avm2ClearAndLogException(vm: &mut Avm2Vm, contextLabel: &String) {
+  if (!vm.hasException) { return }
+  if (vmDiagEnabled(vm.heap)) {
+    val excStr = avm2ValToStrAvm2(vm, vm.lastException)
+    var sb = stringBuilder()
+    sb.add("Uncaught exception in ")
+    sb.add(contextLabel)
+    sb.add(": ")
+    sb.add(excStr)
+    val msg = sb.build()
+    vmDiagErr(vm.heap, "AVM2", msg)
+  }
+  vm = vm.copy(heap = vm.heap.share(), hasException = false)
 }
 
 private fun avm2BuildSlotMap(vm: &mut Avm2Vm, abcIdx: U32, traits: &Buf<AbcTrait>, baseSlots: &Buf<Avm2SlotEntry>): Buf<Avm2SlotEntry> {
@@ -7153,7 +7168,7 @@ private fun avm2FindSwfEditTextSpan(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32
 // Populates transient DefineSprite/Button/TextField/Bounds lookup tables directly from a parsed `SwfMovie`!
 private fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &SwfMovie, slotIdx: I32) {
   val sk = avm2SwfSlotKey(slotIdx)
-  if (sk >= 17u64) { return }
+  if (sk >= 65u64) { return }
   while (vm.swfDictBuilt.len <= sk) decreases (sk + 1u64 - vm.swfDictBuilt.len) {
     vm.swfDictBuilt.push(0u8)
   }
@@ -7204,7 +7219,7 @@ private fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &
 // Fast single-pass SWF tag header scan (for frames after CFVM decode when `swfDictBuilt` is empty).
 private fun avm2EnsureSwfDictIndexed(vm: &mut Avm2Vm, body: &Bytes, slotIdx: I32) {
   val sk = avm2SwfSlotKey(slotIdx)
-  if (sk >= 17u64 || body.len < 8u64) { return }
+  if (sk >= 65u64 || body.len < 8u64) { return }
   while (vm.swfDictBuilt.len <= sk) decreases (sk + 1u64 - vm.swfDictBuilt.len) {
     vm.swfDictBuilt.push(0u8)
   }
@@ -8788,7 +8803,16 @@ fun avm2LoadChildSwfBytes(
   rawBytes: &Bytes,
   depth: U32
 ): Bool decreases (depth) {
-  if (depth <= 1u32) { return false }
+  if (depth <= 1u32) {
+    if (vmDiagEnabled(vm.heap)) {
+      var sb = stringBuilder()
+      sb.add("avm2LoadChildSwfBytes rejected (depth<=1): url=")
+      sb.add(url)
+      val msg = sb.build()
+      vmDiagWarn(vm.heap, "IO", msg)
+    }
+    return false
+  }
   val liVal = vmGetPropByName(vm.heap, loaderObj, "contentLoaderInfo", false)
   val liObj = if (valTag(liVal) == VAL_TAG_OBJ) { valPayloadU32(liVal) } else { NO_OBJ }
 
@@ -8796,19 +8820,42 @@ fun avm2LoadChildSwfBytes(
   val bundle = when (parsed) {
     is Ok -> parsed.value.share()
     is Err -> {
+      if (vmDiagEnabled(vm.heap)) {
+        var sb = stringBuilder()
+        sb.add("avm2LoadChildSwfBytes parseSwfMovie failed: url=")
+        sb.add(url)
+        sb.add(" bytes=")
+        sb.addU64(rawBytes.len)
+        sb.add(" err=")
+        sb.add(parsed.error)
+        val msg = sb.build()
+        vmDiagWarn(vm.heap, "IO", msg)
+      }
       if (liObj != NO_OBJ) {
         val evCls = avm2FindClassByNativeId(vm, NCLS_IO_ERROR_EVENT).truncU32()
         val evObj = avm2AllocInstanceRaw(vm, evCls)
         avm2SetPropStrVal(vm, evObj, "type", "ioError")
         avm2SetPropStrVal(vm, evObj, "text", parsed.error)
         val _d = avm2DispatchEvent(vm, parentSwfBody, liObj, valObj(evObj), depth - 1u32)
+        avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.ioError")
       }
       return false
     }
   }
 
   val slotIdx = vm.nextChildSlotIdx
-  if (slotIdx >= 16u8) { return false }
+  if (slotIdx >= 64u8) {
+    if (vmDiagEnabled(vm.heap)) {
+      var sb = stringBuilder()
+      sb.add("avm2LoadChildSwfBytes rejected (slotIdx>=64): slotIdx=")
+      sb.addU64(slotIdx.toU64())
+      sb.add(" url=")
+      sb.add(url)
+      val msg = sb.build()
+      vmDiagWarn(vm.heap, "IO", msg)
+    }
+    return false
+  }
   if (vm.parentBodyBuf.len == 0u64 && parentSwfBody.len > 0u64) {
     var pCopy = Bytes.withCapacity(parentSwfBody.len)
     pCopy.append(parentSwfBody)
@@ -8921,7 +8968,7 @@ fun avm2LoadChildSwfBytes(
     val rel = ai - abcStartIdx
     if (rel < eagerFlags.len && eagerFlags[rel] && vm.abcs[ai].scripts.len > 0u64) {
       avm2RunScript(vm, parentSwfBody, ai.truncU32(), (vm.abcs[ai].scripts.len - 1u64).truncU32(), depth - 1u32)
-      if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+      avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.eagerScript")
     }
   }
 
@@ -8933,7 +8980,7 @@ fun avm2LoadChildSwfBytes(
   var hasChildDocClass = false
   if (childDocClassName.utf8.len > 0u64 && vm.budgetBuf[0u64] > 0u64) {
     val _ensC = avm2EnsureScriptForQualified(vm, parentSwfBody, childDocClassName, depth - 1u32)
-    if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+    avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.ensureDocClass")
     val cVal = avm2ResolveDefinition(vm, parentSwfBody, childDocClassName, depth - 1u32)
     if (valTag(cVal) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(cVal)) == OBJ_CLASS) {
       childClsIdx = vmObjNativeHandle(vm.heap, valPayloadU32(cVal))
@@ -8977,13 +9024,13 @@ fun avm2LoadChildSwfBytes(
       val aci = cDef.abcClassIdx.toU64()
       val iinit = vm.abcs[au].instances[aci].iinit
       val _r = avm2ExecMethod(vm, parentSwfBody, cDef.abcIdx, iinit, valObj(contentObj), Buf<U64>(), cDef.capturedScopes, childClsIdx.truncI32(), depth - 1u32)
-      if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+      avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.docCtor")
     }
     avm2EmitBubblingEvent(vm, parentSwfBody, contentObj, "added", depth - 1u32)
-    if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+    avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.added")
     if (avm2DisplayIsOnStage(vm, loaderObj)) {
       avm2EmitAddedToStageRec(vm, parentSwfBody, contentObj, depth - 1u32)
-      if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+      avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.addedToStage")
     }
     if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
       if (vm.displays[cdi.truncU32().toU64()].curFrame == 1u32) {
@@ -8991,7 +9038,7 @@ fun avm2LoadChildSwfBytes(
         for (fi in 0u64 until scripts.len) {
           if (scripts[fi].frame == 0u32 && valTag(scripts[fi].callbackVal) == VAL_TAG_OBJ) {
             val _fr = avm2CallValue(vm, parentSwfBody, scripts[fi].callbackVal, valObj(contentObj), Buf<U64>(), depth - 1u32)
-            if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+            avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.frame0Script")
           }
         }
       }
@@ -9006,19 +9053,19 @@ fun avm2LoadChildSwfBytes(
   } else {
     avm2PrebindRootTimelineFrame0(vm, bundle.body, bundle.movie, contentObj, slotIdx.toI32(), depth - 1u32)
     avm2EmitBubblingEvent(vm, parentSwfBody, contentObj, "added", depth - 1u32)
-    if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+    avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.added")
     if (avm2DisplayIsOnStage(vm, loaderObj)) {
       avm2EmitAddedToStageRec(vm, parentSwfBody, contentObj, depth - 1u32)
-      if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+      avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.addedToStage")
     }
   }
 
   // 4. Fire Event.INIT + Event.COMPLETE on `contentLoaderInfo`
   if (liObj != NO_OBJ) {
     avm2EmitSimpleEvent(vm, parentSwfBody, liObj, "init", depth - 1u32)
-    if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+    avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.init")
     avm2EmitSimpleEvent(vm, parentSwfBody, liObj, "complete", depth - 1u32)
-    if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+    avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.complete")
   }
   true
 }
@@ -9304,7 +9351,7 @@ private fun avm2EmitMouseHoverEvt(
   vmSetPropStr(vm.heap, evtObj, "stageY", valFromF64(stageY.toF64()), false)
   vmSetPropStr(vm.heap, evtObj, "buttonDown", valBool(down), false)
   val _ok = avm2DispatchEvent(vm, swfBody, target, valObj(evtObj), AVM2_MAX_CALL_DEPTH)
-  if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+  avm2ClearAndLogException(vm, "avm2EmitMouseHoverEvt")
 }
 
 fun avm2FireMouseEvent(vm: &mut Avm2Vm, swfBody: &Bytes, evtType: &String, x: F32, y: F32, down: Bool) {
@@ -9355,7 +9402,7 @@ fun avm2FireMouseEvent(vm: &mut Avm2Vm, swfBody: &Bytes, evtType: &String, x: F3
   vmSetPropStr(vm.heap, evtObj, "buttonDown", valBool(down), false)
   if (target != NO_OBJ) {
     val _ok = avm2DispatchEvent(vm, swfBody, target, valObj(evtObj), AVM2_MAX_CALL_DEPTH)
-    if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+    avm2ClearAndLogException(vm, "avm2FireMouseEvent")
   }
   vm = vm.copy(heap = vm.heap.share(), stepBudget = vm.budgetBuf[0u64].truncU32(), stepsExecuted = vm.budgetBuf[1u64])
 }
@@ -9371,7 +9418,7 @@ fun avm2FireKeyEvent(vm: &mut Avm2Vm, swfBody: &Bytes, keyCode: U16, charCode: U
   vmSetPropStr(vm.heap, evtObj, "charCode", avm2ValUint(charCode.toU32()), false)
   if (vm.stageObj != NO_OBJ) {
     val _ok = avm2DispatchEvent(vm, swfBody, vm.stageObj, valObj(evtObj), AVM2_MAX_CALL_DEPTH)
-    if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+    avm2ClearAndLogException(vm, "avm2FireKeyEvent")
   }
   vm = vm.copy(heap = vm.heap.share(), stepBudget = vm.budgetBuf[0u64].truncU32(), stepsExecuted = vm.budgetBuf[1u64])
 }

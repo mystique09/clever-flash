@@ -75,7 +75,7 @@ data SwfEditTextOverride(
   val depth: U16
 )
 
-const HTTP_OFFLINE_TIMEOUT_FRAMES: U32 = 30u32
+const HTTP_OFFLINE_TIMEOUT_FRAMES: U32 = 600u32
 const MAX_PENDING_IO_REQS: U64         = 64u64
 const MAX_EXPIRED_IO_REQ_IDS: U64      = 32u64
 
@@ -3433,9 +3433,30 @@ fun stepPlayerFrameEx(
   }
 
   // Decode incoming `CFIO` host responses & age in-flight HTTP requests so headless/offline hosts
-  // (or dead external domains) automatically receive a clean 404 ioError after ~1s (`30` frames)
-  // while real async WinHTTP / Web `fetch` responses arriving in <30 frames cancel the timer cleanly!
+  // (or dead external domains) automatically receive a clean 404 ioError after ~10s (`600` frames)
+  // while real async WinHTTP / Web `fetch` responses arriving in time cancel the timer cleanly!
+  val diagFlags = (previewFlags >> 2u8) & 0x03u8
+  var preTraceOut = Bytes()
+  var preTraceCount = 0u32
   val rawIoResps = if (ioInBytes.len >= 10u64) { cfioDecodeResps(ioInBytes) } else { Buf<HostIoResp>() }
+  if ((diagFlags & VM_DIAG_WARN) != 0u8 && ioInBytes.len >= 10u64 && rawIoResps.len == 0u64) {
+    var sb = stringBuilder()
+    sb.add("[CF:WARN:IO] cfioDecodeResps returned 0 responses (ioInBytes.len=")
+    sb.addU64(ioInBytes.len)
+    sb.add(" magic=")
+    sb.addU64(u32LeAt(ioInBytes, 0u64).toU64())
+    sb.add(" ver=")
+    sb.addU64(ioInBytes[4u64].toU64())
+    sb.add(" dir=")
+    sb.addU64(ioInBytes[5u64].toU64())
+    sb.add(" cnt=")
+    sb.addU64(u32LeAt(ioInBytes, 6u64).toU64())
+    sb.add(")")
+    val line = sb.build()
+    if (preTraceOut.len > 0u64) { preTraceOut.push(10u8) }
+    preTraceOut.append(line.utf8)
+    preTraceCount = preTraceCount + 1u32
+  }
   var ioResps = Buf<HostIoResp>()
   for (ri in 0u64 until rawIoResps.len) {
     val resp = rawIoResps[ri].share()
@@ -3453,6 +3474,22 @@ fun stepPlayerFrameEx(
         }
         pendingIoReqs = keptPending
         ioResps.push(resp)
+      } else if ((diagFlags & VM_DIAG_WARN) != 0u8) {
+        var sb = stringBuilder()
+        sb.add("[CF:WARN:IO] HTTP response dropped before VM (expired): reqId=")
+        sb.addU64(resp.reqId.toU64())
+        sb.add(" ownerKind=")
+        sb.addU64(resp.ownerKind.toU64())
+        sb.add(" ownerObjId=")
+        sb.addU64(resp.ownerObjId.toU64())
+        sb.add(" status=")
+        sb.addU64(resp.statusCode.toU64())
+        sb.add(" bytes=")
+        sb.addU64(resp.payload.len)
+        val line = sb.build()
+        if (preTraceOut.len > 0u64) { preTraceOut.push(10u8) }
+        preTraceOut.append(line.utf8)
+        preTraceCount = preTraceCount + 1u32
       }
     } else {
       ioResps.push(resp)
@@ -3481,7 +3518,6 @@ fun stepPlayerFrameEx(
   }
 
   // Step AVM1 / AVM2 VM (boot/tick/input/IO/TextField/BitmapData/ChildSWF/Stage3D)
-  val diagFlags = (previewFlags >> 2u8) & 0x03u8
   val vmOut = stepVmPreRender(
     metaBytes, movie, swfBody, vmBytesIn, nextTick, vmFrameTicks, frameDurMs,
     mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
@@ -3654,7 +3690,7 @@ fun stepPlayerFrameEx(
     movie.avm2Count,
     nextStateBytes.len.truncU32(),
     vmOut.vmMode,
-    vmOut.traceCount,
+    vmOut.traceCount + preTraceCount,
     vmOut.opsExecuted,
     audioOut.activeCount,
     filterPassCount,
@@ -3663,7 +3699,16 @@ fun stepPlayerFrameEx(
     pendingIoCount
   )
   val telBytes = encodeTelemetry(tel)
-  val traceBytes = vmOut.newTracesUtf8.share()
+  var traceBytes = vmOut.newTracesUtf8.share()
+  if (preTraceOut.len > 0u64) {
+    var merged = Bytes.withCapacity(preTraceOut.len + 1u64 + traceBytes.len)
+    merged.append(preTraceOut)
+    if (traceBytes.len > 0u64) {
+      merged.push(10u8)
+      merged.append(traceBytes)
+    }
+    traceBytes = merged
+  }
   val audioBytes = audioOut.pcmBytes.share()
 
   var env = Bytes.withCapacity(28u64 + nextStateBytes.len + cmd.len + telBytes.len + traceBytes.len + audioBytes.len + ioOutBytes.len)

@@ -4938,17 +4938,44 @@ private fun decodeVmHeapDeltaEx(
 // ---- Shared Dynamic TextField / BitmapData GPU Upload & URL Query Helpers --
 
 private fun pushChildSwfSlotCapped(
+  heap: &mut VmHeap,
   childSwfs: &mut Buf<ChildSwfSlot>,
   slot: ChildSwfSlot
 ) {
-  if (slot.slotIdx.toU64() >= MAX_CHILD_SWFS) { return }
+  if (slot.slotIdx.toU64() >= MAX_CHILD_SWFS) {
+    if (vmDiagEnabled(heap)) {
+      var sb = stringBuilder()
+      sb.add("pushChildSwfSlotCapped rejected (slotIdx>=MAX_CHILD_SWFS): slotIdx=")
+      sb.addU64(slot.slotIdx.toU64())
+      sb.add(" url=")
+      sb.add(slot.url)
+      val msg = sb.build()
+      vmDiagWarn(heap, "IO", msg)
+    }
+    return
+  }
   var totalBytes = slot.body.len + slot.metaBytes.len
   for (i in 0u64 until childSwfs.len) {
     if (childSwfs[i].slotIdx != slot.slotIdx) {
       totalBytes = totalBytes + childSwfs[i].body.len + childSwfs[i].metaBytes.len
     }
   }
-  if (totalBytes > MAX_CHILD_SWF_TOTAL_BYTES) { return }
+  if (totalBytes > MAX_CHILD_SWF_TOTAL_BYTES) {
+    if (vmDiagEnabled(heap)) {
+      var sb = stringBuilder()
+      sb.add("pushChildSwfSlotCapped rejected (totalBytes>MAX_CHILD_SWF_TOTAL_BYTES): totalBytes=")
+      sb.addU64(totalBytes)
+      sb.add(" cap=")
+      sb.addU64(MAX_CHILD_SWF_TOTAL_BYTES)
+      sb.add(" slotIdx=")
+      sb.addU64(slot.slotIdx.toU64())
+      sb.add(" url=")
+      sb.add(slot.url)
+      val msg = sb.build()
+      vmDiagWarn(heap, "IO", msg)
+    }
+    return
+  }
   for (i in 0u64 until childSwfs.len) {
     if (childSwfs[i].slotIdx == slot.slotIdx) {
       childSwfs[i] = slot
@@ -4957,6 +4984,14 @@ private fun pushChildSwfSlotCapped(
   }
   if (childSwfs.len < MAX_CHILD_SWFS) {
     childSwfs.push(slot)
+  } else if (vmDiagEnabled(heap)) {
+    var sb = stringBuilder()
+    sb.add("pushChildSwfSlotCapped rejected (childSwfs.len>=MAX_CHILD_SWFS): len=")
+    sb.addU64(childSwfs.len)
+    sb.add(" url=")
+    sb.add(slot.url)
+    val msg = sb.build()
+    vmDiagWarn(heap, "IO", msg)
   }
 }
 
@@ -7445,7 +7480,7 @@ private fun avm1DeliverIoResps(
               val slotIdx = childSwfs.len.truncU8()
               if (slotIdx.toU64() < MAX_CHILD_SWFS) {
                 val meta = encodeSwfMovieMeta(b.movie)
-                pushChildSwfSlotCapped(childSwfs, ChildSwfSlot(slotIdx, resp.text.share(), Bytes(), meta, b.body.share()))
+                pushChildSwfSlotCapped(vm.heap, childSwfs, ChildSwfSlot(slotIdx, resp.text.share(), Bytes(), meta, b.body.share()))
                 if (vmObjValid(vm.heap, resp.ownerObjId)) {
                   vmSetPropStr(vm.heap, resp.ownerObjId, "__childSlotIdx", valInt32(slotIdx.toI32()), ci)
                 }
@@ -9570,37 +9605,150 @@ private fun avm2DeliverIoResps(
             val _d = avm2DispatchEvent(vm, swfBody, valPayloadU32(liVal), valObj(evObj), AVM2_MAX_CALL_DEPTH)
           }
         }
-      } else if (resp.ownerKind == IO_OWNER_URL_LOADER && vmObjValid(vm.heap, resp.ownerObjId)) {
-        val oid = resp.ownerObjId
-        vmSetPropStr(vm.heap, oid, "bytesLoaded", avm2ValUint(resp.payload.len.truncU32()), false)
-        vmSetPropStr(vm.heap, oid, "bytesTotal", avm2ValUint(resp.payload.len.truncU32()), false)
-        if (resp.statusCode > 0u16) {
-          val stEv = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_HTTP_STATUS_EVENT).truncU32())
-          avm2SetPropStrVal(vm, stEv, "type", "httpStatus")
-          vmSetPropStr(vm.heap, stEv, "status", valInt32(resp.statusCode.toI32()), false)
-          val _d0 = avm2DispatchEvent(vm, swfBody, oid, valObj(stEv), AVM2_MAX_CALL_DEPTH)
-        }
-        if (ok) {
-          val fmt = vmToString(vm.heap, vmGetPropByName(vm.heap, oid, "dataFormat", false), VM_MODE_AS3)
-          if (avm2StrEqLit(fmt, b"binary")) {
-            val baObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_BYTEARRAY).truncU32())
-            val baId = vmObjNativeHandle(vm.heap, baObj)
-            vmBaLoadBytes(vm.heap, baId, resp.payload)
-            vmSetPropStr(vm.heap, oid, "data", valObj(baObj), false)
-          } else if (avm2StrEqLit(fmt, b"variables")) {
-            val uvObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_URL_VARIABLES).truncU32())
-            val _nVars = populateUrlVarsOntoObj(vm.heap, uvObj, resp.payload, false)
-            vmSetPropStr(vm.heap, oid, "data", valObj(uvObj), false)
-          } else {
-            val txt = fromUtf8Lossy(resp.payload)
-            avm2SetPropStrVal(vm, oid, "data", txt)
+      } else if (resp.ownerKind == IO_OWNER_URL_LOADER) {
+        if (!vmObjValid(vm.heap, resp.ownerObjId)) {
+          if (vmDiagEnabled(vm.heap)) {
+            var sb = stringBuilder()
+            sb.add("URLLoader response dropped: invalid ownerObjId=")
+            sb.addU64(resp.ownerObjId.toU64())
+            sb.add(" reqId=")
+            sb.addU64(resp.reqId.toU64())
+            val msg = sb.build()
+            vmDiagWarn(vm.heap, "IO", msg)
           }
-          avm2EmitSimpleEvent(vm, swfBody, oid, "complete", AVM2_MAX_CALL_DEPTH)
         } else {
-          val evObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_IO_ERROR_EVENT).truncU32())
-          avm2SetPropStrVal(vm, evObj, "type", "ioError")
-          avm2SetPropStrVal(vm, evObj, "text", "URLLoader HTTP error")
-          val _d1 = avm2DispatchEvent(vm, swfBody, oid, valObj(evObj), AVM2_MAX_CALL_DEPTH)
+          val oid = resp.ownerObjId
+          vmSetPropStr(vm.heap, oid, "bytesLoaded", avm2ValUint(resp.payload.len.truncU32()), false)
+          vmSetPropStr(vm.heap, oid, "bytesTotal", avm2ValUint(resp.payload.len.truncU32()), false)
+          if (resp.statusCode > 0u16) {
+            val stEv = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_HTTP_STATUS_EVENT).truncU32())
+            avm2SetPropStrVal(vm, stEv, "type", "httpStatus")
+            vmSetPropStr(vm.heap, stEv, "status", valInt32(resp.statusCode.toI32()), false)
+            val _d0 = avm2DispatchEvent(vm, swfBody, oid, valObj(stEv), AVM2_MAX_CALL_DEPTH)
+            avm2ClearAndLogException(vm, "URLLoader.httpStatus")
+          }
+          if (ok) {
+            val fmt = vmToString(vm.heap, vmGetPropByName(vm.heap, oid, "dataFormat", false), VM_MODE_AS3)
+            if (avm2StrEqLit(fmt, b"binary")) {
+              val baObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_BYTEARRAY).truncU32())
+              val baId = vmObjNativeHandle(vm.heap, baObj)
+              vmBaLoadBytes(vm.heap, baId, resp.payload)
+              vmSetPropStr(vm.heap, oid, "data", valObj(baObj), false)
+            } else if (avm2StrEqLit(fmt, b"variables")) {
+              val uvObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_URL_VARIABLES).truncU32())
+              val _nVars = populateUrlVarsOntoObj(vm.heap, uvObj, resp.payload, false)
+              vmSetPropStr(vm.heap, oid, "data", valObj(uvObj), false)
+            } else {
+              val txt = fromUtf8Lossy(resp.payload)
+              avm2SetPropStrVal(vm, oid, "data", txt)
+            }
+            val pEv = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_PROGRESS_EVENT).truncU32())
+            avm2SetPropStrVal(vm, pEv, "type", "progress")
+            vmSetPropStr(vm.heap, pEv, "bytesLoaded", avm2ValUint(resp.payload.len.truncU32()), false)
+            vmSetPropStr(vm.heap, pEv, "bytesTotal", avm2ValUint(resp.payload.len.truncU32()), false)
+            val _dp = avm2DispatchEvent(vm, swfBody, oid, valObj(pEv), AVM2_MAX_CALL_DEPTH)
+            avm2ClearAndLogException(vm, "URLLoader.progress")
+            if (vmDiagEnabled(vm.heap)) {
+              val compSym = vmIntern(vm.heap, "complete")
+              if (!vmHasEventListener(vm.heap, oid, compSym)) {
+                var sb = stringBuilder()
+                sb.add("URLLoader complete has no listener: reqId=")
+                sb.addU64(resp.reqId.toU64())
+                sb.add(" ownerObjId=")
+                sb.addU64(oid.toU64())
+                val msg = sb.build()
+                vmDiagWarn(vm.heap, "IO", msg)
+              }
+            }
+            val verboseBig = vmDiagVerbose(vm.heap) && resp.payload.len > 4096u64
+            val stepsBefore = if (vm.budgetBuf.len > 1u64) { vm.budgetBuf[1u64] } else { vm.stepsExecuted }
+            val budgetBefore = if (vm.budgetBuf.len > 0u64) { vm.budgetBuf[0u64] } else { 0u64 }
+            var cListLen = 0u64
+            var cbTag = 255u32
+            var cbKind = 255u8
+            var cbHasClos = false
+            var cbClosKind = 0u8
+            var cbClosAbc = 0u32
+            var cbClosMeth = 0u32
+            var cbClosName = ""
+            if (verboseBig) {
+              val compSymV = vmIntern(vm.heap, "complete")
+              val cList = vmGetListenersForEvent(vm.heap, oid, compSymV, false)
+              cListLen = cList.len
+              if (cList.len > 0u64) {
+                val cbV = cList[0u64].callbackVal
+                cbTag = valTag(cbV)
+                if (cbTag == VAL_TAG_OBJ) {
+                  val cbOid = valPayloadU32(cbV)
+                  if (vmObjValid(vm.heap, cbOid)) {
+                    cbKind = vmObjKind(vm.heap, cbOid)
+                    val ch = vmObjNativeHandle(vm.heap, cbOid)
+                    if (ch != NO_HANDLE && ch.toU64() < vm.heap.closures.len) {
+                      cbHasClos = true
+                      val cl = vm.heap.closures[ch.toU64()].share()
+                      cbClosKind = cl.kind
+                      cbClosAbc = cl.abcIdx
+                      cbClosMeth = cl.methodIdx
+                      cbClosName = vmGetStr(vm.heap, cl.nameStr)
+                    }
+                  }
+                }
+              }
+            }
+            avm2EmitSimpleEvent(vm, swfBody, oid, "complete", AVM2_MAX_CALL_DEPTH)
+            if (verboseBig) {
+              val stepsAfter = if (vm.budgetBuf.len > 1u64) { vm.budgetBuf[1u64] } else { vm.stepsExecuted }
+              val stepsDelta = if (stepsAfter >= stepsBefore) { stepsAfter - stepsBefore } else { 0u64 }
+              val budgetLeft = if (vm.budgetBuf.len > 0u64) { vm.budgetBuf[0u64] } else { 0u64 }
+              var sb = stringBuilder()
+              sb.add("URLLoader.complete reqId=")
+              sb.addU64(resp.reqId.toU64())
+              sb.add(" oid=")
+              sb.addU64(oid.toU64())
+              sb.add(" fmt=")
+              sb.add(fmt)
+              sb.add(" bytes=")
+              sb.addU64(resp.payload.len)
+              sb.add(" cList=")
+              sb.addU64(cListLen)
+              sb.add(" cbTag=")
+              sb.addU64(cbTag.toU64())
+              sb.add(" cbKind=")
+              sb.addU64(cbKind.toU64())
+              if (cbHasClos) {
+                sb.add(" clos=")
+                sb.addU64(cbClosKind.toU64())
+                sb.add(":")
+                sb.addU64(cbClosAbc.toU64())
+                sb.add(":")
+                sb.addU64(cbClosMeth.toU64())
+                sb.add(":")
+                sb.add(cbClosName)
+              } else {
+                sb.add(" clos=none")
+              }
+              sb.add(" stepsDelta=")
+              sb.addU64(stepsDelta)
+              sb.add(" budgetBefore=")
+              sb.addU64(budgetBefore)
+              sb.add(" budgetLeft=")
+              sb.addU64(budgetLeft)
+              sb.add(" hasEx=")
+              if (vm.hasException) {
+                sb.add("true ex=")
+                sb.add(avm2ValToStrAvm2(vm, vm.lastException))
+              } else {
+                sb.add("false")
+              }
+              val msg = sb.build()
+              vmDiagInfo(vm.heap, "IO", msg)
+            }
+          } else {
+            val evObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_IO_ERROR_EVENT).truncU32())
+            avm2SetPropStrVal(vm, evObj, "type", "ioError")
+            avm2SetPropStrVal(vm, evObj, "text", "URLLoader HTTP error")
+            val _d1 = avm2DispatchEvent(vm, swfBody, oid, valObj(evObj), AVM2_MAX_CALL_DEPTH)
+          }
         }
       } else if (resp.ownerKind == IO_OWNER_URL_STREAM && vmObjValid(vm.heap, resp.ownerObjId)) {
         val oid = resp.ownerObjId
@@ -9711,8 +9859,13 @@ private fun avm2DeliverIoResps(
         avm2SetPropStrVal(vm, vm.globalObj, "__lastExtResult", resp.text)
       }
     }
-    if (vm.hasException) {
-      vm = vm.copy(heap = vm.heap.share(), hasException = false)
+    avm2ClearAndLogException(vm, "avm2DeliverIoResps")
+    if (vmDiagEnabled(vm.heap) && vm.budgetBuf.len > 0u64 && vm.budgetBuf[0u64] == 0u64) {
+      var sb = stringBuilder()
+      sb.add("avm2DeliverIoResps exhausted step budget on reqId=")
+      sb.addU64(resp.reqId.toU64())
+      val msg = sb.build()
+      vmDiagWarn(vm.heap, "AVM2", msg)
     }
   }
 }
@@ -9858,7 +10011,7 @@ private fun avm2RouteTextFieldInput(
           { val _u = vm.displays[di.truncU32().toU64()].share().copy(text = newTxt.share(), dirty = true); vm.displays[di.truncU32().toU64()] = _u }
         }
         avm2EmitSimpleEvent(vm, swfBody, oid, "change", AVM2_MAX_CALL_DEPTH)
-        if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+        avm2ClearAndLogException(vm, "avm2RouteTextFieldInput.change")
       } else {
         vm.heap.textFields[targetTi] = tf
       }
@@ -10508,7 +10661,7 @@ private fun stepAvm2PreRender(
               val absIdx = vm.abcScriptOffset[ai].toU64() + lastS.toU64()
               if (absIdx < vm.scriptsRun.len && !vm.scriptsRun[absIdx] && vm.budgetBuf[0u64] > 0u64) {
                 avm2RunScript(vm, swfBody, ai.truncU32(), lastS, AVM2_MAX_CALL_DEPTH)
-                if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+                avm2ClearAndLogException(vm, "stepAvm2PreRender.doAbcScript")
               }
             }
           }
@@ -10524,7 +10677,7 @@ private fun stepAvm2PreRender(
             for (fi in 0u64 until fScripts.len) {
               if (fScripts[fi].frame == curRootFrame && valTag(fScripts[fi].callbackVal) == VAL_TAG_OBJ) {
                 val _fr = avm2CallValue(vm, swfBody, fScripts[fi].callbackVal, valObj(vm.rootObj), Buf<U64>(), AVM2_MAX_CALL_DEPTH)
-                if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+                avm2ClearAndLogException(vm, "stepAvm2PreRender.frameScript")
               }
             }
           }
@@ -10546,7 +10699,7 @@ private fun stepAvm2PreRender(
   val newLoads = avm2DrainChildSwfLoads(vm)
   for (li in 0u64 until newLoads.len) {
     val ld = newLoads[li].share()
-    pushChildSwfSlotCapped(childSwfs, ChildSwfSlot(ld.slotIdx, ld.url.share(), Bytes(), ld.metaBytes.share(), ld.body.share()))
+    pushChildSwfSlotCapped(vm.heap, childSwfs, ChildSwfSlot(ld.slotIdx, ld.url.share(), Bytes(), ld.metaBytes.share(), ld.body.share()))
   }
 
   // If Stage3D has unpresented draw calls queued on this frame, encode & present them cleanly!
