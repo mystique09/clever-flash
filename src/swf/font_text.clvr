@@ -88,6 +88,8 @@ data ParsedEditTextMeta(
   val hasBorder: Bool,
   val wordWrap: Bool,
   val multiline: Bool,
+  val useOutlines: Bool,
+  val isBold: Bool,
   val variableName: String,
   val initialText: String
 )
@@ -420,24 +422,143 @@ private data ColorTextBucket(
   val minX: F32,
   val minY: F32,
   val maxX: F32,
-  val maxY: F32
+  val maxY: F32,
+  val glyphBoxes: Buf<F32>
 )
 
-private fun findOrAddColorBucket(buckets: &mut Buf<ColorTextBucket>, col: SwfRgba): U64 {
+private fun measureTransformedGlyphBox(
+  edges: &Buf<SwfEdge>,
+  mat: &Affine2D,
+  penX: F32,
+  penY: F32,
+  scale: F32,
+  gx0: &mut F32,
+  gy0: &mut F32,
+  gx1: &mut F32,
+  gy1: &mut F32
+): Bool {
+  if (edges.len == 0u64) { return false }
+  var hasB = false
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    val lx0 = penX + e.x0.toF32() * scale
+    val ly0 = penY + e.y0.toF32() * scale
+    val lx1 = penX + e.x1.toF32() * scale
+    val ly1 = penY + e.y1.toF32() * scale
+    val tx0 = mat.a * lx0 + mat.c * ly0 + mat.tx
+    val ty0 = mat.b * lx0 + mat.d * ly0 + mat.ty
+    val tx1 = mat.a * lx1 + mat.c * ly1 + mat.tx
+    val ty1 = mat.b * lx1 + mat.d * ly1 + mat.ty
+    if (!hasB) {
+      gx0 = tx0; gx1 = tx0; gy0 = ty0; gy1 = ty0; hasB = true
+    }
+    if (tx0 < gx0) { gx0 = tx0 }; if (tx0 > gx1) { gx1 = tx0 }
+    if (ty0 < gy0) { gy0 = ty0 }; if (ty0 > gy1) { gy1 = ty0 }
+    if (tx1 < gx0) { gx0 = tx1 }; if (tx1 > gx1) { gx1 = tx1 }
+    if (ty1 < gy0) { gy0 = ty1 }; if (ty1 > gy1) { gy1 = ty1 }
+    if (e.isCurve) {
+      val lcx = penX + e.cx.toF32() * scale
+      val lcy = penY + e.cy.toF32() * scale
+      val tcx = mat.a * lcx + mat.c * lcy + mat.tx
+      val tcy = mat.b * lcx + mat.d * lcy + mat.ty
+      if (tcx < gx0) { gx0 = tcx }; if (tcx > gx1) { gx1 = tcx }
+      if (tcy < gy0) { gy0 = tcy }; if (tcy > gy1) { gy1 = tcy }
+    }
+  }
+  hasB
+}
+
+private fun bucketOverlapsGlyphBox(boxes: &Buf<F32>, gx0: F32, gy0: F32, gx1: F32, gy1: F32): Bool {
+  val eps = 0.05f32
+  val ax0 = gx0 + eps
+  val ay0 = gy0 + eps
+  val ax1 = gx1 - eps
+  val ay1 = gy1 - eps
+  if (ax1 <= ax0 || ay1 <= ay0) { return false }
+  val cnt = boxes.len >> 2u64
+  for (bi in 0u64 until cnt) {
+    val base = bi << 2u64
+    val bx0 = boxes[base]
+    val by0 = boxes[base + 1u64]
+    val bx1 = boxes[base + 2u64]
+    val by1 = boxes[base + 3u64]
+    if (ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0) {
+      return true
+    }
+  }
+  false
+}
+
+// Greedy interval-colored bucket selection: non-overlapping glyphs share 1 `CompiledFillBatch`,
+// while tight-tracked / kerning overlapping neighbors split into separate batches so 1-bit
+// hardware stencil INVERT never XOR-punches holes where two glyphs overlap!
+private fun findOrAddNonOverlappingColorBucket(
+  buckets: &mut Buf<ColorTextBucket>,
+  col: SwfRgba,
+  gx0: F32,
+  gy0: F32,
+  gx1: F32,
+  gy1: F32
+): U64 {
   for (i in 0u64 until buckets.len) {
     val c = buckets[i].color
-    if (c.r == col.r && c.g == col.g && c.b == col.b && c.a == col.a) { return i }
+    if (c.r == col.r && c.g == col.g && c.b == col.b && c.a == col.a) {
+      if (!bucketOverlapsGlyphBox(buckets[i].glyphBoxes, gx0, gy0, gx1, gy1)) {
+        return i
+      }
+    }
   }
   val idx = buckets.len
-  buckets.push(ColorTextBucket(col, Buf<F32>(), 0u32, 0u32, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  buckets.push(ColorTextBucket(col, Buf<F32>(), 0u32, 0u32, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, Buf<F32>()))
   idx
 }
 
-private fun finalizeTextShape(charId: U16, bounds: SwfRect, buckets: &Buf<ColorTextBucket>): CompiledShape {
+private fun emitGlyphWithSafeBucketing(
+  buckets: &mut Buf<ColorTextBucket>,
+  col: SwfRgba,
+  edges: &Buf<SwfEdge>,
+  mat: &Affine2D,
+  penX: F32,
+  penY: F32,
+  scale: F32
+) {
+  var gx0 = 0.0f32; var gy0 = 0.0f32; var gx1 = 0.0f32; var gy1 = 0.0f32
+  if (!measureTransformedGlyphBox(edges, mat, penX, penY, scale, gx0, gy0, gx1, gy1)) { return }
+  val bIdx = findOrAddNonOverlappingColorBucket(buckets, col, gx0, gy0, gx1, gy1)
+  var bk = buckets[bIdx].share()
+  val bkCol = bk.color
+  var verts = bk.verts.share()
+  var tris = bk.tris
+  var curves = bk.curves
+  var hb = bk.hasBounds
+  var mnX = bk.minX; var mnY = bk.minY; var mxX = bk.maxX; var mxY = bk.maxY
+  var gBoxes = bk.glyphBoxes.share()
+  buckets[bIdx] = ColorTextBucket(bkCol, Buf<F32>(), 0u32, 0u32, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, Buf<F32>())
+  bk = ColorTextBucket(bkCol, Buf<F32>(), 0u32, 0u32, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, Buf<F32>())
+
+  emitGlyphIntoVerts(
+    edges, mat, penX, penY, scale,
+    verts, tris, curves, hb, mnX, mnY, mxX, mxY
+  )
+  gBoxes.push(gx0); gBoxes.push(gy0); gBoxes.push(gx1); gBoxes.push(gy1)
+  buckets[bIdx] = ColorTextBucket(bkCol, verts, tris, curves, hb, mnX, mnY, mxX, mxY, gBoxes)
+}
+
+private fun finalizeTextShapeWithLayers(
+  charId: U16,
+  bounds: SwfRect,
+  bgLayerOpt: Buf<CompiledLayer>,
+  bgTris: U32,
+  bgMemBytes: U64,
+  buckets: &Buf<ColorTextBucket>,
+  textStrokes: &Buf<CompiledStrokeBatch>,
+  strokeTris: U32,
+  strokeMemBytes: U64
+): CompiledShape {
   var cFills = Buf<CompiledFillBatch>()
-  var totalTris = 0u32
+  var totalTris = bgTris + strokeTris
   var totalCurves = 0u32
-  var memBytes = 128u64
+  var memBytes = 128u64 + bgMemBytes + strokeMemBytes
   for (i in 0u64 until buckets.len) {
     val bk = buckets[i].share()
     if (bk.tris > 0u32) {
@@ -452,8 +573,10 @@ private fun finalizeTextShape(charId: U16, bounds: SwfRect, buckets: &Buf<ColorT
       memBytes = memBytes + (bk.verts.len * 4u64) + 128u64
     }
   }
-  var layers = Buf<CompiledLayer>()
-  layers.push(CompiledLayer(cFills, Buf<CompiledStrokeBatch>()))
+  var layers = bgLayerOpt
+  if (cFills.len > 0u64 || textStrokes.len > 0u64 || layers.len == 0u64) {
+    layers.push(CompiledLayer(cFills, textStrokes.share()))
+  }
   CompiledShape(
     charId,
     bounds.xMin.toF32() / 20.0f32,
@@ -463,6 +586,9 @@ private fun finalizeTextShape(charId: U16, bounds: SwfRect, buckets: &Buf<ColorT
     false, totalTris, totalCurves, memBytes, layers
   )
 }
+
+private fun finalizeTextShape(charId: U16, bounds: SwfRect, buckets: &Buf<ColorTextBucket>): CompiledShape =
+  finalizeTextShapeWithLayers(charId, bounds, Buf<CompiledLayer>(), 0u32, 0u64, buckets, Buf<CompiledStrokeBatch>(), 0u32, 0u64)
 
 // Local per-text glyph edge cache avoids re-parsing repeated characters ('e', 'a', '9')!
 private fun getOrParseGlyphEdges(
@@ -560,32 +686,17 @@ fun compileDefineText(
 
     if (count > 0u32) {
       val scale = if (curFont.emScale > 1.0f32) { curHeightPx / curFont.emScale } else { curHeightPx / 1024.0f32 }
-      val bIdx = findOrAddColorBucket(buckets, curColor)
-      var bk = buckets[bIdx].share()
-      val bkCol = bk.color
-      var verts = bk.verts.share()
-      var tris = bk.tris
-      var curves = bk.curves
-      var hb = bk.hasBounds
-      var mnX = bk.minX; var mnY = bk.minY; var mxX = bk.maxX; var mxY = bk.maxY
-      buckets[bIdx] = ColorTextBucket(bkCol, Buf<F32>(), 0u32, 0u32, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-      bk = ColorTextBucket(bkCol, Buf<F32>(), 0u32, 0u32, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-
       for (gi in 0u32 until count) {
         if (br.bytePos >= end) { break }
         val gIdx = brReadUB(src, br, glyphBits).toU64()
         val advPx = brReadSB(src, br, advanceBits).toF32() / 20.0f32
         if (curFont.valid && gIdx < curFont.numGlyphs) {
           val edges = getOrParseGlyphEdges(src, curFont, gIdx, cacheKeys, cacheEdges)
-          emitGlyphIntoVerts(
-            edges, textMat, curX, curY, scale,
-            verts, tris, curves, hb, mnX, mnY, mxX, mxY
-          )
+          emitGlyphWithSafeBucketing(buckets, curColor, edges, textMat, curX, curY, scale)
         }
         curX = curX + advPx
       }
       brAlign(br)
-      buckets[bIdx] = ColorTextBucket(bkCol, verts, tris, curves, hb, mnX, mnY, mxX, mxY)
     }
   }
 
@@ -633,6 +744,48 @@ fun stripSimpleHtml(s: &String): String {
   fromUtf8Lossy(out)
 }
 
+private fun ftHexDigit(c: U8): I32 =
+  if (c >= 48u8 && c <= 57u8) { (c - 48u8).toI32() }
+  else if (c >= 65u8 && c <= 70u8) { (c - 55u8).toI32() }
+  else if (c >= 97u8 && c <= 102u8) { (c - 87u8).toI32() }
+  else { -1i32 }
+
+private fun ftRawHtmlHasBold(s: &String): Bool {
+  val b = s.utf8
+  if (b.len < 3u64) { return false }
+  var i = 0u64
+  while (i + 2u64 < b.len) decreases (b.len - i) {
+    if (b[i] == 60u8 && (b[i + 1u64] == 66u8 || b[i + 1u64] == 98u8) && (b[i + 2u64] == 62u8 || b[i + 2u64] == 32u8)) {
+      return true
+    }
+    i = i + 1u64
+  }
+  false
+}
+
+private fun ftExtractHtmlHexColor(s: &String, fallback: SwfRgba): SwfRgba {
+  val b = s.utf8
+  if (b.len < 8u64) { return fallback }
+  var i = 0u64
+  while (i + 6u64 < b.len) decreases (b.len - i) {
+    if (b[i] == 35u8) { // '#'
+      val r0 = ftHexDigit(b[i + 1u64]); val r1 = ftHexDigit(b[i + 2u64])
+      val g0 = ftHexDigit(b[i + 3u64]); val g1 = ftHexDigit(b[i + 4u64])
+      val b0 = ftHexDigit(b[i + 5u64]); val b1 = ftHexDigit(b[i + 6u64])
+      if (r0 >= 0i32 && r1 >= 0i32 && g0 >= 0i32 && g1 >= 0i32 && b0 >= 0i32 && b1 >= 0i32) {
+        return SwfRgba(
+          (r0 * 16i32 + r1).truncU8(),
+          (g0 * 16i32 + g1).truncU8(),
+          (b0 * 16i32 + b1).truncU8(),
+          255u8
+        )
+      }
+    }
+    i = i + 1u64
+  }
+  fallback
+}
+
 fun parseEditTextMeta(src: &Bytes, tag: &SwfEditTextTag): ParsedEditTextMeta {
   val end = if (tag.tagStart + tag.tagLen <= src.len) { tag.tagStart + tag.tagLen } else { src.len }
   var br = bitReaderAt(tag.tagStart)
@@ -653,13 +806,14 @@ fun parseEditTextMeta(src: &Bytes, tag: &SwfEditTextTag): ParsedEditTextMeta {
   val hasLayout = (f2 & 0x20u8) != 0u8
   val hasBorder = (f2 & 0x08u8) != 0u8
   val isHtml = (f2 & 0x02u8) != 0u8
+  val useOutlines = (f2 & 0x01u8) != 0u8
 
   var fontId = 0u16
   var fontHeightPx = 14.0f32
   if (hasFont) { fontId = brReadU16Le(src, br) }
   if (hasFontClass) { val _fc = brReadCStr(src, br, end) }
   if (hasFont || hasFontClass) { fontHeightPx = brReadU16Le(src, br).toF32() / 20.0f32 }
-  var color = SwfRgba(235u8, 235u8, 235u8, 255u8)
+  var color = SwfRgba(0u8, 0u8, 0u8, 255u8)
   if (hasColor) { color = brReadRgba(src, br) }
   var maxLen = 0u16
   if (hasMaxLen) { maxLen = brReadU16Le(src, br) }
@@ -676,12 +830,244 @@ fun parseEditTextMeta(src: &Bytes, tag: &SwfEditTextTag): ParsedEditTextMeta {
   }
   val varName = brReadCStr(src, br, end)
   val rawInit = if (hasText) { brReadCStr(src, br, end) } else { "" }
+  if (!hasColor && isHtml) {
+    color = ftExtractHtmlHexColor(rawInit, color)
+  }
+  val isBold = isHtml && ftRawHtmlHasBold(rawInit)
   val initText = if (isHtml) { stripSimpleHtml(rawInit) } else { rawInit }
 
   ParsedEditTextMeta(
     tag.charId, bounds, fontId, fontHeightPx, color,
-    align, leftM, rightM, leading, isHtml, isPassword, hasReadOnly, maxLen, hasBorder, wordWrap, multiline, varName, initText
+    align, leftM, rightM, leading, isHtml, isPassword, hasReadOnly, maxLen,
+    hasBorder, wordWrap, multiline, useOutlines, isBold, varName, initText
   )
+}
+
+// ---- Built-in Crisp Proportional Vector ASCII Fallback Renderer (32..126) ---
+
+private fun ftPushV2(v: &mut Buf<F32>, x: F32, y: F32) {
+  v.push(x); v.push(y)
+}
+
+private fun ftEmitStrokeQuad(
+  verts: &mut Buf<F32>,
+  tris: &mut U32,
+  x0: F32,
+  y0: F32,
+  x1: F32,
+  y1: F32,
+  halfW: F32
+) {
+  val dx = x1 - x0
+  val dy = y1 - y0
+  val lenSq = dx * dx + dy * dy
+  if (lenSq < 0.00001f32) {
+    val r = halfW * 1.15f32
+    ftPushV2(verts, x0 - r, y0 - r); ftPushV2(verts, x0 + r, y0 - r); ftPushV2(verts, x0 + r, y0 + r)
+    ftPushV2(verts, x0 - r, y0 - r); ftPushV2(verts, x0 + r, y0 + r); ftPushV2(verts, x0 - r, y0 + r)
+    tris = tris + 2u32
+    return
+  }
+  val invLen = 1.0f32 / lenSq.sqrt()
+  val nx = (0.0f32 - dy) * invLen * halfW
+  val ny = dx * invLen * halfW
+  val ex = dx * invLen * halfW * 0.45f32
+  val ey = dy * invLen * halfW * 0.45f32
+
+  val ax = x0 - ex + nx; val ay = y0 - ey + ny
+  val bx = x0 - ex - nx; val by = y0 - ey - ny
+  val cx = x1 + ex - nx; val cy = y1 + ey - ny
+  val dxp = x1 + ex + nx; val dyp = y1 + ey + ny
+
+  ftPushV2(verts, ax, ay); ftPushV2(verts, bx, by); ftPushV2(verts, cx, cy)
+  ftPushV2(verts, ax, ay); ftPushV2(verts, cx, cy); ftPushV2(verts, dxp, dyp)
+  tris = tris + 2u32
+}
+
+private fun ftSeg(
+  v: &mut Buf<F32>,
+  t: &mut U32,
+  ox: F32,
+  oy: F32,
+  sx: F32,
+  sy: F32,
+  hw: F32,
+  x0: I32,
+  y0: I32,
+  x1: I32,
+  y1: I32
+) {
+  ftEmitStrokeQuad(
+    v, t,
+    ox + x0.toF32() * sx, oy + y0.toF32() * sy,
+    ox + x1.toF32() * sx, oy + y1.toF32() * sy,
+    hw
+  )
+}
+
+private fun ftEmitGlyphPunctDigits(ch: U8, v: &mut Buf<F32>, t: &mut U32, ox: F32, oy: F32, sx: F32, sy: F32, hw: F32) {
+  when (ch) {
+    33u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 4,7); ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 4,10) }
+    34u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 2,3); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 6,3) }
+    35u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,1, 2,9); ftSeg(v,t,ox,oy,sx,sy,hw, 6,1, 6,9); ftSeg(v,t,ox,oy,sx,sy,hw, 0,3, 8,3); ftSeg(v,t,ox,oy,sx,sy,hw, 0,7, 8,7) }
+    36u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 4,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 2,2); ftSeg(v,t,ox,oy,sx,sy,hw, 2,2, 1,4); ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 6,8); ftSeg(v,t,ox,oy,sx,sy,hw, 6,8, 1,8) }
+    37u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,9, 7,1); ftSeg(v,t,ox,oy,sx,sy,hw, 1,1, 2,1); ftSeg(v,t,ox,oy,sx,sy,hw, 2,1, 2,3); ftSeg(v,t,ox,oy,sx,sy,hw, 2,3, 1,3); ftSeg(v,t,ox,oy,sx,sy,hw, 1,3, 1,1); ftSeg(v,t,ox,oy,sx,sy,hw, 6,7, 7,7); ftSeg(v,t,ox,oy,sx,sy,hw, 7,7, 7,9); ftSeg(v,t,ox,oy,sx,sy,hw, 7,9, 6,9); ftSeg(v,t,ox,oy,sx,sy,hw, 6,9, 6,7) }
+    38u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,10, 1,3); ftSeg(v,t,ox,oy,sx,sy,hw, 1,3, 2,1); ftSeg(v,t,ox,oy,sx,sy,hw, 2,1, 5,1); ftSeg(v,t,ox,oy,sx,sy,hw, 5,1, 5,3); ftSeg(v,t,ox,oy,sx,sy,hw, 5,3, 1,7); ftSeg(v,t,ox,oy,sx,sy,hw, 1,7, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 7,6) }
+    39u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 4,3) }
+    40u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 3,3); ftSeg(v,t,ox,oy,sx,sy,hw, 3,3, 3,7); ftSeg(v,t,ox,oy,sx,sy,hw, 3,7, 6,10) }
+    41u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 5,3); ftSeg(v,t,ox,oy,sx,sy,hw, 5,3, 5,7); ftSeg(v,t,ox,oy,sx,sy,hw, 5,7, 2,10) }
+    42u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,2, 4,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,3, 7,7); ftSeg(v,t,ox,oy,sx,sy,hw, 1,7, 7,3) }
+    43u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,2, 4,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 7,5) }
+    44u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 3,12) }
+    45u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 7,5) }
+    46u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 4,10) }
+    47u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 7,0) }
+    48u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 1,2); ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 2,8, 6,2) }
+    49u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,2, 4,0); ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 4,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 6,10) }
+    50u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 3,0); ftSeg(v,t,ox,oy,sx,sy,hw, 3,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 7,4); ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 7,10) }
+    51u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,1, 3,0); ftSeg(v,t,ox,oy,sx,sy,hw, 3,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 5,5); ftSeg(v,t,ox,oy,sx,sy,hw, 3,5, 5,5); ftSeg(v,t,ox,oy,sx,sy,hw, 5,5, 7,7); ftSeg(v,t,ox,oy,sx,sy,hw, 7,7, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 1,9) }
+    52u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 1,6); ftSeg(v,t,ox,oy,sx,sy,hw, 1,6, 8,6) }
+    53u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 1,0); ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,4); ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 6,4); ftSeg(v,t,ox,oy,sx,sy,hw, 6,4, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 1,10) }
+    54u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 1,3); ftSeg(v,t,ox,oy,sx,sy,hw, 1,3, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 3,10); ftSeg(v,t,ox,oy,sx,sy,hw, 3,10, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 5,5); ftSeg(v,t,ox,oy,sx,sy,hw, 5,5, 1,5) }
+    55u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 7,0); ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 3,10) }
+    56u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 6,5); ftSeg(v,t,ox,oy,sx,sy,hw, 6,5, 2,5); ftSeg(v,t,ox,oy,sx,sy,hw, 2,5, 1,2); ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 2,5, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 6,5) }
+    57u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 7,7); ftSeg(v,t,ox,oy,sx,sy,hw, 7,7, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 5,0); ftSeg(v,t,ox,oy,sx,sy,hw, 5,0, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 1,2); ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 1,4); ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 3,5); ftSeg(v,t,ox,oy,sx,sy,hw, 3,5, 7,5) }
+    58u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,3, 4,4); ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 4,10) }
+    59u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,3, 4,4); ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 3,12) }
+    60u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 1,5); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 7,8) }
+    61u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,3, 7,3); ftSeg(v,t,ox,oy,sx,sy,hw, 1,7, 7,7) }
+    62u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 7,5); ftSeg(v,t,ox,oy,sx,sy,hw, 7,5, 1,8) }
+    63u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 3,0); ftSeg(v,t,ox,oy,sx,sy,hw, 3,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 4,5); ftSeg(v,t,ox,oy,sx,sy,hw, 4,5, 4,7); ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 4,10) }
+    64u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 0,7); ftSeg(v,t,ox,oy,sx,sy,hw, 0,7, 0,3); ftSeg(v,t,ox,oy,sx,sy,hw, 0,3, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 8,3); ftSeg(v,t,ox,oy,sx,sy,hw, 8,3, 8,7); ftSeg(v,t,ox,oy,sx,sy,hw, 8,7, 5,7); ftSeg(v,t,ox,oy,sx,sy,hw, 5,7, 5,3); ftSeg(v,t,ox,oy,sx,sy,hw, 5,3, 3,3); ftSeg(v,t,ox,oy,sx,sy,hw, 3,3, 3,7); ftSeg(v,t,ox,oy,sx,sy,hw, 3,7, 5,7) }
+    else -> {}
+  }
+}
+
+private fun ftEmitGlyphUpperMid(ch: U8, v: &mut Buf<F32>, t: &mut U32, ox: F32, oy: F32, sx: F32, sy: F32, hw: F32) {
+  when (ch) {
+    65u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,10, 4,0); ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 8,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,6, 6,6) }
+    66u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 5,0); ftSeg(v,t,ox,oy,sx,sy,hw, 5,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 5,5); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 5,5); ftSeg(v,t,ox,oy,sx,sy,hw, 5,5, 7,7); ftSeg(v,t,ox,oy,sx,sy,hw, 7,7, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 1,10) }
+    67u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 5,0); ftSeg(v,t,ox,oy,sx,sy,hw, 5,0, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 1,2); ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 7,8) }
+    68u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 5,0); ftSeg(v,t,ox,oy,sx,sy,hw, 5,0, 7,3); ftSeg(v,t,ox,oy,sx,sy,hw, 7,3, 7,7); ftSeg(v,t,ox,oy,sx,sy,hw, 7,7, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 1,10) }
+    69u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 1,0); ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 7,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 6,5) }
+    70u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 1,0); ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 6,5) }
+    71u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 5,0); ftSeg(v,t,ox,oy,sx,sy,hw, 5,0, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 1,2); ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 7,5); ftSeg(v,t,ox,oy,sx,sy,hw, 7,5, 4,5) }
+    72u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 7,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 7,5) }
+    73u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 4,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 6,10) }
+    74u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 6,8); ftSeg(v,t,ox,oy,sx,sy,hw, 6,8, 4,10); ftSeg(v,t,ox,oy,sx,sy,hw, 4,10, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 1,8) }
+    75u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 1,5); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 7,10) }
+    76u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 7,10) }
+    77u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,10, 0,0); ftSeg(v,t,ox,oy,sx,sy,hw, 0,0, 4,6); ftSeg(v,t,ox,oy,sx,sy,hw, 4,6, 8,0); ftSeg(v,t,ox,oy,sx,sy,hw, 8,0, 8,10) }
+    78u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 1,0); ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 7,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,10, 7,0) }
+    79u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 1,2); ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 2,0) }
+    80u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 1,0); ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 7,4); ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 6,5); ftSeg(v,t,ox,oy,sx,sy,hw, 6,5, 1,5) }
+    81u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 1,2); ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 5,7, 8,11) }
+    82u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 1,0); ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 6,0); ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 7,2); ftSeg(v,t,ox,oy,sx,sy,hw, 7,2, 6,5); ftSeg(v,t,ox,oy,sx,sy,hw, 6,5, 1,5); ftSeg(v,t,ox,oy,sx,sy,hw, 4,5, 7,10) }
+    83u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,1, 5,0); ftSeg(v,t,ox,oy,sx,sy,hw, 5,0, 2,0); ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 1,2); ftSeg(v,t,ox,oy,sx,sy,hw, 1,2, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 6,6); ftSeg(v,t,ox,oy,sx,sy,hw, 6,6, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 1,9) }
+    84u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,0, 8,0); ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 4,10) }
+    85u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 3,10); ftSeg(v,t,ox,oy,sx,sy,hw, 3,10, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 7,0) }
+    86u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,0, 4,10); ftSeg(v,t,ox,oy,sx,sy,hw, 4,10, 8,0) }
+    87u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,0, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 4,4); ftSeg(v,t,ox,oy,sx,sy,hw, 4,4, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 8,0) }
+    88u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 7,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 1,10) }
+    89u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 4,5); ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 4,5); ftSeg(v,t,ox,oy,sx,sy,hw, 4,5, 4,10) }
+    90u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 7,0); ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 7,10) }
+    91u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 3,0); ftSeg(v,t,ox,oy,sx,sy,hw, 3,0, 3,10); ftSeg(v,t,ox,oy,sx,sy,hw, 3,10, 6,10) }
+    92u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 7,10) }
+    93u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 5,0); ftSeg(v,t,ox,oy,sx,sy,hw, 5,0, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 2,10) }
+    94u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 4,0); ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 7,4) }
+    95u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,11, 8,11) }
+    96u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 3,0, 5,2) }
+    else -> {}
+  }
+}
+
+private fun ftEmitGlyphLowerTail(ch: U8, v: &mut Buf<F32>, t: &mut U32, ox: F32, oy: F32, sx: F32, sy: F32, hw: F32) {
+  when (ch) {
+    97u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 6,4); ftSeg(v,t,ox,oy,sx,sy,hw, 6,4, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 7,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,7, 2,7); ftSeg(v,t,ox,oy,sx,sy,hw, 2,7, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 6,10) }
+    98u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 3,4); ftSeg(v,t,ox,oy,sx,sy,hw, 3,4, 6,4); ftSeg(v,t,ox,oy,sx,sy,hw, 6,4, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 1,10) }
+    99u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,5, 5,4); ftSeg(v,t,ox,oy,sx,sy,hw, 5,4, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 1,6); ftSeg(v,t,ox,oy,sx,sy,hw, 1,6, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 7,9) }
+    100u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,0, 7,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,5, 5,4); ftSeg(v,t,ox,oy,sx,sy,hw, 5,4, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 1,6); ftSeg(v,t,ox,oy,sx,sy,hw, 1,6, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 3,10); ftSeg(v,t,ox,oy,sx,sy,hw, 3,10, 7,10) }
+    101u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,7, 7,7); ftSeg(v,t,ox,oy,sx,sy,hw, 7,7, 7,5); ftSeg(v,t,ox,oy,sx,sy,hw, 7,5, 5,4); ftSeg(v,t,ox,oy,sx,sy,hw, 5,4, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 1,6); ftSeg(v,t,ox,oy,sx,sy,hw, 1,6, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 3,10); ftSeg(v,t,ox,oy,sx,sy,hw, 3,10, 6,10) }
+    102u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 4,0); ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 3,2); ftSeg(v,t,ox,oy,sx,sy,hw, 3,2, 3,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 6,4) }
+    103u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 7,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,10, 5,12); ftSeg(v,t,ox,oy,sx,sy,hw, 5,12, 2,12); ftSeg(v,t,ox,oy,sx,sy,hw, 7,5, 5,4); ftSeg(v,t,ox,oy,sx,sy,hw, 5,4, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 1,6); ftSeg(v,t,ox,oy,sx,sy,hw, 1,6, 2,9); ftSeg(v,t,ox,oy,sx,sy,hw, 2,9, 5,9); ftSeg(v,t,ox,oy,sx,sy,hw, 5,9, 7,8) }
+    104u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 3,4); ftSeg(v,t,ox,oy,sx,sy,hw, 3,4, 6,4); ftSeg(v,t,ox,oy,sx,sy,hw, 6,4, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 7,10) }
+    105u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,1, 4,2); ftSeg(v,t,ox,oy,sx,sy,hw, 4,4, 4,10) }
+    106u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 5,1, 5,2); ftSeg(v,t,ox,oy,sx,sy,hw, 5,4, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 3,12); ftSeg(v,t,ox,oy,sx,sy,hw, 3,12, 1,12) }
+    107u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,0, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 1,7); ftSeg(v,t,ox,oy,sx,sy,hw, 3,6, 7,10) }
+    108u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 4,9); ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 5,10) }
+    109u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,4, 0,10); ftSeg(v,t,ox,oy,sx,sy,hw, 0,5, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 4,5); ftSeg(v,t,ox,oy,sx,sy,hw, 4,5, 4,10); ftSeg(v,t,ox,oy,sx,sy,hw, 4,5, 6,4); ftSeg(v,t,ox,oy,sx,sy,hw, 6,4, 8,5); ftSeg(v,t,ox,oy,sx,sy,hw, 8,5, 8,10) }
+    110u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 3,4); ftSeg(v,t,ox,oy,sx,sy,hw, 3,4, 6,4); ftSeg(v,t,ox,oy,sx,sy,hw, 6,4, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 7,10) }
+    111u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 6,4); ftSeg(v,t,ox,oy,sx,sy,hw, 6,4, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 1,6); ftSeg(v,t,ox,oy,sx,sy,hw, 1,6, 2,4) }
+    112u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 1,12); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 3,4); ftSeg(v,t,ox,oy,sx,sy,hw, 3,4, 6,4); ftSeg(v,t,ox,oy,sx,sy,hw, 6,4, 7,6); ftSeg(v,t,ox,oy,sx,sy,hw, 7,6, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 1,10) }
+    113u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 7,12); ftSeg(v,t,ox,oy,sx,sy,hw, 7,5, 5,4); ftSeg(v,t,ox,oy,sx,sy,hw, 5,4, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 1,6); ftSeg(v,t,ox,oy,sx,sy,hw, 1,6, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 3,10); ftSeg(v,t,ox,oy,sx,sy,hw, 3,10, 7,10) }
+    114u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,6, 4,4); ftSeg(v,t,ox,oy,sx,sy,hw, 4,4, 6,4) }
+    115u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 7,5, 5,4); ftSeg(v,t,ox,oy,sx,sy,hw, 5,4, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 1,5); ftSeg(v,t,ox,oy,sx,sy,hw, 1,5, 2,7); ftSeg(v,t,ox,oy,sx,sy,hw, 2,7, 6,7); ftSeg(v,t,ox,oy,sx,sy,hw, 6,7, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,8, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 1,10) }
+    116u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 3,1, 3,9); ftSeg(v,t,ox,oy,sx,sy,hw, 3,9, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 6,4) }
+    117u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 1,8); ftSeg(v,t,ox,oy,sx,sy,hw, 1,8, 3,10); ftSeg(v,t,ox,oy,sx,sy,hw, 3,10, 5,10); ftSeg(v,t,ox,oy,sx,sy,hw, 5,10, 7,8); ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 7,10) }
+    118u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 4,10); ftSeg(v,t,ox,oy,sx,sy,hw, 4,10, 7,4) }
+    119u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,4, 2,10); ftSeg(v,t,ox,oy,sx,sy,hw, 2,10, 4,6); ftSeg(v,t,ox,oy,sx,sy,hw, 4,6, 6,10); ftSeg(v,t,ox,oy,sx,sy,hw, 6,10, 8,4) }
+    120u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 7,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 1,10) }
+    121u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 4,10); ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 3,12); ftSeg(v,t,ox,oy,sx,sy,hw, 3,12, 1,12) }
+    122u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 1,4, 7,4); ftSeg(v,t,ox,oy,sx,sy,hw, 7,4, 1,10); ftSeg(v,t,ox,oy,sx,sy,hw, 1,10, 7,10) }
+    123u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 6,0, 4,1); ftSeg(v,t,ox,oy,sx,sy,hw, 4,1, 4,4); ftSeg(v,t,ox,oy,sx,sy,hw, 4,4, 2,5); ftSeg(v,t,ox,oy,sx,sy,hw, 2,5, 4,6); ftSeg(v,t,ox,oy,sx,sy,hw, 4,6, 4,9); ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 6,10) }
+    124u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 4,0, 4,11) }
+    125u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 2,0, 4,1); ftSeg(v,t,ox,oy,sx,sy,hw, 4,1, 4,4); ftSeg(v,t,ox,oy,sx,sy,hw, 4,4, 6,5); ftSeg(v,t,ox,oy,sx,sy,hw, 6,5, 4,6); ftSeg(v,t,ox,oy,sx,sy,hw, 4,6, 4,9); ftSeg(v,t,ox,oy,sx,sy,hw, 4,9, 2,10) }
+    126u8 -> { ftSeg(v,t,ox,oy,sx,sy,hw, 0,6, 2,4); ftSeg(v,t,ox,oy,sx,sy,hw, 2,4, 5,6); ftSeg(v,t,ox,oy,sx,sy,hw, 5,6, 8,4) }
+    else -> {}
+  }
+}
+
+private fun ftBuiltinCharAdvancePx(cp: U16, sizePx: F32, bold: Bool): F32 {
+  val base = if (cp == 10u16 || cp == 13u16) {
+    0.0f32
+  } else if (cp == 32u16) {
+    sizePx * 0.32f32
+  } else if (cp == 105u16 || cp == 108u16 || cp == 33u16 || cp == 46u16 || cp == 44u16 || cp == 58u16 || cp == 59u16 || cp == 124u16 || cp == 39u16 || cp == 96u16) {
+    sizePx * 0.30f32
+  } else if (cp == 73u16 || cp == 106u16 || cp == 116u16 || cp == 102u16 || cp == 114u16 || cp == 40u16 || cp == 41u16 || cp == 91u16 || cp == 93u16 || cp == 123u16 || cp == 125u16 || cp == 45u16 || cp == 47u16 || cp == 92u16 || cp == 34u16) {
+    sizePx * 0.44f32
+  } else if (cp == 77u16 || cp == 87u16 || cp == 109u16 || cp == 119u16 || cp == 64u16 || cp == 37u16) {
+    sizePx * 0.74f32
+  } else if (cp >= 65u16 && cp <= 90u16) {
+    sizePx * 0.60f32
+  } else {
+    sizePx * 0.54f32
+  }
+  if (bold && base > 0.0f32) { base * 1.06f32 } else { base }
+}
+
+private fun ftEmitBuiltinGlyphAtBaseline(
+  cp: U16,
+  v: &mut Buf<F32>,
+  t: &mut U32,
+  penX: F32,
+  baselineY: F32,
+  advPx: F32,
+  sizePx: F32,
+  bold: Bool
+) {
+  if (cp <= 32u16) { return }
+  val glyphH = sizePx * 0.96f32
+  val glyphW = advPx * 0.78f32
+  val ox = penX + advPx * 0.11f32
+  val oy = baselineY - (glyphH * (10.0f32 / 12.0f32))
+  val sx = glyphW / 8.0f32
+  val sy = glyphH / 12.0f32
+  val rawW = if (bold) { glyphH * 0.066f32 } else { glyphH * 0.046f32 }
+  val hw = if (rawW < 0.48f32) { 0.48f32 } else { rawW }
+
+  if (cp >= 33u16 && cp <= 64u16) {
+    ftEmitGlyphPunctDigits(cp.truncU8(), v, t, ox, oy, sx, sy, hw)
+  } else if (cp >= 65u16 && cp <= 96u16) {
+    ftEmitGlyphUpperMid(cp.truncU8(), v, t, ox, oy, sx, sy, hw)
+  } else if (cp >= 97u16 && cp <= 126u16) {
+    ftEmitGlyphLowerTail(cp.truncU8(), v, t, ox, oy, sx, sy, hw)
+  } else {
+    ftSeg(v,t,ox,oy,sx,sy,hw, 1,1, 7,1)
+    ftSeg(v,t,ox,oy,sx,sy,hw, 7,1, 7,9)
+    ftSeg(v,t,ox,oy,sx,sy,hw, 7,9, 1,9)
+    ftSeg(v,t,ox,oy,sx,sy,hw, 1,9, 1,1)
+  }
 }
 
 private fun decodeUtf8CodeUnits(bytes: &Bytes): Buf<U16> {
@@ -714,26 +1100,67 @@ private fun findCodeGlyphIdx(codes: &Buf<U16>, code: U16): U64 {
   codes.len
 }
 
-private fun fontGlyphAdvancePx(font: &ParsedFontIndex, gi: U64, scale: F32, fallbackAdv: F32): F32 =
-  if (gi < font.advances.len) {
-    font.advances[gi].toF32() * scale
-  } else if (gi < font.numGlyphs) {
-    font.emScale * 0.55f32 * scale
-  } else {
-    fallbackAdv
-  }
+private fun editTextCharHasOutline(
+  src: &Bytes,
+  font: &ParsedFontIndex,
+  code: U16,
+  cacheKeys: &mut Buf<U64>,
+  cacheEdges: &mut Buf<Buf<SwfEdge>>
+): Bool {
+  if (!font.valid || font.numGlyphs == 0u64) { return false }
+  val gi = findCodeGlyphIdx(font.codes, code)
+  if (gi >= font.numGlyphs) { return false }
+  if (code <= 32u16) { return true }
+  val edges = getOrParseGlyphEdges(src, font, gi, cacheKeys, cacheEdges)
+  edges.len > 0u64
+}
 
-private fun measureLineWidthIdx(codes: &Buf<U16>, start: U64, endIdx: U64, isPassword: Bool, font: &ParsedFontIndex, scale: F32, fallbackAdv: F32): F32 {
+private fun editTextCharAdvancePx(
+  src: &Bytes,
+  font: &ParsedFontIndex,
+  useAllBuiltin: Bool,
+  code: U16,
+  scale: F32,
+  sizePx: F32,
+  bold: Bool,
+  cacheKeys: &mut Buf<U64>,
+  cacheEdges: &mut Buf<Buf<SwfEdge>>
+): F32 {
+  if (useAllBuiltin || !editTextCharHasOutline(src, font, code, cacheKeys, cacheEdges)) {
+    return ftBuiltinCharAdvancePx(code, sizePx, bold)
+  }
+  val gi = findCodeGlyphIdx(font.codes, code)
+  if (gi < font.advances.len && font.advances[gi] > 0i16) {
+    font.advances[gi].toF32() * scale
+  } else {
+    ftBuiltinCharAdvancePx(code, sizePx, bold)
+  }
+}
+
+private fun measureEditLineWidth(
+  src: &Bytes,
+  codes: &Buf<U16>,
+  start: U64,
+  endIdx: U64,
+  isPassword: Bool,
+  font: &ParsedFontIndex,
+  useAllBuiltin: Bool,
+  scale: F32,
+  sizePx: F32,
+  bold: Bool,
+  cacheKeys: &mut Buf<U64>,
+  cacheEdges: &mut Buf<Buf<SwfEdge>>
+): F32 {
   var w = 0.0f32
   for (i in start until endIdx) {
     val code = if (isPassword) { 42u16 } else { codes[i] }
-    val gi = findCodeGlyphIdx(font.codes, code)
-    w = w + fontGlyphAdvancePx(font, gi, scale, fallbackAdv)
+    w = w + editTextCharAdvancePx(src, font, useAllBuiltin, code, scale, sizePx, bold, cacheKeys, cacheEdges)
   }
   w
 }
 
-// Compiles a `DefineEditText` string via O(1) lazy per-glyph decoding into Loop-Blinn!
+// Compiles a `DefineEditText` string via O(1) lazy per-glyph decoding into Loop-Blinn
+// with automatic device-font & per-character built-in vector ASCII fallback!
 fun compileEditTextShapeWithInfos(
   src: &Bytes,
   meta: &ParsedEditTextMeta,
@@ -741,52 +1168,85 @@ fun compileEditTextShapeWithInfos(
   fonts: &Buf<SwfFontTag>,
   fontInfos: &Buf<SwfFontInfoTag>
 ): CompiledShape {
-  val text = if (textOverride.utf8.len > 0u64) { textOverride.share() } else { meta.initialText.share() }
+  val text = if (textOverride.utf8.len > 0u64) {
+    if (meta.isHtml) { stripSimpleHtml(textOverride) } else { textOverride.share() }
+  } else {
+    meta.initialText.share()
+  }
   var buckets = Buf<ColorTextBucket>()
+  var bgLayers = Buf<CompiledLayer>()
+  var bgTris = 0u32
+  var bgMem = 0u64
+
+  val bx0 = meta.bounds.xMin.toF32() / 20.0f32
+  val by0 = meta.bounds.yMin.toF32() / 20.0f32
+  val bx1 = meta.bounds.xMax.toF32() / 20.0f32
+  val by1 = meta.bounds.yMax.toF32() / 20.0f32
+  if (meta.hasBorder && bx1 > bx0 + 1.0f32 && by1 > by0 + 1.0f32) {
+    var bv = Buf<F32>.withCapacity(24u64)
+    pushV4(bv, bx0, by0, 0.0f32, 1.0f32); pushV4(bv, bx1, by0, 0.0f32, 1.0f32); pushV4(bv, bx1, by1, 0.0f32, 1.0f32)
+    pushV4(bv, bx0, by0, 0.0f32, 1.0f32); pushV4(bv, bx1, by1, 0.0f32, 1.0f32); pushV4(bv, bx0, by1, 0.0f32, 1.0f32)
+    val whiteFill = SwfFillStyle(FILL_SOLID, SPREAD_PAD, SwfRgba(255u8, 255u8, 255u8, 255u8), affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false)
+    var bFills = Buf<CompiledFillBatch>()
+    bFills.push(CompiledFillBatch(whiteFill, affineIdentity(), bx0 - 1.0f32, by0 - 1.0f32, bx1 + 1.0f32, by1 + 1.0f32, 2u32, 0u32, bv))
+    var brv = Buf<F32>.withCapacity(48u64)
+    var brt = 0u32
+    val hw = 0.5f32
+    ftEmitStrokeQuad(brv, brt, bx0 + 0.5f32, by0 + 0.5f32, bx1 - 0.5f32, by0 + 0.5f32, hw)
+    ftEmitStrokeQuad(brv, brt, bx1 - 0.5f32, by0 + 0.5f32, bx1 - 0.5f32, by1 - 0.5f32, hw)
+    ftEmitStrokeQuad(brv, brt, bx1 - 0.5f32, by1 - 0.5f32, bx0 + 0.5f32, by1 - 0.5f32, hw)
+    ftEmitStrokeQuad(brv, brt, bx0 + 0.5f32, by1 - 0.5f32, bx0 + 0.5f32, by0 + 0.5f32, hw)
+    var bStrokes = Buf<CompiledStrokeBatch>()
+    bStrokes.push(CompiledStrokeBatch(SwfRgba(64u8, 64u8, 64u8, 255u8), 1.0f32, brt, brv))
+    bgLayers.push(CompiledLayer(bFills, bStrokes))
+    bgTris = 2u32 + brt
+    bgMem = 384u64
+  }
+
   val bytes = text.utf8
   if (bytes.len == 0u64) {
-    return finalizeTextShape(meta.charId, meta.bounds, buckets)
+    return finalizeTextShapeWithLayers(meta.charId, meta.bounds, bgLayers, bgTris, bgMem, buckets, Buf<CompiledStrokeBatch>(), 0u32, 0u64)
   }
 
   var font = ParsedFontIndex(false, 0u16, 0u8, 1024.0f32, 800i16, 200i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>())
   val exactIdx = findFontTagInSorted(fonts, meta.fontId)
   if (exactIdx < fonts.len) {
     val parsed = applyFontInfoToIndex(src, parseSwfFontIndex(src, fonts[exactIdx], true), fontInfos)
-    if (parsed.valid && parsed.numGlyphs > 0u64) { font = parsed }
-  }
-  if (!font.valid && fonts.len > 0u64) {
-    for (fi in 0u64 until fonts.len) {
-      val parsed = applyFontInfoToIndex(src, parseSwfFontIndex(src, fonts[fi], true), fontInfos)
-      if (parsed.valid && parsed.numGlyphs > 20u64 && parsed.codes.len > 0u64) { font = parsed; break }
-    }
-  }
-  if (!font.valid) {
-    return finalizeTextShape(meta.charId, meta.bounds, buckets)
+    if (parsed.valid && parsed.numGlyphs > 0u64 && parsed.codes.len > 0u64) { font = parsed }
   }
 
   val codes = decodeUtf8CodeUnits(bytes)
-  val scale = meta.fontHeightPx / (if (font.emScale > 1.0f32) { font.emScale } else { 1024.0f32 })
-  val boxX0 = meta.bounds.xMin.toF32() / 20.0f32 + 2.0f32 + meta.leftMarginPx
-  val boxX1 = meta.bounds.xMax.toF32() / 20.0f32 - 2.0f32 - meta.rightMarginPx
-  val boxW = if (boxX1 > boxX0) { boxX1 - boxX0 } else { 200.0f32 }
-  val boxY0 = meta.bounds.yMin.toF32() / 20.0f32 + 2.0f32
-  val ascentPx = if (font.ascent > 0i16) { font.ascent.toF32() * scale } else { meta.fontHeightPx * 0.82f32 }
-  val lineH = meta.fontHeightPx + meta.leadingPx + 2.0f32
-  val fallbackAdv = meta.fontHeightPx * 0.45f32
-
-  val bIdx = findOrAddColorBucket(buckets, meta.color)
-  var bk = buckets[bIdx].share()
-  val bkCol = bk.color
-  var verts = bk.verts.share()
-  var tris = bk.tris
-  var curves = bk.curves
-  var hb = bk.hasBounds
-  var mnX = bk.minX; var mnY = bk.minY; var mxX = bk.maxX; var mxY = bk.maxY
-  buckets[bIdx] = ColorTextBucket(bkCol, Buf<F32>(), 0u32, 0u32, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-  bk = ColorTextBucket(bkCol, Buf<F32>(), 0u32, 0u32, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-  val idMat = affineIdentity()
   var cacheKeys = Buf<U64>()
   var cacheEdges = Buf<Buf<SwfEdge>>()
+
+  // Device-font `DefineEditText` (`useOutlines == false`) often points `fontId` at a 0-glyph `_sans`
+  // placeholder OR at a partial subset font that only embedded static title letters (`minesweeper.swf`).
+  // Whenever `!font.valid` OR (`!meta.useOutlines` and any printable character lacks an embedded outline),
+  // render uniformly with CleverFlash's crisp proportional built-in vector font; and even when
+  // `useOutlines == true`, fall back per-character whenever any printable glyph is missing!
+  var useAllBuiltin = !font.valid || font.numGlyphs == 0u64 || font.codes.len == 0u64
+  if (!useAllBuiltin && !meta.useOutlines) {
+    for (ci in 0u64 until codes.len) {
+      val code = if (meta.isPassword && codes[ci] != 10u16 && codes[ci] != 13u16) { 42u16 } else { codes[ci] }
+      if (code > 32u16 && !editTextCharHasOutline(src, font, code, cacheKeys, cacheEdges)) {
+        useAllBuiltin = true
+        break
+      }
+    }
+  }
+
+  val sizePx = if (meta.fontHeightPx >= 4.0f32) { meta.fontHeightPx } else { 12.0f32 }
+  val scale = sizePx / (if (font.emScale > 1.0f32) { font.emScale } else { 1024.0f32 })
+  val boxX0 = bx0 + 2.0f32 + meta.leftMarginPx
+  val boxX1 = bx1 - 2.0f32 - meta.rightMarginPx
+  val boxW = if (boxX1 > boxX0) { boxX1 - boxX0 } else { 200.0f32 }
+  val boxY0 = by0 + 2.0f32
+  val ascentPx = if (!useAllBuiltin && font.ascent > 0i16) { font.ascent.toF32() * scale } else { sizePx * 0.84f32 }
+  val lineH = sizePx + meta.leadingPx + 2.0f32
+
+  val idMat = affineIdentity()
+  var strokeVerts = Buf<F32>()
+  var strokeTris = 0u32
 
   var penY = boxY0 + ascentPx
   var lineStart = 0u64
@@ -798,8 +1258,7 @@ fun compileEditTextShapeWithInfos(
       val ch = codes[lineEnd]
       if (ch == 10u16 || ch == 13u16) { break }
       val code = if (meta.isPassword) { 42u16 } else { ch }
-      val gi = findCodeGlyphIdx(font.codes, code)
-      val adv = fontGlyphAdvancePx(font, gi, scale, fallbackAdv)
+      val adv = editTextCharAdvancePx(src, font, useAllBuiltin, code, scale, sizePx, meta.isBold, cacheKeys, cacheEdges)
       if (meta.wordWrap && lineEnd > lineStart && lineW + adv > boxW + 2.0f32) {
         if (lastSpace < codes.len && lastSpace > lineStart) {
           lineEnd = lastSpace
@@ -811,24 +1270,24 @@ fun compileEditTextShapeWithInfos(
       lineEnd = lineEnd + 1u64
     }
 
-    val actualW = measureLineWidthIdx(codes, lineStart, lineEnd, meta.isPassword, font, scale, fallbackAdv)
+    val actualW = measureEditLineWidth(src, codes, lineStart, lineEnd, meta.isPassword, font, useAllBuiltin, scale, sizePx, meta.isBold, cacheKeys, cacheEdges)
     var penX = boxX0
     if (meta.align == 2u8 && actualW < boxW) { penX = boxX0 + (boxW - actualW) * 0.5f32 }
     else if (meta.align == 1u8 && actualW < boxW) { penX = boxX0 + (boxW - actualW) }
 
     for (ci in lineStart until lineEnd) {
       val code = if (meta.isPassword) { 42u16 } else { codes[ci] }
-      val gi = findCodeGlyphIdx(font.codes, code)
-      if (gi < font.numGlyphs) {
-        val edges = getOrParseGlyphEdges(src, font, gi, cacheKeys, cacheEdges)
-        emitGlyphIntoVerts(
-          edges, idMat, penX, penY, scale,
-          verts, tris, curves, hb, mnX, mnY, mxX, mxY
-        )
-        penX = penX + fontGlyphAdvancePx(font, gi, scale, fallbackAdv)
-      } else {
-        penX = penX + fallbackAdv
+      val adv = editTextCharAdvancePx(src, font, useAllBuiltin, code, scale, sizePx, meta.isBold, cacheKeys, cacheEdges)
+      if (!useAllBuiltin && editTextCharHasOutline(src, font, code, cacheKeys, cacheEdges)) {
+        if (code > 32u16) {
+          val gi = findCodeGlyphIdx(font.codes, code)
+          val edges = getOrParseGlyphEdges(src, font, gi, cacheKeys, cacheEdges)
+          emitGlyphWithSafeBucketing(buckets, meta.color, edges, idMat, penX, penY, scale)
+        }
+      } else if (code > 32u16) {
+        ftEmitBuiltinGlyphAtBaseline(code, strokeVerts, strokeTris, penX, penY, adv, sizePx, meta.isBold)
       }
+      penX = penX + adv
     }
 
     var nextStart = lineEnd
@@ -836,7 +1295,7 @@ fun compileEditTextShapeWithInfos(
       if (codes[nextStart] == 13u16) {
         nextStart = nextStart + 1u64
         if (nextStart < codes.len && codes[nextStart] == 10u16) { nextStart = nextStart + 1u64 }
-      } else if (codes[nextStart] == 10u16 || codes[nextStart] == 32u16) {
+      } else if (codes[nextStart] == 10u16 || (codes[nextStart] == 32u16 && meta.wordWrap)) {
         nextStart = nextStart + 1u64
       }
     }
@@ -845,8 +1304,15 @@ fun compileEditTextShapeWithInfos(
     penY = penY + lineH
   }
 
-  buckets[bIdx] = ColorTextBucket(bkCol, verts, tris, curves, hb, mnX, mnY, mxX, mxY)
-  finalizeTextShape(meta.charId, meta.bounds, buckets)
+  var textStrokes = Buf<CompiledStrokeBatch>()
+  var strokeMem = 0u64
+  if (strokeTris > 0u32 && meta.color.a > 0u8) {
+    strokeMem = strokeVerts.len * 4u64 + 64u64
+    textStrokes.push(CompiledStrokeBatch(meta.color, sizePx * 0.09f32, strokeTris, strokeVerts))
+  } else {
+    strokeTris = 0u32
+  }
+  finalizeTextShapeWithLayers(meta.charId, meta.bounds, bgLayers, bgTris, bgMem, buckets, textStrokes, strokeTris, strokeMem)
 }
 
 fun compileEditTextShape(

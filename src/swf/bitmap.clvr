@@ -39,6 +39,18 @@ private fun unpremulU8(c: U8, a: U8): U8 {
   if (v > 255u32) { 255u8 } else { v.truncU8() }
 }
 
+private fun isPngBytes(src: &Bytes, start: U64, end: U64): Bool =
+  start + 8u64 <= end &&
+  src[start] == 0x89u8 && src[start + 1u64] == 0x50u8 &&
+  src[start + 2u64] == 0x4Eu8 && src[start + 3u64] == 0x47u8 &&
+  src[start + 4u64] == 0x0Du8 && src[start + 5u64] == 0x0Au8 &&
+  src[start + 6u64] == 0x1Au8 && src[start + 7u64] == 0x0Au8
+
+private fun isGifBytes(src: &Bytes, start: U64, end: U64): Bool =
+  start + 6u64 <= end &&
+  src[start] == 0x47u8 && src[start + 1u64] == 0x49u8 &&
+  src[start + 2u64] == 0x46u8 && src[start + 3u64] == 0x38u8
+
 private fun parseJpegDims(jpeg: &Bytes): U64 {
   val n = jpeg.len
   if (n < 12u64) { return 0u64 }
@@ -55,8 +67,8 @@ private fun parseJpegDims(jpeg: &Bytes): U64 {
       val m = jpeg[pos]
       pos = pos + 1u64
       if (m == 0xD9u8 || m == 0xDAu8) { break }
-      if (m == 0x01u8 || (m >= 0xD0u8 && m <= 0xD7u8)) {
-        // standalone marker
+      if (m == 0x00u8 || m == 0x01u8 || m == 0xD8u8 || (m >= 0xD0u8 && m <= 0xD7u8)) {
+        // standalone marker or stuffed zero
       } else {
         if (pos + 2u64 > n) { break }
         val segLen = (jpeg[pos].toU64() << 8) | jpeg[pos + 1u64].toU64()
@@ -79,11 +91,43 @@ private fun parseJpegDims(jpeg: &Bytes): U64 {
   0u64
 }
 
+// Parses width/height from JPEG, PNG, or GIF (SWF 8+ allows PNG/GIF inside DefineBitsJPEG2/3).
+private fun parseEncodedImageDims(img: &Bytes): U64 {
+  val n = img.len
+  if (isPngBytes(img, 0u64, n) && n >= 24u64) {
+    val w = (img[16u64].toU32() << 24) | (img[17u64].toU32() << 16) |
+            (img[18u64].toU32() << 8) | img[19u64].toU32()
+    val h = (img[20u64].toU32() << 24) | (img[21u64].toU32() << 16) |
+            (img[22u64].toU32() << 8) | img[23u64].toU32()
+    if (w > 0u32 && h > 0u32 && w <= 8192u32 && h <= 8192u32) {
+      return (w.toU64() << 32) | h.toU64()
+    }
+    return 0u64
+  }
+  if (isGifBytes(img, 0u64, n) && n >= 10u64) {
+    val w = u16LeAt(img, 6u64).toU32()
+    val h = u16LeAt(img, 8u64).toU32()
+    if (w > 0u32 && h > 0u32 && w <= 8192u32 && h <= 8192u32) {
+      return (w.toU64() << 32) | h.toU64()
+    }
+    return 0u64
+  }
+  parseJpegDims(img)
+}
+
 // Strips Flash's erroneous 4-byte `FF D9 FF D8` prefix (SWF spec errata)
 // and merges split tables+image JPEG chunks if an internal `FF D9 FF D8` exists.
+// Preserves embedded SWF 8+ PNG/GIF payloads verbatim.
 private fun sanitizeSwfJpeg(src: &Bytes, start: U64, len: U64): Bytes {
   if (len == 0u64 || start >= src.len) { return Bytes() }
-  val end = if (start + len <= src.len) { start + len } else { src.len }
+  val rem = src.len - start
+  val take = if (len <= rem) { len } else { rem }
+  val end = start + take
+  if (isPngBytes(src, start, end) || isGifBytes(src, start, end)) {
+    var verbatim = Bytes.withCapacity(take)
+    verbatim.append(src.sub(start, take))
+    return verbatim
+  }
   var s = start
   if (s + 4u64 <= end &&
       src[s] == 0xFFu8 && src[s + 1u64] == 0xD9u8 &&
@@ -119,7 +163,7 @@ private fun decodeLossless(
   val fmt = src[tagStart + 2u64]
   val w = u16LeAt(src, tagStart + 3u64).toU32()
   val h = u16LeAt(src, tagStart + 5u64).toU32()
-  if (w == 0u32 || h == 0u32 || w > 4096u32 || h > 4096u32) {
+  if (w == 0u32 || h == 0u32 || w > 8192u32 || h > 8192u32 || w.toU64() * h.toU64() > 16777216u64) {
     return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
   }
   val wu = w.toU64()
@@ -260,15 +304,20 @@ private fun mergeJpegTablesAndImage(jpegTables: &Bytes, img: &Bytes): Bytes {
 }
 
 fun decodeSwfBitmapTagWithTables(src: &Bytes, tag: &SwfBitmapTag, jpegTables: &Bytes): DecodedSwfBitmap {
-  val end = if (tag.tagStart + tag.tagLen <= src.len) { tag.tagStart + tag.tagLen } else { src.len }
+  if (tag.tagStart >= src.len || tag.tagLen == 0u64) {
+    return DecodedSwfBitmap(tag.charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  val remTag = src.len - tag.tagStart
+  val effTagLen = if (tag.tagLen <= remTag) { tag.tagLen } else { remTag }
+  val end = tag.tagStart + effTagLen
   if (tag.tagType == 6u8) {
     // DefineBits (tag 6): charId (2B) + JPEG image data (uses JPEGTables tag 8)
-    if (tag.tagStart + 4u64 > end) {
+    if (effTagLen < 4u64) {
       return DecodedSwfBitmap(tag.charId, false, BMP_KIND_JPEG, 0u32, 0u32, Bytes(), Bytes())
     }
-    val rawImg = sanitizeSwfJpeg(src, tag.tagStart + 2u64, end - (tag.tagStart + 2u64))
+    val rawImg = sanitizeSwfJpeg(src, tag.tagStart + 2u64, effTagLen - 2u64)
     val jpeg = mergeJpegTablesAndImage(jpegTables, rawImg)
-    val dims = parseJpegDims(jpeg)
+    val dims = parseEncodedImageDims(jpeg)
     val w = ((dims >> 32) & 0xFFFFFFFFu64).truncU32()
     val h = (dims & 0xFFFFFFFFu64).truncU32()
     return DecodedSwfBitmap(tag.charId, w > 0u32 && h > 0u32, BMP_KIND_JPEG, w, h, jpeg, Bytes())
@@ -277,31 +326,35 @@ fun decodeSwfBitmapTagWithTables(src: &Bytes, tag: &SwfBitmapTag, jpegTables: &B
   } else if (tag.tagType == 36u8) {
     return decodeLossless(src, tag.tagStart, end, tag.charId, true)
   } else if (tag.tagType == 21u8) {
-    // DefineBitsJPEG2: charId (2B) + image bytes
-    if (tag.tagStart + 4u64 > end) {
+    // DefineBitsJPEG2: charId (2B) + JPEG/PNG/GIF image bytes
+    if (effTagLen < 4u64) {
       return DecodedSwfBitmap(tag.charId, false, BMP_KIND_JPEG, 0u32, 0u32, Bytes(), Bytes())
     }
-    val jpeg = sanitizeSwfJpeg(src, tag.tagStart + 2u64, end - (tag.tagStart + 2u64))
-    val dims = parseJpegDims(jpeg)
+    val jpeg = sanitizeSwfJpeg(src, tag.tagStart + 2u64, effTagLen - 2u64)
+    val dims = parseEncodedImageDims(jpeg)
     val w = ((dims >> 32) & 0xFFFFFFFFu64).truncU32()
     val h = (dims & 0xFFFFFFFFu64).truncU32()
     return DecodedSwfBitmap(tag.charId, w > 0u32 && h > 0u32, BMP_KIND_JPEG, w, h, jpeg, Bytes())
   } else if (tag.tagType == 35u8 || tag.tagType == 90u8) {
-    // DefineBitsJPEG3 (35) / JPEG4 (90): charId (2B) + alphaDataOffset (4B) [+ deblock (2B) if 90] + jpeg + zlibAlpha
+    // DefineBitsJPEG3 (35) / JPEG4 (90): charId (2B) + alphaDataOffset (4B) [+ deblock (2B) if 90] + img + zlibAlpha
     val hdrSz = if (tag.tagType == 90u8) { 8u64 } else { 6u64 }
-    if (tag.tagStart + hdrSz > end) {
+    if (effTagLen < hdrSz) {
       return DecodedSwfBitmap(tag.charId, false, BMP_KIND_JPEG, 0u32, 0u32, Bytes(), Bytes())
     }
     val imgLen = u32LeAt(src, tag.tagStart + 2u64).toU64()
     val imgStart = tag.tagStart + hdrSz
-    val imgEnd = if (imgStart + imgLen <= end) { imgStart + imgLen } else { end }
-    val jpeg = sanitizeSwfJpeg(src, imgStart, imgEnd - imgStart)
-    val dims = parseJpegDims(jpeg)
+    val remImg = end - imgStart
+    val effImgLen = if (imgLen <= remImg) { imgLen } else { remImg }
+    val imgEnd = imgStart + effImgLen
+    val isNativeAlphaImg = isPngBytes(src, imgStart, imgEnd) || isGifBytes(src, imgStart, imgEnd)
+    val jpeg = sanitizeSwfJpeg(src, imgStart, effImgLen)
+    val dims = parseEncodedImageDims(jpeg)
     val w = ((dims >> 32) & 0xFFFFFFFFu64).truncU32()
     val h = (dims & 0xFFFFFFFFu64).truncU32()
+    val pixCnt = w.toU64() * h.toU64()
     var alpha = Bytes()
-    if (w > 0u32 && h > 0u32 && imgEnd + 2u64 < end) {
-      val aOpt = inflateZlibRange(src, imgEnd, end, w.toU64() * h.toU64())
+    if (!isNativeAlphaImg && w > 0u32 && h > 0u32 && pixCnt <= 16777216u64 && imgEnd + 2u64 < end) {
+      val aOpt = inflateZlibRange(src, imgEnd, end, pixCnt)
       if (aOpt != null) { alpha = aOpt }
     }
     return DecodedSwfBitmap(tag.charId, w > 0u32 && h > 0u32, BMP_KIND_JPEG, w, h, jpeg, alpha)
