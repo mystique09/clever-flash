@@ -288,9 +288,13 @@ data AbcConstPool(
   val uints: Buf<U32>,
   val doubles: Buf<F64>,
   val floats: Buf<F32>,
-  val strings: Buf<String>,
+  val strBlob: Bytes,
+  val strOffs: Buf<U32>,
+  val strLens: Buf<U32>,
   val namespaces: Buf<AbcNamespace>,
-  val nsSets: Buf<Buf<U32>>,
+  val nsSetOffs: Buf<U32>,
+  val nsSetLens: Buf<U32>,
+  val nsSetFlat: Buf<U32>,
   val multinames: Buf<AbcMultiname>
 )
 
@@ -475,7 +479,7 @@ private fun parseConstPool(b: &Bytes, pos: &mut U64, lim: U64, hasFloatPool: Boo
     }
   }
 
-  // 4) strings (index 0 = "")
+  // 4) strings (index 0 = "") — lazy zero-alloc contiguous blob + (offset, len) index
   val strCnt = abcFastU30(b, pos, lim, err).toU64()
   if (err) { return Err("ABC unexpected EOF reading cpool.string_count at offset $pos") }
   val strCap = if (strCnt > 1u64) {
@@ -485,8 +489,11 @@ private fun parseConstPool(b: &Bytes, pos: &mut U64, lim: U64, hasFloatPool: Boo
     }
     strCnt
   } else { 1u64 }
-  var strings = Buf<String>.withCapacity(strCap)
-  strings.push("")
+  var strOffs = Buf<U32>.withCapacity(strCap)
+  var strLens = Buf<U32>.withCapacity(strCap)
+  strOffs.push(0u32)
+  strLens.push(0u32)
+  val strPoolStart = pos
   if (strCnt > 1u64) {
     for (i in 1u64 until strCnt) {
       val slen = abcFastU30(b, pos, lim, err).toU64()
@@ -495,13 +502,15 @@ private fun parseConstPool(b: &Bytes, pos: &mut U64, lim: U64, hasFloatPool: Boo
       if (slen > rem) {
         return Err("ABC truncated string #$i (len=$slen, rem=$rem)")
       }
-      if (slen == 0u64) {
-        strings.push("")
-      } else {
-        strings.push(fromUtf8Lossy(b.sub(pos, slen)))
-        pos = pos + slen
-      }
+      strOffs.push((pos - strPoolStart).truncU32())
+      strLens.push(slen.truncU32())
+      pos = pos + slen
     }
+  }
+  val strPoolSpan = pos - strPoolStart
+  var strBlob = Bytes.withCapacity(strPoolSpan)
+  if (strPoolSpan > 0u64) {
+    strBlob.append(b.sub(strPoolStart, strPoolSpan))
   }
 
   // 5) namespaces (index 0 = public "")
@@ -529,7 +538,7 @@ private fun parseConstPool(b: &Bytes, pos: &mut U64, lim: U64, hasFloatPool: Boo
     }
   }
 
-  // 6) ns_sets (index 0 = empty)
+  // 6) ns_sets (index 0 = empty) — flat single-allocation buffer
   val nsSetCnt = abcFastU30(b, pos, lim, err).toU64()
   if (err) { return Err("ABC unexpected EOF reading cpool.ns_set_count at offset $pos") }
   val nssCap = if (nsSetCnt > 1u64) {
@@ -539,8 +548,11 @@ private fun parseConstPool(b: &Bytes, pos: &mut U64, lim: U64, hasFloatPool: Boo
     }
     nsSetCnt
   } else { 1u64 }
-  var nsSets = Buf<Buf<U32>>.withCapacity(nssCap)
-  nsSets.push(Buf<U32>())
+  var nsSetOffs = Buf<U32>.withCapacity(nssCap)
+  var nsSetLens = Buf<U32>.withCapacity(nssCap)
+  var nsSetFlat = Buf<U32>.withCapacity(nssCap * 2u64)
+  nsSetOffs.push(0u32)
+  nsSetLens.push(0u32)
   if (nsSetCnt > 1u64) {
     for (i in 1u64 until nsSetCnt) {
       val cnt = abcFastU30(b, pos, lim, err).toU64()
@@ -549,13 +561,13 @@ private fun parseConstPool(b: &Bytes, pos: &mut U64, lim: U64, hasFloatPool: Boo
       if (cnt > rem) {
         return Err("ABC ns_set #$i count ($cnt) exceeds remaining bytes ($rem)")
       }
-      var items = Buf<U32>.withCapacity(cnt)
+      nsSetOffs.push(nsSetFlat.len.truncU32())
+      nsSetLens.push(cnt.truncU32())
       for (j in 0u64 until cnt) {
         val ni = abcFastU30(b, pos, lim, err)
         if (err) { return Err("ABC unexpected EOF reading cpool.ns_set.item at offset $pos") }
-        items.push(ni)
+        nsSetFlat.push(ni)
       }
-      nsSets.push(items)
     }
   }
 
@@ -617,7 +629,7 @@ private fun parseConstPool(b: &Bytes, pos: &mut U64, lim: U64, hasFloatPool: Boo
     }
   }
 
-  Ok(AbcConstPool(ints, uints, doubles, floats, strings, namespaces, nsSets, multinames))
+  Ok(AbcConstPool(ints, uints, doubles, floats, strBlob, strOffs, strLens, namespaces, nsSetOffs, nsSetLens, nsSetFlat, multinames))
 }
 
 private fun parseTraitsFast(b: &Bytes, pos: &mut U64, lim: U64, err: &mut Bool): Buf<AbcTrait> {
@@ -921,6 +933,22 @@ fun parseAbcFile(src: &Bytes, start: U64, len: U64): Result<AbcFile, String> {
   ))
 }
 
+// Lightweight empty placeholder `AbcFile` used for lazy on-demand ABC reattachment.
+fun abcEmpty(): AbcFile =
+  AbcFile(
+    16u16, 46u16,
+    AbcConstPool(
+      Buf<I32>(), Buf<U32>(), Buf<F64>(), Buf<F32>(),
+      Bytes(), Buf<U32>(), Buf<U32>(),
+      Buf<AbcNamespace>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+      Buf<AbcMultiname>()
+    ),
+    Buf<AbcMethodInfo>(), 0u32,
+    Buf<AbcInstanceInfo>(), Buf<AbcClassInfo>(),
+    Buf<AbcScriptInfo>(), Buf<AbcMethodBody>(),
+    0u64, 0u64
+  )
+
 // Convenience wrapper: parses directly from a `SwfAvm2Span` indexed by `tags.clvr`.
 fun abcParseSpan(swfBody: &Bytes, span: &SwfAvm2Span): Result<AbcFile, String> =
   parseAbcFile(swfBody, span.offset, span.length)
@@ -1011,9 +1039,38 @@ private fun abcMatchQualified(ns: &String, nm: &String, target: &String): Bool {
 
 // ---- 7. Helper Resolvers (Ready for `avm2-vm`) -----------------------------
 
+fun abcStringCount(abc: &AbcFile): U64 = abc.cpool.strOffs.len
+
+fun abcStringByteLen(abc: &AbcFile, strIdx: U32): U64 {
+  val u = strIdx.toU64()
+  if (u < abc.cpool.strLens.len) { abc.cpool.strLens[u].toU64() } else { 0u64 }
+}
+
+fun abcStringEqLit(abc: &AbcFile, strIdx: U32, lit: &Bytes): Bool {
+  val u = strIdx.toU64()
+  if (u >= abc.cpool.strLens.len) { return lit.len == 0u64 }
+  val ln = abc.cpool.strLens[u].toU64()
+  if (ln != lit.len) { return false }
+  if (ln == 0u64) { return true }
+  val off = abc.cpool.strOffs[u].toU64()
+  if (off > abc.cpool.strBlob.len || ln > abc.cpool.strBlob.len - off) { return false }
+  for (i in 0u64 until ln) {
+    if (abc.cpool.strBlob[off + i] != lit[i]) { return false }
+  }
+  true
+}
+
 fun abcString(abc: &AbcFile, strIdx: U32): String {
   val u = strIdx.toU64()
-  if (u < abc.cpool.strings.len) { abc.cpool.strings[u].share() } else { "" }
+  if (u < abc.cpool.strOffs.len && u < abc.cpool.strLens.len) {
+    val ln = abc.cpool.strLens[u].toU64()
+    if (ln == 0u64) { return "" }
+    val off = abc.cpool.strOffs[u].toU64()
+    if (off <= abc.cpool.strBlob.len && ln <= abc.cpool.strBlob.len - off) {
+      return fromUtf8Lossy(abc.cpool.strBlob.sub(off, ln))
+    }
+  }
+  ""
 }
 
 fun abcNsName(abc: &AbcFile, nsIdx: U32): String {
@@ -1041,9 +1098,12 @@ fun abcMultinameNsKind(abc: &AbcFile, mnIdx: U32): U8 {
   if (mn.kind == ABC_CONST_MULTINAME || mn.kind == ABC_CONST_MULTINAME_A ||
       mn.kind == ABC_CONST_MULTINAME_L || mn.kind == ABC_CONST_MULTINAME_LA) {
     val sIdx = mn.nsSetIdx.toU64()
-    if (sIdx < abc.cpool.nsSets.len && abc.cpool.nsSets[sIdx].len == 1u64) {
-      val nu = abc.cpool.nsSets[sIdx][0u64].toU64()
-      if (nu < abc.cpool.namespaces.len) { return abc.cpool.namespaces[nu].kind }
+    if (sIdx < abc.cpool.nsSetLens.len && abc.cpool.nsSetLens[sIdx] == 1u32) {
+      val base = abc.cpool.nsSetOffs[sIdx].toU64()
+      if (base < abc.cpool.nsSetFlat.len) {
+        val nu = abc.cpool.nsSetFlat[base].toU64()
+        if (nu < abc.cpool.namespaces.len) { return abc.cpool.namespaces[nu].kind }
+      }
     }
   }
   0u8
@@ -1070,10 +1130,10 @@ private fun abcMultinameNsRec(abc: &AbcFile, mnIdx: U32, depth: U32): String dec
   if (mn.kind == ABC_CONST_MULTINAME || mn.kind == ABC_CONST_MULTINAME_A ||
       mn.kind == ABC_CONST_MULTINAME_L || mn.kind == ABC_CONST_MULTINAME_LA) {
     val sIdx = mn.nsSetIdx.toU64()
-    if (sIdx < abc.cpool.nsSets.len) {
-      val nss = abc.cpool.nsSets[sIdx].share()
-      if (nss.len == 1u64) {
-        return abcNsName(abc, nss[0])
+    if (sIdx < abc.cpool.nsSetLens.len && abc.cpool.nsSetLens[sIdx] == 1u32) {
+      val base = abc.cpool.nsSetOffs[sIdx].toU64()
+      if (base < abc.cpool.nsSetFlat.len) {
+        return abcNsName(abc, abc.cpool.nsSetFlat[base])
       }
     }
   }
@@ -1163,8 +1223,11 @@ fun abcMultinameNs(abc: &AbcFile, mnIdx: U32): String {
   if (k == ABC_CONST_MULTINAME || k == ABC_CONST_MULTINAME_A ||
       k == ABC_CONST_MULTINAME_L || k == ABC_CONST_MULTINAME_LA) {
     val sIdx = abc.cpool.multinames[u].nsSetIdx.toU64()
-    if (sIdx < abc.cpool.nsSets.len && abc.cpool.nsSets[sIdx].len == 1u64) {
-      return abcNsName(abc, abc.cpool.nsSets[sIdx][0])
+    if (sIdx < abc.cpool.nsSetLens.len && abc.cpool.nsSetLens[sIdx] == 1u32) {
+      val base = abc.cpool.nsSetOffs[sIdx].toU64()
+      if (base < abc.cpool.nsSetFlat.len) {
+        return abcNsName(abc, abc.cpool.nsSetFlat[base])
+      }
     }
     return ""
   }
@@ -1186,8 +1249,8 @@ fun abcMultinameNsCount(abc: &AbcFile, mnIdx: U32): U32 {
   if (mn.kind == ABC_CONST_MULTINAME || mn.kind == ABC_CONST_MULTINAME_A ||
       mn.kind == ABC_CONST_MULTINAME_L || mn.kind == ABC_CONST_MULTINAME_LA) {
     val sIdx = mn.nsSetIdx.toU64()
-    if (sIdx < abc.cpool.nsSets.len) {
-      return abc.cpool.nsSets[sIdx].len.truncU32()
+    if (sIdx < abc.cpool.nsSetLens.len) {
+      return abc.cpool.nsSetLens[sIdx]
     }
   }
   0u32
@@ -1204,10 +1267,10 @@ fun abcMultinameNsAt(abc: &AbcFile, mnIdx: U32, i: U32): String {
   if (mn.kind == ABC_CONST_MULTINAME || mn.kind == ABC_CONST_MULTINAME_A ||
       mn.kind == ABC_CONST_MULTINAME_L || mn.kind == ABC_CONST_MULTINAME_LA) {
     val sIdx = mn.nsSetIdx.toU64()
-    if (sIdx < abc.cpool.nsSets.len) {
-      val nss = abc.cpool.nsSets[sIdx].share()
-      if (i.toU64() < nss.len) {
-        return abcNsName(abc, nss[i.toU64()])
+    if (sIdx < abc.cpool.nsSetLens.len && i < abc.cpool.nsSetLens[sIdx]) {
+      val idx = abc.cpool.nsSetOffs[sIdx].toU64() + i.toU64()
+      if (idx < abc.cpool.nsSetFlat.len) {
+        return abcNsName(abc, abc.cpool.nsSetFlat[idx])
       }
     }
   }
@@ -1226,10 +1289,13 @@ fun abcMultinameMatches(abc: &AbcFile, mnIdx: U32, targetNs: &String, targetName
   if (mn.kind == ABC_CONST_MULTINAME || mn.kind == ABC_CONST_MULTINAME_A) {
     if (!abcStrEq(abcString(abc, mn.nameIdx), targetName)) { return false }
     val sIdx = mn.nsSetIdx.toU64()
-    if (sIdx < abc.cpool.nsSets.len) {
-      val nss = abc.cpool.nsSets[sIdx].share()
-      for (i in 0u64 until nss.len) {
-        if (abcStrEq(abcNsName(abc, nss[i]), targetNs)) { return true }
+    if (sIdx < abc.cpool.nsSetLens.len) {
+      val base = abc.cpool.nsSetOffs[sIdx].toU64()
+      val cnt = abc.cpool.nsSetLens[sIdx].toU64()
+      for (i in 0u64 until cnt) {
+        if (base + i < abc.cpool.nsSetFlat.len && abcStrEq(abcNsName(abc, abc.cpool.nsSetFlat[base + i]), targetNs)) {
+          return true
+        }
       }
     }
     return false

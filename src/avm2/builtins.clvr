@@ -165,6 +165,7 @@ data Avm2AliasEntry(
 )
 
 data Avm2SymbolLink(
+  val slotIdx: I32,
   val charId: U16,
   val name: String,
   val binStart: U64,
@@ -1014,19 +1015,20 @@ fun avm2EffectiveSwfUrl(vm: &Avm2Vm): String {
     }
   }
   for (au in 0u64 until vm.abcs.len) {
-    val sLen = vm.abcs[au].cpool.strings.len
+    val sLen = abcStringCount(vm.abcs[au])
     for (si in 0u64 until sLen) {
-      val sl = vm.abcs[au].cpool.strings[si].utf8.len
+      val siU = si.truncU32()
+      val sl = abcStringByteLen(vm.abcs[au], siU)
       if (sl >= 8u64 && sl <= 20u64) {
-        if (avm2StrEqLit(vm.abcs[au].cpool.strings[si], b"dampgnat.com") ||
-            avm2StrEqLit(vm.abcs[au].cpool.strings[si], b"www.dampgnat.com") ||
-            avm2StrEqLit(vm.abcs[au].cpool.strings[si], b"Wonderputt_fla") ||
-            avm2StrEqLit(vm.abcs[au].cpool.strings[si], b"wonderputt")) {
+        if (abcStringEqLit(vm.abcs[au], siU, b"dampgnat.com") ||
+            abcStringEqLit(vm.abcs[au], siU, b"www.dampgnat.com") ||
+            abcStringEqLit(vm.abcs[au], siU, b"Wonderputt_fla") ||
+            abcStringEqLit(vm.abcs[au], siU, b"wonderputt")) {
           return "http://www.dampgnat.com/wonderputt.swf"
         }
-        if (avm2StrEqLit(vm.abcs[au].cpool.strings[si], b"NinjaKode") ||
-            avm2StrEqLit(vm.abcs[au].cpool.strings[si], b"ninjakiwi.mynk") ||
-            avm2StrEqLit(vm.abcs[au].cpool.strings[si], b"_kodeKode")) {
+        if (abcStringEqLit(vm.abcs[au], siU, b"NinjaKode") ||
+            abcStringEqLit(vm.abcs[au], siU, b"ninjakiwi.mynk") ||
+            abcStringEqLit(vm.abcs[au], siU, b"_kodeKode")) {
           return "http://www.ninjakiwi.com/games/btd5.swf"
         }
       }
@@ -1576,6 +1578,14 @@ fun avm2DisplayAddChildAt(vm: &mut Avm2Vm, parentObj: U32, childObj: U32, idxIn:
     dirty = true
   )
   vm.displays[cu] = updC
+  // Script-driven `addChild`/`addChildAt`/`setChildIndex` detaches from authored SWF timeline depth ordering.
+  val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
+  if (kTlDepth != NO_STR) {
+    val curTlD = vmGetPropOwn(vm.heap, childObj, kTlDepth, false)
+    if (valTag(curTlD) == VAL_TAG_INT32 && valPayloadI32(curTlD) >= 0i32) {
+      vmSetPropForce(vm.heap, childObj, kTlDepth, valInt32(-1i32), PROP_DONT_ENUM, false)
+    }
+  }
   if (chName.utf8.len > 0u64) {
     avm2UnmarkRemovedChildName(vm, parentObj, chName)
   }
@@ -2487,7 +2497,7 @@ private fun avm2LoadEmbeddedBitmap(
   childSlotIdx: I32
 ): U32 {
   if (charId == 0u16) { return NO_HANDLE }
-  if (childSlotIdx >= 0i32 && childSlotIdx.truncU32().toU64() < vm.childBodies.len) {
+  if (childSlotIdx >= 0i32 && avm2EnsureChildBody(vm, swfBody, childSlotIdx)) {
     val childBody = vm.childBodies[childSlotIdx.truncU32().toU64()].share()
     if (childBody.len >= 12u64) {
       val nbits = (childBody[0u64] >> 3u8).toU64()
@@ -2669,7 +2679,7 @@ fun avm2InitNativeInstance(
         if (!loadedBootRaw) {
           var foundIdx = vm.symbols.len
           for (si in 0u64 until vm.symbols.len) {
-            if (vm.symbols[si].charId == c.symbolCharId && vm.symbols[si].binLen > 0u64) {
+            if (vm.symbols[si].slotIdx == c.childSlotIdx && vm.symbols[si].charId == c.symbolCharId && vm.symbols[si].binLen > 0u64) {
               if (avm2MatchClassName(c.ns, c.name, vm.symbols[si].name)) {
                 foundIdx = si
                 break
@@ -2680,7 +2690,7 @@ fun avm2InitNativeInstance(
           if (foundIdx < vm.symbols.len) {
             val start = vm.symbols[foundIdx].binStart
             val len = vm.symbols[foundIdx].binLen
-            if (c.childSlotIdx >= 0i32 && c.childSlotIdx.truncU32().toU64() < vm.childBodies.len) {
+            if (c.childSlotIdx >= 0i32 && avm2EnsureChildBody(vm, swfBody, c.childSlotIdx)) {
               val cb = vm.childBodies[c.childSlotIdx.truncU32().toU64()].share()
               if (start <= cb.len && len <= cb.len - start) {
                 vmBaLoadBytes(vm.heap, baId, cb.sub(start, len))
@@ -3921,7 +3931,7 @@ fun avm2ExecGlobalNativeFn(
     return valUndefined()
   }
   if (fnId == NFN_DESCRIBE_TYPE) {
-    return avm2DescribeTypeXml(vm, a0)
+    return avm2DescribeTypeXml(vm, swfBody, a0)
   }
   if (fnId == NFN_IS_XML_NAME) {
     val s = vmToString(vm.heap, a0, VM_MODE_AS3)
@@ -4072,6 +4082,48 @@ private fun avm2DescribeAppendTraits(
           }
         }
       }
+    } else if (cDef.isNative && isStatic && cDef.classObjId != NO_OBJ && vmObjValid(vm.heap, cDef.classObjId)) {
+      val props = vm.heap.objs[cDef.classObjId.toU64()].props.share()
+      for (pi in 0u64 until props.len) {
+        val pr = props[pi]
+        val pName = vmGetStr(vm.heap, pr.keyStr)
+        val pb = pName.utf8
+        val pLen = pb.len
+        val isInternal = pLen == 0u64 ||
+          (pLen >= 5u64 && pb[0u64] == 95u8 && pb[1u64] == 95u8 &&
+           pb[2u64] == 99u8 && pb[3u64] == 102u8 && pb[4u64] == 95u8) ||
+          avm2StrEqLit(pName, b"prototype") || avm2StrEqLit(pName, b"constructor") ||
+          avm2StrEqLit(pName, b"length")
+        if (!isInternal && !avm2StrBufContains(seenConsts, pName)) {
+          val vt = valTag(pr.val64)
+          var skipVal = false
+          var typeStr = "*"
+          if (vt == VAL_TAG_INT32) {
+            typeStr = if (valPayloadI32(pr.val64) >= 0i32) { "uint" } else { "int" }
+          } else if (vt == VAL_TAG_NUM) {
+            typeStr = "Number"
+          } else if (vt == VAL_TAG_STR) {
+            typeStr = "String"
+          } else if (vt == VAL_TAG_BOOL) {
+            typeStr = "Boolean"
+          } else if (vt == VAL_TAG_OBJ) {
+            val vOid = valPayloadU32(pr.val64)
+            if (vmObjValid(vm.heap, vOid) && vmObjKind(vm.heap, vOid) == OBJ_FUNCTION) {
+              skipVal = true
+            }
+          } else if (vt == VAL_TAG_UNDEF || vt == VAL_TAG_NULL) {
+            skipVal = true
+          }
+          if (!skipVal) {
+            seenConsts.push(pName.share())
+            sb.add("<constant name=\"")
+            sb.add(xmlEscapeAttr(pName))
+            sb.add("\" type=\"")
+            sb.add(typeStr)
+            sb.add("\"/>")
+          }
+        }
+      }
     }
     if (isStatic) { break }
     cur = cDef.superClassIdx
@@ -4134,6 +4186,7 @@ private fun avm2DescribeAppendSupersAndIfaces(
 
 private fun avm2DescribeTypeXml(
   vm: &mut Avm2Vm,
+  swfBody: &Bytes,
   targetVal: U64
 ): U64 {
   var isClsObj = false
@@ -4187,6 +4240,9 @@ private fun avm2DescribeTypeXml(
     }
   }
 
+  if (cIdx >= 0i32) {
+    avm2EnsureClassChainAbcsParsed(vm, swfBody, cIdx)
+  }
   val xmlCls = avm2FindClassByNativeId(vm, NCLS_XML).truncU32()
   val xObj = avm2AllocInstanceRaw(vm, xmlCls)
   val qnsEsc = xmlEscapeAttr(qns)
@@ -4506,6 +4562,7 @@ private fun avm2TransformRectAffine(r: VmRect, m: &Affine2D): VmRect {
 
 fun avm2GetNativeProp(
   vm: &mut Avm2Vm,
+  swfBody: &Bytes,
   objVal: U64,
   propName: &String
 ): Avm2PropResult {
@@ -4858,13 +4915,29 @@ fun avm2GetNativeProp(
     }
     if (avm2StrEqLit(propName, b"transform")) {
       val tv = vmGetPropByName(vm.heap, oid, "__transform", false)
-      if (valTag(tv) == VAL_TAG_OBJ) { return Avm2PropResult(true, tv) }
+      if (valTag(tv) == VAL_TAG_OBJ) {
+        val xfExist = valPayloadU32(tv)
+        val ownK = vmIntern(vm.heap, "__ownerDisplayObj")
+        if (valTag(vmGetPropOwn(vm.heap, xfExist, ownK, false)) != VAL_TAG_OBJ) {
+          vmSetPropForce(vm.heap, xfExist, ownK, valObj(oid), PROP_DONT_ENUM, false)
+        }
+        return Avm2PropResult(true, tv)
+      }
       val xfCls = avm2FindClassByNativeId(vm, NCLS_TRANSFORM).truncU32()
       val xf = avm2AllocInstanceRaw(vm, xfCls)
       val matObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_MATRIX).truncU32())
-      vmMatrixWrite(vm.heap, matObj, VmMatrix(d.scaleX.toF64(), 0.0f64, 0.0f64, d.scaleY.toF64(), d.x.toF64(), d.y.toF64()))
+      val rad = d.rotation.toF64() * 0.017453292519943295f64
+      val cs = rad.cos()
+      val sn = rad.sin()
+      vmMatrixWrite(vm.heap, matObj, VmMatrix(
+        d.scaleX.toF64() * cs, d.scaleX.toF64() * sn,
+        (0.0f64 - d.scaleY.toF64()) * sn, d.scaleY.toF64() * cs,
+        d.x.toF64(), d.y.toF64()
+      ))
       val cxObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_COLOR_TRANSFORM).truncU32())
-      vmCxWrite(vm.heap, cxObj, vmCxIdentity())
+      vmCxWrite(vm.heap, cxObj, VmColorTransform(1.0f64, 1.0f64, 1.0f64, d.alpha.toF64(), 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+      val ownK = vmIntern(vm.heap, "__ownerDisplayObj")
+      vmSetPropForce(vm.heap, xf, ownK, valObj(oid), PROP_DONT_ENUM, false)
       vmSetPropStr(vm.heap, xf, "matrix", valObj(matObj), false)
       vmSetPropStr(vm.heap, xf, "colorTransform", valObj(cxObj), false)
       vmSetPropStr(vm.heap, xf, "concatenatedMatrix", valObj(matObj), false)
@@ -4877,20 +4950,45 @@ fun avm2GetNativeProp(
     if (avm2StrEqLit(propName, b"totalFrames")) { return Avm2PropResult(true, valInt32(d.totalFrames.truncI32())) }
     if (avm2StrEqLit(propName, b"framesLoaded")) { return Avm2PropResult(true, valInt32(d.totalFrames.truncI32())) }
     if (avm2StrEqLit(propName, b"isPlaying")) { return Avm2PropResult(true, valBool(d.playing)) }
-    if (avm2StrEqLit(propName, b"currentLabel") || avm2StrEqLit(propName, b"currentFrameLabel")) {
-      for (li in 0u64 until vm.rootLabels.len) {
-        if (vm.rootLabels[li].frameIdx + 1u32 == d.curFrame) {
-          val lnm = vm.rootLabels[li].name.share()
+    if (avm2StrEqLit(propName, b"currentFrameLabel")) {
+      val labels = avm2CollectMovieClipLabels(vm, swfBody, oid)
+      for (li in 0u64 until labels.len) {
+        if (labels[li].frameIdx + 1u32 == d.curFrame) {
+          val lnm = labels[li].name.share()
           return Avm2PropResult(true, avm2InternVal(vm, lnm))
         }
       }
       return Avm2PropResult(true, valNull())
     }
+    if (avm2StrEqLit(propName, b"currentLabel")) {
+      val labels = avm2CollectMovieClipLabels(vm, swfBody, oid)
+      var foundLbl = false
+      var bestFrame = 0u32
+      var bestName = ""
+      for (li in 0u64 until labels.len) {
+        val f1 = labels[li].frameIdx + 1u32
+        if (f1 <= d.curFrame && (!foundLbl || f1 >= bestFrame)) {
+          foundLbl = true
+          bestFrame = f1
+          bestName = labels[li].name.share()
+        }
+      }
+      return if (foundLbl) { Avm2PropResult(true, avm2InternVal(vm, bestName)) } else { Avm2PropResult(true, valNull()) }
+    }
     if (avm2StrEqLit(propName, b"currentScene")) {
       val scCls = avm2FindClassByNativeId(vm, NCLS_SCENE).truncU32()
       val arrCls = avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32()
+      val flCls = avm2FindClassByNativeId(vm, NCLS_FRAME_LABEL).truncU32()
       val scObj = avm2AllocInstanceRaw(vm, scCls)
       val lArr = avm2AllocInstanceRaw(vm, arrCls)
+      val labels = avm2CollectMovieClipLabels(vm, swfBody, oid)
+      for (li in 0u64 until labels.len) {
+        val lbl = labels[li].share()
+        val fo = avm2AllocInstanceRaw(vm, flCls)
+        avm2SetPropStrVal(vm, fo, "name", lbl.name)
+        vmSetPropStr(vm.heap, fo, "frame", valInt32((lbl.frameIdx + 1u32).truncI32()), false)
+        val _l = vmArrayPush(vm.heap, lArr, valObj(fo))
+      }
       val sName = if (vm.scenes.len > 0u64) { vm.scenes[0u64].name.share() } else { "Scene 1" }
       avm2SetPropStrVal(vm, scObj, "name", sName)
       vmSetPropStr(vm.heap, scObj, "labels", valObj(lArr), false)
@@ -4900,8 +4998,9 @@ fun avm2GetNativeProp(
     if (avm2StrEqLit(propName, b"currentLabels")) {
       val arr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
       val flCls = avm2FindClassByNativeId(vm, NCLS_FRAME_LABEL).truncU32()
-      for (li in 0u64 until vm.rootLabels.len) {
-        val lbl = vm.rootLabels[li].share()
+      val labels = avm2CollectMovieClipLabels(vm, swfBody, oid)
+      for (li in 0u64 until labels.len) {
+        val lbl = labels[li].share()
         val fo = avm2AllocInstanceRaw(vm, flCls)
         avm2SetPropStrVal(vm, fo, "name", lbl.name)
         vmSetPropStr(vm.heap, fo, "frame", valInt32((lbl.frameIdx + 1u32).truncI32()), false)
@@ -5467,6 +5566,58 @@ fun avm2SetNativeProp(
     }
   }
 
+  // Transform `.colorTransform` & `.matrix` setters -> sync back onto owner `DisplayObject`!
+  if (scCls >= 0i32 && vm.classes[scCls.truncU32().toU64()].nativeId == NCLS_TRANSFORM) {
+    if (avm2StrEqLit(propName, b"colorTransform") && valTag(val64) == VAL_TAG_OBJ) {
+      val srcCxObj = valPayloadU32(val64)
+      val cx = vmCxRead(vm.heap, srcCxObj)
+      val copyCxObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_COLOR_TRANSFORM).truncU32())
+      vmCxWrite(vm.heap, copyCxObj, cx)
+      vmSetPropStr(vm.heap, oid, "colorTransform", valObj(copyCxObj), false)
+      vmSetPropStr(vm.heap, oid, "concatenatedColorTransform", valObj(copyCxObj), false)
+      val ownV = vmGetPropByName(vm.heap, oid, "__ownerDisplayObj", false)
+      if (valTag(ownV) == VAL_TAG_OBJ) {
+        val ownerObj = valPayloadU32(ownV)
+        val odi = avm2GetObjDisplayIdx(vm, ownerObj)
+        if (odi >= 0i32 && odi.truncU32().toU64() < vm.displays.len) {
+          val odu = odi.truncU32().toU64()
+          val od = vm.displays[odu].share()
+          val na = cx.alphaMultiplier.toF32()
+          vm.displays[odu] = od.copy(alpha = na, dirty = true)
+          avm2PushHostCmd(vm, AVM2_CMD_SET_TRANSFORM, ownerObj, NO_OBJ, 2u32, od.rotation, na, "")
+        }
+      }
+      return true
+    }
+    if (avm2StrEqLit(propName, b"matrix") && valTag(val64) == VAL_TAG_OBJ) {
+      val srcMatObj = valPayloadU32(val64)
+      val m = vmMatrixRead(vm.heap, srcMatObj)
+      val copyMatObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_MATRIX).truncU32())
+      vmMatrixWrite(vm.heap, copyMatObj, m)
+      vmSetPropStr(vm.heap, oid, "matrix", valObj(copyMatObj), false)
+      vmSetPropStr(vm.heap, oid, "concatenatedMatrix", valObj(copyMatObj), false)
+      val ownV = vmGetPropByName(vm.heap, oid, "__ownerDisplayObj", false)
+      if (valTag(ownV) == VAL_TAG_OBJ) {
+        val ownerObj = valPayloadU32(ownV)
+        val odi = avm2GetObjDisplayIdx(vm, ownerObj)
+        if (odi >= 0i32 && odi.truncU32().toU64() < vm.displays.len) {
+          val odu = odi.truncU32().toU64()
+          val od = vm.displays[odu].share()
+          val sx = (m.a * m.a + m.b * m.b).sqrt().toF32()
+          val syMag = (m.c * m.c + m.d * m.d).sqrt().toF32()
+          val det = m.a * m.d - m.b * m.c
+          val sy = if (det < 0.0f64) { 0.0f32 - syMag } else { syMag }
+          val rotDeg = (m.b.atan2(m.a) * 57.29577951308232f64).toF32()
+          val nx = m.tx.toF32()
+          val ny = m.ty.toF32()
+          vm.displays[odu] = od.copy(x = nx, y = ny, scaleX = sx, scaleY = sy, rotation = rotDeg, dirty = true)
+          avm2PushHostCmd(vm, AVM2_CMD_SET_TRANSFORM, ownerObj, NO_OBJ, 0u32, nx, ny, "")
+        }
+      }
+      return true
+    }
+  }
+
   // ColorTransform `.color`
   if (kind == OBJ_CXFORM && avm2StrEqLit(propName, b"color")) {
     val cx = vmCxRead(vm.heap, oid)
@@ -5532,6 +5683,19 @@ fun avm2SetNativeProp(
     if (avm2StrEqLit(propName, b"alpha")) {
       val na = vmToF64(vm.heap, val64, VM_MODE_AS3).toF32()
       vm.displays[du] = d.copy(alpha = na, dirty = true)
+      val tv = vmGetPropByName(vm.heap, oid, "__transform", false)
+      if (valTag(tv) == VAL_TAG_OBJ) {
+        val cxV = vmGetPropByName(vm.heap, valPayloadU32(tv), "colorTransform", false)
+        if (valTag(cxV) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(cxV)) &&
+            vmObjKind(vm.heap, valPayloadU32(cxV)) == OBJ_CXFORM) {
+          val cxOid = valPayloadU32(cxV)
+          val oldCx = vmCxRead(vm.heap, cxOid)
+          vmCxWrite(vm.heap, cxOid, VmColorTransform(
+            oldCx.redMultiplier, oldCx.greenMultiplier, oldCx.blueMultiplier, na.toF64(),
+            oldCx.redOffset, oldCx.greenOffset, oldCx.blueOffset, oldCx.alphaOffset
+          ))
+        }
+      }
       avm2PushHostCmd(vm, AVM2_CMD_SET_TRANSFORM, oid, NO_OBJ, 2u32, d.rotation, na, "")
       return true
     }
@@ -5542,19 +5706,57 @@ fun avm2SetNativeProp(
     }
     if (avm2StrEqLit(propName, b"width")) {
       val nw = vmToF64(vm.heap, val64, VM_MODE_AS3).toF32()
-      vm.displays[du] = d.copy(width = nw, dirty = true)
-      if (kind == OBJ_TEXTFIELD && vmTextFieldValid(vm.heap, d.tfId)) {
-        val tfu = d.tfId.toU64()
-        { val _u = vm.heap.textFields[tfu].share().copy(widthPx = nw, dirty = true); vm.heap.textFields[tfu] = _u }
+      if (kind == OBJ_TEXTFIELD) {
+        vm.displays[du] = d.copy(width = nw, dirty = true)
+        if (vmTextFieldValid(vm.heap, d.tfId)) {
+          val tfu = d.tfId.toU64()
+          { val _u = vm.heap.textFields[tfu].share().copy(widthPx = nw, dirty = true); vm.heap.textFields[tfu] = _u }
+        }
+      } else {
+        var baseW = if (d.bitmapDataId != NO_HANDLE) {
+          vmBmpWidth(vm.heap, d.bitmapDataId).toF32()
+        } else {
+          avm2ComputeDisplayBoundsRec(vm, oid, 8u32).width.toF32()
+        }
+        if (!(baseW > 0.0001f32) && d.width > 0.0001f32) {
+          val curSx = if (d.scaleX < 0.0f32) { 0.0f32 - d.scaleX } else { d.scaleX }
+          baseW = if (curSx > 0.0001f32) { d.width / curSx } else { d.width }
+        }
+        if (baseW > 0.0001f32) {
+          val newSx = if (nw >= 0.0f32) { nw / baseW } else { 0.0f32 }
+          vm.displays[du] = d.copy(scaleX = newSx, width = nw, dirty = true)
+          avm2PushHostCmd(vm, AVM2_CMD_SET_TRANSFORM, oid, NO_OBJ, 1u32, newSx, d.scaleY, "")
+        } else {
+          vm.displays[du] = d.copy(width = nw, dirty = true)
+        }
       }
       return true
     }
     if (avm2StrEqLit(propName, b"height")) {
       val nh = vmToF64(vm.heap, val64, VM_MODE_AS3).toF32()
-      vm.displays[du] = d.copy(height = nh, dirty = true)
-      if (kind == OBJ_TEXTFIELD && vmTextFieldValid(vm.heap, d.tfId)) {
-        val tfu = d.tfId.toU64()
-        { val _u = vm.heap.textFields[tfu].share().copy(heightPx = nh, dirty = true); vm.heap.textFields[tfu] = _u }
+      if (kind == OBJ_TEXTFIELD) {
+        vm.displays[du] = d.copy(height = nh, dirty = true)
+        if (vmTextFieldValid(vm.heap, d.tfId)) {
+          val tfu = d.tfId.toU64()
+          { val _u = vm.heap.textFields[tfu].share().copy(heightPx = nh, dirty = true); vm.heap.textFields[tfu] = _u }
+        }
+      } else {
+        var baseH = if (d.bitmapDataId != NO_HANDLE) {
+          vmBmpHeight(vm.heap, d.bitmapDataId).toF32()
+        } else {
+          avm2ComputeDisplayBoundsRec(vm, oid, 8u32).height.toF32()
+        }
+        if (!(baseH > 0.0001f32) && d.height > 0.0001f32) {
+          val curSy = if (d.scaleY < 0.0f32) { 0.0f32 - d.scaleY } else { d.scaleY }
+          baseH = if (curSy > 0.0001f32) { d.height / curSy } else { d.height }
+        }
+        if (baseH > 0.0001f32) {
+          val newSy = if (nh >= 0.0f32) { nh / baseH } else { 0.0f32 }
+          vm.displays[du] = d.copy(scaleY = newSy, height = nh, dirty = true)
+          avm2PushHostCmd(vm, AVM2_CMD_SET_TRANSFORM, oid, NO_OBJ, 1u32, d.scaleX, newSy, "")
+        } else {
+          vm.displays[du] = d.copy(height = nh, dirty = true)
+        }
       }
       return true
     }
@@ -6048,6 +6250,701 @@ fun avm2EmitRemovedFromStageRec(
   for (i in 0u64 until kids.len) {
     if (vm.hasException || vm.budgetBuf[0u64] == 0u64) { break }
     avm2EmitRemovedFromStageRec(vm, swfBody, kids[i], depth - 1u32)
+  }
+}
+
+// ---- BitmapData.draw Recursive DisplayObject + SWF Timeline Rasterizer -----
+
+private data Avm2DrawTagSpan(
+  val charId: U16,
+  val tagType: U8,
+  val start: U64,
+  val len: U64,
+  val extraU16: U16
+)
+
+private data Avm2DrawSwfCache(
+  val slotIdx: I32,
+  val firstTagPos: U64,
+  val frameCount: U16,
+  val jpegTablesStart: U64,
+  val jpegTablesLen: U64,
+  val tags: Buf<Avm2DrawTagSpan>,
+  val fonts: Buf<SwfFontTag>,
+  val shapeIds: Buf<U16>,
+  val shapes: Buf<CompiledShape>,
+  val bmpIds: Buf<U16>,
+  val bmps: Buf<DecodedSwfBitmap>
+)
+
+private data Avm2DrawPlacedNode(
+  val depth: U16,
+  val charId: U16,
+  val matrix: Affine2D,
+  val cxform: SwfCxform,
+  val ratio: U16,
+  val clipDepth: U16,
+  val blendMode: U8,
+  val name: String,
+  val visible: Bool
+)
+
+private fun avm2DrawBlendStrToCode(s: &String): U8 {
+  if (avm2StrEqLit(s, b"layer"))      { return 2u8 }
+  if (avm2StrEqLit(s, b"multiply"))   { return 3u8 }
+  if (avm2StrEqLit(s, b"screen"))     { return 4u8 }
+  if (avm2StrEqLit(s, b"lighten"))    { return 5u8 }
+  if (avm2StrEqLit(s, b"darken"))     { return 6u8 }
+  if (avm2StrEqLit(s, b"difference")) { return 7u8 }
+  if (avm2StrEqLit(s, b"add"))        { return 8u8 }
+  if (avm2StrEqLit(s, b"subtract"))   { return 9u8 }
+  if (avm2StrEqLit(s, b"invert"))     { return 10u8 }
+  if (avm2StrEqLit(s, b"alpha"))      { return 11u8 }
+  if (avm2StrEqLit(s, b"erase"))      { return 12u8 }
+  if (avm2StrEqLit(s, b"overlay"))    { return 13u8 }
+  if (avm2StrEqLit(s, b"hardlight"))  { return 14u8 }
+  0u8
+}
+
+private fun avm2DrawEffectiveBlend(parentBlend: U8, ownBlend: U8): U8 =
+  if (ownBlend >= 3u8 && ownBlend <= 14u8) { ownBlend } else { parentBlend }
+
+private fun avm2DrawClampI16(v: I32): I16 =
+  if (v < -32768i32) { -32768i16 } else if (v > 32767i32) { 32767i16 } else { v.truncI16() }
+
+private fun avm2DrawBuildSwfCache(body: &Bytes, slotIdx: I32): Avm2DrawSwfCache {
+  var tags = Buf<Avm2DrawTagSpan>()
+  var fonts = Buf<SwfFontTag>()
+  var jtStart = 0u64
+  var jtLen = 0u64
+  if (body.len < 8u64) {
+    return Avm2DrawSwfCache(slotIdx, 0u64, 1u16, 0u64, 0u64, tags, fonts, Buf<U16>(), Buf<CompiledShape>(), Buf<U16>(), Buf<DecodedSwfBitmap>())
+  }
+  var br = bitReaderAt(0u64)
+  val _rect = brReadRect(body, br)
+  val _fps = brReadU16Le(body, br)
+  val fc = brReadU16Le(body, br)
+  val firstTagPos = br.bytePos
+  var pos = firstTagPos
+  val lim = body.len
+  while (pos + 2u64 <= lim) decreases (lim - pos) {
+    val hdr = u16LeAt(body, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > lim) { break }
+      tagLen = u32LeAt(body, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= lim) { pos + tagLen } else { lim }
+    val actualLen = tagEnd - pos
+    if (tagType == 8u16 && actualLen > 0u64) {
+      jtStart = pos; jtLen = actualLen
+    } else if ((tagType == 2u16 || tagType == 22u16 || tagType == 32u16 || tagType == 83u16 ||
+         tagType == 46u16 || tagType == 84u16 ||
+         tagType == 6u16 || tagType == 20u16 || tagType == 21u16 || tagType == 35u16 || tagType == 36u16 || tagType == 90u16 ||
+         tagType == 7u16 || tagType == 34u16 ||
+         tagType == 11u16 || tagType == 33u16 || tagType == 37u16) && actualLen >= 2u64) {
+      val cid = u16LeAt(body, pos)
+      tags.push(Avm2DrawTagSpan(cid, tagType.truncU8(), pos, actualLen, 0u16))
+    } else if (tagType == 39u16 && actualLen >= 4u64) {
+      val cid = u16LeAt(body, pos)
+      val sfc = u16LeAt(body, pos + 2u64)
+      tags.push(Avm2DrawTagSpan(cid, 39u8, pos + 4u64, actualLen - 4u64, sfc))
+    } else if ((tagType == 10u16 || tagType == 48u16 || tagType == 75u16) && actualLen >= 2u64) {
+      val fid = u16LeAt(body, pos)
+      val ft = SwfFontTag(fid, tagType.truncU8(), pos, actualLen)
+      // Keep fonts sorted by charId for `compileDefineText` / `compileEditTextShape` binary search
+      fonts.push(ft)
+      var k = fonts.len - 1u64
+      while (k > 0u64 && fonts[k - 1u64].charId > fonts[k].charId) decreases (k) {
+        val tmp = fonts[k - 1u64]
+        val curF = fonts[k]
+        fonts[k - 1u64] = curF
+        fonts[k] = tmp
+        k = k - 1u64
+      }
+    }
+    pos = tagEnd
+  }
+  val safeFc = if (fc == 0u16) { 1u16 } else { fc }
+  Avm2DrawSwfCache(slotIdx, firstTagPos, safeFc, jtStart, jtLen, tags, fonts, Buf<U16>(), Buf<CompiledShape>(), Buf<U16>(), Buf<DecodedSwfBitmap>())
+}
+
+private fun avm2DrawFindOrBuildCache(
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  body: &Bytes,
+  slotIdx: I32
+): U64 {
+  for (i in 0u64 until caches.len) {
+    if (caches[i].slotIdx == slotIdx) { return i }
+  }
+  val idx = caches.len
+  caches.push(avm2DrawBuildSwfCache(body, slotIdx))
+  idx
+}
+
+private fun avm2DrawFindTagSpan(cache: &Avm2DrawSwfCache, charId: U16): U64 {
+  for (i in 0u64 until cache.tags.len) {
+    if (cache.tags[i].charId == charId) { return i }
+  }
+  cache.tags.len
+}
+
+private fun avm2DrawEnsureBitmap(
+  cache: &mut Avm2DrawSwfCache,
+  body: &Bytes,
+  charId: U16
+): U64 {
+  for (i in 0u64 until cache.bmpIds.len) {
+    if (cache.bmpIds[i] == charId) { return i }
+  }
+  val ti = avm2DrawFindTagSpan(cache, charId)
+  if (ti >= cache.tags.len) { return cache.bmps.len }
+  val sp = cache.tags[ti]
+  if (sp.tagType != 6u8 && sp.tagType != 20u8 && sp.tagType != 21u8 &&
+      sp.tagType != 35u8 && sp.tagType != 36u8 && sp.tagType != 90u8) {
+    return cache.bmps.len
+  }
+  var tbls = Bytes()
+  if (sp.tagType == 6u8 && cache.jpegTablesLen > 0u64 && cache.jpegTablesStart + cache.jpegTablesLen <= body.len) {
+    tbls.append(body.sub(cache.jpegTablesStart, cache.jpegTablesLen))
+  }
+  val rawDec = decodeSwfBitmapTagWithTables(body, SwfBitmapTag(charId, sp.tagType, sp.start, sp.len), tbls)
+  val dec = decodeSwfBitmapToRgba(rawDec)
+  if (!dec.valid || dec.kind != BMP_KIND_RGBA8) { return cache.bmps.len }
+  val idx = cache.bmps.len
+  cache.bmpIds.push(charId)
+  cache.bmps.push(dec)
+  idx
+}
+
+private fun avm2DrawEnsureShape(
+  cache: &mut Avm2DrawSwfCache,
+  body: &Bytes,
+  charId: U16,
+  tagType: U8,
+  start: U64,
+  len: U64
+): U64 {
+  for (i in 0u64 until cache.shapeIds.len) {
+    if (cache.shapeIds[i] == charId) { return i }
+  }
+  val shVer = if (tagType == 2u8) { 1u8 } else if (tagType == 22u8) { 2u8 } else if (tagType == 32u8) { 3u8 } else { 4u8 }
+  val sh = compileDefineShape(body, start, len, shVer)
+  for (li in 0u64 until sh.layers.len) {
+    for (fi in 0u64 until sh.layers[li].fills.len) {
+      val flKind = sh.layers[li].fills[fi].fill.kind
+      val flBmpId = sh.layers[li].fills[fi].fill.bitmapId
+      if (flKind == FILL_BITMAP && flBmpId > 0u16) {
+        val _bi = avm2DrawEnsureBitmap(cache, body, flBmpId)
+      }
+    }
+  }
+  val idx = cache.shapes.len
+  cache.shapeIds.push(charId)
+  cache.shapes.push(sh)
+  idx
+}
+
+private fun avm2DrawEvalTimelineOps(
+  ops: &Buf<SwfTimelineOp>,
+  targetFrame: U32
+): Buf<Avm2DrawPlacedNode> {
+  var nodes = Buf<Avm2DrawPlacedNode>()
+  for (oi in 0u64 until ops.len) {
+    val op = ops[oi].share()
+    if (op.frameIdx > targetFrame) { break }
+    if (op.kind == OP_REMOVE) {
+      var found = nodes.len
+      for (i in 0u64 until nodes.len) {
+        if (nodes[i].depth == op.depth) { found = i; break }
+      }
+      if (found < nodes.len) {
+        val last = nodes.len - 1u64
+        for (i in found until last) {
+          val nxt = nodes[i + 1u64].share()
+          nodes[i] = nxt
+        }
+        nodes.truncate(last)
+      }
+    } else if (op.kind == OP_PLACE) {
+      val hasMove    = (op.flags & 0x01u8) != 0u8
+      val hasChar    = (op.flags & 0x02u8) != 0u8
+      val hasMat     = (op.flags & 0x04u8) != 0u8
+      val hasCx      = (op.flags & 0x08u8) != 0u8
+      val hasName    = (op.flags & 0x10u8) != 0u8
+      val hasClip    = (op.flags & 0x20u8) != 0u8
+      val hasRatio   = (op.flags & 0x40u8) != 0u8
+      val hasBlend   = (op.flags2 & 0x02u8) != 0u8
+      val hasVisible = (op.flags2 & 0x08u8) != 0u8
+      val visibleVal = (op.flags2 & 0x10u8) != 0u8
+
+      var prevIdx = nodes.len
+      for (i in 0u64 until nodes.len) {
+        if (nodes[i].depth == op.depth) { prevIdx = i; break }
+      }
+      val hasPrev = prevIdx < nodes.len
+      var cid   = if (hasPrev && hasMove) { nodes[prevIdx].charId } else { 0u16 }
+      var mat   = if (hasPrev && hasMove) { nodes[prevIdx].matrix } else { affineIdentity() }
+      var cx    = if (hasPrev && hasMove) { nodes[prevIdx].cxform } else { cxformIdentity() }
+      var ratio = if (hasPrev && hasMove) { nodes[prevIdx].ratio } else { 0u16 }
+      var clip  = if (hasPrev && hasMove) { nodes[prevIdx].clipDepth } else { 0u16 }
+      var bMode = if (hasPrev && hasMove) { nodes[prevIdx].blendMode } else { 0u8 }
+      var nm    = if (hasPrev && hasMove) { nodes[prevIdx].name.share() } else { "" }
+      var vis   = if (hasPrev && hasMove) { nodes[prevIdx].visible } else { true }
+
+      if (hasChar) {
+        cid = op.charId
+        if (!hasMove) {
+          mat = affineIdentity(); cx = cxformIdentity()
+          ratio = 0u16; clip = 0u16; bMode = 0u8; nm = ""; vis = true
+        }
+      }
+      if (hasMat) { mat = op.matrix }
+      if (hasCx) { cx = op.cxform }
+      if (hasRatio) { ratio = op.ratio }
+      if (hasName) { nm = op.name.share() }
+      if (hasClip) { clip = op.clipDepth }
+      if (hasBlend) { bMode = op.blendMode }
+      if (hasVisible) { vis = visibleVal }
+
+      if (cid != 0u16) {
+        val nd = Avm2DrawPlacedNode(op.depth, cid, mat, cx, ratio, clip, bMode, nm, vis)
+        if (hasPrev) {
+          nodes[prevIdx] = nd
+        } else {
+          nodes.push(nd)
+          var k = nodes.len - 1u64
+          while (k > 0u64 && nodes[k - 1u64].depth > nodes[k].depth) decreases (k) {
+            val tmp = nodes[k - 1u64].share()
+            val curN = nodes[k].share()
+            nodes[k - 1u64] = curN
+            nodes[k] = tmp
+            k = k - 1u64
+          }
+        }
+      }
+    }
+  }
+  nodes
+}
+
+private fun avm2DrawParseRemovedNames(vm: &Avm2Vm, objId: U32): Buf<String> {
+  var out = Buf<String>()
+  if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return out }
+  val rv = vmGetPropByName(vm.heap, objId, "__cf_removed_names", false)
+  if (valTag(rv) != VAL_TAG_STR) { return out }
+  val b = vmGetStr(vm.heap, valPayloadU32(rv)).utf8
+  var start = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] == 124u8) {
+      if (i > start) { out.push(fromUtf8Lossy(b.sub(start, i - start))) }
+      start = i + 1u64
+    }
+  }
+  if (start < b.len) { out.push(fromUtf8Lossy(b.sub(start, b.len - start))) }
+  out
+}
+
+private fun avm2DrawStrInList(list: &Buf<String>, s: &String): Bool {
+  if (s.utf8.len == 0u64) { return false }
+  for (i in 0u64 until list.len) {
+    if (avm2StrEq(list[i], s)) { return true }
+  }
+  false
+}
+
+private fun avm2DrawFindMatchingChild(
+  vm: &Avm2Vm,
+  children: &Buf<U32>,
+  drawnChild: &Buf<Bool>,
+  nd: &Avm2DrawPlacedNode
+): U64 {
+  for (ci in 0u64 until children.len) {
+    if (ci < drawnChild.len && drawnChild[ci]) { continue }
+    val cdi = avm2GetObjDisplayIdx(vm, children[ci])
+    if (cdi < 0i32 || cdi.truncU32().toU64() >= vm.displays.len) { continue }
+    val cd = vm.displays[cdi.truncU32().toU64()].share()
+    if (!cd.alive) { continue }
+    if (nd.name.utf8.len > 0u64 && cd.name.utf8.len > 0u64 && avm2StrEq(cd.name, nd.name)) {
+      return ci
+    }
+    if (nd.name.utf8.len == 0u64 && cd.symbolCharId == nd.charId) {
+      val dv = vmGetPropByName(vm.heap, cd.objId, "__cf_tl_depth", false)
+      if (valTag(dv) == VAL_TAG_INT32 && valPayloadI32(dv) == nd.depth.toI32()) {
+        return ci
+      }
+    }
+  }
+  children.len
+}
+
+private fun avm2DrawDisplayChildCx(vm: &Avm2Vm, d: &Avm2DisplayMirror): SwfCxform {
+  val al = if (!(d.alpha > 0.0f32)) { 0.0f32 } else if (d.alpha >= 1.0f32) { 1.0f32 } else { d.alpha }
+  val aMul = avm2DrawClampI16((al * 256.0f32).truncI32())
+  val baseCx = SwfCxform(256i16, 256i16, 256i16, aMul, 0i16, 0i16, 0i16, 0i16)
+  val tv = vmGetPropByName(vm.heap, d.objId, "__transform", false)
+  if (valTag(tv) == VAL_TAG_OBJ) {
+    val cxV = vmGetPropByName(vm.heap, valPayloadU32(tv), "colorTransform", false)
+    if (valTag(cxV) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(cxV)) == OBJ_CXFORM) {
+      val tCx = vmCxToSwfCxform(vmCxRead(vm.heap, valPayloadU32(cxV)))
+      return cxformMul(baseCx, tCx)
+    }
+  }
+  baseCx
+}
+
+private fun avm2DrawNodeListWithBody(
+  vm: &mut Avm2Vm,
+  rootSwfBody: &Bytes,
+  body: &Bytes,
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  cacheIdx: U64,
+  effSlot: I32,
+  dstBmpId: U32,
+  nodes: &Buf<Avm2DrawPlacedNode>,
+  mirroredChildren: &Buf<U32>,
+  drawnChild: &mut Buf<Bool>,
+  removedNames: &Buf<String>,
+  parentMat: &Affine2D,
+  parentCx: &SwfCxform,
+  parentBlend: U8,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit <= 1u32) { return }
+  for (ni in 0u64 until nodes.len) {
+    val nd = nodes[ni].share()
+    if (nd.charId == 0u16) { continue }
+    // Skip clip mask definitions so mask geometry never paints opaque over the bitmap
+    if (nd.clipDepth > 0u16) { continue }
+    if (nd.name.utf8.len > 0u64 && avm2DrawStrInList(removedNames, nd.name)) { continue }
+    val effBlend = avm2DrawEffectiveBlend(parentBlend, nd.blendMode)
+    val matchCi = avm2DrawFindMatchingChild(vm, mirroredChildren, drawnChild, nd)
+    if (matchCi < mirroredChildren.len) {
+      if (matchCi < drawnChild.len) { drawnChild[matchCi] = true }
+      avm2DrawDisplayRec(
+        vm, rootSwfBody, caches, dstBmpId, mirroredChildren[matchCi], effSlot,
+        parentMat, parentCx, effBlend, false, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    } else if (nd.visible) {
+      val wm = affineMul(parentMat, nd.matrix)
+      val wcx = cxformMul(parentCx, nd.cxform)
+      var noCh = Buf<U32>()
+      var noDr = Buf<Bool>()
+      var noRm = Buf<String>()
+      avm2DrawSwfCharWithBody(
+        vm, rootSwfBody, body, caches, cacheIdx, effSlot, dstBmpId,
+        nd.charId, nd.ratio, 0u32, noCh, noDr, noRm,
+        wm, wcx, effBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    }
+  }
+}
+
+private fun avm2DrawSwfCharWithBody(
+  vm: &mut Avm2Vm,
+  rootSwfBody: &Bytes,
+  body: &Bytes,
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  cacheIdx: U64,
+  effSlot: I32,
+  dstBmpId: U32,
+  charId: U16,
+  ratio: U16,
+  spriteFrame0: U32,
+  mirroredChildren: &Buf<U32>,
+  drawnChild: &mut Buf<Bool>,
+  removedNames: &Buf<String>,
+  worldMat: &Affine2D,
+  worldCx: &SwfCxform,
+  blendMode: U8,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit <= 1u32 || cacheIdx >= caches.len || charId == 0u16) { return }
+  val ti = avm2DrawFindTagSpan(caches[cacheIdx], charId)
+  if (ti >= caches[cacheIdx].tags.len) { return }
+  val sp = caches[cacheIdx].tags[ti]
+
+  if (sp.tagType == 2u8 || sp.tagType == 22u8 || sp.tagType == 32u8 || sp.tagType == 83u8) {
+    var cache = caches[cacheIdx].share()
+    val shIdx = avm2DrawEnsureShape(cache, body, charId, sp.tagType, sp.start, sp.len)
+    val cBmpIds = cache.bmpIds.share()
+    val cBmps = cache.bmps.share()
+    val sh = cache.shapes[shIdx].share()
+    caches[cacheIdx] = cache
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, cBmpIds, cBmps, blendMode)
+    return
+  }
+  if (sp.tagType == 46u8 || sp.tagType == 84u8) {
+    val sh = compileMorphShape(body, SwfMorphTag(charId, sp.tagType, sp.start, sp.len), ratio)
+    val cBmpIds = caches[cacheIdx].bmpIds.share()
+    val cBmps = caches[cacheIdx].bmps.share()
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, cBmpIds, cBmps, blendMode)
+    return
+  }
+  if (sp.tagType == 6u8 || sp.tagType == 20u8 || sp.tagType == 21u8 ||
+      sp.tagType == 35u8 || sp.tagType == 36u8 || sp.tagType == 90u8) {
+    var cache = caches[cacheIdx].share()
+    val bIdx = avm2DrawEnsureBitmap(cache, body, charId)
+    val okB = bIdx < cache.bmps.len
+    if (okB) {
+      val bmp = cache.bmps[bIdx].share()
+      caches[cacheIdx] = cache
+      vmBmpDrawRgbaClipped(
+        vm.heap, dstBmpId, bmp.width.truncI32(), bmp.height.truncI32(), bmp.pixels,
+        worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, blendMode
+      )
+    } else {
+      caches[cacheIdx] = cache
+    }
+    return
+  }
+  if (sp.tagType == 11u8 || sp.tagType == 33u8) {
+    val fonts = caches[cacheIdx].fonts.share()
+    val sh = compileDefineText(body, SwfTextTag(charId, sp.tagType, sp.start, sp.len), fonts)
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, Buf<U16>(), Buf<DecodedSwfBitmap>(), blendMode)
+    return
+  }
+  if (sp.tagType == 37u8) {
+    val fonts = caches[cacheIdx].fonts.share()
+    val meta = parseEditTextMeta(body, SwfEditTextTag(charId, sp.start, sp.len))
+    val initTxt = meta.initialText.share()
+    val sh = compileEditTextShape(body, meta, initTxt, fonts)
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, Buf<U16>(), Buf<DecodedSwfBitmap>(), blendMode)
+    return
+  }
+  if (sp.tagType == 7u8 || sp.tagType == 34u8) {
+    val btn = parseDefineButton(body, sp.start, sp.len, sp.tagType == 34u8)
+    for (ri in 0u64 until btn.records.len) {
+      val rec = btn.records[ri]
+      if ((rec.stateMask & BTN_STATE_UP) != 0u8 && rec.charId > 0u16) {
+        val rm = affineMul(worldMat, rec.matrix)
+        val rcx = cxformMul(worldCx, rec.cxform)
+        var noCh = Buf<U32>()
+        var noDr = Buf<Bool>()
+        var noRm = Buf<String>()
+        avm2DrawSwfCharWithBody(
+          vm, rootSwfBody, body, caches, cacheIdx, effSlot, dstBmpId,
+          rec.charId, 0u16, 0u32, noCh, noDr, noRm,
+          rm, rcx, blendMode, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+        )
+      }
+    }
+    return
+  }
+  if (sp.tagType == 39u8) {
+    val sfc = if (sp.extraU16 > 0u16) { sp.extraU16.toU32() } else { 1u32 }
+    val targetF = spriteFrame0 % sfc
+    val ops = if (targetF == 0u32) {
+      parseSpriteFrameOps(body, sp.start, sp.start + sp.len, 0u32)
+    } else {
+      parseSpriteTimeline(body, sp.start, sp.start + sp.len, charId, sp.extraU16).ops.share()
+    }
+    val nodes = avm2DrawEvalTimelineOps(ops, targetF)
+    avm2DrawNodeListWithBody(
+      vm, rootSwfBody, body, caches, cacheIdx, effSlot, dstBmpId,
+      nodes, mirroredChildren, drawnChild, removedNames,
+      worldMat, worldCx, blendMode, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+    )
+  }
+}
+
+private fun avm2DrawSwfRootWithBody(
+  vm: &mut Avm2Vm,
+  rootSwfBody: &Bytes,
+  body: &Bytes,
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  cacheIdx: U64,
+  effSlot: I32,
+  dstBmpId: U32,
+  curFrame0: U32,
+  mirroredChildren: &Buf<U32>,
+  drawnChild: &mut Buf<Bool>,
+  removedNames: &Buf<String>,
+  worldMat: &Affine2D,
+  worldCx: &SwfCxform,
+  blendMode: U8,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit <= 1u32 || cacheIdx >= caches.len || body.len < 8u64) { return }
+  val firstPos = caches[cacheIdx].firstTagPos
+  val fc = caches[cacheIdx].frameCount
+  val sfc = if (fc > 0u16) { fc.toU32() } else { 1u32 }
+  val targetF = curFrame0 % sfc
+  val ops = if (targetF == 0u32) {
+    parseSpriteFrameOps(body, firstPos, body.len, 0u32)
+  } else {
+    parseSpriteTimeline(body, firstPos, body.len, 0u16, fc).ops.share()
+  }
+  val nodes = avm2DrawEvalTimelineOps(ops, targetF)
+  avm2DrawNodeListWithBody(
+    vm, rootSwfBody, body, caches, cacheIdx, effSlot, dstBmpId,
+    nodes, mirroredChildren, drawnChild, removedNames,
+    worldMat, worldCx, blendMode, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+  )
+}
+
+private fun avm2DrawDisplayRec(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  dstBmpId: U32,
+  objId: U32,
+  inheritedSlot: I32,
+  parentMat: &Affine2D,
+  parentCx: &SwfCxform,
+  parentBlend: U8,
+  isRootSource: Bool,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit <= 1u32 || objId == NO_OBJ) { return }
+  val di = avm2GetObjDisplayIdx(vm, objId)
+  if (di < 0i32 || di.truncU32().toU64() >= vm.displays.len) { return }
+  val d = vm.displays[di.truncU32().toU64()].share()
+  if (!d.alive) { return }
+  if (!isRootSource && !d.visible) { return }
+
+  val curMat = if (isRootSource) { parentMat.share() } else { affineMul(parentMat, avm2DisplayToAffine2D(d)) }
+  val curCx = if (isRootSource) { parentCx.share() } else { cxformMul(parentCx, avm2DrawDisplayChildCx(vm, d)) }
+  val curBlend = if (isRootSource) { parentBlend } else { avm2DrawEffectiveBlend(parentBlend, avm2DrawBlendStrToCode(d.blendMode)) }
+  if (!isRootSource && curCx.aMul == 0i16 && curCx.aAdd <= 0i16) { return }
+
+  var effSlot = if (d.childSlotIdx >= 0i32) { d.childSlotIdx } else { inheritedSlot }
+  if (isRootSource && effSlot < 0i32) {
+    var anc = d.parentObj
+    var aGuard = 16u32
+    while (anc != NO_OBJ && aGuard > 0u32) decreases (aGuard) {
+      aGuard = aGuard - 1u32
+      val adi = avm2GetObjDisplayIdx(vm, anc)
+      if (adi < 0i32 || adi.truncU32().toU64() >= vm.displays.len) { break }
+      val ad = vm.displays[adi.truncU32().toU64()].share()
+      if (ad.childSlotIdx >= 0i32) { effSlot = ad.childSlotIdx; break }
+      anc = ad.parentObj
+    }
+  }
+  val kids = d.children.share()
+  var drawnChild = Buf<Bool>.withCapacity(kids.len)
+  for (ki in 0u64 until kids.len) { drawnChild.push(false) }
+  val removedNames = avm2DrawParseRemovedNames(vm, d.objId)
+  val frame0 = if (d.curFrame > 0u32) { d.curFrame - 1u32 } else { 0u32 }
+
+  // 1. SWF Timeline / Symbol content (shapes, bitmaps, nested sprites, with mirrored children in exact z-order)
+  val isLiveTf = d.tfId != NO_HANDLE && d.tfId.toU64() < vm.heap.textFields.len && vm.heap.textFields[d.tfId.toU64()].alive &&
+    (d.dirty || vm.heap.textFields[d.tfId.toU64()].dirty || (d.symbolCharId == 0u16 && vm.heap.textFields[d.tfId.toU64()].text.utf8.len > 0u64))
+  if (!isLiveTf && d.symbolCharId > 0u16) {
+    if (effSlot >= 0i32 && avm2EnsureChildBody(vm, swfBody, effSlot)) {
+      val cb = vm.childBodies[effSlot.truncU32().toU64()].share()
+      if (cb.len >= 8u64) {
+        val cIdx = avm2DrawFindOrBuildCache(caches, cb, effSlot)
+        avm2DrawSwfCharWithBody(
+          vm, swfBody, cb, caches, cIdx, effSlot, dstBmpId,
+          d.symbolCharId, 0u16, frame0, kids, drawnChild, removedNames,
+          curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+        )
+      }
+    } else if (effSlot < 0i32 && vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len >= 8u64) {
+      val pb = vm.parentBodyBuf[0u64].share()
+      val cIdx = avm2DrawFindOrBuildCache(caches, pb, -1i32)
+      avm2DrawSwfCharWithBody(
+        vm, swfBody, pb, caches, cIdx, -1i32, dstBmpId,
+        d.symbolCharId, 0u16, frame0, kids, drawnChild, removedNames,
+        curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    } else if (swfBody.len >= 8u64) {
+      val cIdx = avm2DrawFindOrBuildCache(caches, swfBody, -1i32)
+      avm2DrawSwfCharWithBody(
+        vm, swfBody, swfBody, caches, cIdx, -1i32, dstBmpId,
+        d.symbolCharId, 0u16, frame0, kids, drawnChild, removedNames,
+        curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    }
+  } else if (!isLiveTf && d.symbolCharId == 0u16 &&
+             ((d.childSlotIdx >= 0i32 && d.spriteIdx != 0xFFFFFFFEu32) || d.objId == vm.rootObj)) {
+    if (effSlot >= 0i32 && avm2EnsureChildBody(vm, swfBody, effSlot)) {
+      val cb = vm.childBodies[effSlot.truncU32().toU64()].share()
+      if (cb.len >= 8u64) {
+        val cIdx = avm2DrawFindOrBuildCache(caches, cb, effSlot)
+        avm2DrawSwfRootWithBody(
+          vm, swfBody, cb, caches, cIdx, effSlot, dstBmpId,
+          frame0, kids, drawnChild, removedNames,
+          curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+        )
+      }
+    } else if (effSlot < 0i32 && vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len >= 8u64) {
+      val pb = vm.parentBodyBuf[0u64].share()
+      val cIdx = avm2DrawFindOrBuildCache(caches, pb, -1i32)
+      avm2DrawSwfRootWithBody(
+        vm, swfBody, pb, caches, cIdx, -1i32, dstBmpId,
+        frame0, kids, drawnChild, removedNames,
+        curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    } else if (swfBody.len >= 8u64) {
+      val cIdx = avm2DrawFindOrBuildCache(caches, swfBody, -1i32)
+      avm2DrawSwfRootWithBody(
+        vm, swfBody, swfBody, caches, cIdx, -1i32, dstBmpId,
+        frame0, kids, drawnChild, removedNames,
+        curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    }
+  }
+
+  // 2. Dynamic `Bitmap` backed by `VmBitmapData`
+  if (d.bitmapDataId != NO_HANDLE) {
+    vmBmpDrawBitmapClipped(vm.heap, dstBmpId, d.bitmapDataId, curMat, curCx, hasClip, clipX, clipY, clipW, clipH, curBlend)
+  }
+
+  // 3. Dynamic vector `Graphics`
+  if (d.gfxId != NO_HANDLE && d.gfxId.toU64() < vm.heap.graphics.len &&
+      vm.heap.graphics[d.gfxId.toU64()].alive && vm.heap.graphics[d.gfxId.toU64()].cmds.len > 0u64) {
+    val sh = vmGfxCompile(vm.heap, d.gfxId, 0u16)
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, curMat, curCx, hasClip, clipX, clipY, clipW, clipH, Buf<U16>(), Buf<DecodedSwfBitmap>(), curBlend)
+  }
+
+  // 4. Live `TextField`
+  if (isLiveTf) {
+    val tf = vm.heap.textFields[d.tfId.toU64()].share()
+    val sh = compileVmTextFieldToShape(tf, 0u16, false)
+    val bminxV = vmGetPropByName(vm.heap, d.objId, "__cf_bminx", false)
+    val bminyV = vmGetPropByName(vm.heap, d.objId, "__cf_bminy", false)
+    val bx = if (vmValIsNumeric(bminxV)) { vmToF64(vm.heap, bminxV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+    val by = if (vmValIsNumeric(bminyV)) { vmToF64(vm.heap, bminyV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+    val tfMat = if (bx != 0.0f32 || by != 0.0f32) {
+      affineMul(curMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, bx, by))
+    } else { curMat }
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, tfMat, curCx, hasClip, clipX, clipY, clipW, clipH, Buf<U16>(), Buf<DecodedSwfBitmap>(), curBlend)
+  }
+
+  // 5. Remaining dynamic / un-drawn child DisplayObjects (`addChild`, etc.)
+  for (ki in 0u64 until kids.len) {
+    if (!drawnChild[ki]) {
+      avm2DrawDisplayRec(
+        vm, swfBody, caches, dstBmpId, kids[ki], effSlot,
+        curMat, curCx, curBlend, false, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    }
   }
 }
 
@@ -7261,7 +8158,8 @@ fun avm2CallNativeMethod(
       vmBmpCopyPixels(vm.heap, bmpId, srcBmp, r.x.truncI32(), r.y.truncI32(), r.width.truncI32(), r.height.truncI32(), dp.x.truncI32(), dp.y.truncI32(), mergeA)
       return Avm2PropResult(true, valUndefined())
     }
-    if (avm2StrEqLit(methodName, b"draw") && args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_OBJ) {
+    if ((avm2StrEqLit(methodName, b"draw") || avm2StrEqLit(methodName, b"drawWithQuality")) &&
+        args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_OBJ) {
       val srcObj = valPayloadU32(args[0u64])
       val mat = if (args.len >= 2u64 && valTag(args[1u64]) == VAL_TAG_OBJ) {
         vmMatrixToAffine2D(vmMatrixRead(vm.heap, valPayloadU32(args[1u64])))
@@ -7269,20 +8167,28 @@ fun avm2CallNativeMethod(
       val cx = if (args.len >= 3u64 && valTag(args[2u64]) == VAL_TAG_OBJ) {
         vmCxToSwfCxform(vmCxRead(vm.heap, valPayloadU32(args[2u64])))
       } else { cxformIdentity() }
+      val rootBlend = if (args.len >= 4u64 && valTag(args[3u64]) == VAL_TAG_STR) {
+        avm2DrawBlendStrToCode(vmGetStr(vm.heap, valPayloadU32(args[3u64])))
+      } else { 0u8 }
+      var hasClip = false
+      var clipX = 0i32
+      var clipY = 0i32
+      var clipW = 0i32
+      var clipH = 0i32
+      if (args.len >= 5u64 && valTag(args[4u64]) == VAL_TAG_OBJ) {
+        val cr = vmRectRead(vm.heap, valPayloadU32(args[4u64]))
+        hasClip = true
+        clipX = cr.x.floor().truncI32()
+        clipY = cr.y.floor().truncI32()
+        clipW = cr.width.ceil().truncI32()
+        clipH = cr.height.ceil().truncI32()
+      }
       val sk = vmObjKind(vm.heap, srcObj)
       if (sk == OBJ_BITMAPDATA) {
-        vmBmpDrawBitmap(vm.heap, bmpId, vmObjNativeHandle(vm.heap, srcObj), mat, cx)
+        vmBmpDrawBitmapClipped(vm.heap, bmpId, vmObjNativeHandle(vm.heap, srcObj), mat, cx, hasClip, clipX, clipY, clipW, clipH, rootBlend)
       } else {
-        val sdi = avm2GetObjDisplayIdx(vm, srcObj)
-        if (sdi >= 0i32) {
-          val sd = vm.displays[sdi.truncU32().toU64()].share()
-          if (sd.bitmapDataId != NO_HANDLE) {
-            vmBmpDrawBitmap(vm.heap, bmpId, sd.bitmapDataId, mat, cx)
-          } else if (sd.gfxId != NO_HANDLE) {
-            val sh = vmGfxCompile(vm.heap, sd.gfxId, 0u16)
-            vmBmpDrawShape(vm.heap, bmpId, sh, mat, cx)
-          }
-        }
+        var caches = Buf<Avm2DrawSwfCache>()
+        avm2DrawDisplayRec(vm, swfBody, caches, bmpId, srcObj, -1i32, mat, cx, rootBlend, true, hasClip, clipX, clipY, clipW, clipH, 24u32)
       }
       return Avm2PropResult(true, valUndefined())
     }
@@ -7829,6 +8735,7 @@ fun avm2CallNativeMethod(
       val res = avm2DisplayAddChildAt(vm, oid, chObj, idx)
       avm2EmitBubblingEvent(vm, swfBody, chObj, "added", depth - 1u32)
       if (!wasOnStage && avm2DisplayIsOnStage(vm, oid)) {
+        avm2FlushPendingFrame0Rec(vm, swfBody, chObj, depth - 1u32)
         avm2EmitAddedToStageRec(vm, swfBody, chObj, depth - 1u32)
       }
       return Avm2PropResult(true, res)
@@ -7840,6 +8747,7 @@ fun avm2CallNativeMethod(
       val res = avm2DisplayAddChildAt(vm, oid, chObj, avm2ArgI32(vm.heap, args, 1u64, 0i32))
       avm2EmitBubblingEvent(vm, swfBody, chObj, "added", depth - 1u32)
       if (!wasOnStage && avm2DisplayIsOnStage(vm, oid)) {
+        avm2FlushPendingFrame0Rec(vm, swfBody, chObj, depth - 1u32)
         avm2EmitAddedToStageRec(vm, swfBody, chObj, depth - 1u32)
       }
       return Avm2PropResult(true, res)
@@ -7965,25 +8873,9 @@ fun avm2CallNativeMethod(
     }
     if (avm2StrEqLit(methodName, b"gotoAndPlay") || avm2StrEqLit(methodName, b"gotoAndStop")) {
       val playAfter = avm2StrEqLit(methodName, b"gotoAndPlay")
-      var f = 1u32
-      if (args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_STR) {
-        val lbl = vmGetStr(vm.heap, valPayloadU32(args[0u64]))
-        var matchedLbl = false
-        for (li in 0u64 until vm.rootLabels.len) {
-          if (avm2StrEq(vm.rootLabels[li].name, lbl)) {
-            f = vm.rootLabels[li].frameIdx + 1u32
-            matchedLbl = true
-            break
-          }
-        }
-        if (!matchedLbl) { f = avm2ArgU32(vm.heap, args, 0u64, 1u32) }
-      } else {
-        f = avm2ArgU32(vm.heap, args, 0u64, 1u32)
-      }
-      val tf = vm.displays[du].totalFrames
-      val clamped = if (f < 1u32) { 1u32 } else if (f > tf) { tf } else { f }
-      val upd = vm.displays[du].share().copy(curFrame = clamped, playing = playAfter)
-      vm.displays[du] = upd
+      val arg0 = if (args.len >= 1u64) { args[0u64] } else { valInt32(1i32) }
+      val clamped = avm2ResolveMovieClipFrame(vm, swfBody, oid, arg0)
+      avm2GotoMovieClipFrame(vm, swfBody, oid, clamped, playAfter, depth - 1u32)
       avm2PushHostCmd(vm, AVM2_CMD_GOTO_FRAME, oid, NO_OBJ, clamped, if (playAfter) { 1.0f32 } else { 0.0f32 }, 0.0f32, "")
       return Avm2PropResult(true, valUndefined())
     }
@@ -8004,13 +8896,15 @@ fun avm2CallNativeMethod(
     if (avm2StrEqLit(methodName, b"nextFrame")) {
       val d = vm.displays[du].share()
       val nf = if (d.curFrame < d.totalFrames) { d.curFrame + 1u32 } else { d.totalFrames }
-      vm.displays[du] = d.copy(curFrame = nf, playing = false)
+      avm2GotoMovieClipFrame(vm, swfBody, oid, nf, false, depth - 1u32)
+      avm2PushHostCmd(vm, AVM2_CMD_GOTO_FRAME, oid, NO_OBJ, nf, 0.0f32, 0.0f32, "")
       return Avm2PropResult(true, valUndefined())
     }
     if (avm2StrEqLit(methodName, b"prevFrame")) {
       val d = vm.displays[du].share()
       val pf = if (d.curFrame > 1u32) { d.curFrame - 1u32 } else { 1u32 }
-      vm.displays[du] = d.copy(curFrame = pf, playing = false)
+      avm2GotoMovieClipFrame(vm, swfBody, oid, pf, false, depth - 1u32)
+      avm2PushHostCmd(vm, AVM2_CMD_GOTO_FRAME, oid, NO_OBJ, pf, 0.0f32, 0.0f32, "")
       return Avm2PropResult(true, valUndefined())
     }
     if (avm2StrEqLit(methodName, b"addFrameScript")) {
@@ -9276,7 +10170,16 @@ fun avm2CallNativeMethod(
     if (avm2StrEqLit(methodName, b"getTimezoneOffset")) {
       return Avm2PropResult(true, valInt32(0i32))
     }
-    if (avm2StrEqLit(methodName, b"getFullYear") || avm2StrEqLit(methodName, b"getUTCFullYear") ||
+    val isDateSetter =
+      avm2StrEqLit(methodName, b"setFullYear") || avm2StrEqLit(methodName, b"setUTCFullYear") ||
+      avm2StrEqLit(methodName, b"setMonth") || avm2StrEqLit(methodName, b"setUTCMonth") ||
+      avm2StrEqLit(methodName, b"setDate") || avm2StrEqLit(methodName, b"setUTCDate") ||
+      avm2StrEqLit(methodName, b"setHours") || avm2StrEqLit(methodName, b"setUTCHours") ||
+      avm2StrEqLit(methodName, b"setMinutes") || avm2StrEqLit(methodName, b"setUTCMinutes") ||
+      avm2StrEqLit(methodName, b"setSeconds") || avm2StrEqLit(methodName, b"setUTCSeconds") ||
+      avm2StrEqLit(methodName, b"setMilliseconds") || avm2StrEqLit(methodName, b"setUTCMilliseconds")
+    if (isDateSetter ||
+        avm2StrEqLit(methodName, b"getFullYear") || avm2StrEqLit(methodName, b"getUTCFullYear") ||
         avm2StrEqLit(methodName, b"getMonth") || avm2StrEqLit(methodName, b"getUTCMonth") ||
         avm2StrEqLit(methodName, b"getDate") || avm2StrEqLit(methodName, b"getUTCDate") ||
         avm2StrEqLit(methodName, b"toDateString") || avm2StrEqLit(methodName, b"toTimeString") ||
@@ -9293,6 +10196,102 @@ fun avm2CallNativeMethod(
       val m1 = (if (mp < 10u64) { mp + 3u64 } else { mp - 9u64 }).truncI32()
       if (m1 <= 2i32) { yr = yr + 1i32 }
       val m0 = m1 - 1i32
+      if (isDateSetter) {
+        var nYr = yr.toI64()
+        var nM0 = m0.toI64()
+        var nD = d.toI64()
+        var nHr = hrPart.toI64()
+        var nMin = minPart.toI64()
+        var nSec = secPart.toI64()
+        var nMs = msPart.toI64()
+        var anyNaN = args.len == 0u64
+        if (!anyNaN) {
+          val a0f = vmToF64(vm.heap, args[0u64], VM_MODE_AS3)
+          if (f64IsNaN(a0f)) {
+            anyNaN = true
+          } else {
+            val a0 = a0f.truncI64()
+            if (avm2StrEqLit(methodName, b"setFullYear") || avm2StrEqLit(methodName, b"setUTCFullYear")) {
+              nYr = a0
+              if (args.len >= 2u64) {
+                val f1 = vmToF64(vm.heap, args[1u64], VM_MODE_AS3)
+                if (f64IsNaN(f1)) { anyNaN = true } else { nM0 = f1.truncI64() }
+              }
+              if (!anyNaN && args.len >= 3u64) {
+                val f2 = vmToF64(vm.heap, args[2u64], VM_MODE_AS3)
+                if (f64IsNaN(f2)) { anyNaN = true } else { nD = f2.truncI64() }
+              }
+            } else if (avm2StrEqLit(methodName, b"setMonth") || avm2StrEqLit(methodName, b"setUTCMonth")) {
+              nM0 = a0
+              if (args.len >= 2u64) {
+                val f1 = vmToF64(vm.heap, args[1u64], VM_MODE_AS3)
+                if (f64IsNaN(f1)) { anyNaN = true } else { nD = f1.truncI64() }
+              }
+            } else if (avm2StrEqLit(methodName, b"setDate") || avm2StrEqLit(methodName, b"setUTCDate")) {
+              nD = a0
+            } else if (avm2StrEqLit(methodName, b"setHours") || avm2StrEqLit(methodName, b"setUTCHours")) {
+              nHr = a0
+              if (args.len >= 2u64) {
+                val f1 = vmToF64(vm.heap, args[1u64], VM_MODE_AS3)
+                if (f64IsNaN(f1)) { anyNaN = true } else { nMin = f1.truncI64() }
+              }
+              if (!anyNaN && args.len >= 3u64) {
+                val f2 = vmToF64(vm.heap, args[2u64], VM_MODE_AS3)
+                if (f64IsNaN(f2)) { anyNaN = true } else { nSec = f2.truncI64() }
+              }
+              if (!anyNaN && args.len >= 4u64) {
+                val f3 = vmToF64(vm.heap, args[3u64], VM_MODE_AS3)
+                if (f64IsNaN(f3)) { anyNaN = true } else { nMs = f3.truncI64() }
+              }
+            } else if (avm2StrEqLit(methodName, b"setMinutes") || avm2StrEqLit(methodName, b"setUTCMinutes")) {
+              nMin = a0
+              if (args.len >= 2u64) {
+                val f1 = vmToF64(vm.heap, args[1u64], VM_MODE_AS3)
+                if (f64IsNaN(f1)) { anyNaN = true } else { nSec = f1.truncI64() }
+              }
+              if (!anyNaN && args.len >= 3u64) {
+                val f2 = vmToF64(vm.heap, args[2u64], VM_MODE_AS3)
+                if (f64IsNaN(f2)) { anyNaN = true } else { nMs = f2.truncI64() }
+              }
+            } else if (avm2StrEqLit(methodName, b"setSeconds") || avm2StrEqLit(methodName, b"setUTCSeconds")) {
+              nSec = a0
+              if (args.len >= 2u64) {
+                val f1 = vmToF64(vm.heap, args[1u64], VM_MODE_AS3)
+                if (f64IsNaN(f1)) { anyNaN = true } else { nMs = f1.truncI64() }
+              }
+            } else {
+              nMs = a0
+            }
+          }
+        }
+        val outMsF = if (anyNaN) {
+          0.0f64 / 0.0f64
+        } else {
+          // Normalize month into [0, 11], then apply Howard Hinnant civil-to-days
+          if (nM0 < 0i64) {
+            val q = (0i64 - nM0 + 11i64) / 12i64
+            nYr = nYr - q
+            nM0 = nM0 + q * 12i64
+          } else if (nM0 >= 12i64) {
+            val q = nM0 / 12i64
+            nYr = nYr + q
+            nM0 = nM0 - q * 12i64
+          }
+          val nm1 = nM0 + 1i64
+          val yAdj = if (nm1 <= 2i64) { nYr - 1i64 } else { nYr }
+          val nEra = (if (yAdj >= 0i64) { yAdj } else { yAdj - 399i64 }) / 400i64
+          val nYoe = yAdj - nEra * 400i64
+          val nMp = if (nm1 > 2i64) { nm1 - 3i64 } else { nm1 + 9i64 }
+          val nDoy = (153i64 * nMp + 2i64) / 5i64
+          val nDoe = nYoe * 365i64 + nYoe / 4i64 - nYoe / 100i64 + nDoy
+          val epochDays = nEra * 146097i64 + nDoe - 719468i64 + (nD - 1i64)
+          val totalMs = epochDays * 86400000i64 + nHr * 3600000i64 + nMin * 60000i64 + nSec * 1000i64 + nMs
+          totalMs.toF64()
+        }
+        val tk = vmIntern(vm.heap, "__time")
+        vmSetPropForce(vm.heap, oid, tk, valFromF64(outMsF), PROP_DONT_ENUM, false)
+        return Avm2PropResult(true, valFromF64(outMsF))
+      }
       if (avm2StrEqLit(methodName, b"getFullYear") || avm2StrEqLit(methodName, b"getUTCFullYear")) {
         return Avm2PropResult(true, valInt32(yr))
       }
