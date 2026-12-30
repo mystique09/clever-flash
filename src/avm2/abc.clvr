@@ -1007,10 +1007,34 @@ fun abcString(abc: &AbcFile, strIdx: U32): String {
 fun abcNsName(abc: &AbcFile, nsIdx: U32): String {
   val u = nsIdx.toU64()
   if (u < abc.cpool.namespaces.len) {
-    abcString(abc, abc.cpool.namespaces[u].nameIdx)
+    val ns = abc.cpool.namespaces[u]
+    if (ns.kind == ABC_CONST_PRIVATE_NS) {
+      return "__priv#$nsIdx"
+    }
+    abcString(abc, ns.nameIdx)
   } else {
     ""
   }
+}
+
+fun abcMultinameNsKind(abc: &AbcFile, mnIdx: U32): U8 {
+  val u = mnIdx.toU64()
+  if (u == 0u64 || u >= abc.cpool.multinames.len) { return 0u8 }
+  val mn = abc.cpool.multinames[u].share()
+  if (mn.kind == ABC_CONST_QNAME || mn.kind == ABC_CONST_QNAME_A) {
+    val nu = mn.nsIdx.toU64()
+    if (nu < abc.cpool.namespaces.len) { return abc.cpool.namespaces[nu].kind }
+    return 0u8
+  }
+  if (mn.kind == ABC_CONST_MULTINAME || mn.kind == ABC_CONST_MULTINAME_A ||
+      mn.kind == ABC_CONST_MULTINAME_L || mn.kind == ABC_CONST_MULTINAME_LA) {
+    val sIdx = mn.nsSetIdx.toU64()
+    if (sIdx < abc.cpool.nsSets.len && abc.cpool.nsSets[sIdx].len == 1u64) {
+      val nu = abc.cpool.nsSets[sIdx][0u64].toU64()
+      if (nu < abc.cpool.namespaces.len) { return abc.cpool.namespaces[nu].kind }
+    }
+  }
+  0u8
 }
 
 fun abcIsNamespacePublic(abc: &AbcFile, nsIdx: U32): Bool {
@@ -1104,12 +1128,36 @@ private fun abcMultinameNameRec(abc: &AbcFile, mnIdx: U32, depth: U32): String d
 }
 
 // Local (unqualified) name of multiname `mnIdx` (e.g. `"MovieClip"`, `"Vector.<int>"`).
-fun abcMultinameName(abc: &AbcFile, mnIdx: U32): String =
+fun abcMultinameName(abc: &AbcFile, mnIdx: U32): String {
+  val u = mnIdx.toU64()
+  if (u == 0u64 || u >= abc.cpool.multinames.len) { return "" }
+  val k = abc.cpool.multinames[u].kind
+  if (k == ABC_CONST_QNAME || k == ABC_CONST_QNAME_A ||
+      k == ABC_CONST_RTQNAME || k == ABC_CONST_RTQNAME_A ||
+      k == ABC_CONST_MULTINAME || k == ABC_CONST_MULTINAME_A) {
+    return abcString(abc, abc.cpool.multinames[u].nameIdx)
+  }
   abcMultinameNameRec(abc, mnIdx, 8u32)
+}
 
 // Namespace string of multiname `mnIdx` (e.g. `"flash.display"` or `""`).
-fun abcMultinameNs(abc: &AbcFile, mnIdx: U32): String =
+fun abcMultinameNs(abc: &AbcFile, mnIdx: U32): String {
+  val u = mnIdx.toU64()
+  if (u == 0u64 || u >= abc.cpool.multinames.len) { return "" }
+  val k = abc.cpool.multinames[u].kind
+  if (k == ABC_CONST_QNAME || k == ABC_CONST_QNAME_A) {
+    return abcNsName(abc, abc.cpool.multinames[u].nsIdx)
+  }
+  if (k == ABC_CONST_MULTINAME || k == ABC_CONST_MULTINAME_A ||
+      k == ABC_CONST_MULTINAME_L || k == ABC_CONST_MULTINAME_LA) {
+    val sIdx = abc.cpool.multinames[u].nsSetIdx.toU64()
+    if (sIdx < abc.cpool.nsSets.len && abc.cpool.nsSets[sIdx].len == 1u64) {
+      return abcNsName(abc, abc.cpool.nsSets[sIdx][0])
+    }
+    return ""
+  }
   abcMultinameNsRec(abc, mnIdx, 8u32)
+}
 
 // Qualified name of multiname `mnIdx` (e.g. `"flash.display::MovieClip"` or `"Main"`).
 fun abcMultinameQualified(abc: &AbcFile, mnIdx: U32): String =
@@ -1180,6 +1228,14 @@ fun abcMultinameMatches(abc: &AbcFile, mnIdx: U32, targetNs: &String, targetName
   false
 }
 
+private fun abcHasPackageSep(s: &String): Bool {
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    if (b[i] == 58u8 || b[i] == 46u8) { return true }
+  }
+  false
+}
+
 // Finds class index (into `abc.instances` and `abc.classes`) matching `"pkg::Cls"`, `"pkg.Cls"`, or `"Cls"`.
 // Returns `-1i32` if not found.
 fun abcFindClassByName(abc: &AbcFile, fullName: &String): I32 {
@@ -1189,6 +1245,15 @@ fun abcFindClassByName(abc: &AbcFile, fullName: &String): I32 {
     val nm = abcMultinameName(abc, inst.nameIdx)
     if (abcMatchQualified(ns, nm, fullName)) {
       return i.truncI32()
+    }
+  }
+  if (!abcHasPackageSep(fullName)) {
+    for (i in 0u64 until abc.instances.len) {
+      val inst = abc.instances[i].share()
+      val nm = abcMultinameName(abc, inst.nameIdx)
+      if (abcStrEq(nm, fullName)) {
+        return i.truncI32()
+      }
     }
   }
   -1i32
@@ -1205,6 +1270,18 @@ fun abcFindScriptForName(abc: &AbcFile, name: &String): I32 {
       val nm = abcMultinameName(abc, tr.nameIdx)
       if (abcMatchQualified(ns, nm, name)) {
         return si.truncI32()
+      }
+    }
+  }
+  if (!abcHasPackageSep(name)) {
+    for (si in 0u64 until abc.scripts.len) {
+      val sc = abc.scripts[si].share()
+      for (ti in 0u64 until sc.traits.len) {
+        val tr = sc.traits[ti]
+        val nm = abcMultinameName(abc, tr.nameIdx)
+        if (abcStrEq(nm, name)) {
+          return si.truncI32()
+        }
       }
     }
   }
