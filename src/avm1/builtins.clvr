@@ -158,7 +158,22 @@ data Avm1Protos(
   val cmProto: U32,
   val cmiProto: U32,
   val ncProto: U32,
-  val nsProto: U32
+  val nsProto: U32,
+  val tsProto: U32,
+  val videoProto: U32,
+  val camProto: U32,
+  val micProto: U32,
+  val fileRefProto: U32,
+  val fileRefListProto: U32,
+  val printJobProto: U32,
+  val sysObj: U32,
+  val sysCapObj: U32,
+  val sysSecObj: U32,
+  val sysImeObj: U32,
+  val extIfObj: U32,
+  val textRendObj: U32,
+  val accObj: U32,
+  val customActObj: U32
 )
 
 fun avm1EmptyProtos(): Avm1Protos =
@@ -169,7 +184,10 @@ fun avm1EmptyProtos(): Avm1Protos =
     NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
     NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
     NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
-    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ
   )
 
 // ---- Native Dispatch Group & Method IDs ------------------------------------
@@ -221,7 +239,7 @@ fun avm1CaseInsensitive(vm: &Avm1Vm): Bool = vm.swfVersion <= 6u8
 fun avm1EffVer(vm: &Avm1Vm): U8 =
   if (vm.swfVersion >= 9u8) { 8u8 } else if (vm.swfVersion == 0u8) { 8u8 } else { vm.swfVersion }
 
-private fun avm1StrEqLit(s: &String, lit: &Bytes): Bool {
+fun avm1StrEqLit(s: &String, lit: &Bytes): Bool {
   val b = s.utf8
   if (b.len != lit.len) { return false }
   for (i in 0u64 until b.len) {
@@ -230,7 +248,7 @@ private fun avm1StrEqLit(s: &String, lit: &Bytes): Bool {
   true
 }
 
-private fun avm1StrEqLitCI(s: &String, litLower: &Bytes): Bool {
+fun avm1StrEqLitCI(s: &String, litLower: &Bytes): Bool {
   val b = s.utf8
   if (b.len != litLower.len) { return false }
   for (i in 0u64 until b.len) {
@@ -241,7 +259,7 @@ private fun avm1StrEqLitCI(s: &String, litLower: &Bytes): Bool {
   true
 }
 
-private fun avm1StrEqMatch(s: &String, litLower: &Bytes, ci: Bool): Bool =
+fun avm1StrEqMatch(s: &String, litLower: &Bytes, ci: Bool): Bool =
   if (ci) { avm1StrEqLitCI(s, litLower) } else { avm1StrEqLit(s, litLower) }
 
 private fun avm1ParseArrayIndex(s: &String): I32 {
@@ -286,7 +304,7 @@ private fun avm1IsEscapeSafe(c: U8): Bool =
   (c >= 48u8 && c <= 57u8) ||
   c == 64u8 || c == 42u8 || c == 95u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 47u8
 
-private fun avm1EscapeStr(s: &String): String {
+fun avm1EscapeStr(s: &String): String {
   val b = s.utf8
   var out = Bytes.withCapacity(b.len)
   for (i in 0u64 until b.len) {
@@ -302,7 +320,7 @@ private fun avm1EscapeStr(s: &String): String {
   fromUtf8Lossy(out)
 }
 
-private fun avm1UnescapeStr(s: &String): String {
+fun avm1UnescapeStr(s: &String): String {
   val b = s.utf8
   val n = b.len
   var out = Bytes.withCapacity(n)
@@ -344,7 +362,7 @@ private fun avm1UnescapeStr(s: &String): String {
   fromUtf8Lossy(out)
 }
 
-private fun avm1ClampF64ToI32(x: F64, lo: I32, hi: I32, defVal: I32): I32 {
+fun avm1ClampF64ToI32(x: F64, lo: I32, hi: I32, defVal: I32): I32 {
   if (f64IsNaN(x)) { return defVal }
   if (x <= lo.toF64()) { return lo }
   if (x >= hi.toF64()) { return hi }
@@ -631,7 +649,7 @@ fun avm1ResolveTarget(vm: &Avm1Vm, baseObj: U32, path: &String): U32 {
   cur
 }
 
-private fun avm1ClipLocalBounds(vm: &Avm1Vm, clipIdx: U64): VmRect {
+fun avm1ClipLocalBounds(vm: &Avm1Vm, clipIdx: U64): VmRect {
   val c = vm.clips[clipIdx].share()
   if (c.gfxId != NO_HANDLE) {
     val compiled = vmGfxCompile(vm.heap, c.gfxId, c.charId)
@@ -717,10 +735,16 @@ fun avm1GetClipPropByIndex(vm: &mut Avm1Vm, clipObj: U32, propIdx: I32): U64 {
   if (propIdx == 13i32) { return valStr(vmIntern(vm.heap, c.name)) }
   if (propIdx == 14i32) { return valStr(vmIntern(vm.heap, "")) }
   if (propIdx == 15i32) { return valStr(vmIntern(vm.heap, "file:///movie.swf")) }
-  if (propIdx == 16i32) { return valFromF64(1.0f64) }
-  if (propIdx == 17i32) { return valBool(true) }
-  if (propIdx == 18i32) { return valFromF64(5.0f64) }
-  if (propIdx == 19i32) { return valStr(vmIntern(vm.heap, "HIGH")) }
+  if (propIdx == 16i32) { return avm1GetGlobalHighQuality(vm) }
+  if (propIdx == 17i32) {
+    if (clipObj != vm.rootObj) {
+      val ov = vmGetPropByName(vm.heap, clipObj, "__cf_clip_focusrect", false)
+      if (valTag(ov) == VAL_TAG_BOOL) { return ov }
+    }
+    return avm1GetGlobalFocusRect(vm)
+  }
+  if (propIdx == 18i32) { return avm1GetGlobalSoundBufTime(vm) }
+  if (propIdx == 19i32) { return avm1GetGlobalQuality(vm) }
   if (propIdx == 20i32 || propIdx == 21i32) {
     val world = avm1ClipWorldAffine(vm, clipObj)
     val inv = affineInvert(world)
@@ -792,6 +816,22 @@ fun avm1SetClipPropByIndex(vm: &mut Avm1Vm, clipObj: U32, propIdx: I32, v: U64) 
   } else if (propIdx == 13i32) {
     val s = vmToString(vm.heap, v, ver)
     vm.clips[ci] = c.copy(name = s)
+  } else if (propIdx == 16i32) {
+    avm1SetGlobalHighQuality(vm, v)
+  } else if (propIdx == 17i32) {
+    if (clipObj == vm.rootObj) {
+      avm1SetGlobalFocusRect(vm, v)
+    } else if (valTag(v) == VAL_TAG_NULL || valTag(v) == VAL_TAG_UNDEF) {
+      val k = vmIntern(vm.heap, "__cf_clip_focusrect")
+      val _d = vmDeleteProp(vm.heap, clipObj, k, false)
+    } else {
+      val b = vmToBoolVer(vm.heap, v, ver)
+      avm1SetPropForceStr(vm.heap, clipObj, "__cf_clip_focusrect", valBool(b), PROP_DONT_ENUM, false)
+    }
+  } else if (propIdx == 18i32) {
+    avm1SetGlobalSoundBufTime(vm, v)
+  } else if (propIdx == 19i32) {
+    avm1SetGlobalQuality(vm, v)
   }
 }
 
@@ -1637,6 +1677,14 @@ fun avm1GetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, depth: 
     return if (p == NO_OBJ) { valUndefined() } else { valObj(p) }
   }
 
+  // `_global` synced global properties (`_quality`, `_highquality`, `_focusrect`, `_soundbuftime`)
+  if (oid == vm.globalObj) {
+    if (avm1StrEqLitCI(keyStr, b"_quality")) { return avm1GetGlobalQuality(vm) }
+    if (avm1StrEqLitCI(keyStr, b"_highquality")) { return avm1GetGlobalHighQuality(vm) }
+    if (avm1StrEqLitCI(keyStr, b"_focusrect")) { return avm1GetGlobalFocusRect(vm) }
+    if (avm1StrEqLitCI(keyStr, b"_soundbuftime")) { return avm1GetGlobalSoundBufTime(vm) }
+  }
+
   // `Stage` dynamic singleton properties
   if (oid == vm.protos.stageObj) {
     if (avm1StrEqMatch(keyStr, b"width", ci)) { return valFromF64(vm.stageW.toF64()) }
@@ -1646,6 +1694,12 @@ fun avm1GetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, depth: 
     }
     if (avm1StrEqMatch(keyStr, b"align", ci)) {
       return valStr(vm.stageAlignStr)
+    }
+    if (avm1StrEqMatch(keyStr, b"fullscreenwidth", ci) || avm1StrEqLit(keyStr, b"fullScreenWidth")) {
+      return valFromF64(1920.0f64)
+    }
+    if (avm1StrEqMatch(keyStr, b"fullscreenheight", ci) || avm1StrEqLit(keyStr, b"fullScreenHeight")) {
+      return valFromF64(1080.0f64)
     }
   }
 
@@ -1738,6 +1792,27 @@ fun avm1GetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, depth: 
         }
       }
     }
+    if (kind == OBJ_DISPLAY) {
+      if (avm1StrEqMatch(keyStr, b"transform", ci)) {
+        val kTx = vmIntern(vm.heap, "__cf_transform")
+        if (vmHasPropOwn(vm.heap, oid, kTx, false)) {
+          val cachedTx = vmGetPropOwn(vm.heap, oid, kTx, false)
+          if (valTag(cachedTx) == VAL_TAG_OBJ) { return cachedTx }
+        }
+        var tArgs = Buf<U64>.withCapacity(1u64)
+        tArgs.push(valObj(oid))
+        val txVal = avm1CallNative(vm, NAT_TRANSFORM, 0u32, valUndefined(), tArgs, true, depth - 1u32)
+        vmSetPropForce(vm.heap, oid, kTx, txVal, PROP_DONT_ENUM, false)
+        return txVal
+      }
+      if (avm1StrEqMatch(keyStr, b"filters", ci)) {
+        val kFl = vmIntern(vm.heap, "filters")
+        if (vmHasPropOwn(vm.heap, oid, kFl, ci)) {
+          return vmGetPropOwn(vm.heap, oid, kFl, ci)
+        }
+        return valObj(avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE))
+      }
+    }
     // Check virtual accessor (`addProperty`) first, then own/prototype props, then child clip lookup
     var foundClipAcc = false
     val clipAccVal = avm1TryGetAccessorOn(vm, oid, oid, keyStr, ci, depth - 1u32, foundClipAcc)
@@ -1747,6 +1822,36 @@ fun avm1GetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, depth: 
     val child = avm1FindChildClipByName(vm, oid, keyStr)
     if (child != NO_OBJ) { return valObj(child) }
     return valUndefined()
+  }
+
+  // flash.geom.Transform dynamic synced properties (`matrix`, `concatenatedMatrix`, `colorTransform`, `concatenatedColorTransform`, `pixelBounds`)
+  if (kind == OBJ_PLAIN && vmObjProto(vm.heap, oid) == vm.protos.txProto) {
+    val mcVal = vmGetPropByName(vm.heap, oid, "__mc", false)
+    if (valTag(mcVal) == VAL_TAG_OBJ) {
+      val mcObj = valPayloadU32(mcVal)
+      val mci = avm1FindClipIdxByObj(vm, mcObj)
+      if (mci < vm.clips.len) {
+        if (avm1StrEqMatch(keyStr, b"matrix", ci)) {
+          val af = avm1ClipToAffine2D(vm.clips[mci])
+          return valObj(vmMatrixAlloc(vm.heap, vm.protos.matrixProto, VmMatrix(af.a.toF64(), af.b.toF64(), af.c.toF64(), af.d.toF64(), af.tx.toF64(), af.ty.toF64())))
+        }
+        if (avm1StrEqMatch(keyStr, b"concatenatedmatrix", ci) || avm1StrEqLit(keyStr, b"concatenatedMatrix")) {
+          val af = avm1ClipWorldAffine(vm, mcObj)
+          return valObj(vmMatrixAlloc(vm.heap, vm.protos.matrixProto, VmMatrix(af.a.toF64(), af.b.toF64(), af.c.toF64(), af.d.toF64(), af.tx.toF64(), af.ty.toF64())))
+        }
+        if (avm1StrEqMatch(keyStr, b"colortransform", ci) || avm1StrEqLit(keyStr, b"colorTransform") ||
+            avm1StrEqMatch(keyStr, b"concatenatedcolortransform", ci) || avm1StrEqLit(keyStr, b"concatenatedColorTransform")) {
+          val ownCx = vmGetPropByName(vm.heap, oid, "__cf_cx", false)
+          if (valTag(ownCx) == VAL_TAG_OBJ) { return ownCx }
+          val aMul = vm.clips[mci].alpha.toF64() * 0.01f64
+          return valObj(vmCxAlloc(vm.heap, vm.protos.cxProto, VmColorTransform(1.0f64, 1.0f64, 1.0f64, aMul, 0.0f64, 0.0f64, 0.0f64, 0.0f64)))
+        }
+        if (avm1StrEqMatch(keyStr, b"pixelbounds", ci) || avm1StrEqLit(keyStr, b"pixelBounds")) {
+          val wb = avm1ClipWorldBounds(vm, mci)
+          return valObj(vmRectAlloc(vm.heap, vm.protos.rectProto, wb.x, wb.y, wb.width, wb.height))
+        }
+      }
+    }
   }
 
   // flash.geom.Point dynamic `.length`
@@ -1925,6 +2030,13 @@ fun avm1SetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, v: U64,
     return
   }
 
+  if (oid == vm.globalObj) {
+    if (avm1StrEqLitCI(keyStr, b"_quality")) { avm1SetGlobalQuality(vm, v); return }
+    if (avm1StrEqLitCI(keyStr, b"_highquality")) { avm1SetGlobalHighQuality(vm, v); return }
+    if (avm1StrEqLitCI(keyStr, b"_focusrect")) { avm1SetGlobalFocusRect(vm, v); return }
+    if (avm1StrEqLitCI(keyStr, b"_soundbuftime")) { avm1SetGlobalSoundBufTime(vm, v); return }
+  }
+
   if (oid == vm.protos.stageObj) {
     if (avm1StrEqMatch(keyStr, b"scalemode", ci) || avm1StrEqLit(keyStr, b"scaleMode")) {
       val sid = avm1InternValStr(vm.heap, v, ver)
@@ -1934,6 +2046,13 @@ fun avm1SetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, v: U64,
     if (avm1StrEqMatch(keyStr, b"align", ci)) {
       val sid = avm1InternValStr(vm.heap, v, ver)
       vm = vm.copy(heap = vm.heap.share(), stageAlignStr = sid)
+      return
+    }
+    if (avm1StrEqMatch(keyStr, b"displaystate", ci) || avm1StrEqLit(keyStr, b"displayState")) {
+      val ds = vmToString(vm.heap, v, ver)
+      val norm = if (avm1StrEqLitCI(ds, b"fullscreen")) { "fullScreen" } else { "normal" }
+      val nSid = vmIntern(vm.heap, norm)
+      avm1SetPropForceStr(vm.heap, oid, "displayState", valStr(nSid), PROP_DONT_ENUM, false)
       return
     }
   }
@@ -2076,6 +2195,35 @@ fun avm1SetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, v: U64,
     }
   }
 
+  if (kind == OBJ_PLAIN && vmObjProto(vm.heap, oid) == vm.protos.txProto) {
+    val mcVal = vmGetPropByName(vm.heap, oid, "__mc", false)
+    if (valTag(mcVal) == VAL_TAG_OBJ) {
+      val mcObj = valPayloadU32(mcVal)
+      val mci = avm1FindClipIdxByObj(vm, mcObj)
+      if (mci < vm.clips.len) {
+        if (avm1StrEqMatch(keyStr, b"matrix", ci) && valTag(v) == VAL_TAG_OBJ) {
+          val m = vmMatrixRead(vm.heap, valPayloadU32(v))
+          val sxMag = (m.a * m.a + m.b * m.b).sqrt() * 100.0f64
+          val syMag = (m.c * m.c + m.d * m.d).sqrt() * 100.0f64
+          val det = m.a * m.d - m.b * m.c
+          val rotDeg = m.b.atan2(m.a) * 57.29577951308232f64
+          val sySigned = if (det < 0.0f64) { 0.0f64 - syMag } else { syMag }
+          { val _u = vm.clips[mci].share().copy(x = m.tx.toF32(), y = m.ty.toF32(), scaleX = sxMag.toF32(), scaleY = sySigned.toF32(), rotation = rotDeg.toF32(), dirtyTransform = true); vm.clips[mci] = _u }
+          vmSetPropStr(vm.heap, oid, "matrix", v, false)
+          return
+        }
+        if ((avm1StrEqMatch(keyStr, b"colortransform", ci) || avm1StrEqLit(keyStr, b"colorTransform")) && valTag(v) == VAL_TAG_OBJ) {
+          val cx = vmCxRead(vm.heap, valPayloadU32(v))
+          val alphaPct = (cx.alphaMultiplier * 100.0f64).toF32()
+          { val _u = vm.clips[mci].share().copy(alpha = alphaPct, dirtyTransform = true); vm.clips[mci] = _u }
+          avm1SetPropForceStr(vm.heap, oid, "__cf_cx", v, PROP_DONT_ENUM, false)
+          vmSetPropStr(vm.heap, oid, "colorTransform", v, false)
+          return
+        }
+      }
+    }
+  }
+
   if (kind == OBJ_RECT) {
     var r = vmRectRead(vm.heap, oid)
     val f = vmToF64(vm.heap, v, ver)
@@ -2165,7 +2313,7 @@ fun avm1InternValStr(heap: &mut VmHeap, v: U64, ver: U8): U32 {
 
 // ---- Native Built-In Registration Helpers ----------------------------------
 
-private fun avm1MakeNativeFn(
+fun avm1MakeNativeFn(
   heap: &mut VmHeap,
   fnProto: U32,
   groupId: U32,
@@ -2177,7 +2325,7 @@ private fun avm1MakeNativeFn(
   vmAllocObj(heap, OBJ_FUNCTION, fnProto, nameStr, clId)
 }
 
-private fun avm1BindMethod(
+fun avm1BindMethod(
   heap: &mut VmHeap,
   targetObj: U32,
   fnProto: U32,
@@ -2190,7 +2338,7 @@ private fun avm1BindMethod(
   vmSetPropForce(heap, targetObj, k, valObj(fnObj), PROP_DONT_ENUM, false)
 }
 
-private fun avm1BindClass(
+fun avm1BindClass(
   heap: &mut VmHeap,
   parentObj: U32,
   fnProto: U32,
@@ -2311,10 +2459,28 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 16u32, "loadMovie")
   avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 17u32, "loadMovieNum")
   avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 18u32, "unloadMovie")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 18u32, "unloadMovieNum")
   avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 19u32, "getURL")
   avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 21u32, "getVersion")
-  val verSid = vmIntern(vm.heap, "WIN 8,0,22,0")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 23u32, "loadVariables")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 24u32, "loadVariablesNum")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 25u32, "showRedrawRegions")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 26u32, "MMExecute")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 27u32, "ASnative")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 28u32, "ASSetNative")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 29u32, "ASSetNativeAccessor")
+  avm1BindMethod(vm.heap, globalObj, fnProto, NAT_GLOBAL, 30u32, "ASconstructor")
+  val verSid = vmIntern(vm.heap, AVM1_PLAYER_VERSION)
+  val highSid = vmIntern(vm.heap, "HIGH")
   avm1SetPropForceStr(vm.heap, globalObj, "\$version", valStr(verSid), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "_quality", valStr(highSid), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "__cf_quality", valStr(highSid), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "_highquality", valInt32(1i32), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "__cf_highquality", valInt32(1i32), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "_focusrect", valBool(true), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "__cf_focusrect", valBool(true), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "_soundbuftime", valFromF64(5.0f64), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, globalObj, "__cf_soundbuftime", valFromF64(5.0f64), PROP_DONT_ENUM, false)
   avm1SetPropForceStr(vm.heap, globalObj, "isLivePreview", valBool(false), PROP_DONT_ENUM, false)
   val _errCtor = avm1BindClass(vm.heap, globalObj, fnProto, errProto, NAT_GLOBAL, "Error")
 
@@ -2323,9 +2489,11 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, objCtor, fnProto, NAT_OBJECT, 6u32, "registerClass")
   avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 1u32, "hasOwnProperty")
   avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 2u32, "toString")
+  avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 2u32, "toLocaleString")
   avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 3u32, "valueOf")
   avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 4u32, "isPrototypeOf")
   avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 5u32, "propertyIsEnumerable")
+  avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 5u32, "isPropertyEnumerable")
   avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 7u32, "addProperty")
   avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 8u32, "watch")
   avm1BindMethod(vm.heap, objProto, fnProto, NAT_OBJECT, 9u32, "unwatch")
@@ -2421,7 +2589,8 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, mathObj, fnProto, NAT_MATH, 18u32, "random")
 
   // ---- MovieClip -----------------------------------------------------------
-  val _mcCtor = avm1BindClass(vm.heap, globalObj, fnProto, mcProto, NAT_MOVIECLIP, "MovieClip")
+  val mcCtor = avm1BindClass(vm.heap, globalObj, fnProto, mcProto, NAT_MOVIECLIP, "MovieClip")
+  avm1BindMethod(vm.heap, mcCtor, fnProto, NAT_MOVIECLIP, 44u32, "attachVideo")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 1u32, "play")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 2u32, "stop")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 3u32, "gotoAndPlay")
@@ -2459,17 +2628,52 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 35u32, "getSWFVersion")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 36u32, "createClassObject")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 37u32, "getURL")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 38u32, "beginBitmapFill")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 39u32, "lineGradientStyle")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 40u32, "getRect")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 41u32, "getInstanceAtDepth")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 42u32, "getTextSnapshot")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 43u32, "attachAudio")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 44u32, "attachVideo")
+  avm1BindMethod(vm.heap, mcProto, fnProto, NAT_MOVIECLIP, 45u32, "loadVariables")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_ASBROADCASTER, 2u32, "addListener")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_ASBROADCASTER, 3u32, "removeListener")
   avm1BindMethod(vm.heap, mcProto, fnProto, NAT_ASBROADCASTER, 4u32, "broadcastMessage")
+  val normBlendSid = vmIntern(vm.heap, "normal")
+  avm1SetPropForceStr(vm.heap, mcProto, "enabled", valBool(true), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "useHandCursor", valBool(true), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "tabChildren", valBool(true), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "tabEnabled", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "tabIndex", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "trackAsMenu", valBool(false), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "focusEnabled", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "hitArea", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "menu", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "cacheAsBitmap", valBool(false), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "opaqueBackground", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "scrollRect", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "scale9Grid", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "blendMode", valStr(normBlendSid), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "forceSmoothing", valBool(false), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, mcProto, "_lockroot", valBool(false), PROP_DONT_ENUM, false)
 
   // ---- Button, TextField, TextField.StyleSheet, TextFormat -----------------
   val _btnCtor = avm1BindClass(vm.heap, globalObj, fnProto, btnProto, NAT_BUTTON, "Button")
   avm1BindMethod(vm.heap, btnProto, fnProto, NAT_BUTTON, 1u32, "getDepth")
   avm1SetPropForceStr(vm.heap, btnProto, "enabled", valBool(true), PROP_DONT_ENUM, false)
   avm1SetPropForceStr(vm.heap, btnProto, "useHandCursor", valBool(true), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, btnProto, "tabEnabled", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, btnProto, "tabIndex", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, btnProto, "trackAsMenu", valBool(false), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, btnProto, "menu", valUndefined(), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, btnProto, "blendMode", valStr(normBlendSid), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, btnProto, "cacheAsBitmap", valBool(false), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, btnProto, "scale9Grid", valUndefined(), PROP_DONT_ENUM, false)
 
   val tfCtor = avm1BindClass(vm.heap, globalObj, fnProto, tfProto, NAT_TEXTFIELD, "TextField")
+  avm1BindMethod(vm.heap, tfCtor, fnProto, NAT_TEXTFIELD, 9u32, "getFontList")
+  val tfStaticLs = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, arrProto, "Array", NO_HANDLE)
+  avm1SetPropForceStr(vm.heap, tfCtor, "_listeners", valObj(tfStaticLs), PROP_DONT_ENUM, false)
   avm1BindMethod(vm.heap, tfProto, fnProto, NAT_TEXTFIELD, 1u32, "setTextFormat")
   avm1BindMethod(vm.heap, tfProto, fnProto, NAT_TEXTFIELD, 2u32, "setNewTextFormat")
   avm1BindMethod(vm.heap, tfProto, fnProto, NAT_TEXTFIELD, 3u32, "getTextFormat")
@@ -2477,6 +2681,10 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, tfProto, fnProto, NAT_TEXTFIELD, 5u32, "replaceSel")
   avm1BindMethod(vm.heap, tfProto, fnProto, NAT_TEXTFIELD, 6u32, "getDepth")
   avm1BindMethod(vm.heap, tfProto, fnProto, NAT_TEXTFIELD, 7u32, "replaceText")
+  avm1BindMethod(vm.heap, tfProto, fnProto, NAT_TEXTFIELD, 8u32, "getNewTextFormat")
+  avm1BindMethod(vm.heap, tfProto, fnProto, NAT_ASBROADCASTER, 2u32, "addListener")
+  avm1BindMethod(vm.heap, tfProto, fnProto, NAT_ASBROADCASTER, 3u32, "removeListener")
+  avm1BindMethod(vm.heap, tfProto, fnProto, NAT_ASBROADCASTER, 4u32, "broadcastMessage")
 
   val _ssCtor = avm1BindClass(vm.heap, tfCtor, fnProto, ssProto, NAT_STYLESHEET, "StyleSheet")
   avm1BindMethod(vm.heap, ssProto, fnProto, NAT_STYLESHEET, 1u32, "parseCSS")
@@ -2486,6 +2694,7 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, ssProto, fnProto, NAT_STYLESHEET, 5u32, "getStyleNames")
 
   val _tfmtCtor = avm1BindClass(vm.heap, globalObj, fnProto, tfmtProto, NAT_TEXTFORMAT, "TextFormat")
+  avm1BindMethod(vm.heap, tfmtProto, fnProto, NAT_TEXTFORMAT, 1u32, "getTextExtent")
 
   // ---- Key -----------------------------------------------------------------
   avm1SetPropForceStr(vm.heap, globalObj, "Key", valObj(keyObj), PROP_DONT_ENUM, false)
@@ -2494,6 +2703,7 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1SetPropForceStr(vm.heap, keyObj, "ENTER", valInt32(13i32), PROP_DONT_ENUM | PROP_READ_ONLY, false)
   avm1SetPropForceStr(vm.heap, keyObj, "SHIFT", valInt32(16i32), PROP_DONT_ENUM | PROP_READ_ONLY, false)
   avm1SetPropForceStr(vm.heap, keyObj, "CONTROL", valInt32(17i32), PROP_DONT_ENUM | PROP_READ_ONLY, false)
+  avm1SetPropForceStr(vm.heap, keyObj, "ALT", valInt32(18i32), PROP_DONT_ENUM | PROP_READ_ONLY, false)
   avm1SetPropForceStr(vm.heap, keyObj, "CAPSLOCK", valInt32(20i32), PROP_DONT_ENUM | PROP_READ_ONLY, false)
   avm1SetPropForceStr(vm.heap, keyObj, "ESCAPE", valInt32(27i32), PROP_DONT_ENUM | PROP_READ_ONLY, false)
   avm1SetPropForceStr(vm.heap, keyObj, "SPACE", valInt32(32i32), PROP_DONT_ENUM | PROP_READ_ONLY, false)
@@ -2512,6 +2722,8 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, keyObj, fnProto, NAT_KEY, 3u32, "getAscii")
   avm1BindMethod(vm.heap, keyObj, fnProto, NAT_KEY, 4u32, "addListener")
   avm1BindMethod(vm.heap, keyObj, fnProto, NAT_KEY, 5u32, "removeListener")
+  avm1BindMethod(vm.heap, keyObj, fnProto, NAT_KEY, 6u32, "isToggled")
+  avm1BindMethod(vm.heap, keyObj, fnProto, NAT_KEY, 7u32, "isAccessible")
   avm1BindMethod(vm.heap, keyObj, fnProto, NAT_ASBROADCASTER, 4u32, "broadcastMessage")
   val keyLArr = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, arrProto, "Array", NO_HANDLE)
   avm1SetPropForceStr(vm.heap, keyObj, "_listeners", valObj(keyLArr), PROP_DONT_ENUM, false)
@@ -2528,6 +2740,8 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
 
   avm1SetPropForceStr(vm.heap, globalObj, "Stage", valObj(stageObj), PROP_DONT_ENUM, false)
   avm1SetPropForceStr(vm.heap, stageObj, "showMenu", valBool(true), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, stageObj, "displayState", valStr(normBlendSid), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, stageObj, "fullScreenSourceRect", valNull(), PROP_DONT_ENUM, false)
   avm1BindMethod(vm.heap, stageObj, fnProto, NAT_STAGE, 1u32, "addListener")
   avm1BindMethod(vm.heap, stageObj, fnProto, NAT_STAGE, 2u32, "removeListener")
   avm1BindMethod(vm.heap, stageObj, fnProto, NAT_ASBROADCASTER, 4u32, "broadcastMessage")
@@ -2566,6 +2780,7 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 10u32, "getUTCDay")
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 11u32, "getUTCMonth")
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 12u32, "getUTCFullYear")
+  avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 13u32, "getUTCYear")
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 16u32, "setMilliseconds")
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 17u32, "setSeconds")
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 18u32, "setMinutes")
@@ -2581,6 +2796,7 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 20u32, "setUTCDate")
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 21u32, "setUTCMonth")
   avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 22u32, "setUTCFullYear")
+  avm1BindMethod(vm.heap, dateProto, fnProto, NAT_DATE, 23u32, "setUTCYear")
 
   // ---- SharedObject --------------------------------------------------------
   val soCtor = avm1BindClass(vm.heap, globalObj, fnProto, soProto, NAT_SHAREDOBJ, "SharedObject")
@@ -2601,6 +2817,10 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, soundProto, fnProto, NAT_SOUND, 8u32, "loadSound")
   avm1BindMethod(vm.heap, soundProto, fnProto, NAT_SOUND, 9u32, "getBytesLoaded")
   avm1BindMethod(vm.heap, soundProto, fnProto, NAT_SOUND, 10u32, "getBytesTotal")
+  avm1BindMethod(vm.heap, soundProto, fnProto, NAT_SOUND, 11u32, "getTransform")
+  avm1BindMethod(vm.heap, soundProto, fnProto, NAT_SOUND, 12u32, "setTransform")
+  avm1BindMethod(vm.heap, soundProto, fnProto, NAT_SOUND, 13u32, "getDuration")
+  avm1BindMethod(vm.heap, soundProto, fnProto, NAT_SOUND, 14u32, "getPosition")
 
   // ---- flash.geom.* & flash.display.* --------------------------------------
   val flashPkg = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "flash", NO_HANDLE)
@@ -2628,6 +2848,7 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, rectProto, fnProto, NAT_RECT, 3u32, "contains")
   avm1BindMethod(vm.heap, rectProto, fnProto, NAT_RECT, 4u32, "containsPoint")
   avm1BindMethod(vm.heap, rectProto, fnProto, NAT_RECT, 5u32, "containsRect")
+  avm1BindMethod(vm.heap, rectProto, fnProto, NAT_RECT, 5u32, "containsRectangle")
   avm1BindMethod(vm.heap, rectProto, fnProto, NAT_RECT, 6u32, "intersects")
   avm1BindMethod(vm.heap, rectProto, fnProto, NAT_RECT, 7u32, "intersection")
   avm1BindMethod(vm.heap, rectProto, fnProto, NAT_RECT, 8u32, "union")
@@ -2792,35 +3013,7 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, xmlProto, fnProto, NAT_XML, 11u32, "getBytesTotal")
   avm1BindMethod(vm.heap, xmlProto, fnProto, NAT_XMLNODE, 6u32, "insertBefore")
 
-  // ---- System (security / capabilities), ContextMenu/Item, NetConnection/NetStream
-  val sysObj = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "System", NO_HANDLE)
-  val sysSec = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "security", NO_HANDLE)
-  val sbLocalFile = vmIntern(vm.heap, "localWithFile")
-  avm1SetPropForceStr(vm.heap, sysSec, "sandboxType", valStr(sbLocalFile), PROP_DONT_ENUM | PROP_READ_ONLY, false)
-  avm1BindMethod(vm.heap, sysSec, fnProto, NAT_GLOBAL, 20u32, "allowDomain")
-  avm1BindMethod(vm.heap, sysSec, fnProto, NAT_GLOBAL, 20u32, "allowInsecureDomain")
-  avm1BindMethod(vm.heap, sysSec, fnProto, NAT_GLOBAL, 20u32, "loadPolicyFile")
-  val sysCap = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "capabilities", NO_HANDLE)
-  val capVer = vmIntern(vm.heap, "WIN 8,0,22,0")
-  val capPl = vmIntern(vm.heap, "PlugIn")
-  val capOs = vmIntern(vm.heap, "Windows")
-  val capLang = vmIntern(vm.heap, "en")
-  avm1SetPropForceStr(vm.heap, sysCap, "version", valStr(capVer), PROP_DONT_ENUM, false)
-  avm1SetPropForceStr(vm.heap, sysCap, "playerType", valStr(capPl), PROP_DONT_ENUM, false)
-  avm1SetPropForceStr(vm.heap, sysCap, "os", valStr(capOs), PROP_DONT_ENUM, false)
-  avm1SetPropForceStr(vm.heap, sysCap, "language", valStr(capLang), PROP_DONT_ENUM, false)
-  avm1SetPropForceStr(vm.heap, sysCap, "screenResolutionX", valFromF64(1920.0f64), PROP_DONT_ENUM, false)
-  avm1SetPropForceStr(vm.heap, sysCap, "screenResolutionY", valFromF64(1080.0f64), PROP_DONT_ENUM, false)
-  avm1SetPropForceStr(vm.heap, sysObj, "security", valObj(sysSec), PROP_DONT_ENUM, false)
-  avm1SetPropForceStr(vm.heap, sysObj, "capabilities", valObj(sysCap), PROP_DONT_ENUM, false)
-  avm1SetPropForceStr(vm.heap, globalObj, "System", valObj(sysObj), PROP_DONT_ENUM, false)
-
-  val accObj = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, objProto, "Accessibility", NO_HANDLE)
-  avm1BindMethod(vm.heap, accObj, fnProto, NAT_GLOBAL, 22u32, "isActive")
-  avm1BindMethod(vm.heap, accObj, fnProto, NAT_GLOBAL, 20u32, "sendEvent")
-  avm1BindMethod(vm.heap, accObj, fnProto, NAT_GLOBAL, 20u32, "updateProperties")
-  avm1SetPropForceStr(vm.heap, globalObj, "Accessibility", valObj(accObj), PROP_DONT_ENUM, false)
-
+  // ---- ContextMenu/Item, NetConnection/NetStream & Phase 7 Extended Classes
   val _cmCtor = avm1BindClass(vm.heap, globalObj, fnProto, cmProto, NAT_CONTEXTMENU, "ContextMenu")
   avm1BindMethod(vm.heap, cmProto, fnProto, NAT_CONTEXTMENU, 1u32, "hideBuiltInItems")
   avm1BindMethod(vm.heap, cmProto, fnProto, NAT_CONTEXTMENU, 2u32, "copy")
@@ -2844,6 +3037,12 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
   avm1BindMethod(vm.heap, nsProto, fnProto, NAT_NETSTREAM, 7u32, "attachVideo")
   avm1BindMethod(vm.heap, nsProto, fnProto, NAT_NETSTREAM, 8u32, "publish")
   avm1BindMethod(vm.heap, nsProto, fnProto, NAT_NETSTREAM, 9u32, "send")
+  avm1BindMethod(vm.heap, nsProto, fnProto, NAT_NETSTREAM, 10u32, "play2")
+  avm1BindMethod(vm.heap, nsProto, fnProto, NAT_NETSTREAM, 11u32, "getInfo")
+  avm1BindMethod(vm.heap, nsProto, fnProto, NAT_NETSTREAM, 12u32, "receiveAudio")
+  avm1BindMethod(vm.heap, nsProto, fnProto, NAT_NETSTREAM, 13u32, "receiveVideo")
+
+  val ext = avm1InitExtBuiltins(vm.heap, globalObj, flashPkg, objProto, fnProto, arrProto)
 
   val scaleStr = vmIntern(vm.heap, "showAll")
   val alignStr = vmIntern(vm.heap, "")
@@ -2854,7 +3053,11 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
     soProto, soundProto, pointProto, rectProto, matrixProto, cxProto,
     bmpProto, errProto, xmlProto, xmlNodeProto, keyObj, mouseObj, stageObj, mathObj,
     ssProto, lvProto, mclProto, xsProto, txProto, filtProto, asBroadObj, asBroadProto, selObj, lcProto,
-    cmProto, cmiProto, ncProto, nsProto
+    cmProto, cmiProto, ncProto, nsProto,
+    ext.tsProto, ext.videoProto, ext.camProto, ext.micProto,
+    ext.fileRefProto, ext.fileRefListProto, ext.printJobProto,
+    ext.sysObj, ext.sysCapObj, ext.sysSecObj, ext.sysImeObj,
+    ext.extIfObj, ext.textRendObj, ext.accObj, ext.customActObj
   )
   vm = vm.copy(
     heap = vm.heap.share(),
@@ -2867,7 +3070,7 @@ fun avm1InitBuiltins(vm: &mut Avm1Vm) {
 
 // ---- Native Method Implementations by Group --------------------------------
 
-private fun natArg(args: &Buf<U64>, idx: U64): U64 =
+fun natArg(args: &Buf<U64>, idx: U64): U64 =
   if (idx < args.len) { args[idx] } else { valUndefined() }
 
 private fun natScheduleTimer(vm: &mut Avm1Vm, args: &Buf<U64>, oneShot: Bool, depth: U32): U64 decreases (depth) {
@@ -3055,11 +3258,60 @@ private fun natCallGlobal(
   }
   if (methodId == 21u32) {
     // getVersion()
-    return valStr(vmIntern(vm.heap, "WIN 8,0,22,0"))
+    return valStr(vmIntern(vm.heap, AVM1_PLAYER_VERSION))
   }
   if (methodId == 22u32) {
     // Accessibility.isActive()
     return valBool(false)
+  }
+  if (methodId == 23u32 || methodId == 24u32) {
+    // loadVariables(url, target, method?) / loadVariablesNum(url, level, method?)
+    val url = vmToString(vm.heap, natArg(args, 0u64), ver)
+    var ownerObj = vm.rootObj
+    if (methodId == 23u32 && args.len >= 2u64) {
+      if (valTag(args[1u64]) == VAL_TAG_OBJ) {
+        ownerObj = valPayloadU32(args[1u64])
+      } else {
+        val res = avm1ResolveTarget(vm, vm.rootObj, vmToString(vm.heap, args[1u64], ver))
+        if (res != NO_OBJ) { ownerObj = res }
+      }
+    }
+    var sendMethod = 0u8
+    if (args.len >= 3u64 && valTag(args[2u64]) != VAL_TAG_UNDEF && valTag(args[2u64]) != VAL_TAG_NULL) {
+      val ms = vmToString(vm.heap, args[2u64], ver)
+      if (avm1StrEqLitCI(ms, b"post")) { sendMethod = 2u8 }
+      else if (avm1StrEqLitCI(ms, b"get")) { sendMethod = 1u8 }
+    }
+    avm1DispatchLoadVariables(vm, url, ownerObj, sendMethod)
+    return valUndefined()
+  }
+  if (methodId == 25u32) {
+    // showRedrawRegions(enable, color?)
+    val en = args.len >= 1u64 && vmToBoolVer(vm.heap, args[0u64], ver)
+    val col = if (args.len >= 2u64 && valTag(args[1u64]) != VAL_TAG_UNDEF) {
+      vmToUint32(vm.heap, args[1u64]) & 0xFFFFFFu32
+    } else { 0xFF0000u32 }
+    avm1SetPropForceStr(vm.heap, vm.globalObj, "__cf_redraw_regions", valBool(en), PROP_DONT_ENUM, false)
+    avm1SetPropForceStr(vm.heap, vm.globalObj, "__cf_redraw_color", valFromF64(col.toF64()), PROP_DONT_ENUM, false)
+    return valUndefined()
+  }
+  if (methodId == 26u32) {
+    // MMExecute(jsfl) — Flash IDE authoring hook (no-op in player)
+    return valUndefined()
+  }
+  if (methodId == 27u32 || methodId == 30u32) {
+    // ASnative(major, minor) / ASconstructor(major, minor)
+    val maj = vmToInt32(vm.heap, natArg(args, 0u64))
+    val min = vmToInt32(vm.heap, natArg(args, 1u64))
+    return avm1ResolveASNative(vm, maj, min, methodId == 30u32)
+  }
+  if (methodId == 28u32) {
+    // ASSetNative(proto, major, namesStr, minIdx?)
+    return avm1ExecASSetNative(vm, args)
+  }
+  if (methodId == 29u32) {
+    // ASSetNativeAccessor(proto, major, namesStr, minIdx?)
+    return avm1ExecASSetNativeAccessor(vm, args, depth - 1u32)
   }
   valUndefined()
 }
@@ -4186,6 +4438,88 @@ private fun natCallMovieClip(
     avm1PushIoReq(vm, hostIoReqNavUrl(url, win))
     return valUndefined()
   }
+  if (methodId == 38u32) {
+    // MovieClip.prototype.beginBitmapFill(bmp, matrix?, repeat?, smoothing?)
+    val gid = avm1EnsureClipGfx(vm, ci)
+    var bmpCharId = 0u16
+    if (args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_OBJ) {
+      val bo = valPayloadU32(args[0u64])
+      if (vmObjKind(vm.heap, bo) == OBJ_BITMAPDATA) {
+        val bid = vmObjNativeHandle(vm.heap, bo)
+        if (bid != NO_HANDLE) { bmpCharId = (0xE800u32 + (bid & 0x03FFu32)).truncU16() }
+      }
+    }
+    val mat = if (args.len >= 2u64 && valTag(args[1u64]) == VAL_TAG_OBJ) {
+      vmMatrixToAffine2D(vmMatrixRead(vm.heap, valPayloadU32(args[1u64])))
+    } else { affineIdentity() }
+    val rep = if (args.len >= 3u64 && valTag(args[2u64]) != VAL_TAG_UNDEF) {
+      vmToBoolVer(vm.heap, args[2u64], ver)
+    } else { true }
+    vmGfxBeginBitmapFill(vm.heap, gid, bmpCharId, mat, rep)
+    avm1MarkClipGfxDirty(vm, ci)
+    return valUndefined()
+  }
+  if (methodId == 39u32) {
+    // MovieClip.prototype.lineGradientStyle(type, colors, alphas, ratios, matrix, spread?, interp?, focal?)
+    val gid = avm1EnsureClipGfx(vm, ci)
+    var rgb = 0u32
+    var alphaPct = 100.0f32
+    if (args.len >= 2u64 && avm1IsArrayLike(vm, args[1u64]) && avm1ArrayValLen(vm, args[1u64]) > 0u32) {
+      rgb = vmToUint32(vm.heap, avm1ArrayValGet(vm, args[1u64], 0u32))
+    }
+    if (args.len >= 3u64 && avm1IsArrayLike(vm, args[2u64]) && avm1ArrayValLen(vm, args[2u64]) > 0u32) {
+      alphaPct = vmToF64(vm.heap, avm1ArrayValGet(vm, args[2u64], 0u32), ver).toF32()
+    }
+    val gu = gid.toU64()
+    var curW = 1.0f32
+    if (gu < vm.heap.graphics.len && vm.heap.graphics[gu].lineStyles.len > 0u64) {
+      curW = vm.heap.graphics[gu].lineStyles[vm.heap.graphics[gu].lineStyles.len - 1u64].widthPx
+    }
+    vmGfxLineStyle(vm.heap, gid, curW, rgb, alphaPct * 0.01f32, true)
+    avm1MarkClipGfxDirty(vm, ci)
+    return valUndefined()
+  }
+  if (methodId == 40u32) {
+    // MovieClip.prototype.getRect(targetCoordSpace?)
+    return natCallMovieClip(vm, 14u32, thisVal, args, false, depth - 1u32)
+  }
+  if (methodId == 41u32) {
+    // MovieClip.prototype.getInstanceAtDepth(depth)
+    if (args.len < 1u64) { return valUndefined() }
+    val targetD = vmToInt32(vm.heap, args[0u64])
+    for (k in 0u64 until vm.clips.len) {
+      if (vm.clips[k].objId != NO_OBJ && vm.clips[k].parentObj == clipObj && vm.clips[k].depth == targetD) {
+        return valObj(vm.clips[k].objId)
+      }
+    }
+    return valUndefined()
+  }
+  if (methodId == 42u32) {
+    // MovieClip.prototype.getTextSnapshot()
+    return avm1CreateTextSnapshotForClip(vm, clipObj)
+  }
+  if (methodId == 43u32) {
+    // MovieClip.prototype.attachAudio(id)
+    avm1SetPropForceStr(vm.heap, clipObj, "__attachedAudio", natArg(args, 0u64), PROP_DONT_ENUM, false)
+    return valUndefined()
+  }
+  if (methodId == 44u32) {
+    // MovieClip.prototype.attachVideo(source) / MovieClip.attachVideo(source)
+    avm1SetPropForceStr(vm.heap, clipObj, "__attachedVideo", natArg(args, 0u64), PROP_DONT_ENUM, false)
+    return valUndefined()
+  }
+  if (methodId == 45u32) {
+    // MovieClip.prototype.loadVariables(url, method?)
+    val url = vmToString(vm.heap, natArg(args, 0u64), ver)
+    var sendMethod = 0u8
+    if (args.len >= 2u64 && valTag(args[1u64]) != VAL_TAG_UNDEF && valTag(args[1u64]) != VAL_TAG_NULL) {
+      val ms = vmToString(vm.heap, args[1u64], ver)
+      if (avm1StrEqLitCI(ms, b"post")) { sendMethod = 2u8 }
+      else if (avm1StrEqLitCI(ms, b"get")) { sendMethod = 1u8 }
+    }
+    avm1DispatchLoadVariables(vm, url, clipObj, sendMethod)
+    return valUndefined()
+  }
   valUndefined()
 }
 
@@ -4223,7 +4557,7 @@ private fun avm1ClampF64ToI64(x: F64, lo: I64, hi: I64, defVal: I64): I64 {
   x.floor().truncI64()
 }
 
-private fun avm1DaysFromCivil(yIn: I64, m0In: I64, dIn: I64): I64 {
+fun avm1DaysFromCivil(yIn: I64, m0In: I64, dIn: I64): I64 {
   val ym = yIn * 12i64 + m0In
   var yr = avm1FloorDivI64(ym, 12i64)
   val mo = (ym - yr * 12i64) + 1i64
@@ -4238,7 +4572,7 @@ private fun avm1DaysFromCivil(yIn: I64, m0In: I64, dIn: I64): I64 {
   era * 146097i64 + doe - 719468i64 + (dIn - 1i64)
 }
 
-private fun avm1CivilFromDays(zIn: I64, outY: &mut I64, outM0: &mut I64, outD: &mut I64) {
+fun avm1CivilFromDays(zIn: I64, outY: &mut I64, outM0: &mut I64, outD: &mut I64) {
   val z = zIn + 719468i64
   val era = avm1FloorDivI64(z, 146097i64)
   val doe = z - era * 146097i64
@@ -4253,7 +4587,7 @@ private fun avm1CivilFromDays(zIn: I64, outY: &mut I64, outM0: &mut I64, outD: &
   outD = d
 }
 
-private fun avm1DateMakeMs(yr: I64, mo0: I64, dy: I64, hr: I64, mn: I64, sc: I64, ml: I64): F64 {
+fun avm1DateMakeMs(yr: I64, mo0: I64, dy: I64, hr: I64, mn: I64, sc: I64, ml: I64): F64 {
   val days = avm1DaysFromCivil(yr, mo0, dy)
   days.toF64() * 86400000.0f64 +
     hr.toF64() * 3600000.0f64 +
@@ -4267,25 +4601,40 @@ private fun natCallDate(vm: &mut Avm1Vm, methodId: U32, thisVal: U64, args: &Buf
   // Deterministic epoch base (2024-01-01T00:00:00Z = 1704067200000 ms) + elapsedMs
   val baseMs = 1704067200000.0f64
   if (methodId == 0u32 || methodId == 14u32) {
+    if (methodId == 14u32 && args.len < 2u64) {
+      return valFromF64(f64NaN())
+    }
     var ms = baseMs + vm.elapsedMs.toF64()
     if (args.len == 1u64 && methodId == 0u32) {
       ms = vmToF64(vm.heap, args[0u64], ver)
     } else if (args.len >= 2u64) {
-      val yr0 = vmToInt32(vm.heap, args[0u64]).toI64()
-      val yr = if (yr0 >= 0i64 && yr0 <= 99i64) { 1900i64 + yr0 } else { yr0 }
-      val mo = vmToInt32(vm.heap, args[1u64]).toI64()
-      val dy = if (args.len >= 3u64) { vmToInt32(vm.heap, args[2u64]).toI64() } else { 1i64 }
-      val hr = if (args.len >= 4u64) { vmToInt32(vm.heap, args[3u64]).toI64() } else { 0i64 }
-      val mn = if (args.len >= 5u64) { vmToInt32(vm.heap, args[4u64]).toI64() } else { 0i64 }
-      val sc = if (args.len >= 6u64) { vmToInt32(vm.heap, args[5u64]).toI64() } else { 0i64 }
-      val ml = if (args.len >= 7u64) { vmToInt32(vm.heap, args[6u64]).toI64() } else { 0i64 }
-      ms = avm1DateMakeMs(yr, mo, dy, hr, mn, sc, ml)
+      val fYr = vmToF64(vm.heap, args[0u64], ver)
+      val fMo = vmToF64(vm.heap, args[1u64], ver)
+      val fDy = if (args.len >= 3u64) { vmToF64(vm.heap, args[2u64], ver) } else { 1.0f64 }
+      val fHr = if (args.len >= 4u64) { vmToF64(vm.heap, args[3u64], ver) } else { 0.0f64 }
+      val fMn = if (args.len >= 5u64) { vmToF64(vm.heap, args[4u64], ver) } else { 0.0f64 }
+      val fSc = if (args.len >= 6u64) { vmToF64(vm.heap, args[5u64], ver) } else { 0.0f64 }
+      val fMl = if (args.len >= 7u64) { vmToF64(vm.heap, args[6u64], ver) } else { 0.0f64 }
+      if (f64IsNaN(fYr) || !f64IsFinite(fYr) || f64IsNaN(fMo) || !f64IsFinite(fMo) ||
+          f64IsNaN(fDy) || !f64IsFinite(fDy) || f64IsNaN(fHr) || !f64IsFinite(fHr) ||
+          f64IsNaN(fMn) || !f64IsFinite(fMn) || f64IsNaN(fSc) || !f64IsFinite(fSc) ||
+          f64IsNaN(fMl) || !f64IsFinite(fMl)) {
+        ms = f64NaN()
+      } else {
+        val yr0 = avm1ClampF64ToI64(fYr, -500000i64, 500000i64, 1970i64)
+        val yr = if (yr0 >= 0i64 && yr0 <= 99i64) { 1900i64 + yr0 } else { yr0 }
+        val mo = avm1ClampF64ToI64(fMo, -1000000i64, 1000000i64, 0i64)
+        val dy = avm1ClampF64ToI64(fDy, -10000000i64, 10000000i64, 1i64)
+        val hr = avm1ClampF64ToI64(fHr, -10000000i64, 10000000i64, 0i64)
+        val mn = avm1ClampF64ToI64(fMn, -100000000i64, 100000000i64, 0i64)
+        val sc = avm1ClampF64ToI64(fSc, -1000000000i64, 1000000000i64, 0i64)
+        val ml = avm1ClampF64ToI64(fMl, -1000000000000i64, 1000000000000i64, 0i64)
+        ms = avm1DateMakeMs(yr, mo, dy, hr, mn, sc, ml)
+      }
     }
     if (methodId == 14u32) { return valFromF64(ms) }
     if (!isConstruct) {
-      var sb = stringBuilder()
-      sb.add("Date("); sb.add(vmF64ToString(ms)); sb.add(")")
-      return valStr(vmIntern(vm.heap, sb.build()))
+      return valStr(vmIntern(vm.heap, avm1FormatDateString(ms)))
     }
     val oid = avm1AllocObjNamed(vm.heap, OBJ_DATE, vm.protos.dateProto, "Date", NO_HANDLE)
     vmSetPropStr(vm.heap, oid, "__time", valFromF64(ms), false)
@@ -4304,9 +4653,7 @@ private fun natCallDate(vm: &mut Avm1Vm, methodId: U32, thisVal: U64, args: &Buf
     return valFromF64(nm)
   }
   if (methodId == 4u32) {
-    var sb = stringBuilder()
-    sb.add("Date("); sb.add(vmF64ToString(ms)); sb.add(")")
-    return valStr(vmIntern(vm.heap, sb.build()))
+    return valStr(vmIntern(vm.heap, avm1FormatDateString(ms)))
   }
   if (methodId == 15u32) {
     // getTimezoneOffset() — deterministic UTC (0 minutes)
@@ -5372,6 +5719,17 @@ fun avm1CallNative(
         valUndefined()
       }
     }
+    if (methodId == 9u32) {
+      // static TextField.getFontList()
+      val arr = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE)
+      val fs0 = vmIntern(vm.heap, "_sans"); val _f0 = vmArrayPush(vm.heap, arr, valStr(fs0))
+      val fs1 = vmIntern(vm.heap, "_serif"); val _f1 = vmArrayPush(vm.heap, arr, valStr(fs1))
+      val fs2 = vmIntern(vm.heap, "_typewriter"); val _f2 = vmArrayPush(vm.heap, arr, valStr(fs2))
+      val fs3 = vmIntern(vm.heap, "Arial"); val _f3 = vmArrayPush(vm.heap, arr, valStr(fs3))
+      val fs4 = vmIntern(vm.heap, "Times New Roman"); val _f4 = vmArrayPush(vm.heap, arr, valStr(fs4))
+      val fs5 = vmIntern(vm.heap, "Courier New"); val _f5 = vmArrayPush(vm.heap, arr, valStr(fs5))
+      return valObj(arr)
+    }
     if (valTag(thisVal) != VAL_TAG_OBJ) { return valUndefined() }
     val oid = valPayloadU32(thisVal)
     if (methodId == 1u32 || methodId == 2u32) {
@@ -5381,10 +5739,10 @@ fun avm1CallNative(
       if (ci < vm.clips.len) { { val _u = vm.clips[ci].share().copy(dirtyText = true); vm.clips[ci] = _u } }
       return valUndefined()
     }
-    if (methodId == 3u32) {
+    if (methodId == 3u32 || methodId == 8u32) {
       val f = vmGetPropByName(vm.heap, oid, "__textFormat", false)
       if (valTag(f) == VAL_TAG_OBJ) { return f }
-      return valObj(avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.tfmtProto, "TextFormat", NO_HANDLE))
+      return natCallTextFormatExt(vm, 0u32, valUndefined(), Buf<U64>())
     }
     if (methodId == 4u32) {
       val ci = avm1FindClipIdxByObj(vm, oid)
@@ -5439,17 +5797,7 @@ fun avm1CallNative(
     return thisVal
   }
   if (groupId == NAT_TEXTFORMAT) {
-    val oid = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.tfmtProto, "TextFormat", NO_HANDLE)
-    if (args.len >= 1u64) { vmSetPropStr(vm.heap, oid, "font", args[0u64], false) }
-    if (args.len >= 2u64) { vmSetPropStr(vm.heap, oid, "size", args[1u64], false) }
-    if (args.len >= 3u64) { vmSetPropStr(vm.heap, oid, "color", args[2u64], false) }
-    if (args.len >= 4u64) { vmSetPropStr(vm.heap, oid, "bold", args[3u64], false) }
-    if (args.len >= 5u64) { vmSetPropStr(vm.heap, oid, "italic", args[4u64], false) }
-    if (args.len >= 6u64) { vmSetPropStr(vm.heap, oid, "underline", args[5u64], false) }
-    if (args.len >= 7u64) { vmSetPropStr(vm.heap, oid, "url", args[6u64], false) }
-    if (args.len >= 8u64) { vmSetPropStr(vm.heap, oid, "target", args[7u64], false) }
-    if (args.len >= 9u64) { vmSetPropStr(vm.heap, oid, "align", args[8u64], false) }
-    return valObj(oid)
+    return natCallTextFormatExt(vm, methodId, thisVal, args)
   }
   if (groupId == NAT_KEY) {
     if (methodId == 1u32) {
@@ -5470,6 +5818,7 @@ fun avm1CallNative(
       val _r = avm1CallNative(vm, NAT_ASBROADCASTER, 3u32, thisVal, args, false, depth - 1u32)
       return valBool(ok)
     }
+    if (methodId == 6u32 || methodId == 7u32) { return valBool(false) }
     return valUndefined()
   }
   if (groupId == NAT_MOUSE) {
@@ -5498,6 +5847,20 @@ fun avm1CallNative(
       val _r = avm1CallNative(vm, NAT_ASBROADCASTER, 3u32, thisVal, args, false, depth - 1u32)
       return valBool(ok)
     }
+    if (methodId == 11u32) { return valStr(vm.stageScaleModeStr) }
+    if (methodId == 12u32) { avm1SetMemberDepth(vm, valObj(vm.protos.stageObj), "scaleMode", natArg(args, 0u64), depth - 1u32); return valUndefined() }
+    if (methodId == 13u32) { return valStr(vm.stageAlignStr) }
+    if (methodId == 14u32) { avm1SetMemberDepth(vm, valObj(vm.protos.stageObj), "align", natArg(args, 0u64), depth - 1u32); return valUndefined() }
+    if (methodId == 15u32) { return valFromF64(vm.stageW.toF64()) }
+    if (methodId == 17u32) { return valFromF64(vm.stageH.toF64()) }
+    if (methodId == 19u32) { return vmGetPropByName(vm.heap, vm.protos.stageObj, "showMenu", false) }
+    if (methodId == 20u32) {
+      val sm = vmToBoolVer(vm.heap, natArg(args, 0u64), ver)
+      avm1SetPropForceStr(vm.heap, vm.protos.stageObj, "showMenu", valBool(sm), PROP_DONT_ENUM, false)
+      return valUndefined()
+    }
+    if (methodId == 21u32) { return vmGetPropByName(vm.heap, vm.protos.stageObj, "displayState", false) }
+    if (methodId == 22u32) { avm1SetMemberDepth(vm, valObj(vm.protos.stageObj), "displayState", natArg(args, 0u64), depth - 1u32); return valUndefined() }
     return valUndefined()
   }
   if (groupId == NAT_COLOR) {
@@ -5677,8 +6040,32 @@ fun avm1CallNative(
       avm1PushCmd(vm, AVM1_CMD_SOUND_TRANSFORM, oid, 0u32, volI32, panU, "", "")
     } else if (methodId == 7u32) {
       return vmGetPropByName(vm.heap, oid, "__pan", false)
+    } else if (methodId == 8u32) {
+      // loadSound(url, isStreaming)
+      val url = vmToString(vm.heap, natArg(args, 0u64), ver)
+      val rid = avm1NextIoReqId(vm)
+      avm1PushIoReq(vm, hostIoReqHttp(rid, IO_HTTP_GET, IO_OWNER_AVM1_LOADVARS, oid, url, "", Bytes()))
     } else if (methodId == 9u32 || methodId == 10u32) {
       return valFromF64(0.0f64)
+    } else if (methodId == 11u32) {
+      // getTransform()
+      val tx = vmGetPropByName(vm.heap, oid, "__soundTx", false)
+      if (valTag(tx) == VAL_TAG_OBJ) { return tx }
+      val def = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "Object", NO_HANDLE)
+      vmSetPropStr(vm.heap, def, "ll", valInt32(100i32), false)
+      vmSetPropStr(vm.heap, def, "lr", valInt32(0i32), false)
+      vmSetPropStr(vm.heap, def, "rl", valInt32(0i32), false)
+      vmSetPropStr(vm.heap, def, "rr", valInt32(100i32), false)
+      return valObj(def)
+    } else if (methodId == 12u32) {
+      // setTransform(txObj)
+      if (args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_OBJ) {
+        vmSetPropStr(vm.heap, oid, "__soundTx", args[0u64], false)
+      }
+    } else if (methodId == 13u32) {
+      return vmGetPropByName(vm.heap, oid, "duration", false)
+    } else if (methodId == 14u32) {
+      return vmGetPropByName(vm.heap, oid, "position", false)
     }
     return valUndefined()
   }
@@ -5988,21 +6375,7 @@ fun avm1CallNative(
   }
 
   if (groupId == NAT_LOCALCONN) {
-    if (methodId == 0u32) {
-      return valObj(avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.lcProto, "LocalConnection", NO_HANDLE))
-    }
-    if (methodId == 1u32) {
-      if (valTag(thisVal) == VAL_TAG_OBJ && args.len >= 1u64) {
-        val nmSid = vmIntern(vm.heap, vmToString(vm.heap, args[0u64], ver))
-        avm1SetPropForceStr(vm.heap, valPayloadU32(thisVal), "__lcName", valStr(nmSid), PROP_DONT_ENUM, false)
-      }
-      return valBool(true)
-    }
-    if (methodId == 2u32) { return valBool(true) }
-    if (methodId == 3u32) { return valUndefined() }
-    if (methodId == 4u32) { return valStr(vmIntern(vm.heap, "localhost")) }
-    if (methodId == 5u32 || methodId == 6u32) { return valUndefined() }
-    return valUndefined()
+    return natCallLocalConnExt(vm, methodId, thisVal, args, depth - 1u32)
   }
 
   if (groupId == NAT_CONTEXTMENU) {
@@ -6081,7 +6454,14 @@ fun avm1CallNative(
         val srcArr = valPayloadU32(srcItemsVal)
         val n = vmArrayLen(vm.heap, srcArr)
         for (i in 0u32 until n) {
-          val _l = vmArrayPush(vm.heap, dstItems, vmGetElem(vm.heap, srcArr, i))
+          val itm = vmGetElem(vm.heap, srcArr, i)
+          if (valTag(itm) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(itm)) &&
+              vmObjProto(vm.heap, valPayloadU32(itm)) == vm.protos.cmiProto) {
+            val copied = avm1CallNative(vm, NAT_CONTEXTMENUITEM, 1u32, itm, Buf<U64>(), false, depth - 1u32)
+            val _l = vmArrayPush(vm.heap, dstItems, copied)
+          } else {
+            val _l = vmArrayPush(vm.heap, dstItems, itm)
+          }
         }
       }
       vmSetPropStr(vm.heap, dst, "customItems", valObj(dstItems), false)
@@ -6118,53 +6498,11 @@ fun avm1CallNative(
   }
 
   if (groupId == NAT_NETCONN) {
-    if (methodId == 0u32) {
-      val oid = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.ncProto, "NetConnection", NO_HANDLE)
-      vmSetPropStr(vm.heap, oid, "isConnected", valBool(false), false)
-      vmSetPropStr(vm.heap, oid, "uri", valNull(), false)
-      return valObj(oid)
-    }
-    if (valTag(thisVal) != VAL_TAG_OBJ) { return valUndefined() }
-    val oid = valPayloadU32(thisVal)
-    if (methodId == 1u32) {
-      // connect(targetURI?)
-      vmSetPropStr(vm.heap, oid, "isConnected", valBool(true), false)
-      if (args.len >= 1u64) { vmSetPropStr(vm.heap, oid, "uri", args[0u64], false) }
-      return valBool(true)
-    }
-    if (methodId == 2u32) {
-      // close()
-      vmSetPropStr(vm.heap, oid, "isConnected", valBool(false), false)
-      return valUndefined()
-    }
-    // call(...) / addHeader(...)
-    return valUndefined()
+    return natCallNetConnExt(vm, methodId, thisVal, args, depth - 1u32)
   }
 
   if (groupId == NAT_NETSTREAM) {
-    if (methodId == 0u32) {
-      val oid = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.nsProto, "NetStream", NO_HANDLE)
-      vmSetPropStr(vm.heap, oid, "time", valFromF64(0.0f64), false)
-      vmSetPropStr(vm.heap, oid, "bytesLoaded", valFromF64(0.0f64), false)
-      vmSetPropStr(vm.heap, oid, "bytesTotal", valFromF64(0.0f64), false)
-      vmSetPropStr(vm.heap, oid, "bufferLength", valFromF64(0.0f64), false)
-      vmSetPropStr(vm.heap, oid, "bufferTime", valFromF64(0.1f64), false)
-      vmSetPropStr(vm.heap, oid, "currentFps", valFromF64(0.0f64), false)
-      if (args.len >= 1u64) { vmSetPropStr(vm.heap, oid, "__nc", args[0u64], false) }
-      return valObj(oid)
-    }
-    if (valTag(thisVal) != VAL_TAG_OBJ) { return valUndefined() }
-    val oid = valPayloadU32(thisVal)
-    if (methodId == 5u32 && args.len >= 1u64) {
-      // setBufferTime(sec)
-      val bt = vmToF64(vm.heap, args[0u64], ver)
-      if (!f64IsNaN(bt) && bt >= 0.0f64) { vmSetPropStr(vm.heap, oid, "bufferTime", valFromF64(bt), false) }
-    } else if (methodId == 4u32 && args.len >= 1u64) {
-      // seek(offset)
-      val t = vmToF64(vm.heap, args[0u64], ver)
-      if (!f64IsNaN(t) && t >= 0.0f64) { vmSetPropStr(vm.heap, oid, "time", valFromF64(t), false) }
-    }
-    return valUndefined()
+    return natCallNetStreamExt(vm, methodId, thisVal, args, depth - 1u32)
   }
 
   if (groupId == NAT_SELECTION) {
@@ -6518,6 +6856,10 @@ fun avm1CallNative(
       vmSetPropStr(vm.heap, fObj, "quality", if (args.len >= 9u64) { args[8u64] } else { valInt32(1i32) }, false)
     }
     return valObj(fObj)
+  }
+
+  if (groupId >= NAT_TEXTSNAPSHOT && groupId <= NAT_ACCESSIBILITY) {
+    return avm1CallNativeExt(vm, groupId, methodId, thisVal, args, depth - 1u32)
   }
 
   valUndefined()
