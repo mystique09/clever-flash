@@ -8,6 +8,8 @@
  *   clever_flash.exe [src] --preview-symbols [--fit-stage]   Auto-instantiate SymbolClass & center on stage
  *   clever_flash.exe [src] --list-symbols                    Print exported SymbolClass `charId:Name` list
  *   clever_flash.exe [src] --capture out.bmp [--frames 30] [--width 960] [--height 600]
+ *                    [--play] [--click F,X,Y] [--key-at F,MASK]
+ *                    [--no-diag] [--trace-verbose]
  *                    [--mouse X Y BTN] [--keys MASK] [--type TEXT]
  *                    [--base-dir DIR] [--offline]            Headless 4x MSAA GPU render + telemetry report
  *   clever_flash.exe [src] --jit-bench [--frames N]          ABC->WASM 1.0 JIT compiler & real-SWF scan report
@@ -63,6 +65,127 @@ static uint64_t read_u64_le(const uint8_t *p) {
   uint64_t lo = read_u32_le(p);
   uint64_t hi = read_u32_le(p + 4);
   return lo | (hi << 32);
+}
+
+/* ---- `previewFlags` Bitmask & Headless Input Scheduling ---- */
+
+#define CF_FLAG_PREVIEW_SYMBOLS  0x01u
+#define CF_FLAG_FIT_STAGE        0x02u
+#define CF_FLAG_DIAG_WARN        0x04u
+#define CF_FLAG_DIAG_VERBOSE     0x08u
+
+#define CF_MAX_SCHED_CLICKS      16u
+#define CF_MAX_SCHED_KEYS        16u
+#define CF_SCHED_KEY_HOLD_FRAMES 4u
+
+typedef struct {
+  uint32_t frame;
+  float    x;
+  float    y;
+} CfSchedClick;
+
+typedef struct {
+  uint32_t frame;
+  uint32_t mask;
+} CfSchedKey;
+
+static bool parse_sched_click(const char *arg, CfSchedClick *out) {
+  if (!arg || !out || arg[0] == '\0' || arg[0] == '-') return false;
+  char *end1 = NULL;
+  unsigned long f = strtoul(arg, &end1, 10);
+  if (end1 == arg || *end1 != ',') return false;
+  char *end2 = NULL;
+  float x = strtof(end1 + 1, &end2);
+  if (end2 == end1 + 1 || *end2 != ',') return false;
+  char *end3 = NULL;
+  float y = strtof(end2 + 1, &end3);
+  if (end3 == end2 + 1 || *end3 != '\0') return false;
+  out->frame = (uint32_t)f;
+  out->x = x;
+  out->y = y;
+  return true;
+}
+
+static bool parse_sched_key(const char *arg, CfSchedKey *out) {
+  if (!arg || !out || arg[0] == '\0' || arg[0] == '-') return false;
+  char *end1 = NULL;
+  unsigned long f = strtoul(arg, &end1, 10);
+  if (end1 == arg || *end1 != ',') return false;
+  const char *m_str = end1 + 1;
+  if (m_str[0] == '\0' || m_str[0] == '-') return false;
+  char *end2 = NULL;
+  unsigned long m = strtoul(m_str, &end2, 0);
+  if (end2 == m_str || *end2 != '\0') return false;
+  out->frame = (uint32_t)f;
+  out->mask = (uint32_t)m;
+  return true;
+}
+
+static void headless_resolve_input(
+    uint32_t frame_idx,
+    float base_mx, float base_my, uint8_t base_mbtn, uint32_t base_keys,
+    const CfSchedClick *clicks, uint32_t click_count,
+    const CfSchedKey *keys, uint32_t key_count,
+    float *out_mx, float *out_my, uint8_t *out_mbtn, uint32_t *out_keys) {
+  float mx = base_mx;
+  float my = base_my;
+  uint8_t mbtn = base_mbtn;
+
+  /* Step F-1: hover at (X, Y) with btn=0 */
+  for (uint32_t i = 0u; i < click_count; i++) {
+    if (clicks[i].frame > 0u && frame_idx == clicks[i].frame - 1u) {
+      mx = clicks[i].x;
+      my = clicks[i].y;
+      mbtn = 0u;
+    }
+  }
+  /* Step F+1: release at (X, Y) with btn=0 (takes precedence over a next click's hover) */
+  for (uint32_t i = 0u; i < click_count; i++) {
+    if (frame_idx == clicks[i].frame + 1u) {
+      mx = clicks[i].x;
+      my = clicks[i].y;
+      mbtn = 0u;
+    }
+  }
+  /* Step F: press at (X, Y) with btn=1 (highest precedence) */
+  for (uint32_t i = 0u; i < click_count; i++) {
+    if (frame_idx == clicks[i].frame) {
+      mx = clicks[i].x;
+      my = clicks[i].y;
+      mbtn = 1u;
+    }
+  }
+
+  uint32_t km = base_keys;
+  for (uint32_t i = 0u; i < key_count; i++) {
+    if (frame_idx >= keys[i].frame && (frame_idx - keys[i].frame) < CF_SCHED_KEY_HOLD_FRAMES) {
+      km |= keys[i].mask;
+    }
+  }
+
+  *out_mx = mx;
+  *out_my = my;
+  *out_mbtn = mbtn;
+  *out_keys = km;
+}
+
+static void headless_step_timing(
+    uint32_t frame_idx, bool play_mode, const CfTelemetry *prev_tel,
+    float *out_dt_ms, uint8_t *out_ctrl) {
+  if (play_mode) {
+    *out_ctrl = 0u;
+    if (frame_idx == 0u) {
+      *out_dt_ms = 0.0f;
+    } else {
+      float frame_dur_ms = (prev_tel && prev_tel->frame_rate > 0.5f)
+        ? (1000.0f / prev_tel->frame_rate)
+        : 33.333f;
+      *out_dt_ms = frame_dur_ms + 0.5f;
+    }
+  } else {
+    *out_ctrl = (frame_idx == 0u) ? 0u : 0x02u;
+    *out_dt_ms = 16.6667f;
+  }
 }
 
 /* ---- Loaded SWF Session (Zero-Copy Pinned Body + Tiny Mutable State) ---- */
@@ -213,7 +336,12 @@ static void print_trace_lines(const uint8_t *buf, uint32_t len) {
       uint32_t line_len = i - start;
       if (line_len > 0u && buf[start + line_len - 1u] == '\r') line_len--;
       if (line_len > 0u) {
-        printf("[trace] %.*s\n", (int)line_len, (const char *)(buf + start));
+        const char *line = (const char *)(buf + start);
+        if (line_len >= 4u && memcmp(line, "[CF:", 4u) == 0) {
+          printf("%.*s\n", (int)line_len, line);
+        } else {
+          printf("[trace] %.*s\n", (int)line_len, line);
+        }
       }
       start = i + 1u;
     }
@@ -539,7 +667,10 @@ static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       if (wp == VK_F7) {
-        g_win.preview_flags = (g_win.preview_flags == 0u) ? 1u : (g_win.preview_flags == 1u ? 3u : 0u);
+        uint8_t upper = (uint8_t)(g_win.preview_flags & 0xFCu);
+        uint8_t sym = (uint8_t)(g_win.preview_flags & 0x03u);
+        sym = (sym == 0u) ? 1u : ((sym == 1u) ? 3u : 0u);
+        g_win.preview_flags = (uint8_t)(upper | sym);
         g_win.pending_ctrl |= 0x08u;
         return 0;
       }
@@ -635,12 +766,17 @@ int main(int argc, char **argv) {
   bool headless_bench = false;
   bool list_symbols = false;
   bool offline = false;
-  uint8_t preview_flags = 0u;
+  bool play_mode = false;
+  uint8_t preview_flags = CF_FLAG_DIAG_WARN;
   uint32_t width = 960;
   uint32_t height = 600;
   float cap_mx = -1000.0f, cap_my = -1000.0f;
   uint8_t cap_mbtn = 0;
   uint32_t cap_keys = 0u;
+  CfSchedClick sched_clicks[CF_MAX_SCHED_CLICKS];
+  uint32_t sched_click_count = 0u;
+  CfSchedKey sched_keys[CF_MAX_SCHED_KEYS];
+  uint32_t sched_key_count = 0u;
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--demo") == 0 && i + 1 < argc) {
@@ -675,9 +811,38 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "--keys") == 0 && i + 1 < argc) {
       cap_keys = (uint32_t)strtoul(argv[++i], NULL, 0);
     } else if (strcmp(argv[i], "--preview-symbols") == 0) {
-      preview_flags |= 1u;
+      preview_flags |= CF_FLAG_PREVIEW_SYMBOLS;
     } else if (strcmp(argv[i], "--fit-stage") == 0) {
-      preview_flags |= 3u;
+      preview_flags |= (uint8_t)(CF_FLAG_PREVIEW_SYMBOLS | CF_FLAG_FIT_STAGE);
+    } else if (strcmp(argv[i], "--no-diag") == 0) {
+      preview_flags = (uint8_t)(preview_flags & ~(CF_FLAG_DIAG_WARN | CF_FLAG_DIAG_VERBOSE));
+    } else if (strcmp(argv[i], "--trace-verbose") == 0) {
+      preview_flags |= (uint8_t)(CF_FLAG_DIAG_WARN | CF_FLAG_DIAG_VERBOSE);
+    } else if (strcmp(argv[i], "--play") == 0) {
+      play_mode = true;
+    } else if (strcmp(argv[i], "--click") == 0 && i + 1 < argc) {
+      CfSchedClick sc;
+      if (parse_sched_click(argv[++i], &sc)) {
+        if (sched_click_count < CF_MAX_SCHED_CLICKS) {
+          sched_clicks[sched_click_count++] = sc;
+        } else {
+          fprintf(stderr, "CleverFlash: ignoring extra --click (max %u)\n", CF_MAX_SCHED_CLICKS);
+        }
+        play_mode = true;
+      } else {
+        fprintf(stderr, "CleverFlash: invalid --click '%s' (expected F,X,Y)\n", argv[i]);
+      }
+    } else if (strcmp(argv[i], "--key-at") == 0 && i + 1 < argc) {
+      CfSchedKey sk;
+      if (parse_sched_key(argv[++i], &sk)) {
+        if (sched_key_count < CF_MAX_SCHED_KEYS) {
+          sched_keys[sched_key_count++] = sk;
+        } else {
+          fprintf(stderr, "CleverFlash: ignoring extra --key-at (max %u)\n", CF_MAX_SCHED_KEYS);
+        }
+      } else {
+        fprintf(stderr, "CleverFlash: invalid --key-at '%s' (expected F,MASK)\n", argv[i]);
+      }
     } else if (strcmp(argv[i], "--list-symbols") == 0) {
       list_symbols = true;
     } else if (strcmp(argv[i], "--offline") == 0) {
@@ -731,8 +896,17 @@ int main(int argc, char **argv) {
         uint32_t alen = 0u, iolen = 0u;
         uint16_t kcode = 0u, ccode = 0u;
         headless_type_for_frame(type_text, f, &kcode, &ccode);
-        uint8_t ctrl = (f == 0) ? 0u : 0x02u;
-        if (!session_step(&sess, 16.6667f, cap_mx, cap_my, cap_mbtn, ctrl, cap_keys,
+        float step_mx = cap_mx, step_my = cap_my;
+        uint8_t step_mbtn = cap_mbtn;
+        uint32_t step_keys = cap_keys;
+        headless_resolve_input(f, cap_mx, cap_my, cap_mbtn, cap_keys,
+                               sched_clicks, sched_click_count,
+                               sched_keys, sched_key_count,
+                               &step_mx, &step_my, &step_mbtn, &step_keys);
+        float step_dt = 16.6667f;
+        uint8_t ctrl = 0u;
+        headless_step_timing(f, play_mode, &tel, &step_dt, &ctrl);
+        if (!session_step(&sess, step_dt, step_mx, step_my, step_mbtn, ctrl, step_keys,
                           kcode, ccode, preview_flags,
                           false, false, false, &tel, &alen, &iolen, &cm, &gm)) {
           fprintf(stderr, "CleverFlash: headless step failed on frame %u\n", f);
@@ -778,8 +952,17 @@ int main(int argc, char **argv) {
       uint32_t alen = 0u, iolen = 0u;
       uint16_t kcode = 0u, ccode = 0u;
       headless_type_for_frame(type_text, f, &kcode, &ccode);
-      uint8_t ctrl = (f == 0) ? 0u : 0x02u; /* frame 0 renders initial frame, then step +1 */
-      if (!session_step(&sess, 16.6667f, cap_mx, cap_my, cap_mbtn, ctrl, cap_keys,
+      float step_mx = cap_mx, step_my = cap_my;
+      uint8_t step_mbtn = cap_mbtn;
+      uint32_t step_keys = cap_keys;
+      headless_resolve_input(f, cap_mx, cap_my, cap_mbtn, cap_keys,
+                             sched_clicks, sched_click_count,
+                             sched_keys, sched_key_count,
+                             &step_mx, &step_my, &step_mbtn, &step_keys);
+      float step_dt = 16.6667f;
+      uint8_t ctrl = 0u;
+      headless_step_timing(f, play_mode, &tel, &step_dt, &ctrl);
+      if (!session_step(&sess, step_dt, step_mx, step_my, step_mbtn, ctrl, step_keys,
                         kcode, ccode, preview_flags,
                         true, false, false, &tel, &alen, &iolen, &cm, &gm)) {
         fprintf(stderr, "CleverFlash: step failed on frame %u\n", f);

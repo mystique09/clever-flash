@@ -138,7 +138,8 @@ void main() {
     uv = (u_tex_params.z > 0.5) ? clamp(uv, 0.0, 1.0) : fract(uv);
     col = texture(u_tex, uv);
   }
-  o_col = clamp(col * u_cx_mul + u_cx_add, 0.0, 1.0);
+  vec4 c = clamp(col * u_cx_mul + u_cx_add, 0.0, 1.0);
+  o_col = vec4(c.rgb * c.a, c.a);
 }`;
 
 const VS_STROKE = `#version 300 es
@@ -162,7 +163,8 @@ uniform vec4 u_cx_mul;
 uniform vec4 u_cx_add;
 out vec4 o_col;
 void main() {
-  o_col = clamp(u_solid_color * u_cx_mul + u_cx_add, 0.0, 1.0);
+  vec4 c = clamp(u_solid_color * u_cx_mul + u_cx_add, 0.0, 1.0);
+  o_col = vec4(c.rgb * c.a, c.a);
 }`;
 
 const VS_FULL = `#version 300 es
@@ -989,60 +991,61 @@ export class WebGL2FlashRenderer {
   applyBlendMode(mode, premul) {
     const gl = this.gl;
     const m = (mode <= 1 || mode > 14) ? 1 : mode;
+    const srcRgb = premul ? gl.ONE : gl.SRC_ALPHA;
     switch (m) {
       case 1: // NORMAL
       case 2: // LAYER
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(premul ? gl.ONE : gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.blendFuncSeparate(srcRgb, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 3: // MULTIPLY
+      case 3: // MULTIPLY -> (S*a)*D + D*(1-a) = lerp(D, S*D, a)
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 4: // SCREEN
-      case 14: // HARDLIGHT
+      case 4: // SCREEN -> P + D*(1-P)
+      case 14: // HARDLIGHT -> P + D*(1-P)
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(premul ? gl.ONE : gl.SRC_ALPHA, gl.ONE_MINUS_SRC_COLOR, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.blendFuncSeparate(srcRgb, gl.ONE_MINUS_SRC_COLOR, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 5: // LIGHTEN
+      case 5: // LIGHTEN -> max(P, D)
         gl.blendEquationSeparate(gl.MAX, gl.FUNC_ADD);
         gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 6: // DARKEN
+      case 6: // DARKEN -> min(P, D)
         gl.blendEquationSeparate(gl.MIN, gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
+        gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 7: // DIFFERENCE
+      case 7: // DIFFERENCE -> P*(1-D) + D*(1-P)
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_COLOR, gl.ZERO, gl.ONE);
+        gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_COLOR, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 8: // ADD
+      case 8: // ADD -> P + D
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(premul ? gl.ONE : gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+        gl.blendFuncSeparate(srcRgb, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 9: // SUBTRACT
+      case 9: // SUBTRACT -> max(0, D - P)
         gl.blendEquationSeparate(gl.FUNC_REVERSE_SUBTRACT, gl.FUNC_ADD);
-        gl.blendFuncSeparate(premul ? gl.ONE : gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+        gl.blendFuncSeparate(srcRgb, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 10: // INVERT
+      case 10: // INVERT -> P*(1-D) + D*(1-a)
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 11: // ALPHA
+      case 11: // ALPHA -> D * a
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.ZERO, gl.ONE, gl.ZERO, gl.SRC_ALPHA);
+        gl.blendFuncSeparate(gl.ZERO, gl.SRC_ALPHA, gl.ZERO, gl.SRC_ALPHA);
         break;
-      case 12: // ERASE
+      case 12: // ERASE -> D * (1 - a)
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
         gl.blendFuncSeparate(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 13: // OVERLAY
+      case 13: // OVERLAY -> D*(1 + P)
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE, gl.ZERO, gl.ONE);
+        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
       default:
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(premul ? gl.ONE : gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.blendFuncSeparate(srcRgb, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
     }
   }
@@ -1087,16 +1090,41 @@ export class WebGL2FlashRenderer {
   }
 
   uploadJpegTex(texId, w, h, jpegCopy, alphaCopy) {
-    const blob = new Blob([jpegCopy], { type: "image/jpeg" });
+    let mime = "image/jpeg";
+    if (jpegCopy.length >= 4 && jpegCopy[0] === 0x89 && jpegCopy[1] === 0x50 && jpegCopy[2] === 0x4E && jpegCopy[3] === 0x47) {
+      mime = "image/png";
+    } else if (jpegCopy.length >= 4 && jpegCopy[0] === 0x47 && jpegCopy[1] === 0x49 && jpegCopy[2] === 0x46 && jpegCopy[3] === 0x38) {
+      mime = "image/gif";
+    }
+    const blob = new Blob([jpegCopy], { type: mime });
     createImageBitmap(blob).then((bmp) => {
       const off = new OffscreenCanvas(bmp.width, bmp.height);
       const ctx = off.getContext("2d");
       ctx.drawImage(bmp, 0, 0);
       const img = ctx.getImageData(0, 0, bmp.width, bmp.height);
-      if (alphaCopy && alphaCopy.length >= bmp.width * bmp.height) {
+      // SWF DefineBitsJPEG3/JPEG4 stores premultiplied RGB in JPEG + separate zlib alpha.
+      // Unpremultiply back to straight RGBA8 so FS_COVER CXFORM + premul output matches D3D11.
+      if (alphaCopy && alphaCopy.length > 0) {
         const d = img.data;
-        for (let i = 0, n = bmp.width * bmp.height; i < n; i++) {
-          d[i * 4 + 3] = alphaCopy[i];
+        const n = bmp.width * bmp.height;
+        const aLen = alphaCopy.length;
+        for (let i = 0; i < n; i++) {
+          const a = i < aLen ? alphaCopy[i] : 0;
+          const p = i * 4;
+          if (a === 0) {
+            d[p] = 0; d[p + 1] = 0; d[p + 2] = 0; d[p + 3] = 0;
+          } else if (a === 255) {
+            d[p + 3] = 255;
+          } else {
+            const half = a >> 1;
+            const r = ((d[p] * 255 + half) / a) | 0;
+            const g = ((d[p + 1] * 255 + half) / a) | 0;
+            const b = ((d[p + 2] * 255 + half) / a) | 0;
+            d[p] = r > 255 ? 255 : r;
+            d[p + 1] = g > 255 ? 255 : g;
+            d[p + 2] = b > 255 ? 255 : b;
+            d[p + 3] = a;
+          }
         }
       }
       this.uploadRgbaTex(texId, bmp.width, bmp.height, img.data);
@@ -1773,7 +1801,7 @@ export class WebGL2FlashRenderer {
     this.setStencilMask(0xFF);
     this.setColorMask(true);
     gl.viewport(vpX, vpY, vpW, vpH);
-    this.enableBlendMode(activeBlend, false);
+    this.enableBlendMode(activeBlend, true);
   }
 
   execute(cmdBytes) {
@@ -1824,7 +1852,7 @@ export class WebGL2FlashRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     gl.depthMask(false);
     gl.viewport(vpX, vpY, vpW, vpH);
-    this.enableBlendMode(0, false);
+    this.enableBlendMode(0, true);
 
     const invW = 1.0 / stageW, invH = 1.0 / stageH;
     let srStencilDirty = true;
@@ -1848,7 +1876,9 @@ export class WebGL2FlashRenderer {
         const tid = u16(), tw = u16(), th = u16(), blen = u32();
         const slice = cmdBytes.subarray(pos, pos + blen);
         pos += blen;
-        this.uploadRgbaTex(tid, tw, th, slice);
+        if (tw > 0 && th > 0 && slice.byteLength >= tw * th * 4) {
+          this.uploadRgbaTex(tid, tw, th, slice);
+        }
       } else if (op === 3) {
         // CMD_UPLOAD_TEX_JPEG
         const tid = u16(), tw = u16(), th = u16(), jlen = u32(), alen = u32();
@@ -2097,7 +2127,7 @@ export class WebGL2FlashRenderer {
                   gl.uniform1fv(this.uCover.gr, fb.gRatios);
                 }
               }
-              this.enableBlendMode(drawBlend, false);
+              this.enableBlendMode(drawBlend, true);
               this.setColorMask(true);
               this.setStencilMask(0x01);
               this.setStencilFunc(gl.EQUAL, ref2, 0xFF);
@@ -2122,7 +2152,7 @@ export class WebGL2FlashRenderer {
                 srStrokeDirty = false;
               }
               gl.uniform4fv(this.uStroke.col, sb.col);
-              this.enableBlendMode(drawBlend, false);
+              this.enableBlendMode(drawBlend, true);
               this.setColorMask(true);
               this.setStencilMask(0x00);
               this.setStencilFunc(gl.EQUAL, ref1, 0xFE);
@@ -2275,6 +2305,9 @@ export class WebGL2FlashRenderer {
           filterOverflow--;
         } else if (filterStack.length > 0) {
           const frame = filterStack.pop();
+          if (frame.blendChangedAfterDraw) {
+            frame.compositeBlend = frame.savedParentBlend;
+          }
           const outRect = this.applyFilterChainAndComposite(frame, filters, sc, cw, ch, vpX, vpY, vpW, vpH);
           if (outRect && filterStack.length > 0) {
             const ptop = filterStack[filterStack.length - 1];
@@ -2285,7 +2318,8 @@ export class WebGL2FlashRenderer {
             if (outRect.y + outRect.h > ptop.maxY) ptop.maxY = outRect.y + outRect.h;
           }
           currentFbo = frame.prevFbo;
-          this.enableBlendMode(activeBlend, false);
+          activeBlend = frame.savedParentBlend;
+          this.enableBlendMode(activeBlend, true);
         }
       } else if (op === 12) {
         // CMD_STAGE3D_STREAM

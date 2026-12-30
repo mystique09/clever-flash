@@ -51,10 +51,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "clang cf_io.c failed" }
     clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_main.c -o build\cf_main.o
     if ($LASTEXITCODE -ne 0) { throw "clang cf_main.c failed" }
-    clang -std=c11 -O3 -Wno-everything -c build\clever_flash.c -o build\clever_flash.o
+    clang -std=c11 -O3 -DCLV_STACK_FOREIGN=8388608u -Wno-everything -c build\clever_flash.c -o build\clever_flash.o
     if ($LASTEXITCODE -ne 0) { throw "clang clever_flash.c failed" }
 
-    clang -O3 build\cf_main.o build\cf_d3d11.o build\cf_io.o build\clever_flash.o `
+    clang -O3 -Xlinker /STACK:16777216 build\cf_main.o build\cf_d3d11.o build\cf_io.o build\clever_flash.o `
       -ld3d11 -ldxgi -luser32 -lgdi32 -lpsapi -lole32 -lwindowscodecs -lwinmm -lwinhttp -lws2_32 -lm `
       -o dist\clever_flash.exe
     if ($LASTEXITCODE -ne 0) { throw "link clever_flash.exe failed" }

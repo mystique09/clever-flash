@@ -1078,6 +1078,17 @@ const PREVIEW_MODES = [
   { flags: 3, label: "Preview Symbols: Auto-Fit" },
 ];
 
+const CF_FLAG_DIAG_WARN = 0x04;
+const CF_FLAG_DIAG_VERBOSE = 0x08;
+const MAX_TRACE_LINES = 200;
+
+function classifyTraceLine(line) {
+  if (line.startsWith("[CF:ERR:")) return "cf-log-err";
+  if (line.startsWith("[CF:WARN:")) return "cf-log-warn";
+  if (line.startsWith("[CF:INFO:")) return "cf-log-info";
+  return "";
+}
+
 const JIT_DEMO_SPECS = [
   { demoId: 0, label: "fibLoop(30)", args: [30] },
   { demoId: 1, label: "fibBitwiseStress(50)", args: [50] },
@@ -1109,25 +1120,52 @@ async function boot() {
   const badgeVerEl = document.getElementById("badge-ver");
   const btnMute = document.getElementById("btn-mute");
   const btnPreviewSym = document.getElementById("btn-preview-sym");
+  const chkDiagWarn = document.getElementById("chk-diag-warn");
+  const chkDiagVerbose = document.getElementById("chk-diag-verbose");
 
   const renderer = new WebGL2FlashRenderer(canvas);
   const audio = new WebAudioPcmPlayer();
-  let traceLines = [];
+  let hasTraceEntries = false;
 
   function clearTraces() {
-    traceLines = [];
+    hasTraceEntries = false;
     if (traceEl) traceEl.textContent = "(no trace output yet)";
   }
 
   function appendTraceText(txt) {
-    if (!txt || !traceEl) return;
-    const parts = txt.split("\n");
+    if (!txt) return;
+    const parts = txt.split(/\r?\n/);
+    let appended = false;
     for (const ln of parts) {
-      if (ln.length > 0) traceLines.push(ln);
+      if (ln.length === 0) continue;
+      const cls = classifyTraceLine(ln);
+      if (cls === "cf-log-err") {
+        console.error(ln);
+      } else if (cls === "cf-log-warn") {
+        console.warn(ln);
+      } else if (cls === "cf-log-info") {
+        console.debug(ln);
+      } else {
+        console.log("[trace]", ln);
+      }
+      if (traceEl) {
+        if (!hasTraceEntries) {
+          traceEl.textContent = "";
+          hasTraceEntries = true;
+        }
+        const span = document.createElement("span");
+        if (cls) span.className = cls;
+        span.textContent = `${ln}\n`;
+        traceEl.appendChild(span);
+        while (traceEl.childElementCount > MAX_TRACE_LINES) {
+          traceEl.removeChild(traceEl.firstChild);
+        }
+        appended = true;
+      }
     }
-    if (traceLines.length > 200) traceLines = traceLines.slice(traceLines.length - 200);
-    traceEl.textContent = traceLines.join("\n");
-    traceEl.scrollTop = traceEl.scrollHeight;
+    if (appended && traceEl) {
+      traceEl.scrollTop = traceEl.scrollHeight;
+    }
   }
 
   const ioEngine = new BrowserCfioEngine(appendTraceText);
@@ -1156,8 +1194,17 @@ async function boot() {
   let keyEventQueue = [];
   let previewModeIdx = 0;
   let previewFlags = 0;
+  let diagWarnEnabled = chkDiagWarn ? chkDiagWarn.checked : true;
+  let diagVerboseEnabled = chkDiagVerbose ? chkDiagVerbose.checked : false;
   let currentLabel = "";
   let currentSymbols = [];
+
+  function getEffectivePreviewFlags() {
+    let f = previewFlags & 0x03;
+    if (diagWarnEnabled) f |= CF_FLAG_DIAG_WARN;
+    if (diagVerboseEnabled) f |= CF_FLAG_DIAG_VERBOSE;
+    return f & 0xFF;
+  }
 
   function inspectLoadedSymbols() {
     if (!hasInspectSymbols || !metaH) return [];
@@ -1179,13 +1226,21 @@ async function boot() {
   }
 
   function setPreviewFlags(flags) {
-    const idx = PREVIEW_MODES.findIndex((m) => m.flags === (flags & 0xFF));
+    const modeBits = flags & 0x03;
+    const idx = PREVIEW_MODES.findIndex((m) => m.flags === modeBits);
     previewModeIdx = idx >= 0 ? idx : 0;
     previewFlags = PREVIEW_MODES[previewModeIdx].flags;
     updatePreviewButtonUi();
     if (metaH && bodyH && stateH) {
       pendingCtrl |= 8; // Re-initialize preview auto-fit cleanly on live SWF
     }
+  }
+
+  function setDiagFlags(warnEnabled, verboseEnabled) {
+    diagWarnEnabled = !!warnEnabled;
+    diagVerboseEnabled = !!verboseEnabled;
+    if (chkDiagWarn) chkDiagWarn.checked = diagWarnEnabled;
+    if (chkDiagVerbose) chkDiagVerbose.checked = diagVerboseEnabled;
   }
 
   function freeSession() {
@@ -1437,6 +1492,7 @@ async function boot() {
   window.runCleverFlashJit = runCleverFlashJit;
   window.loadCleverFlashDemo = loadDemo;
   window.setCleverFlashPreviewFlags = setPreviewFlags;
+  window.setCleverFlashDiagFlags = setDiagFlags;
   window.inspectCleverFlashSymbols = () => currentSymbols.slice();
 
   function syncCanvas() {
@@ -1529,6 +1585,18 @@ async function boot() {
   }
   const clearBtn = document.getElementById("btn-clear-trace");
   if (clearBtn) clearBtn.onclick = () => clearTraces();
+  if (chkDiagWarn) {
+    chkDiagWarn.onchange = () => {
+      diagWarnEnabled = !!chkDiagWarn.checked;
+      if (typeof canvas.focus === "function") canvas.focus();
+    };
+  }
+  if (chkDiagVerbose) {
+    chkDiagVerbose.onchange = () => {
+      diagVerboseEnabled = !!chkDiagVerbose.checked;
+      if (typeof canvas.focus === "function") canvas.focus();
+    };
+  }
 
   document.getElementById("swf-file").onchange = async (e) => {
     audio.unlock();
@@ -1664,7 +1732,7 @@ async function boot() {
           f32Bits(dtMs), f32Bits(mouseX), f32Bits(mouseY),
           mouseBtns, ctrl, stepKeysMask,
           stepKeyCode, stepCharCode,
-          ip, il, previewFlags & 0xFF
+          ip, il, getEffectivePreviewFlags()
         );
         if (tempIoH) ex.clv_drop(tempIoH);
       } else {

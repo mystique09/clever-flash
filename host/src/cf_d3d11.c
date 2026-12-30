@@ -863,11 +863,11 @@ static void init_flash_blend_states(void) {
   /* 5: lighten -> max(P, D) */
   g_rd.bs_blend[5] = make_blend_state(
     D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX,
-    D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX);
+    D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
   /* 6: darken -> min(P, D) */
   g_rd.bs_blend[6] = make_blend_state(
     D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MIN,
-    D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MIN);
+    D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
   /* 7: difference -> P*(1-D) + D*(1-P) (zero-stall symmetric XOR approximation) */
   g_rd.bs_blend[7] = make_blend_state(
     D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_OP_ADD,
@@ -1191,6 +1191,15 @@ static void upload_rgba_texture(uint16_t tex_id, uint32_t w, uint32_t h, const u
   g_rd.textures[tex_id] = gt;
 }
 
+/* SWF DefineBitsJPEG3/JPEG4 stores premultiplied RGB in JPEG + separate zlib alpha.
+ * Unpremultiply back to straight RGBA8 so flash.hlsl CXFORM + premul output matches DefineBitsLossless2. */
+static inline uint8_t cf_unpremul_u8(uint8_t c, uint8_t a) {
+  if (a == 0u) return 0u;
+  if (a == 255u) return c;
+  uint32_t v = ((uint32_t)c * 255u + ((uint32_t)a >> 1u)) / (uint32_t)a;
+  return (v > 255u) ? 255u : (uint8_t)v;
+}
+
 static void upload_jpeg_texture(uint16_t tex_id, const uint8_t *jpeg, uint32_t jpeg_len,
                                 const uint8_t *alpha, uint32_t alpha_len) {
   if (!g_rd.wic || !jpeg || jpeg_len == 0) return;
@@ -1211,15 +1220,20 @@ static void upload_jpeg_texture(uint16_t tex_id, const uint8_t *jpeg, uint32_t j
                                             WICBitmapPaletteTypeCustom))) goto cleanup;
   UINT w = 0, h = 0;
   IWICFormatConverter_GetSize(conv, &w, &h);
-  if (w > 0 && h > 0 && w <= 4096 && h <= 4096) {
-    size_t sz = (size_t)w * (size_t)h * 4u;
+  if (w > 0 && h > 0 && w <= 8192u && h <= 8192u && (uint64_t)w * (uint64_t)h <= 16777216ull) {
+    size_t count = (size_t)w * (size_t)h;
+    size_t sz = count * 4u;
     uint8_t *rgba = (uint8_t *)malloc(sz);
     if (rgba) {
       if (SUCCEEDED(IWICFormatConverter_CopyPixels(conv, NULL, w * 4u, (UINT)sz, rgba))) {
-        if (alpha && alpha_len >= (uint32_t)(w * h)) {
-          size_t count = (size_t)w * (size_t)h;
+        if (alpha && alpha_len > 0u) {
           for (size_t i = 0; i < count; i++) {
-            rgba[i * 4u + 3u] = alpha[i];
+            uint8_t a = (i < (size_t)alpha_len) ? alpha[i] : 0u;
+            size_t p = i * 4u;
+            rgba[p + 0u] = cf_unpremul_u8(rgba[p + 0u], a);
+            rgba[p + 1u] = cf_unpremul_u8(rgba[p + 1u], a);
+            rgba[p + 2u] = cf_unpremul_u8(rgba[p + 2u], a);
+            rgba[p + 3u] = a;
           }
         }
         upload_rgba_texture(tex_id, w, h, rgba);
@@ -1304,6 +1318,7 @@ typedef struct {
   uint8_t composite_blend;
   bool    captured_blend;
   bool    has_drawn;
+  bool    blend_changed_after_draw;
 } CfFilterStackFrame;
 
 static void run_blur_pass(int src_idx, int dst_idx, float step_x, float step_y, float radius) {
@@ -2127,7 +2142,9 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       uint16_t th = rd_u16(&r);
       uint32_t blen = rd_u32(&r);
       if (!rd_has(&r, blen)) break;
-      upload_rgba_texture(tid, tw, th, r.p + r.pos);
+      if ((size_t)blen >= (size_t)tw * (size_t)th * 4u) {
+        upload_rgba_texture(tid, tw, th, r.p + r.pos);
+      }
       r.pos += blen;
     } else if (op == 3u) { /* CMD_UPLOAD_TEX_JPEG */
       uint16_t tid = rd_u16(&r);
@@ -2217,7 +2234,12 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       for (int k = 0; k < 4; k++) cxa[k] = rd_f32(&r);
 
       if (filt_depth > 0u && filt_overflow == 0u) {
-        filt_stack[filt_depth - 1u].has_drawn = true;
+        CfFilterStackFrame *top = &filt_stack[filt_depth - 1u];
+        if (top->blend_changed_after_draw) {
+          top->composite_blend = top->saved_blend;
+          top->captured_blend = false;
+        }
+        top->has_drawn = true;
       }
 
       GpuShape *sh = g_rd.shapes[cid];
@@ -2326,23 +2348,36 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
     } else if (op == 9u) { /* CMD_SET_BLEND */
       uint8_t mode = rd_u8(&r);
       if (mode > 14u) mode = 0u;
-      if (filt_depth > 0u && filt_overflow == 0u &&
-          !filt_stack[filt_depth - 1u].has_drawn &&
-          !filt_stack[filt_depth - 1u].captured_blend) {
-        /* Node's own BlendMode applies when compositing the filtered RT onto parent */
-        filt_stack[filt_depth - 1u].composite_blend = mode;
-        filt_stack[filt_depth - 1u].captured_blend = true;
+      if (filt_depth > 0u && filt_overflow == 0u) {
+        CfFilterStackFrame *top = &filt_stack[filt_depth - 1u];
+        if (!top->has_drawn && !top->captured_blend) {
+          /* Node's own BlendMode applies when compositing the filtered RT onto parent */
+          top->composite_blend = mode;
+          top->captured_blend = true;
+        } else {
+          cur_blend = mode;
+          if (top->has_drawn) top->blend_changed_after_draw = true;
+        }
       } else {
         cur_blend = mode;
       }
     } else if (op == 10u) { /* CMD_FILTER_BEGIN */
       (void)rd_u8(&r); /* filterCount */
       if (filt_overflow == 0u && filt_depth < CF_FILTER_MAX_DEPTH && ensure_filter_level(filt_depth)) {
+        if (filt_depth > 0u) {
+          CfFilterStackFrame *ptop = &filt_stack[filt_depth - 1u];
+          if (ptop->blend_changed_after_draw) {
+            ptop->composite_blend = ptop->saved_blend;
+            ptop->captured_blend = false;
+          }
+          ptop->has_drawn = true;
+        }
         CfFilterStackFrame *fr = &filt_stack[filt_depth];
         fr->saved_blend = cur_blend;
         fr->composite_blend = cur_blend;
         fr->captured_blend = false;
         fr->has_drawn = false;
+        fr->blend_changed_after_draw = false;
         cur_blend = 0u; /* draw node into blank offscreen RT using normal blend */
         cur_rtv = g_rd.filt_msaa_rtv[filt_depth];
         filt_depth++;
@@ -2419,6 +2454,9 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       } else if (filt_depth > 0u) {
         uint32_t lvl = --filt_depth;
         CfFilterStackFrame fe = filt_stack[lvl];
+        if (fe.blend_changed_after_draw) {
+          fe.composite_blend = fe.saved_blend;
+        }
         ID3D11RenderTargetView *parent_rtv = (filt_depth == 0u)
           ? g_rd.msaa_rtv : g_rd.filt_msaa_rtv[filt_depth - 1u];
 
@@ -2427,9 +2465,7 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
 
         /* Restore parent RT + letterboxed stage viewport + 2D pipeline state */
         cur_rtv = parent_rtv;
-        if (!fe.captured_blend) {
-          cur_blend = fe.saved_blend;
-        }
+        cur_blend = fe.saved_blend;
         ID3D11DeviceContext_OMSetRenderTargets(g_rd.ctx, 1, &cur_rtv, g_rd.msaa_dsv);
         ID3D11DeviceContext_RSSetViewports(g_rd.ctx, 1, &vp);
         ID3D11DeviceContext_RSSetState(g_rd.ctx, g_rd.rs_nocull);
