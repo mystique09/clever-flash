@@ -1601,6 +1601,20 @@ fun vmMathCall(heap: &mut VmHeap, name: &String, args: &Buf<U64>, swfVer: U8): U
 // 8. Shared XML / E4X & RegExp Helpers (AVM1 + AVM2)
 // ============================================================================
 
+// Non-recursive XML/XMLList string conversion shared by `vmValToStrEx` and `vmToF64`.
+fun vmXmlObjToStr(heap: &VmHeap, oid: U32, kind: U8, swfVer: U8): String {
+  val h = heap.objs[oid.toU64()].nativeHandle
+  if (kind == OBJ_XML) {
+    if (h == NO_HANDLE || h == XML_NO_NODE || heap.xmlStoreBuf.len == 0u64) { return "" }
+    return if (swfVer >= 9u8) { xmlToString(heap.xmlStoreBuf[0u64], h) } else { xmlToXmlString(heap.xmlStoreBuf[0u64], h) }
+  }
+  if (kind == OBJ_XMLLIST) {
+    if (h == NO_HANDLE || h.toU64() >= heap.xmlLists.len || heap.xmlStoreBuf.len == 0u64) { return "" }
+    return xmlListToString(heap.xmlStoreBuf[0u64], heap.xmlLists[h.toU64()])
+  }
+  ""
+}
+
 // Extended string conversion that formats `OBJ_XML` and `OBJ_XMLLIST` via the
 // live flat-arena `VmXmlStore` (without modifying `coerce.clvr`).
 fun vmValToStrEx(heap: &VmHeap, v: U64, swfVer: U8): String {
@@ -1608,14 +1622,8 @@ fun vmValToStrEx(heap: &VmHeap, v: U64, swfVer: U8): String {
     val oid = valPayloadU32(v)
     if (vmObjValid(heap, oid)) {
       val kind = heap.objs[oid.toU64()].classKind
-      val h = heap.objs[oid.toU64()].nativeHandle
-      if (kind == OBJ_XML) {
-        if (h == NO_HANDLE || h == XML_NO_NODE || heap.xmlStoreBuf.len == 0u64) { return "" }
-        return if (swfVer >= 9u8) { xmlToString(heap.xmlStoreBuf[0u64], h) } else { xmlToXmlString(heap.xmlStoreBuf[0u64], h) }
-      }
-      if (kind == OBJ_XMLLIST) {
-        if (h == NO_HANDLE || h.toU64() >= heap.xmlLists.len || heap.xmlStoreBuf.len == 0u64) { return "" }
-        return xmlListToString(heap.xmlStoreBuf[0u64], heap.xmlLists[h.toU64()])
+      if (kind == OBJ_XML || kind == OBJ_XMLLIST) {
+        return vmXmlObjToStr(heap, oid, kind, swfVer)
       }
     }
   }
