@@ -737,10 +737,50 @@ private fun avm2HasScriptTrait(vm: &Avm2Vm, abcIdx: U32, rmn: &Avm2ResolvedMn): 
   false
 }
 
+private fun avm2FindGlobalPkgKey(vm: &Avm2Vm, abcIdx: U32, rmn: &Avm2ResolvedMn): U32 {
+  if (rmn.name.utf8.len == 0u64) { return NO_STR }
+  if (rmn.ns.utf8.len > 0u64) {
+    if (!avm2IsPrivNs(rmn.ns)) {
+      var sb = stringBuilder()
+      sb.add(rmn.ns)
+      sb.add("::")
+      sb.add(rmn.name)
+      val qStr = sb.build()
+      val qKey = vmFindStr(vm.heap, qStr)
+      if (qKey != NO_STR && vmHasPropOwn(vm.heap, vm.globalObj, qKey, false)) {
+        return qKey
+      }
+    }
+    return NO_STR
+  }
+  if (!rmn.isRuntime && rmn.mnIdx > 0u32 && abcIdx.toU64() < vm.abcs.len) {
+    val au = abcIdx.toU64()
+    val nCnt = abcMultinameNsCount(vm.abcs[au], rmn.mnIdx)
+    for (ni in 0u32 until nCnt) {
+      val candNs = abcMultinameNsAt(vm.abcs[au], rmn.mnIdx, ni)
+      if (candNs.utf8.len > 0u64 && !avm2IsPrivNs(candNs)) {
+        var sb = stringBuilder()
+        sb.add(candNs)
+        sb.add("::")
+        sb.add(rmn.name)
+        val qStr = sb.build()
+        val qKey = vmFindStr(vm.heap, qStr)
+        if (qKey != NO_STR && vmHasPropOwn(vm.heap, vm.globalObj, qKey, false)) {
+          return qKey
+        }
+      }
+    }
+  }
+  NO_STR
+}
+
 private fun avm2DiagGlobalHasSymbol(vm: &Avm2Vm, abcIdx: U32, rmn: &Avm2ResolvedMn): Bool {
   if (rmn.name.utf8.len == 0u64) { return true }
-  val gKey = vmFindStr(vm.heap, rmn.name)
-  if (gKey != NO_STR && vmHasPropOwn(vm.heap, vm.globalObj, gKey, false)) { return true }
+  if (avm2FindGlobalPkgKey(vm, abcIdx, rmn) != NO_STR) { return true }
+  if (avm2CanMatchPublicOrBuiltin(vm, abcIdx, rmn)) {
+    val gKey = vmFindStr(vm.heap, rmn.name)
+    if (gKey != NO_STR && vmHasPropOwn(vm.heap, vm.globalObj, gKey, false)) { return true }
+  }
   if (avm2FindClassByNsOrShort(vm, rmn.ns, rmn.name) >= 0i32) { return true }
   if (avm2HasScriptTrait(vm, abcIdx, rmn)) { return true }
   false
@@ -2366,6 +2406,10 @@ fun avm2GetProp(
     if (cIdx >= 0i32) {
       return valObj(vm.classes[cIdx.truncU32().toU64()].classObjId)
     }
+    val pkgKey = avm2FindGlobalPkgKey(vm, abcIdx, rmn)
+    if (pkgKey != NO_STR) {
+      return vmGetPropOwn(vm.heap, vm.globalObj, pkgKey, false)
+    }
     if (pubOrBuiltin && vmHasPropOwn(vm.heap, vm.globalObj, gKey, false)) {
       return vmGetPropOwn(vm.heap, vm.globalObj, gKey, false)
     }
@@ -2373,6 +2417,10 @@ fun avm2GetProp(
       val cIdxAfter = avm2ResolveMultinameClass(vm, swfBody, abcIdx, rmn.mnIdx, rmn.ns, rmn.name, depth - 1u32)
       if (cIdxAfter >= 0i32) {
         return valObj(vm.classes[cIdxAfter.truncU32().toU64()].classObjId)
+      }
+      val pkgKeyAfter = avm2FindGlobalPkgKey(vm, abcIdx, rmn)
+      if (pkgKeyAfter != NO_STR) {
+        return vmGetPropOwn(vm.heap, vm.globalObj, pkgKeyAfter, false)
       }
       if (vmHasPropOwn(vm.heap, vm.globalObj, gKey, false)) {
         return vmGetPropOwn(vm.heap, vm.globalObj, gKey, false)
@@ -2803,6 +2851,19 @@ fun avm2CallProperty(
         }
         return avm2CallValue(vm, swfBody, sgFn, receiver, args, depth - 1u32)
       }
+    }
+    val pkgKey = avm2FindGlobalPkgKey(vm, abcIdx, rmn)
+    if (pkgKey != NO_STR) {
+      val fnVal = vmGetPropOwn(vm.heap, vm.globalObj, pkgKey, false)
+      if (!avm2DiagIsCallable(vm, fnVal)) {
+        if (avm2InTryBlock(vm)) {
+          avm2ThrowTypeError(vm, "Error #1006: value is not a function.")
+        } else if (vmDiagEnabled(vm.heap)) {
+          avm2DiagWarnCallUndef(vm, rmn, receiver)
+        }
+        return valUndefined()
+      }
+      return avm2CallValue(vm, swfBody, fnVal, valObj(vm.globalObj), args, depth - 1u32)
     }
     val gKey = vmIntern(vm.heap, rmn.name)
     if (pubOrBuiltin && vmHasPropOwn(vm.heap, vm.globalObj, gKey, false)) {
@@ -5429,7 +5490,8 @@ private fun avm2IcCallPropMiss(
         val nm = abcMultinameName(vm.abcs[au], mnIdx)
         val rmn = Avm2ResolvedMn(ns, nm, false, valUndefined(), mnIdx, false)
         // Global `getTimer()` fast IC!
-        if (oid == vm.globalObj && avm2StrEqLit(rmn.name, b"getTimer") && avm2CanMatchPublicOrBuiltin(vm, abcIdx, rmn)) {
+        if (oid == vm.globalObj && avm2StrEqLit(rmn.name, b"getTimer") &&
+            (avm2CanMatchPublicOrBuiltin(vm, abcIdx, rmn) || avm2StrEqLit(rmn.ns, b"flash.utils") || avm2FindGlobalPkgKey(vm, abcIdx, rmn) != NO_STR)) {
           vm.icTable[icSlot.truncU32().toU64()] = Avm2IcEntry(IC_CALL_GLOBAL_NATIVE, false, -1i32, NO_STR, 0u32, 0u32, -1i32, NFN_GET_TIMER)
           vm.stkSlab.truncate(objPos)
           return avm2ReadGetTimer(vm)
@@ -5584,8 +5646,15 @@ private fun avm2IcLexMiss(
                 if (valTag(gv) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(gv)) &&
                     vm.heap.objs[valPayloadU32(gv).toU64()].classKind == OBJ_CLASS) {
                   vm.icTable[icU] = Avm2IcEntry(IC_LEX_GLOBAL_CLASS, loc0IsCls, loc0ClsIdx, NO_STR, outerScopes.len.truncU32(), loc0GuardLen, definingClassIdx, valPayloadU32(gv))
-                } else if (valTag(gv) != VAL_TAG_UNDEF && avm2CanMatchPublicOrBuiltin(vm, abcIdx, rmn)) {
-                  val gk = vmFindStr(vm.heap, rmn.name)
+                } else if (valTag(gv) != VAL_TAG_UNDEF) {
+                  val pkgKey = avm2FindGlobalPkgKey(vm, abcIdx, rmn)
+                  val gk = if (pkgKey != NO_STR) {
+                    pkgKey
+                  } else if (avm2CanMatchPublicOrBuiltin(vm, abcIdx, rmn)) {
+                    vmFindStr(vm.heap, rmn.name)
+                  } else {
+                    NO_STR
+                  }
                   if (gk != NO_STR) {
                     val pIdx = avm2FindOwnPropIdxFast(vm, vm.globalObj, gk)
                     if (pIdx < vm.heap.objs[vm.globalObj.toU64()].props.len) {
@@ -10240,4 +10309,171 @@ fun avm2BuildDemoAbc(): Bytes {
   var bytes = Bytes.withCapacity(out.len)
   for (i in 0u64 until out.len) { bytes.push(out[i]) }
   bytes
+}
+
+// Self-contained ABC 46.16 unit test verifying package-qualified global functions:
+//   1. `getlex QName("flash.utils", "getTimer"); getglobalscope; call 0` (cold miss + IC_LEX_GLOBAL_SLOT hit)
+//   2. `findpropstrict QName("flash.utils", "getTimer"); callproperty QName("flash.utils", "getTimer") 0` (cold + IC_CALL_GLOBAL_NATIVE hit)
+//   3. `getlex Multiname("getTimer", ["other.pkg", "flash.utils"]); getglobalscope; call 0` (multi-ns fallback)
+//   4. `try { getlex QName("other.pkg", "getTimer") } catch (e) { ... }` throws ReferenceError #1065 (bare global does not mask wrong pkg)
+fun avm2TestPkgQualifiedGetTimer(elapsedMs: U16): Bool {
+  var out = Buf<U8>()
+  // ABC version 46.16
+  out.push(16u8); out.push(0u8); out.push(46u8); out.push(0u8)
+  // ints(0), uints(0), doubles(0)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+  // strings (1..7): "" "flash.utils" "other.pkg" "Object" "PkgTimerTest" "getTimer" "run"
+  abcEmitU30(out, 8u32)
+  abcEmitStr(out, "")             // 1
+  abcEmitStr(out, "flash.utils")  // 2
+  abcEmitStr(out, "other.pkg")    // 3
+  abcEmitStr(out, "Object")       // 4
+  abcEmitStr(out, "PkgTimerTest") // 5
+  abcEmitStr(out, "getTimer")     // 6
+  abcEmitStr(out, "run")          // 7
+  // namespaces (1..3): Package(""), Package("flash.utils"), Package("other.pkg")
+  abcEmitU30(out, 4u32)
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 1u32) // 1
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 2u32) // 2
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 3u32) // 3
+  // ns_sets (1): [ns 3 ("other.pkg"), ns 2 ("flash.utils")]
+  abcEmitU30(out, 2u32)
+  abcEmitU30(out, 2u32); abcEmitU30(out, 3u32); abcEmitU30(out, 2u32)
+  // multinames (1..6)
+  abcEmitU30(out, 7u32)
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 5u32)     // 1 PkgTimerTest
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 4u32)     // 2 Object
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 2u32); abcEmitU30(out, 6u32)     // 3 flash.utils::getTimer
+  out.push(ABC_CONST_MULTINAME); abcEmitU30(out, 6u32); abcEmitU30(out, 1u32) // 4 {other.pkg,flash.utils}::getTimer
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 3u32); abcEmitU30(out, 6u32)     // 5 other.pkg::getTimer
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 7u32)     // 6 run
+  // methods (4): 0=sinit, 1=cinit, 2=iinit, 3=run
+  abcEmitU30(out, 4u32)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); out.push(0u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); out.push(0u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 5u32); out.push(0u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 7u32); out.push(0u8)
+  // metadata (0)
+  abcEmitU30(out, 0u32)
+  // instances (1): sealed PkgTimerTest extends Object
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, 1u32) // nameIdx = PkgTimerTest
+  abcEmitU30(out, 2u32) // superNameIdx = Object
+  out.push(ABC_CLASS_SEALED)
+  abcEmitU30(out, 0u32) // 0 interfaces
+  abcEmitU30(out, 2u32) // iinit = method 2
+  abcEmitU30(out, 1u32) // 1 trait: method run = method 3
+  abcEmitU30(out, 6u32); out.push(ABC_TRAIT_METHOD); abcEmitU30(out, 0u32); abcEmitU30(out, 3u32)
+  // classes (1)
+  abcEmitU30(out, 1u32) // cinit = method 1
+  abcEmitU30(out, 0u32) // 0 static traits
+  // scripts (1)
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, 0u32) // init = method 0
+  abcEmitU30(out, 1u32) // 1 trait: class PkgTimerTest
+  abcEmitU30(out, 1u32); out.push(ABC_TRAIT_CLASS); abcEmitU30(out, 1u32); abcEmitU30(out, 0u32)
+  // method bodies (4)
+  abcEmitU30(out, 4u32)
+  // Body 0: sinit -> define class PkgTimerTest
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8); b0.push(0x65u8); b0.push(0u8)
+  b0.push(0x60u8); abcEmitU30(b0, 2u32); b0.push(0x30u8)
+  b0.push(0x60u8); abcEmitU30(b0, 2u32)
+  b0.push(0x58u8); abcEmitU30(b0, 0u32)
+  b0.push(0x1Du8)
+  b0.push(0x68u8); abcEmitU30(b0, 1u32)
+  b0.push(0x47u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 4u32); abcEmitU30(out, 1u32); abcEmitU30(out, 1u32); abcEmitU30(out, 3u32)
+  abcEmitU30(out, b0.len.truncU32()); for (i in 0u64 until b0.len) { out.push(b0[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+  // Body 1: cinit
+  var b1 = Buf<U8>()
+  b1.push(0xD0u8); b1.push(0x30u8); b1.push(0x47u8)
+  abcEmitU30(out, 1u32); abcEmitU30(out, 2u32); abcEmitU30(out, 1u32); abcEmitU30(out, 2u32); abcEmitU30(out, 3u32)
+  abcEmitU30(out, b1.len.truncU32()); for (i in 0u64 until b1.len) { out.push(b1[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+  // Body 2: iinit -> constructsuper 0; returnvoid
+  var b2 = Buf<U8>()
+  b2.push(0xD0u8); b2.push(0x30u8); b2.push(0xD0u8); b2.push(0x49u8); abcEmitU30(b2, 0u32); b2.push(0x47u8)
+  abcEmitU30(out, 2u32); abcEmitU30(out, 2u32); abcEmitU30(out, 1u32); abcEmitU30(out, 2u32); abcEmitU30(out, 3u32)
+  abcEmitU30(out, b2.len.truncU32()); for (i in 0u64 until b2.len) { out.push(b2[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+  // Body 3: run() — 2 loop iterations (cold miss + hot IC) of all 3 getTimer paths + negative try/catch
+  var b3 = Buf<U8>()
+  b3.push(0xD0u8); b3.push(0x30u8)             // getlocal_0; pushscope
+  b3.push(0x24u8); b3.push(0u8); b3.push(0xD5u8) // local1 (i) = 0
+  b3.push(0x24u8); b3.push(0u8); b3.push(0xD6u8) // local2 (sum) = 0
+  b3.push(0x24u8); b3.push(0u8); b3.push(0xD7u8) // local3 (caught) = 0
+  val lblLoop = b3.len
+  // (a) getlex QName("flash.utils", "getTimer"); getglobalscope; call 0
+  b3.push(0xD2u8) // getlocal_2
+  b3.push(0x60u8); abcEmitU30(b3, 3u32); b3.push(0x64u8); b3.push(0x41u8); abcEmitU30(b3, 0u32)
+  b3.push(0xC5u8); b3.push(0xD6u8) // add_i; setlocal_2
+  // (b) findpropstrict QName("flash.utils", "getTimer"); callproperty QName("flash.utils", "getTimer") 0
+  b3.push(0xD2u8)
+  b3.push(0x5Du8); abcEmitU30(b3, 3u32); b3.push(0x46u8); abcEmitU30(b3, 3u32); abcEmitU30(b3, 0u32)
+  b3.push(0xC5u8); b3.push(0xD6u8)
+  // (c) getlex Multiname("getTimer", ["other.pkg", "flash.utils"]); getglobalscope; call 0
+  b3.push(0xD2u8)
+  b3.push(0x60u8); abcEmitU30(b3, 4u32); b3.push(0x64u8); b3.push(0x41u8); abcEmitU30(b3, 0u32)
+  b3.push(0xC5u8); b3.push(0xD6u8)
+  // inclocal_i 1; if (local1 < 2) jump lblLoop
+  b3.push(0xC2u8); abcEmitU30(b3, 1u32)
+  b3.push(0xD1u8); b3.push(0x24u8); b3.push(2u8)
+  b3.push(0x15u8); val jmpLoopPatch = b3.len; abcEmitS24(b3, 0i32)
+  abcPatchS24(b3, jmpLoopPatch, (lblLoop.truncI64() - (jmpLoopPatch + 3u64).truncI64()).truncI32())
+  // (d) try { getlex QName("other.pkg", "getTimer") } catch (*) { local3 = 1 }
+  val tryFrom = b3.len
+  b3.push(0x60u8); abcEmitU30(b3, 5u32); b3.push(0x29u8)
+  val tryTo = b3.len
+  b3.push(0x10u8); val jmpAfterCatch = b3.len; abcEmitS24(b3, 0i32)
+  val catchTgt = b3.len
+  b3.push(0x29u8); b3.push(0x24u8); b3.push(1u8); b3.push(0xD7u8) // pop; pushbyte 1; setlocal_3
+  val lblAfterCatch = b3.len
+  abcPatchS24(b3, jmpAfterCatch, (lblAfterCatch - (jmpAfterCatch + 3u64)).truncI32())
+  // if (local3 == 1) return local2 else return -1
+  b3.push(0xD3u8); b3.push(0x24u8); b3.push(1u8); b3.push(0x14u8) // ifne -> fail
+  val jmpFail = b3.len; abcEmitS24(b3, 0i32)
+  b3.push(0xD2u8); b3.push(0x48u8) // returnvalue local2
+  val lblFail = b3.len
+  abcPatchS24(b3, jmpFail, (lblFail - (jmpFail + 3u64)).truncI32())
+  b3.push(0x24u8); b3.push(0xFFu8); b3.push(0x48u8) // returnvalue -1
+
+  abcEmitU30(out, 3u32); abcEmitU30(out, 6u32); abcEmitU30(out, 4u32); abcEmitU30(out, 2u32); abcEmitU30(out, 4u32)
+  abcEmitU30(out, b3.len.truncU32()); for (i in 0u64 until b3.len) { out.push(b3[i]) }
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, tryFrom.truncU32())
+  abcEmitU30(out, tryTo.truncU32())
+  abcEmitU30(out, catchTgt.truncU32())
+  abcEmitU30(out, 0u32)
+  abcEmitU30(out, 0u32)
+  abcEmitU30(out, 0u32)
+
+  var abcBytes = Bytes.withCapacity(out.len)
+  for (i in 0u64 until out.len) { abcBytes.push(out[i]) }
+  val parsed = abcParseBytes(abcBytes)
+  val abc = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> { return false }
+  }
+  var vm = avm2VmNew()
+  vm = vm.copy(heap = vm.heap.share(), elapsedMs = elapsedMs.toU32())
+  // Verify package-qualified keys are registered on vm.globalObj across flash.utils / flash.net / flash.system
+  val kDef = vmFindStr(vm.heap, "flash.utils::getDefinitionByName")
+  val kNav = vmFindStr(vm.heap, "flash.net::navigateToURL")
+  val kFsc = vmFindStr(vm.heap, "flash.system::fscommand")
+  if (kDef == NO_STR || !vmHasPropOwn(vm.heap, vm.globalObj, kDef, false)) { return false }
+  if (kNav == NO_STR || !vmHasPropOwn(vm.heap, vm.globalObj, kNav, false)) { return false }
+  if (kFsc == NO_STR || !vmHasPropOwn(vm.heap, vm.globalObj, kFsc, false)) { return false }
+  val abcIdx = avm2LoadAbc(vm, abc, -1i32)
+  avm2RunScript(vm, abcBytes, abcIdx, 0u32, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException) { return false }
+  val clsVal = avm2ResolveDefinition(vm, abcBytes, "PkgTimerTest", AVM2_MAX_CALL_DEPTH)
+  if (valTag(clsVal) != VAL_TAG_OBJ) { return false }
+  val instVal = avm2Construct(vm, abcBytes, clsVal, Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException || valTag(instVal) != VAL_TAG_OBJ) { return false }
+  val runRmn = Avm2ResolvedMn("", "run", false, valUndefined(), 0u32, false)
+  val res = avm2CallProperty(vm, abcBytes, instVal, abcIdx, runRmn, Buf<U64>(), false, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException) { return false }
+  vmToInt32(vm.heap, res) == (elapsedMs.toU32() * 6u32).truncI32()
 }
