@@ -140,17 +140,26 @@ fun abcReadS24(b: &Bytes, cur: &mut AbcCursor): I32 {
 
 // Variable-length 1..5 byte LEB128 unsigned 32-bit integer (Adobe Tamarin / AVM2).
 fun abcReadU32(b: &Bytes, cur: &mut AbcCursor): U32 {
-  var result = 0u32
   val lim = if (cur.end <= b.len) { cur.end } else { b.len }
-  for (i in 0u32 until 5u32) {
-    if (cur.pos >= lim) { break }
-    val byte = b[cur.pos]
-    cur = AbcCursor(cur.pos + 1u64, cur.end)
+  val p0 = cur.pos
+  if (p0 >= lim) { return 0u32 }
+  val b0 = b[p0]
+  if ((b0 & 0x80u8) == 0u8) {
+    cur = AbcCursor(p0 + 1u64, cur.end)
+    return b0.toU32()
+  }
+  var p = p0 + 1u64
+  var result = (b0 & 0x7Fu8).toU32()
+  for (i in 1u32 until 5u32) {
+    if (p >= lim) { break }
+    val byte = b[p]
+    p = p + 1u64
     val shift = i * 7u32
     val chunk = if (i == 4u32) { (byte & 0x0Fu8).toU32() } else { (byte & 0x7Fu8).toU32() }
     result = result | (chunk << shift)
     if ((byte & 0x80u8) == 0u8) { break }
   }
+  cur = AbcCursor(p, cur.end)
   result
 }
 
@@ -196,71 +205,64 @@ fun abcReadF64(b: &Bytes, cur: &mut AbcCursor): F64 {
   F64.fromBits(lo | (hi << 32u64))
 }
 
-// Checked internal readers used by `parseAbcFile` so truncation is never silent.
-private fun abcReadU8Checked(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<U8, String> {
-  if (cur.pos >= cur.end || cur.pos >= b.len) {
-    return Err("ABC unexpected EOF reading u8 in $ctx at offset ${cur.pos}")
-  }
-  Ok(abcReadU8(b, cur))
+// Zero-allocation fast scalar readers for `parseAbcFile` (avoids `Result` / `String` / `AbcCursor`
+// allocation per integer while preserving exact EOF truncation checking via `err`).
+private fun abcFastU8(b: &Bytes, pos: &mut U64, lim: U64, err: &mut Bool): U8 {
+  if (pos >= lim) { err = true; return 0u8 }
+  val v = b[pos]
+  pos = pos + 1u64
+  v
 }
 
-private fun abcReadU16Checked(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<U16, String> {
-  if (abcCursorRem(cur) < 2u64) {
-    return Err("ABC unexpected EOF reading u16 in $ctx at offset ${cur.pos}")
-  }
-  Ok(abcReadU16(b, cur))
+private fun abcFastU16(b: &Bytes, pos: &mut U64, lim: U64, err: &mut Bool): U16 {
+  if (pos > lim || lim - pos < 2u64) { err = true; return 0u16 }
+  val v = b[pos].toU16() | (b[pos + 1u64].toU16() << 8u16)
+  pos = pos + 2u64
+  v
 }
 
-private fun abcReadU32Checked(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<U32, String> {
-  val lim = if (cur.end <= b.len) { cur.end } else { b.len }
-  if (cur.pos >= lim) {
-    return Err("ABC unexpected EOF reading u30/u32 in $ctx at offset ${cur.pos}")
-  }
-  var result = 0u32
-  var finished = false
-  for (i in 0u32 until 5u32) {
-    if (cur.pos >= lim) {
-      return Err("ABC truncated variable-length int in $ctx at offset ${cur.pos}")
-    }
-    val byte = b[cur.pos]
-    cur = AbcCursor(cur.pos + 1u64, cur.end)
+private fun abcFastU30(b: &Bytes, pos: &mut U64, lim: U64, err: &mut Bool): U32 {
+  if (pos >= lim) { err = true; return 0u32 }
+  val b0 = b[pos]
+  pos = pos + 1u64
+  if ((b0 & 0x80u8) == 0u8) { return b0.toU32() }
+  var res = (b0 & 0x7Fu8).toU32()
+  for (i in 1u32 until 5u32) {
+    if (pos >= lim) { err = true; return 0u32 }
+    val byte = b[pos]
+    pos = pos + 1u64
     val shift = i * 7u32
     val chunk = if (i == 4u32) { (byte & 0x0Fu8).toU32() } else { (byte & 0x7Fu8).toU32() }
-    result = result | (chunk << shift)
-    if ((byte & 0x80u8) == 0u8 || i == 4u32) {
-      finished = true
-      break
-    }
+    res = res | (chunk << shift)
+    if ((byte & 0x80u8) == 0u8) { return res }
   }
-  if (!finished) {
-    return Err("ABC truncated variable-length int in $ctx at offset ${cur.pos}")
-  }
-  Ok(result)
+  res
 }
 
-private fun abcReadU30Checked(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<U32, String> =
-  abcReadU32Checked(b, cur, ctx)
-
-private fun abcReadS32Checked(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<I32, String> {
-  val r = abcReadU32Checked(b, cur, ctx)
-  when (r) {
-    is Ok -> Ok(r.value.truncI32())
-    is Err -> Err(r.error.share())
-  }
+private fun abcFastF32(b: &Bytes, pos: &mut U64, lim: U64, err: &mut Bool): F32 {
+  if (pos > lim || lim - pos < 4u64) { err = true; return F32.fromBits(0x7FC00000u32) }
+  val p = pos
+  val bits = b[p].toU32()
+           | (b[p + 1u64].toU32() << 8u32)
+           | (b[p + 2u64].toU32() << 16u32)
+           | (b[p + 3u64].toU32() << 24u32)
+  pos = p + 4u64
+  F32.fromBits(bits)
 }
 
-private fun abcReadF32Checked(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<F32, String> {
-  if (abcCursorRem(cur) < 4u64) {
-    return Err("ABC unexpected EOF reading f32 in $ctx at offset ${cur.pos}")
-  }
-  Ok(abcReadF32(b, cur))
-}
-
-private fun abcReadF64Checked(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<F64, String> {
-  if (abcCursorRem(cur) < 8u64) {
-    return Err("ABC unexpected EOF reading f64 in $ctx at offset ${cur.pos}")
-  }
-  Ok(abcReadF64(b, cur))
+private fun abcFastF64(b: &Bytes, pos: &mut U64, lim: U64, err: &mut Bool): F64 {
+  if (pos > lim || lim - pos < 8u64) { err = true; return F64.fromBits(VAL_CANON_NAN) }
+  val p = pos
+  val lo = b[p].toU64()
+         | (b[p + 1u64].toU64() << 8u64)
+         | (b[p + 2u64].toU64() << 16u64)
+         | (b[p + 3u64].toU64() << 24u64)
+  val hi = b[p + 4u64].toU64()
+         | (b[p + 5u64].toU64() << 8u64)
+         | (b[p + 6u64].toU64() << 16u64)
+         | (b[p + 7u64].toU64() << 24u64)
+  pos = p + 8u64
+  F64.fromBits(lo | (hi << 32u64))
 }
 
 // ---- 3. ABC Data Structures ------------------------------------------------
@@ -391,52 +393,65 @@ private fun isValidNamespaceKind(kind: U8): Bool =
   kind == ABC_CONST_EXPLICIT_NS ||
   kind == ABC_CONST_STATIC_PROT_NS
 
-private fun parseConstPool(b: &Bytes, cur: &mut AbcCursor, hasFloatPool: Bool): Result<AbcConstPool, String> {
+private fun parseConstPool(b: &Bytes, pos: &mut U64, lim: U64, hasFloatPool: Bool): Result<AbcConstPool, String> {
+  var err = false
+
   // 1) ints (index 0 = 0)
-  val intCntRes = abcReadU30Checked(b, cur, "cpool.int_count")
-  val intCnt = when (intCntRes) { is Ok -> intCntRes.value.toU64(); is Err -> return Err(intCntRes.error.share()) }
-  var ints = Buf<I32>()
+  val intCnt = abcFastU30(b, pos, lim, err).toU64()
+  if (err) { return Err("ABC unexpected EOF reading cpool.int_count at offset $pos") }
+  val intCap = if (intCnt > 1u64) {
+    val rem = if (lim > pos) { lim - pos } else { 0u64 }
+    if (intCnt - 1u64 > rem) {
+      return Err("ABC cpool.int_count ($intCnt) exceeds remaining bytes ($rem)")
+    }
+    intCnt
+  } else { 1u64 }
+  var ints = Buf<I32>.withCapacity(intCap)
   ints.push(0i32)
   if (intCnt > 1u64) {
-    if (intCnt - 1u64 > abcCursorRem(cur)) {
-      return Err("ABC cpool.int_count ($intCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-    }
     for (i in 1u64 until intCnt) {
-      val vRes = abcReadS32Checked(b, cur, "cpool.ints")
-      val v = when (vRes) { is Ok -> vRes.value; is Err -> return Err(vRes.error.share()) }
+      val v = abcFastU30(b, pos, lim, err).truncI32()
+      if (err) { return Err("ABC unexpected EOF reading cpool.ints at offset $pos") }
       ints.push(v)
     }
   }
 
   // 2) uints (index 0 = 0)
-  val uintCntRes = abcReadU30Checked(b, cur, "cpool.uint_count")
-  val uintCnt = when (uintCntRes) { is Ok -> uintCntRes.value.toU64(); is Err -> return Err(uintCntRes.error.share()) }
-  var uints = Buf<U32>()
+  val uintCnt = abcFastU30(b, pos, lim, err).toU64()
+  if (err) { return Err("ABC unexpected EOF reading cpool.uint_count at offset $pos") }
+  val uintCap = if (uintCnt > 1u64) {
+    val rem = if (lim > pos) { lim - pos } else { 0u64 }
+    if (uintCnt - 1u64 > rem) {
+      return Err("ABC cpool.uint_count ($uintCnt) exceeds remaining bytes ($rem)")
+    }
+    uintCnt
+  } else { 1u64 }
+  var uints = Buf<U32>.withCapacity(uintCap)
   uints.push(0u32)
   if (uintCnt > 1u64) {
-    if (uintCnt - 1u64 > abcCursorRem(cur)) {
-      return Err("ABC cpool.uint_count ($uintCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-    }
     for (i in 1u64 until uintCnt) {
-      val vRes = abcReadU32Checked(b, cur, "cpool.uints")
-      val v = when (vRes) { is Ok -> vRes.value; is Err -> return Err(vRes.error.share()) }
+      val v = abcFastU30(b, pos, lim, err)
+      if (err) { return Err("ABC unexpected EOF reading cpool.uints at offset $pos") }
       uints.push(v)
     }
   }
 
   // 3) doubles (index 0 = NaN)
-  val dblCntRes = abcReadU30Checked(b, cur, "cpool.double_count")
-  val dblCnt = when (dblCntRes) { is Ok -> dblCntRes.value.toU64(); is Err -> return Err(dblCntRes.error.share()) }
-  var doubles = Buf<F64>()
+  val dblCnt = abcFastU30(b, pos, lim, err).toU64()
+  if (err) { return Err("ABC unexpected EOF reading cpool.double_count at offset $pos") }
+  val dblCap = if (dblCnt > 1u64) {
+    val rem = if (lim > pos) { lim - pos } else { 0u64 }
+    if ((dblCnt - 1u64) * 8u64 > rem) {
+      return Err("ABC cpool.double_count ($dblCnt) exceeds remaining bytes ($rem)")
+    }
+    dblCnt
+  } else { 1u64 }
+  var doubles = Buf<F64>.withCapacity(dblCap)
   doubles.push(F64.fromBits(VAL_CANON_NAN))
   if (dblCnt > 1u64) {
-    val neededBytes = (dblCnt - 1u64) * 8u64
-    if (neededBytes > abcCursorRem(cur)) {
-      return Err("ABC cpool.double_count ($dblCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-    }
     for (i in 1u64 until dblCnt) {
-      val vRes = abcReadF64Checked(b, cur, "cpool.doubles")
-      val v = when (vRes) { is Ok -> vRes.value; is Err -> return Err(vRes.error.share()) }
+      val v = abcFastF64(b, pos, lim, err)
+      if (err) { return Err("ABC unexpected EOF reading cpool.doubles at offset $pos") }
       doubles.push(v)
     }
   }
@@ -445,85 +460,99 @@ private fun parseConstPool(b: &Bytes, cur: &mut AbcCursor, hasFloatPool: Bool): 
   var floats = Buf<F32>()
   floats.push(F32.fromBits(0x7FC00000u32))
   if (hasFloatPool) {
-    val fltCntRes = abcReadU30Checked(b, cur, "cpool.float_count")
-    val fltCnt = when (fltCntRes) { is Ok -> fltCntRes.value.toU64(); is Err -> return Err(fltCntRes.error.share()) }
+    val fltCnt = abcFastU30(b, pos, lim, err).toU64()
+    if (err) { return Err("ABC unexpected EOF reading cpool.float_count at offset $pos") }
     if (fltCnt > 1u64) {
-      val neededBytes = (fltCnt - 1u64) * 4u64
-      if (neededBytes > abcCursorRem(cur)) {
-        return Err("ABC cpool.float_count ($fltCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
+      val rem = if (lim > pos) { lim - pos } else { 0u64 }
+      if ((fltCnt - 1u64) * 4u64 > rem) {
+        return Err("ABC cpool.float_count ($fltCnt) exceeds remaining bytes ($rem)")
       }
       for (i in 1u64 until fltCnt) {
-        val vRes = abcReadF32Checked(b, cur, "cpool.floats")
-        val v = when (vRes) { is Ok -> vRes.value; is Err -> return Err(vRes.error.share()) }
+        val v = abcFastF32(b, pos, lim, err)
+        if (err) { return Err("ABC unexpected EOF reading cpool.floats at offset $pos") }
         floats.push(v)
       }
     }
   }
 
   // 4) strings (index 0 = "")
-  val strCntRes = abcReadU30Checked(b, cur, "cpool.string_count")
-  val strCnt = when (strCntRes) { is Ok -> strCntRes.value.toU64(); is Err -> return Err(strCntRes.error.share()) }
-  var strings = Buf<String>()
+  val strCnt = abcFastU30(b, pos, lim, err).toU64()
+  if (err) { return Err("ABC unexpected EOF reading cpool.string_count at offset $pos") }
+  val strCap = if (strCnt > 1u64) {
+    val rem = if (lim > pos) { lim - pos } else { 0u64 }
+    if (strCnt - 1u64 > rem) {
+      return Err("ABC cpool.string_count ($strCnt) exceeds remaining bytes ($rem)")
+    }
+    strCnt
+  } else { 1u64 }
+  var strings = Buf<String>.withCapacity(strCap)
   strings.push("")
   if (strCnt > 1u64) {
-    if (strCnt - 1u64 > abcCursorRem(cur)) {
-      return Err("ABC cpool.string_count ($strCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-    }
     for (i in 1u64 until strCnt) {
-      val slenRes = abcReadU30Checked(b, cur, "cpool.string_len")
-      val slen = when (slenRes) { is Ok -> slenRes.value.toU64(); is Err -> return Err(slenRes.error.share()) }
-      if (slen > abcCursorRem(cur)) {
-        return Err("ABC truncated string #$i (len=$slen, rem=${abcCursorRem(cur)})")
+      val slen = abcFastU30(b, pos, lim, err).toU64()
+      if (err) { return Err("ABC unexpected EOF reading cpool.string_len at offset $pos") }
+      val rem = if (lim > pos) { lim - pos } else { 0u64 }
+      if (slen > rem) {
+        return Err("ABC truncated string #$i (len=$slen, rem=$rem)")
       }
       if (slen == 0u64) {
         strings.push("")
       } else {
-        strings.push(fromUtf8Lossy(b.sub(cur.pos, slen)))
-        cur = AbcCursor(cur.pos + slen, cur.end)
+        strings.push(fromUtf8Lossy(b.sub(pos, slen)))
+        pos = pos + slen
       }
     }
   }
 
   // 5) namespaces (index 0 = public "")
-  val nsCntRes = abcReadU30Checked(b, cur, "cpool.ns_count")
-  val nsCnt = when (nsCntRes) { is Ok -> nsCntRes.value.toU64(); is Err -> return Err(nsCntRes.error.share()) }
-  var namespaces = Buf<AbcNamespace>()
+  val nsCnt = abcFastU30(b, pos, lim, err).toU64()
+  if (err) { return Err("ABC unexpected EOF reading cpool.ns_count at offset $pos") }
+  val nsCap = if (nsCnt > 1u64) {
+    val rem = if (lim > pos) { lim - pos } else { 0u64 }
+    if ((nsCnt - 1u64) * 2u64 > rem) {
+      return Err("ABC cpool.ns_count ($nsCnt) exceeds remaining bytes ($rem)")
+    }
+    nsCnt
+  } else { 1u64 }
+  var namespaces = Buf<AbcNamespace>.withCapacity(nsCap)
   namespaces.push(AbcNamespace(ABC_CONST_PACKAGE_NS, 0u32))
   if (nsCnt > 1u64) {
-    if ((nsCnt - 1u64) * 2u64 > abcCursorRem(cur)) {
-      return Err("ABC cpool.ns_count ($nsCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-    }
     for (i in 1u64 until nsCnt) {
-      val kRes = abcReadU8Checked(b, cur, "cpool.ns.kind")
-      val kind = when (kRes) { is Ok -> kRes.value; is Err -> return Err(kRes.error.share()) }
+      val kind = abcFastU8(b, pos, lim, err)
+      if (err) { return Err("ABC unexpected EOF reading cpool.ns.kind at offset $pos") }
       if (!isValidNamespaceKind(kind)) {
-        return Err("ABC invalid namespace kind $kind at ns #$i (offset ${cur.pos})")
+        return Err("ABC invalid namespace kind $kind at ns #$i (offset $pos)")
       }
-      val nRes = abcReadU30Checked(b, cur, "cpool.ns.name")
-      val nameIdx = when (nRes) { is Ok -> nRes.value; is Err -> return Err(nRes.error.share()) }
+      val nameIdx = abcFastU30(b, pos, lim, err)
+      if (err) { return Err("ABC unexpected EOF reading cpool.ns.name at offset $pos") }
       namespaces.push(AbcNamespace(kind, nameIdx))
     }
   }
 
   // 6) ns_sets (index 0 = empty)
-  val nsSetCntRes = abcReadU30Checked(b, cur, "cpool.ns_set_count")
-  val nsSetCnt = when (nsSetCntRes) { is Ok -> nsSetCntRes.value.toU64(); is Err -> return Err(nsSetCntRes.error.share()) }
-  var nsSets = Buf<Buf<U32>>()
+  val nsSetCnt = abcFastU30(b, pos, lim, err).toU64()
+  if (err) { return Err("ABC unexpected EOF reading cpool.ns_set_count at offset $pos") }
+  val nssCap = if (nsSetCnt > 1u64) {
+    val rem = if (lim > pos) { lim - pos } else { 0u64 }
+    if (nsSetCnt - 1u64 > rem) {
+      return Err("ABC cpool.ns_set_count ($nsSetCnt) exceeds remaining bytes ($rem)")
+    }
+    nsSetCnt
+  } else { 1u64 }
+  var nsSets = Buf<Buf<U32>>.withCapacity(nssCap)
   nsSets.push(Buf<U32>())
   if (nsSetCnt > 1u64) {
-    if (nsSetCnt - 1u64 > abcCursorRem(cur)) {
-      return Err("ABC cpool.ns_set_count ($nsSetCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-    }
     for (i in 1u64 until nsSetCnt) {
-      val cRes = abcReadU30Checked(b, cur, "cpool.ns_set.len")
-      val cnt = when (cRes) { is Ok -> cRes.value.toU64(); is Err -> return Err(cRes.error.share()) }
-      if (cnt > abcCursorRem(cur)) {
-        return Err("ABC ns_set #$i count ($cnt) exceeds remaining bytes (${abcCursorRem(cur)})")
+      val cnt = abcFastU30(b, pos, lim, err).toU64()
+      if (err) { return Err("ABC unexpected EOF reading cpool.ns_set.len at offset $pos") }
+      val rem = if (lim > pos) { lim - pos } else { 0u64 }
+      if (cnt > rem) {
+        return Err("ABC ns_set #$i count ($cnt) exceeds remaining bytes ($rem)")
       }
-      var items = Buf<U32>()
+      var items = Buf<U32>.withCapacity(cnt)
       for (j in 0u64 until cnt) {
-        val niRes = abcReadU30Checked(b, cur, "cpool.ns_set.item")
-        val ni = when (niRes) { is Ok -> niRes.value; is Err -> return Err(niRes.error.share()) }
+        val ni = abcFastU30(b, pos, lim, err)
+        if (err) { return Err("ABC unexpected EOF reading cpool.ns_set.item at offset $pos") }
         items.push(ni)
       }
       nsSets.push(items)
@@ -531,57 +560,59 @@ private fun parseConstPool(b: &Bytes, cur: &mut AbcCursor, hasFloatPool: Bool): 
   }
 
   // 7) multinames (index 0 = "*" / empty)
-  val mnCntRes = abcReadU30Checked(b, cur, "cpool.multiname_count")
-  val mnCnt = when (mnCntRes) { is Ok -> mnCntRes.value.toU64(); is Err -> return Err(mnCntRes.error.share()) }
-  var multinames = Buf<AbcMultiname>()
-  multinames.push(AbcMultiname(0u8, 0u32, 0u32, 0u32, Buf<U32>()))
-  if (mnCnt > 1u64) {
-    if (mnCnt - 1u64 > abcCursorRem(cur)) {
-      return Err("ABC cpool.multiname_count ($mnCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
+  val mnCnt = abcFastU30(b, pos, lim, err).toU64()
+  if (err) { return Err("ABC unexpected EOF reading cpool.multiname_count at offset $pos") }
+  val mnCap = if (mnCnt > 1u64) {
+    val rem = if (lim > pos) { lim - pos } else { 0u64 }
+    if (mnCnt - 1u64 > rem) {
+      return Err("ABC cpool.multiname_count ($mnCnt) exceeds remaining bytes ($rem)")
     }
+    mnCnt
+  } else { 1u64 }
+  var multinames = Buf<AbcMultiname>.withCapacity(mnCap)
+  val emptyU32 = Buf<U32>()
+  multinames.push(AbcMultiname(0u8, 0u32, 0u32, 0u32, emptyU32.share()))
+  if (mnCnt > 1u64) {
     for (i in 1u64 until mnCnt) {
-      val kRes = abcReadU8Checked(b, cur, "cpool.multiname.kind")
-      val kind = when (kRes) { is Ok -> kRes.value; is Err -> return Err(kRes.error.share()) }
+      val kind = abcFastU8(b, pos, lim, err)
+      if (err) { return Err("ABC unexpected EOF reading cpool.multiname.kind at offset $pos") }
       if (kind == ABC_CONST_QNAME || kind == ABC_CONST_QNAME_A) {
-        val nsRes = abcReadU30Checked(b, cur, "multiname.qname.ns")
-        val nsIdx = when (nsRes) { is Ok -> nsRes.value; is Err -> return Err(nsRes.error.share()) }
-        val nmRes = abcReadU30Checked(b, cur, "multiname.qname.name")
-        val nameIdx = when (nmRes) { is Ok -> nmRes.value; is Err -> return Err(nmRes.error.share()) }
-        multinames.push(AbcMultiname(kind, nsIdx, nameIdx, 0u32, Buf<U32>()))
-      } else if (kind == ABC_CONST_RTQNAME || kind == ABC_CONST_RTQNAME_A) {
-        val nmRes = abcReadU30Checked(b, cur, "multiname.rtqname.name")
-        val nameIdx = when (nmRes) { is Ok -> nmRes.value; is Err -> return Err(nmRes.error.share()) }
-        multinames.push(AbcMultiname(kind, 0u32, nameIdx, 0u32, Buf<U32>()))
-      } else if (kind == ABC_CONST_RTQNAME_L || kind == ABC_CONST_RTQNAME_LA) {
-        multinames.push(AbcMultiname(kind, 0u32, 0u32, 0u32, Buf<U32>()))
+        val nsIdx = abcFastU30(b, pos, lim, err)
+        val nameIdx = abcFastU30(b, pos, lim, err)
+        if (err) { return Err("ABC unexpected EOF reading multiname.qname at offset $pos") }
+        multinames.push(AbcMultiname(kind, nsIdx, nameIdx, 0u32, emptyU32.share()))
       } else if (kind == ABC_CONST_MULTINAME || kind == ABC_CONST_MULTINAME_A) {
-        val nmRes = abcReadU30Checked(b, cur, "multiname.name")
-        val nameIdx = when (nmRes) { is Ok -> nmRes.value; is Err -> return Err(nmRes.error.share()) }
-        val nssRes = abcReadU30Checked(b, cur, "multiname.ns_set")
-        val nsSetIdx = when (nssRes) { is Ok -> nssRes.value; is Err -> return Err(nssRes.error.share()) }
-        multinames.push(AbcMultiname(kind, 0u32, nameIdx, nsSetIdx, Buf<U32>()))
+        val nameIdx = abcFastU30(b, pos, lim, err)
+        val nsSetIdx = abcFastU30(b, pos, lim, err)
+        if (err) { return Err("ABC unexpected EOF reading multiname at offset $pos") }
+        multinames.push(AbcMultiname(kind, 0u32, nameIdx, nsSetIdx, emptyU32.share()))
       } else if (kind == ABC_CONST_MULTINAME_L || kind == ABC_CONST_MULTINAME_LA) {
-        val nssRes = abcReadU30Checked(b, cur, "multiname_l.ns_set")
-        val nsSetIdx = when (nssRes) { is Ok -> nssRes.value; is Err -> return Err(nssRes.error.share()) }
-        multinames.push(AbcMultiname(kind, 0u32, 0u32, nsSetIdx, Buf<U32>()))
+        val nsSetIdx = abcFastU30(b, pos, lim, err)
+        if (err) { return Err("ABC unexpected EOF reading multiname_l at offset $pos") }
+        multinames.push(AbcMultiname(kind, 0u32, 0u32, nsSetIdx, emptyU32.share()))
+      } else if (kind == ABC_CONST_RTQNAME || kind == ABC_CONST_RTQNAME_A) {
+        val nameIdx = abcFastU30(b, pos, lim, err)
+        if (err) { return Err("ABC unexpected EOF reading multiname.rtqname at offset $pos") }
+        multinames.push(AbcMultiname(kind, 0u32, nameIdx, 0u32, emptyU32.share()))
+      } else if (kind == ABC_CONST_RTQNAME_L || kind == ABC_CONST_RTQNAME_LA) {
+        multinames.push(AbcMultiname(kind, 0u32, 0u32, 0u32, emptyU32.share()))
       } else if (kind == ABC_CONST_TYPENAME) {
-        // Generic type instantiation (e.g. `Vector.<T>`): base multiname + param_count + params[]
-        val baseRes = abcReadU30Checked(b, cur, "multiname.typename.base")
-        val baseIdx = when (baseRes) { is Ok -> baseRes.value; is Err -> return Err(baseRes.error.share()) }
-        val pcRes = abcReadU30Checked(b, cur, "multiname.typename.param_count")
-        val pCnt = when (pcRes) { is Ok -> pcRes.value.toU64(); is Err -> return Err(pcRes.error.share()) }
-        if (pCnt > abcCursorRem(cur)) {
-          return Err("ABC TypeName #$i param count ($pCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
+        val baseIdx = abcFastU30(b, pos, lim, err)
+        val pCnt = abcFastU30(b, pos, lim, err).toU64()
+        if (err) { return Err("ABC unexpected EOF reading multiname.typename at offset $pos") }
+        val rem = if (lim > pos) { lim - pos } else { 0u64 }
+        if (pCnt > rem) {
+          return Err("ABC TypeName #$i param count ($pCnt) exceeds remaining bytes ($rem)")
         }
-        var tParams = Buf<U32>()
+        var tParams = Buf<U32>.withCapacity(pCnt)
         for (pi in 0u64 until pCnt) {
-          val tpRes = abcReadU30Checked(b, cur, "multiname.typename.param")
-          val tp = when (tpRes) { is Ok -> tpRes.value; is Err -> return Err(tpRes.error.share()) }
+          val tp = abcFastU30(b, pos, lim, err)
+          if (err) { return Err("ABC unexpected EOF reading multiname.typename.param at offset $pos") }
           tParams.push(tp)
         }
         multinames.push(AbcMultiname(kind, 0u32, baseIdx, 0u32, tParams))
       } else {
-        return Err("ABC invalid multiname kind $kind at multiname #$i (offset ${cur.pos})")
+        return Err("ABC invalid multiname kind $kind at multiname #$i (offset $pos)")
       }
     }
   }
@@ -589,18 +620,16 @@ private fun parseConstPool(b: &Bytes, cur: &mut AbcCursor, hasFloatPool: Bool): 
   Ok(AbcConstPool(ints, uints, doubles, floats, strings, namespaces, nsSets, multinames))
 }
 
-private fun parseTraits(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<Buf<AbcTrait>, String> {
-  val cntRes = abcReadU30Checked(b, cur, "$ctx.trait_count")
-  val cnt = when (cntRes) { is Ok -> cntRes.value.toU64(); is Err -> return Err(cntRes.error.share()) }
-  if (cnt > abcCursorRem(cur)) {
-    return Err("ABC $ctx trait_count ($cnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-  }
-  var traits = Buf<AbcTrait>()
+private fun parseTraitsFast(b: &Bytes, pos: &mut U64, lim: U64, err: &mut Bool): Buf<AbcTrait> {
+  val cnt = abcFastU30(b, pos, lim, err).toU64()
+  if (err) { return Buf<AbcTrait>() }
+  val rem = if (lim > pos) { lim - pos } else { 0u64 }
+  if (cnt > rem) { err = true; return Buf<AbcTrait>() }
+  var traits = Buf<AbcTrait>.withCapacity(cnt)
   for (i in 0u64 until cnt) {
-    val nmRes = abcReadU30Checked(b, cur, "$ctx.trait.name")
-    val nameIdx = when (nmRes) { is Ok -> nmRes.value; is Err -> return Err(nmRes.error.share()) }
-    val kbRes = abcReadU8Checked(b, cur, "$ctx.trait.kind")
-    val kindByte = when (kbRes) { is Ok -> kbRes.value; is Err -> return Err(kbRes.error.share()) }
+    val nameIdx = abcFastU30(b, pos, lim, err)
+    val kindByte = abcFastU8(b, pos, lim, err)
+    if (err) { return traits }
     val kind = kindByte & 0x0Fu8
     val attr = (kindByte >> 4u8) & 0x0Fu8
 
@@ -610,50 +639,35 @@ private fun parseTraits(b: &Bytes, cur: &mut AbcCursor, ctx: &String): Result<Bu
     var vkind = 0u8
 
     if (kind == ABC_TRAIT_SLOT || kind == ABC_TRAIT_CONST) {
-      val sRes = abcReadU30Checked(b, cur, "$ctx.trait.slot_id")
-      slotOrDisp = when (sRes) { is Ok -> sRes.value; is Err -> return Err(sRes.error.share()) }
-      val tRes = abcReadU30Checked(b, cur, "$ctx.trait.type_name")
-      typeNameIdx = when (tRes) { is Ok -> tRes.value; is Err -> return Err(tRes.error.share()) }
-      val viRes = abcReadU30Checked(b, cur, "$ctx.trait.vindex")
-      idx = when (viRes) { is Ok -> viRes.value; is Err -> return Err(viRes.error.share()) }
+      slotOrDisp = abcFastU30(b, pos, lim, err)
+      typeNameIdx = abcFastU30(b, pos, lim, err)
+      idx = abcFastU30(b, pos, lim, err)
       if (idx != 0u32) {
-        val vkRes = abcReadU8Checked(b, cur, "$ctx.trait.vkind")
-        vkind = when (vkRes) { is Ok -> vkRes.value; is Err -> return Err(vkRes.error.share()) }
+        vkind = abcFastU8(b, pos, lim, err)
       }
     } else if (kind == ABC_TRAIT_METHOD || kind == ABC_TRAIT_GETTER || kind == ABC_TRAIT_SETTER) {
-      val dRes = abcReadU30Checked(b, cur, "$ctx.trait.disp_id")
-      slotOrDisp = when (dRes) { is Ok -> dRes.value; is Err -> return Err(dRes.error.share()) }
-      val mRes = abcReadU30Checked(b, cur, "$ctx.trait.method")
-      idx = when (mRes) { is Ok -> mRes.value; is Err -> return Err(mRes.error.share()) }
-    } else if (kind == ABC_TRAIT_CLASS) {
-      val sRes = abcReadU30Checked(b, cur, "$ctx.trait.class_slot_id")
-      slotOrDisp = when (sRes) { is Ok -> sRes.value; is Err -> return Err(sRes.error.share()) }
-      val cRes = abcReadU30Checked(b, cur, "$ctx.trait.classi")
-      idx = when (cRes) { is Ok -> cRes.value; is Err -> return Err(cRes.error.share()) }
-    } else if (kind == ABC_TRAIT_FUNCTION) {
-      val sRes = abcReadU30Checked(b, cur, "$ctx.trait.func_slot_id")
-      slotOrDisp = when (sRes) { is Ok -> sRes.value; is Err -> return Err(sRes.error.share()) }
-      val fRes = abcReadU30Checked(b, cur, "$ctx.trait.function")
-      idx = when (fRes) { is Ok -> fRes.value; is Err -> return Err(fRes.error.share()) }
+      slotOrDisp = abcFastU30(b, pos, lim, err)
+      idx = abcFastU30(b, pos, lim, err)
+    } else if (kind == ABC_TRAIT_CLASS || kind == ABC_TRAIT_FUNCTION) {
+      slotOrDisp = abcFastU30(b, pos, lim, err)
+      idx = abcFastU30(b, pos, lim, err)
     } else {
-      return Err("ABC invalid trait kind $kind in $ctx at offset ${cur.pos}")
+      err = true
+      return traits
     }
 
     if ((attr & ABC_ATTR_METADATA) != 0u8) {
-      val mcRes = abcReadU30Checked(b, cur, "$ctx.trait.meta_count")
-      val mCnt = when (mcRes) { is Ok -> mcRes.value.toU64(); is Err -> return Err(mcRes.error.share()) }
-      if (mCnt > abcCursorRem(cur)) {
-        return Err("ABC $ctx trait metadata count ($mCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-      }
+      val mCnt = abcFastU30(b, pos, lim, err).toU64()
+      val remM = if (lim > pos) { lim - pos } else { 0u64 }
+      if (err || mCnt > remM) { err = true; return traits }
       for (mi in 0u64 until mCnt) {
-        val mdRes = abcReadU30Checked(b, cur, "$ctx.trait.meta_idx")
-        when (mdRes) { is Ok -> {}; is Err -> return Err(mdRes.error.share()) }
+        val _md = abcFastU30(b, pos, lim, err)
       }
     }
-
+    if (err) { return traits }
     traits.push(AbcTrait(nameIdx, kind, attr, slotOrDisp, typeNameIdx, idx, vkind))
   }
-  Ok(traits)
+  traits
 }
 
 // ---- 5. Top-Level ABC File Parser ------------------------------------------
@@ -665,214 +679,212 @@ fun parseAbcFile(src: &Bytes, start: U64, len: U64): Result<AbcFile, String> {
   if (start > src.len || len > src.len - start) {
     return Err("ABC span [$start, +$len) out of bounds for buffer len ${src.len}")
   }
-  val endPos = start + len
-  var cur = AbcCursor(start, endPos)
+  val lim = start + len
+  var pos = start
+  var err = false
 
   // Version header (minor_version u16, major_version u16)
-  val minRes = abcReadU16Checked(src, cur, "header.minor_version")
-  val minorVer = when (minRes) { is Ok -> minRes.value; is Err -> return Err(minRes.error.share()) }
-  val majRes = abcReadU16Checked(src, cur, "header.major_version")
-  val majorVer = when (majRes) { is Ok -> majRes.value; is Err -> return Err(majRes.error.share()) }
+  val minorVer = abcFastU16(src, pos, lim, err)
+  val majorVer = abcFastU16(src, pos, lim, err)
+  if (err) {
+    return Err("ABC unexpected EOF reading version header at offset $pos")
+  }
   if (majorVer < 46u16 || majorVer > 47u16) {
     return Err("unsupported ABC version $majorVer.$minorVer (expected 46.16)")
   }
 
   // Constant pool (ABC >= 47.16 includes the IEEE-754 float32 pool)
   val hasFloatPool = (majorVer > 47u16) || (majorVer == 47u16 && minorVer >= 16u16)
-  val cpRes = parseConstPool(src, cur, hasFloatPool)
+  val cpRes = parseConstPool(src, pos, lim, hasFloatPool)
   val cpool = when (cpRes) { is Ok -> cpRes.value.share(); is Err -> return Err(cpRes.error.share()) }
 
   // method_info table
-  val mCntRes = abcReadU30Checked(src, cur, "method_count")
-  val methodCount = when (mCntRes) { is Ok -> mCntRes.value.toU64(); is Err -> return Err(mCntRes.error.share()) }
-  if (methodCount > abcCursorRem(cur)) {
-    return Err("ABC method_count ($methodCount) exceeds remaining bytes (${abcCursorRem(cur)})")
+  val methodCount = abcFastU30(src, pos, lim, err).toU64()
+  val remM = if (lim > pos) { lim - pos } else { 0u64 }
+  if (err || methodCount > remM) {
+    return Err("ABC method_count ($methodCount) exceeds remaining bytes ($remM)")
   }
-  var methods = Buf<AbcMethodInfo>()
+  var methods = Buf<AbcMethodInfo>.withCapacity(methodCount)
+  val emptyU32 = Buf<U32>()
+  val emptyOpt = Buf<AbcOptVal>()
   for (mi in 0u64 until methodCount) {
-    val pcRes = abcReadU30Checked(src, cur, "method.param_count")
-    val pCnt = when (pcRes) { is Ok -> pcRes.value; is Err -> return Err(pcRes.error.share()) }
-    val rtRes = abcReadU30Checked(src, cur, "method.return_type")
-    val retType = when (rtRes) { is Ok -> rtRes.value; is Err -> return Err(rtRes.error.share()) }
-    if (pCnt.toU64() > abcCursorRem(cur)) {
-      return Err("ABC method #$mi param_count ($pCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
+    val pCnt = abcFastU30(src, pos, lim, err)
+    val retType = abcFastU30(src, pos, lim, err)
+    val remP = if (lim > pos) { lim - pos } else { 0u64 }
+    if (err || pCnt.toU64() > remP) {
+      return Err("ABC method #$mi param_count ($pCnt) exceeds remaining bytes ($remP)")
     }
-    var pTypes = Buf<U32>()
-    for (pi in 0u64 until pCnt.toU64()) {
-      val ptRes = abcReadU30Checked(src, cur, "method.param_type")
-      val pt = when (ptRes) { is Ok -> ptRes.value; is Err -> return Err(ptRes.error.share()) }
-      pTypes.push(pt)
-    }
-    val nmRes = abcReadU30Checked(src, cur, "method.name")
-    val nameIdx = when (nmRes) { is Ok -> nmRes.value; is Err -> return Err(nmRes.error.share()) }
-    val flRes = abcReadU8Checked(src, cur, "method.flags")
-    val flags = when (flRes) { is Ok -> flRes.value; is Err -> return Err(flRes.error.share()) }
-
-    var optVals = Buf<AbcOptVal>()
-    if ((flags & ABC_METHOD_HAS_OPTIONAL) != 0u8) {
-      val ocRes = abcReadU30Checked(src, cur, "method.opt_count")
-      val oCnt = when (ocRes) { is Ok -> ocRes.value.toU64(); is Err -> return Err(ocRes.error.share()) }
-      if (oCnt * 2u64 > abcCursorRem(cur)) {
-        return Err("ABC method #$mi opt_count ($oCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-      }
-      for (oi in 0u64 until oCnt) {
-        val ovRes = abcReadU30Checked(src, cur, "method.opt.val")
-        val ov = when (ovRes) { is Ok -> ovRes.value; is Err -> return Err(ovRes.error.share()) }
-        val okRes = abcReadU8Checked(src, cur, "method.opt.kind")
-        val ok = when (okRes) { is Ok -> okRes.value; is Err -> return Err(okRes.error.share()) }
-        optVals.push(AbcOptVal(ov, ok))
-      }
-    }
-
-    var pNames = Buf<U32>()
-    if ((flags & ABC_METHOD_HAS_PARAM_NAMES) != 0u8) {
-      if (pCnt.toU64() > abcCursorRem(cur)) {
-        return Err("ABC method #$mi param_names ($pCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
-      }
+    var pTypes = if (pCnt > 0u32) {
+      var ptBuf = Buf<U32>.withCapacity(pCnt.toU64())
       for (pi in 0u64 until pCnt.toU64()) {
-        val pnRes = abcReadU30Checked(src, cur, "method.param_name")
-        val pn = when (pnRes) { is Ok -> pnRes.value; is Err -> return Err(pnRes.error.share()) }
-        pNames.push(pn)
+        ptBuf.push(abcFastU30(src, pos, lim, err))
       }
+      ptBuf
+    } else {
+      emptyU32.share()
+    }
+    val nameIdx = abcFastU30(src, pos, lim, err)
+    val flags = abcFastU8(src, pos, lim, err)
+    if (err) { return Err("ABC unexpected EOF reading method #$mi at offset $pos") }
+
+    var optVals = if ((flags & ABC_METHOD_HAS_OPTIONAL) != 0u8) {
+      val oCnt = abcFastU30(src, pos, lim, err).toU64()
+      val remO = if (lim > pos) { lim - pos } else { 0u64 }
+      if (err || oCnt * 2u64 > remO) {
+        return Err("ABC method #$mi opt_count ($oCnt) exceeds remaining bytes ($remO)")
+      }
+      var ovBuf = Buf<AbcOptVal>.withCapacity(oCnt)
+      for (oi in 0u64 until oCnt) {
+        val ov = abcFastU30(src, pos, lim, err)
+        val ok = abcFastU8(src, pos, lim, err)
+        ovBuf.push(AbcOptVal(ov, ok))
+      }
+      ovBuf
+    } else {
+      emptyOpt.share()
     }
 
+    var pNames = if ((flags & ABC_METHOD_HAS_PARAM_NAMES) != 0u8) {
+      val remN = if (lim > pos) { lim - pos } else { 0u64 }
+      if (pCnt.toU64() > remN) {
+        return Err("ABC method #$mi param_names ($pCnt) exceeds remaining bytes ($remN)")
+      }
+      var pnBuf = Buf<U32>.withCapacity(pCnt.toU64())
+      for (pi in 0u64 until pCnt.toU64()) {
+        pnBuf.push(abcFastU30(src, pos, lim, err))
+      }
+      pnBuf
+    } else {
+      emptyU32.share()
+    }
+    if (err) { return Err("ABC unexpected EOF reading method #$mi extras at offset $pos") }
     methods.push(AbcMethodInfo(pCnt, retType, pTypes, nameIdx, flags, optVals, pNames, -1i32))
   }
 
   // metadata_info table (skip accurately: name u30, item_count u30, 2*item_count u30s)
-  val mdCntRes = abcReadU30Checked(src, cur, "metadata_count")
-  val metaCount = when (mdCntRes) { is Ok -> mdCntRes.value; is Err -> return Err(mdCntRes.error.share()) }
-  if (metaCount.toU64() > abcCursorRem(cur)) {
-    return Err("ABC metadata_count ($metaCount) exceeds remaining bytes (${abcCursorRem(cur)})")
+  val metaCount = abcFastU30(src, pos, lim, err)
+  val remMd = if (lim > pos) { lim - pos } else { 0u64 }
+  if (err || metaCount.toU64() > remMd) {
+    return Err("ABC metadata_count ($metaCount) exceeds remaining bytes ($remMd)")
   }
   for (mdi in 0u64 until metaCount.toU64()) {
-    val _mnRes = abcReadU30Checked(src, cur, "metadata.name")
-    when (_mnRes) { is Ok -> {}; is Err -> return Err(_mnRes.error.share()) }
-    val icRes = abcReadU30Checked(src, cur, "metadata.item_count")
-    val itemCnt = when (icRes) { is Ok -> icRes.value.toU64(); is Err -> return Err(icRes.error.share()) }
-    if (itemCnt * 2u64 > abcCursorRem(cur)) {
-      return Err("ABC metadata #$mdi item_count ($itemCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
+    val _mn = abcFastU30(src, pos, lim, err)
+    val itemCnt = abcFastU30(src, pos, lim, err).toU64()
+    val remI = if (lim > pos) { lim - pos } else { 0u64 }
+    if (err || itemCnt * 2u64 > remI) {
+      return Err("ABC metadata #$mdi item_count ($itemCnt) exceeds remaining bytes ($remI)")
     }
     for (ii in 0u64 until itemCnt) {
-      val kRes = abcReadU30Checked(src, cur, "metadata.key")
-      when (kRes) { is Ok -> {}; is Err -> return Err(kRes.error.share()) }
-      val vRes = abcReadU30Checked(src, cur, "metadata.value")
-      when (vRes) { is Ok -> {}; is Err -> return Err(vRes.error.share()) }
+      val _k = abcFastU30(src, pos, lim, err)
+      val _v = abcFastU30(src, pos, lim, err)
     }
+    if (err) { return Err("ABC unexpected EOF reading metadata #$mdi at offset $pos") }
   }
 
   // instance_info table (count shared with class_info table)
-  val clsCntRes = abcReadU30Checked(src, cur, "class_count")
-  val classCount = when (clsCntRes) { is Ok -> clsCntRes.value.toU64(); is Err -> return Err(clsCntRes.error.share()) }
-  if (classCount > abcCursorRem(cur)) {
-    return Err("ABC class_count ($classCount) exceeds remaining bytes (${abcCursorRem(cur)})")
+  val classCount = abcFastU30(src, pos, lim, err).toU64()
+  val remC = if (lim > pos) { lim - pos } else { 0u64 }
+  if (err || classCount > remC) {
+    return Err("ABC class_count ($classCount) exceeds remaining bytes ($remC)")
   }
-  var instances = Buf<AbcInstanceInfo>()
+  var instances = Buf<AbcInstanceInfo>.withCapacity(classCount)
   for (ci in 0u64 until classCount) {
-    val nmRes = abcReadU30Checked(src, cur, "instance.name")
-    val nameIdx = when (nmRes) { is Ok -> nmRes.value; is Err -> return Err(nmRes.error.share()) }
-    val snRes = abcReadU30Checked(src, cur, "instance.super_name")
-    val superIdx = when (snRes) { is Ok -> snRes.value; is Err -> return Err(snRes.error.share()) }
-    val flRes = abcReadU8Checked(src, cur, "instance.flags")
-    val flags = when (flRes) { is Ok -> flRes.value; is Err -> return Err(flRes.error.share()) }
+    val nameIdx = abcFastU30(src, pos, lim, err)
+    val superIdx = abcFastU30(src, pos, lim, err)
+    val flags = abcFastU8(src, pos, lim, err)
     var protNs = 0u32
     if ((flags & ABC_CLASS_PROTECTED_NS) != 0u8) {
-      val pnRes = abcReadU30Checked(src, cur, "instance.protected_ns")
-      protNs = when (pnRes) { is Ok -> pnRes.value; is Err -> return Err(pnRes.error.share()) }
+      protNs = abcFastU30(src, pos, lim, err)
     }
-    val icRes = abcReadU30Checked(src, cur, "instance.iface_count")
-    val ifaceCnt = when (icRes) { is Ok -> icRes.value.toU64(); is Err -> return Err(icRes.error.share()) }
-    if (ifaceCnt > abcCursorRem(cur)) {
-      return Err("ABC instance #$ci iface_count ($ifaceCnt) exceeds remaining bytes (${abcCursorRem(cur)})")
+    val ifaceCnt = abcFastU30(src, pos, lim, err).toU64()
+    val remIf = if (lim > pos) { lim - pos } else { 0u64 }
+    if (err || ifaceCnt > remIf) {
+      return Err("ABC instance #$ci iface_count ($ifaceCnt) exceeds remaining bytes ($remIf)")
     }
-    var ifaces = Buf<U32>()
-    for (ii in 0u64 until ifaceCnt) {
-      val ifRes = abcReadU30Checked(src, cur, "instance.iface")
-      val ifIdx = when (ifRes) { is Ok -> ifRes.value; is Err -> return Err(ifRes.error.share()) }
-      ifaces.push(ifIdx)
+    var ifaces = if (ifaceCnt > 0u64) {
+      var ifBuf = Buf<U32>.withCapacity(ifaceCnt)
+      for (ii in 0u64 until ifaceCnt) {
+        ifBuf.push(abcFastU30(src, pos, lim, err))
+      }
+      ifBuf
+    } else {
+      emptyU32.share()
     }
-    val iiRes = abcReadU30Checked(src, cur, "instance.iinit")
-    val iinit = when (iiRes) { is Ok -> iiRes.value; is Err -> return Err(iiRes.error.share()) }
-    val trRes = parseTraits(src, cur, "instance")
-    val traits = when (trRes) { is Ok -> trRes.value.share(); is Err -> return Err(trRes.error.share()) }
+    val iinit = abcFastU30(src, pos, lim, err)
+    val traits = parseTraitsFast(src, pos, lim, err)
+    if (err) { return Err("ABC unexpected EOF/invalid trait in instance #$ci at offset $pos") }
     instances.push(AbcInstanceInfo(nameIdx, superIdx, flags, protNs, ifaces, iinit, traits))
   }
 
   // class_info table (same count `classCount`)
-  var classes = Buf<AbcClassInfo>()
+  var classes = Buf<AbcClassInfo>.withCapacity(classCount)
   for (ci in 0u64 until classCount) {
-    val cinitRes = abcReadU30Checked(src, cur, "class.cinit")
-    val cinit = when (cinitRes) { is Ok -> cinitRes.value; is Err -> return Err(cinitRes.error.share()) }
-    val trRes = parseTraits(src, cur, "class")
-    val traits = when (trRes) { is Ok -> trRes.value.share(); is Err -> return Err(trRes.error.share()) }
+    val cinit = abcFastU30(src, pos, lim, err)
+    val traits = parseTraitsFast(src, pos, lim, err)
+    if (err) { return Err("ABC unexpected EOF/invalid trait in class #$ci at offset $pos") }
     classes.push(AbcClassInfo(cinit, traits))
   }
 
   // script_info table
-  val scCntRes = abcReadU30Checked(src, cur, "script_count")
-  val scriptCount = when (scCntRes) { is Ok -> scCntRes.value.toU64(); is Err -> return Err(scCntRes.error.share()) }
-  if (scriptCount > abcCursorRem(cur)) {
-    return Err("ABC script_count ($scriptCount) exceeds remaining bytes (${abcCursorRem(cur)})")
+  val scriptCount = abcFastU30(src, pos, lim, err).toU64()
+  val remS = if (lim > pos) { lim - pos } else { 0u64 }
+  if (err || scriptCount > remS) {
+    return Err("ABC script_count ($scriptCount) exceeds remaining bytes ($remS)")
   }
-  var scripts = Buf<AbcScriptInfo>()
+  var scripts = Buf<AbcScriptInfo>.withCapacity(scriptCount)
   for (si in 0u64 until scriptCount) {
-    val initRes = abcReadU30Checked(src, cur, "script.init")
-    val initMethod = when (initRes) { is Ok -> initRes.value; is Err -> return Err(initRes.error.share()) }
-    val trRes = parseTraits(src, cur, "script")
-    val traits = when (trRes) { is Ok -> trRes.value.share(); is Err -> return Err(trRes.error.share()) }
+    val initMethod = abcFastU30(src, pos, lim, err)
+    val traits = parseTraitsFast(src, pos, lim, err)
+    if (err) { return Err("ABC unexpected EOF/invalid trait in script #$si at offset $pos") }
     scripts.push(AbcScriptInfo(initMethod, traits))
   }
 
   // method_body_info table (LAZY bytecode offsets + back-link to `methods[methodIdx].bodyIdx`)
-  val bdCntRes = abcReadU30Checked(src, cur, "method_body_count")
-  val bodyCount = when (bdCntRes) { is Ok -> bdCntRes.value.toU64(); is Err -> return Err(bdCntRes.error.share()) }
-  if (bodyCount > abcCursorRem(cur)) {
-    return Err("ABC method_body_count ($bodyCount) exceeds remaining bytes (${abcCursorRem(cur)})")
+  val bodyCount = abcFastU30(src, pos, lim, err).toU64()
+  val remB = if (lim > pos) { lim - pos } else { 0u64 }
+  if (err || bodyCount > remB) {
+    return Err("ABC method_body_count ($bodyCount) exceeds remaining bytes ($remB)")
   }
-  var bodies = Buf<AbcMethodBody>()
+  var bodies = Buf<AbcMethodBody>.withCapacity(bodyCount)
+  val emptyEx = Buf<AbcException>()
   for (bi in 0u64 until bodyCount) {
-    val mIdxRes = abcReadU30Checked(src, cur, "body.method")
-    val mIdx = when (mIdxRes) { is Ok -> mIdxRes.value; is Err -> return Err(mIdxRes.error.share()) }
-    val msRes = abcReadU30Checked(src, cur, "body.max_stack")
-    val maxStack = when (msRes) { is Ok -> msRes.value; is Err -> return Err(msRes.error.share()) }
-    val lcRes = abcReadU30Checked(src, cur, "body.local_count")
-    val localCount = when (lcRes) { is Ok -> lcRes.value; is Err -> return Err(lcRes.error.share()) }
-    val isdRes = abcReadU30Checked(src, cur, "body.init_scope_depth")
-    val initScope = when (isdRes) { is Ok -> isdRes.value; is Err -> return Err(isdRes.error.share()) }
-    val msdRes = abcReadU30Checked(src, cur, "body.max_scope_depth")
-    val maxScope = when (msdRes) { is Ok -> msdRes.value; is Err -> return Err(msdRes.error.share()) }
-    val clRes = abcReadU30Checked(src, cur, "body.code_length")
-    val codeLen = when (clRes) { is Ok -> clRes.value.toU64(); is Err -> return Err(clRes.error.share()) }
-    if (codeLen > abcCursorRem(cur)) {
-      return Err("ABC method body #$bi code_length ($codeLen) exceeds remaining bytes (${abcCursorRem(cur)})")
+    val mIdx = abcFastU30(src, pos, lim, err)
+    val maxStack = abcFastU30(src, pos, lim, err)
+    val localCount = abcFastU30(src, pos, lim, err)
+    val initScope = abcFastU30(src, pos, lim, err)
+    val maxScope = abcFastU30(src, pos, lim, err)
+    val codeLen = abcFastU30(src, pos, lim, err).toU64()
+    val remCode = if (lim > pos) { lim - pos } else { 0u64 }
+    if (err || codeLen > remCode) {
+      return Err("ABC method body #$bi code_length ($codeLen) exceeds remaining bytes ($remCode)")
     }
-    val codeStart = cur.pos
-    cur = AbcCursor(codeStart + codeLen, cur.end)
+    val codeStart = pos
+    pos = pos + codeLen
 
     // exceptions
-    val exCntRes = abcReadU30Checked(src, cur, "body.exception_count")
-    val exCount = when (exCntRes) { is Ok -> exCntRes.value.toU64(); is Err -> return Err(exCntRes.error.share()) }
-    if (exCount * 5u64 > abcCursorRem(cur)) {
-      return Err("ABC method body #$bi exception_count ($exCount) exceeds remaining bytes (${abcCursorRem(cur)})")
+    val exCount = abcFastU30(src, pos, lim, err).toU64()
+    val remEx = if (lim > pos) { lim - pos } else { 0u64 }
+    if (err || exCount * 5u64 > remEx) {
+      return Err("ABC method body #$bi exception_count ($exCount) exceeds remaining bytes ($remEx)")
     }
-    var exceptions = Buf<AbcException>()
-    for (ei in 0u64 until exCount) {
-      val fRes = abcReadU30Checked(src, cur, "body.ex.from")
-      val fromPc = when (fRes) { is Ok -> fRes.value; is Err -> return Err(fRes.error.share()) }
-      val tRes = abcReadU30Checked(src, cur, "body.ex.to")
-      val toPc = when (tRes) { is Ok -> tRes.value; is Err -> return Err(tRes.error.share()) }
-      val tgRes = abcReadU30Checked(src, cur, "body.ex.target")
-      val targetPc = when (tgRes) { is Ok -> tgRes.value; is Err -> return Err(tgRes.error.share()) }
-      val etRes = abcReadU30Checked(src, cur, "body.ex.exc_type")
-      val excType = when (etRes) { is Ok -> etRes.value; is Err -> return Err(etRes.error.share()) }
-      val vnRes = abcReadU30Checked(src, cur, "body.ex.var_name")
-      val varName = when (vnRes) { is Ok -> vnRes.value; is Err -> return Err(vnRes.error.share()) }
-      exceptions.push(AbcException(fromPc, toPc, targetPc, excType, varName))
+    var exceptions = if (exCount > 0u64) {
+      var exBuf = Buf<AbcException>.withCapacity(exCount)
+      for (ei in 0u64 until exCount) {
+        val fromPc = abcFastU30(src, pos, lim, err)
+        val toPc = abcFastU30(src, pos, lim, err)
+        val targetPc = abcFastU30(src, pos, lim, err)
+        val excType = abcFastU30(src, pos, lim, err)
+        val varName = abcFastU30(src, pos, lim, err)
+        exBuf.push(AbcException(fromPc, toPc, targetPc, excType, varName))
+      }
+      exBuf
+    } else {
+      emptyEx.share()
     }
 
     // body traits (activation / catch scope slots)
-    val trRes = parseTraits(src, cur, "body")
-    val traits = when (trRes) { is Ok -> trRes.value.share(); is Err -> return Err(trRes.error.share()) }
+    val traits = parseTraitsFast(src, pos, lim, err)
+    if (err) { return Err("ABC unexpected EOF/invalid trait in body #$bi at offset $pos") }
 
     bodies.push(AbcMethodBody(mIdx, maxStack, localCount, initScope, maxScope, codeStart, codeLen, exceptions, traits))
 
@@ -893,7 +905,7 @@ fun parseAbcFile(src: &Bytes, start: U64, len: U64): Result<AbcFile, String> {
     )
   }
 
-  val consumed = cur.pos - start
+  val consumed = pos - start
   Ok(AbcFile(
     minorVer,
     majorVer,
