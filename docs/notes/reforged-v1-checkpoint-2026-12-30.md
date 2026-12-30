@@ -25,13 +25,15 @@
 
 ---
 
-## 2. Exact Next Steps When Resuming
+## 2. Final Verification & Completion Status (2026-12-31, `clever 0.5.0`)
 
-1. **Fix 1 Remaining AVM2 Regression in `super-mario-bros-crossover-3.swf` (`MapPack` Scott Bilas `Enum.initEnum`):**
-   - Diagnostic: `[CF:ERR:AVM2] Uncaught exception: Error: Constant type '[class Object]' does not match its enum class '[class MapPack]' (in com.smbc::SuperMarioBrosCrossover::method#2)`.
-   - Mechanism: Scott Bilas's `Enum.initEnum(inType)` inspects `describeType(inType).constant` and compares `inType[constant.@name].constructor` (or `Object(constantInstance).constructor`) against `inType`.
-   - Check why `constantInstance.constructor` formatted as `"[class Object]"` instead of `"[class MapPack]"` (specifically: check `OBJ_CLASS.toString()` in `src/avm2/builtins.clvr` around line `10050+` so `[class <Name>]` prints `vm.classes[cIdx].name` rather than `Object`, AND check whether `IC_PROP_SLOT` / `avm2GetProp` hits `Object.prototype.constructor` before `avm2GetNativeProp` on `MapPack` instances).
-2. **Re-run Full 171-SWF Gauntlet (`scratch\run_gauntlet.ps1`):**
-   - Confirm `171 / 171` SWFs pass with `0` crashes, `0` `[CF:ERR:*]`, and `0` unsupported video codec warnings.
-3. **Update Audit Doc & Commit/Push:**
-   - Update `docs/notes/flash-games-directory-171-audit-2026-12-30.md` with final v1.0.0 metrics, re-sync `F:\Dev\reforged\crates\web\assets\clever_flash.wasm`, create clean grouped git commits in `F:\Dev\clever-flash`, and `git push origin master`.
+1. **[DONE] Fixed Remaining AVM2 Regression in `super-mario-bros-crossover-3.swf` (`MapPack` / `Enum.initEnum`):**
+   - **Root Cause:** Static E4X attribute multinames (`ABC_CONST_QNAME_A` / `ABC_CONST_MULTINAME_A`, e.g. `constant.@name` in `Enum.initEnum`) were allocated an inline-cache slot in `src/avm2/vm.clvr` and routed through `avm2IcGetPropMiss` / `avm2IcSetPropMiss`, where `isAttr` was hardcoded to `false`. That resolved `constant.@name` as a child element (`""`), turning `inType[""]` into `null`, `Object(null)` into a plain `Object`, and `.constructor` into `[class Object]`.
+   - **Fix (`src/avm2/vm.clvr`):** Added `avm2MnKindIsAttr(k)`, excluded attribute multinames from IC slot allocation in the decoder, and propagated `isAttr` defensively in `avm2IcGetPropMiss` and `avm2IcSetPropMiss`.
+   - **Verified:** `super-mario-bros-crossover-3.swf` executes `49,079,366` ops across `90` steps with `0` errors, `0` warnings, and `0` timeouts.
+2. **[DONE] Rebuilt Under `clever 0.5.0` & Re-ran Formal Proofs, ReForged Checks, and Full 171-SWF Gauntlet:**
+   - **Type-check & Proofs:** `ok: 3050 functions, 84 laws` + `ok: 595 functions, 220 laws`; `142/142` BV proofs verified (`clever prove --verify`) + `220/220` property laws passed (`0` failed).
+   - **Binaries:** `dist/clever_flash.exe` (`6,961.5 KB`, `0 unsafe`, `0 extern`, `0` external DLLs) and `dist/clever_flash.wasm` (`4,067.9 KB`, `0` external WASM imports, synced to `F:\Dev\reforged\crates\web\assets\clever_flash.wasm`).
+   - **ReForged (`verify_reforged.exe`):** `Game3089.swf` (`finalFrame=13/52, draws=38, nodes=87, errs=0, 8.70 ms/step`), `Loader3.swf` + `133 KB` `BootBlob` (`childSwfs=1, errs=0, 29.9 ms` total), `AvatarofDeathv2.swf` (`draws=308, nodes=650, errs=0, 0.31 ms/step`).
+   - **171-SWF Gauntlet:** `171 / 171` passed with `0` crashes, `0` load fails, `0` `[CF:ERR:*]`, `0` unsupported video/audio codec warnings, and `118` zero-error/zero-warning SWFs (`53` with non-fatal game/SDK warnings).
+3. **[DONE] Updated Audit Doc, Synced WASM, Committed & Pushed to `origin/master`.**

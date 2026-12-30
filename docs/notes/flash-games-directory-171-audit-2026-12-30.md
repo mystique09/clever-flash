@@ -2,11 +2,12 @@
 
 ## Executive Summary
 
-- **204 Valid SWFs Verified (`171` offline catalog SWFs + `33` valid `Downloads` SWFs):**
-  - **`0` Native Crashes**
+- **204 Valid SWFs Verified (`171` offline catalog SWFs + `33` valid `Downloads` SWFs; v1.0.0 final re-verification on `clever 0.5.0`):**
+  - **`0` Native Crashes / `0` Load Failures**
   - **`0` `[CF:ERR:*]` Runtime Errors** (`171 / 171` catalog SWFs and `33 / 33` valid `Downloads` SWFs run with `ERR = 0`)
-  - **`142` Formal Bit-Vector Safety Laws + `220` Property Tests Verified** (`clever prove --verify` + `clever test --n 200`, `0` failed)
-  - **Purity Preserved:** `0 unsafe`, `0 extern`, `caps = []`, `0` external DLLs (`dist/clever_flash.exe` `5356.5 KB`), `0` external WASM imports (`dist/clever_flash.wasm` `3313.7 KB`)
+  - **`0` Unsupported Video or Audio Codec Warnings** (H.263 / On2 VP6 / ScreenVideo v2 / Nellymoser / Speex / HE-AAC implemented natively in `src/media/`)
+  - **`142` Formal Bit-Vector Safety Laws + `220` Property Tests Verified** (`clever check`: `3,050` functions / `84` laws + `595` functions / `220` laws; `clever prove --verify` + `clever test --n 200`, `0` failed)
+  - **Purity Preserved:** `0 unsafe`, `0 extern`, `caps = []`, `0` external DLLs (`dist/clever_flash.exe` `6,961.5 KB`), `0` external WASM imports (`dist/clever_flash.wasm` `4,067.9 KB`, synced to `F:\Dev\reforged\crates\web\assets\clever_flash.wasm`)
 
 ---
 
@@ -57,28 +58,34 @@ Exercised `_______________________chaos_faction_2.swf` end-to-end across `1,100+
 - Added Ruffle-style `[CF:ERR:SWF|AVM1|AVM2]`, `[CF:WARN:*]`, and `[CF:TRACE:*]` ring buffer diagnostics surfaced in both Desktop (`--headless-diag` / console) and Web UI.
 - Fixed AVM1 frame navigation queued actions (`GotoFrame`, `GotoLabel`, `GotoFrame2`), `DefineButton2` `OverUp -> OverDown` click dispatch, `CloneSprite` / `RemoveSprite`, `LoadVars` / `SharedObject`, AVM2 namespace-qualified multiname resolution, `ApplicationDomain.getDefinition`, `SoundChannel`, `BitmapData`, and `Timer` / `EventDispatcher` lifecycle edge cases across all 171 catalog SWFs.
 
+### E. v1.0.0 E4X Attribute-Multiname Inline Cache Fix (`super-mario-bros-crossover-3.swf`)
+- **Root Cause:** The AVM2 bytecode decoder in `src/avm2/vm.clvr` only skipped inline-cache slot allocation for runtime multinames (`avm2MnKindIsRuntime`), so static E4X attribute multinames (`ABC_CONST_QNAME_A` / `ABC_CONST_MULTINAME_A`, such as `constant.@name` in Scott Bilas's `Enum.initEnum`) were assigned an `icSlot` and routed through `avm2IcGetPropMiss` / `avm2IcSetPropMiss`, where `Avm2ResolvedMn(..., isAttr)` hardcoded `false`. That turned `constant.@name` into a child-element lookup returning `""`, causing `inType[""]` to coerce to `null`, `Object(null).constructor` to evaluate to `[class Object]`, and `MapPack` static initialization to throw `Error: Constant type '[class Object]' does not match its enum class '[class MapPack]'`.
+- **Fix (`src/avm2/vm.clvr`):** Added `avm2MnKindIsAttr(k)`, excluded attribute multinames from IC slot allocation in the decoder, and propagated `isAttr` defensively in `avm2IcGetPropMiss` and `avm2IcSetPropMiss`.
+- **Result on `super-mario-bros-crossover-3.swf`:** Completed all `90` gauntlet steps executing **`49,079,366` AVM2 ops** (`1.54 s` Frame-1 init, `0` timeouts) with **`0` errors and `0` warnings**.
+
 ---
 
 ## 3. Gauntlet Summary & Diagnostic Classification
 
-### Catalog (`171` SWFs) + `Downloads` (`33` Valid SWFs; `4` HTML/404 Stubs Excluded)
+### Catalog (`171` SWFs — v1.0.0 Final Re-Run) + `Downloads` (`33` Valid SWFs; `4` HTML/404 Stubs Excluded)
 
-| Metric | 171-SWF Catalog | Downloads (33 Valid SWFs) |
+| Metric | 171-SWF Catalog (v1.0.0) | Downloads (33 Valid SWFs) |
 | :--- | ---: | ---: |
 | **Total Valid SWFs** | `171` (`97` AVM1, `74` AVM2) | `33` (`7` AVM1, `26` AVM2; `12` are AQW asset-only symbol libraries with `0` timeline draws by design) |
-| **Crashes** | **`0`** | **`0`** |
+| **Crashes / Load Fails** | **`0`** | **`0`** |
 | **`[CF:ERR:*]` Runtime Errors** | **`0`** | **`0`** |
-| **Zero-Error & Zero-Warning SWFs** | `113` | `28` |
-| **SWFs Emitting `[CF:WARN:*]`** | `56` | `5` |
+| **Unsupported Video/Audio Codec Warnings** | **`0`** | **`0`** |
+| **Zero-Error & Zero-Warning SWFs** | **`118`** (`116` strict drawing + non-timeout) | `28` |
+| **SWFs Emitting Non-Fatal `[CF:WARN:*]`** | **`53`** (down from `56`) | `5` |
 
 ### Online / Server-Dependent SWFs (Skipped by Scope)
 - `bloons-tower-defence-5.swf` is the online Ninja Kiwi `SASMMO` portal wrapper (`"Loading Ninja Kiwi profile... [Connect]"` attempting to load `https://assets.nkstatic.com/nklogin/Banana.swf` and live remote feeds). Offline standalone titles (`bloons-tower-defence.swf`, `bloons-tower-defence-2.swf`, `bloons-tower-defence-3.swf`, `bloons-tower-defence-4.swf`, `bloons-super-monkey.swf`) all load and render offline with `ERR = 0`.
 
-### Understanding `[CF:WARN:*]` Diagnostics vs Remaining Engine Roadmap
+### Understanding `[CF:WARN:*]` Diagnostics vs Remaining Roadmap
 - **Non-Fatal Game/SDK Warnings (`[CF:WARN:AVM1]` / `[CF:WARN:AVM2]`):**
-  - Like Ruffle's `--log-level warn`, CleverFlash logs every time ActionScript calls a method on `undefined`/`null` (which Adobe Flash Player silently evaluates to `undefined` in AS2). Almost all warnings in the 56 catalog SWFs come from:
+  - Like Ruffle's `--log-level warn`, CleverFlash logs every time ActionScript calls a method on `undefined`/`null` (which Adobe Flash Player silently evaluates to `undefined` in AS2). Almost all warnings in the 53 catalog SWFs come from:
     1. Offline MochiAds / CPMStar / Kongregate / Newgrounds telemetry calls (`connect`, `getAdURL`, `CustomMetric`, `connectMovie`).
     2. Original game author typos on uninitialized frame-1 variables (`gotoAndStop` / `removeMovieClip` on `undefined` before a clip spawns, or `Tyleundefined` / `undefinedsmallsuit` in Super Mario Flash).
-- **Genuinely Unimplemented Phase 6+ Items:**
-  1. **Embedded Patent Video Codecs (`[CF:WARN:SWF] Unsupported video codec` in 3 SWFs):** On2 VP6 (`shift-2.swf`, `shift-4.swf`) and Sorenson Spark H.263 (`electricman-2.swf`) intro cutscenes; the games themselves continue past the intro with `ERR = 0`.
-  2. **Heavy Frame-1 AVM2 Bytecode Unpackers (`super-mario-bros-crossover-3.swf`, `mad-arrow.swf`):** `15–20 MB` self-unpacking AS3 archives execute `50M+` AVM2 opcodes on Frame 1 in the pure CleverLang interpreter before reaching their first render frame (candidate for expanding the ABC-to-native/WASM JIT tier).
+- **Resolved in v1.0.0:**
+  1. **Embedded Video & Audio Codecs (`0` warnings):** Pure-CleverLang On2 VP6 (`src/media/vp6.clvr`) and Sorenson Spark H.263 (`src/media/h263.clvr`) eliminated all `[CF:WARN:SWF] Unsupported video codec` warnings on `shift-2.swf` (`0` warnings total), `shift-4.swf`, and `electricman-2.swf`.
+  2. **AVM2 Inline-Cache & Slab Interpreter Speedup:** Pre-decoded flat instruction slabs + monomorphic ICs cut `super-mario-bros-crossover-3.swf` Frame-1 `49.08M`-op init to `1.54 s` (`0` errs, `0` warns, `0` timeouts across `90` steps); `mad-arrow.swf` (self-unpacking archive) reaches `73` steps (`28` draws, `ERR = 0`) within the 12 s soft budget and remains a candidate for expanding the ABC-to-native/WASM JIT tier.
