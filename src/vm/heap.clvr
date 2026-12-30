@@ -15,7 +15,7 @@ import std.strings.*
 //     property flags (DontEnum/DontDelete/ReadOnly), and dense Array/Vector elems
 //   - Auxiliary typed arenas: `ByteArray`, `Graphics`, `EventListener`,
 //     `Closure` (AVM1 + AVM2 + Native), and `BitmapData`
-//   - Bounded `trace()` ring buffer (256 lines) + deterministic xorshift32 RNG
+//   - Bounded `trace()` ring buffer (512 lines) + deterministic xorshift32 RNG
 //   - Iterative BFS flat-array mark-and-sweep GC (total functions, 0 unsafe)
 // ============================================================================
 
@@ -89,10 +89,15 @@ const GFX_CMD_SET_WINDING: U8       = 9u8
 
 // ---- Resource Limits -------------------------------------------------------
 
-const VM_TRACE_MAX: U64       = 256u64
+const VM_TRACE_MAX: U64       = 512u64
 const VM_PROTO_MAX_DEPTH: U32 = 32u32
 const VM_MAX_ARRAY_LEN: U32   = 1048576u32
 const VM_MAX_BITMAP_DIM: U32  = 4096u32
+
+// ---- Diagnostic / Tracing Logger Flags -------------------------------------
+
+const VM_DIAG_WARN: U8    = 0x01u8
+const VM_DIAG_VERBOSE: U8 = 0x02u8
 
 // ---- Heap Data Structures --------------------------------------------------
 
@@ -199,7 +204,9 @@ data VmHeap(
   val traceTotal: U32,
   val rngState: U32,
   val gcAllocSinceSweep: U32,
-  val gcCollections: U32
+  val gcCollections: U32,
+  val diagFlags: U8,
+  val diagSeen: Buf<U32>
 )
 
 // ---- Heap Construction -----------------------------------------------------
@@ -255,7 +262,9 @@ fun vmHeapNew(): VmHeap {
     0u32,
     0x9E3779B9u32,
     0u32,
-    0u32
+    0u32,
+    0u8,
+    Buf<U32>()
   )
 }
 
@@ -884,6 +893,55 @@ fun vmTraceClear(heap: &mut VmHeap) {
   heap.traces.clear()
 }
 
+// ---- Ruffle-Style Diagnostic / Tracing Logger ------------------------------
+
+fun vmDiagSetFlags(heap: &mut VmHeap, flags: U8) {
+  heap = heap.copy(diagFlags = flags)
+}
+
+fun vmDiagEnabled(heap: &VmHeap): Bool = (heap.diagFlags & VM_DIAG_WARN) != 0u8
+
+fun vmDiagVerbose(heap: &VmHeap): Bool = (heap.diagFlags & VM_DIAG_VERBOSE) != 0u8
+
+fun vmDiagLog(heap: &mut VmHeap, level: &String, cat: &String, msg: &String, dedup: Bool) {
+  var sb = stringBuilder()
+  sb.add("[CF:")
+  sb.add(level)
+  sb.add(":")
+  sb.add(cat)
+  sb.add("] ")
+  sb.add(msg)
+  val line = sb.build()
+  if (dedup) {
+    val h = vmHashString(line)
+    for (i in 0u64 until heap.diagSeen.len) {
+      if (heap.diagSeen[i] == h) { return }
+    }
+    if (heap.diagSeen.len < 256u64) {
+      heap.diagSeen.push(h)
+    }
+  }
+  vmTrace(heap, line)
+}
+
+fun vmDiagErr(heap: &mut VmHeap, cat: &String, msg: &String) {
+  if (vmDiagEnabled(heap)) {
+    vmDiagLog(heap, "ERR", cat, msg, true)
+  }
+}
+
+fun vmDiagWarn(heap: &mut VmHeap, cat: &String, msg: &String) {
+  if (vmDiagEnabled(heap)) {
+    vmDiagLog(heap, "WARN", cat, msg, true)
+  }
+}
+
+fun vmDiagInfo(heap: &mut VmHeap, cat: &String, msg: &String) {
+  if (vmDiagVerbose(heap)) {
+    vmDiagLog(heap, "INFO", cat, msg, false)
+  }
+}
+
 fun vmRandomU32(heap: &mut VmHeap): U32 {
   var x = heap.rngState
   if (x == 0u32) { x = 0x9E3779B9u32 }
@@ -923,13 +981,37 @@ private fun gcTryEnqueueObj(heap: &mut VmHeap, queue: &mut Buf<U32>, objId: U32)
   }
 }
 
-fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
+fun vmCollectGarbageWithEdges(
+  heap: &mut VmHeap,
+  roots: &Buf<U64>,
+  edgeSrc: &Buf<U32>,
+  edgeVal: &Buf<U64>
+): U32 {
   val objCount = heap.objs.len
   // 1. Clear mark bits
   for (i in 0u64 until objCount) {
     if (heap.objs[i].marked) {
       val cleared = heap.objs[i].share().copy(marked = false)
       heap.objs[i] = cleared
+    }
+  }
+
+  // 1b. Build O(N + E) singly-linked adjacency index over external GC edges
+  val edgeCount = if (edgeSrc.len < edgeVal.len) { edgeSrc.len } else { edgeVal.len }
+  var edgeHead = Buf<I32>()
+  var edgeNext = Buf<I32>()
+  if (edgeCount > 0u64) {
+    edgeHead = Buf<I32>.withCapacity(objCount)
+    for (i in 0u64 until objCount) { edgeHead.push(-1i32) }
+    edgeNext = Buf<I32>.withCapacity(edgeCount)
+    for (ei in 0u64 until edgeCount) {
+      val su = edgeSrc[ei].toU64()
+      if (su < objCount) {
+        edgeNext.push(edgeHead[su])
+        edgeHead[su] = ei.truncI32()
+      } else {
+        edgeNext.push(-1i32)
+      }
     }
   }
 
@@ -971,6 +1053,18 @@ fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
         if (ln.alive && ln.targetObj == oid) {
           gcTryEnqueueVal(heap, queue, ln.callbackVal)
           gcTryEnqueueVal(heap, queue, ln.thisVal)
+        }
+      }
+      // Trace external VM edges attached to this live object (e.g. DisplayMirror children/frameScripts/mask)
+      if (edgeCount > 0u64 && u < edgeHead.len) {
+        var curEdge = edgeHead[u]
+        var eGuard = edgeCount + 1u64
+        while (curEdge >= 0i32 && eGuard > 0u64) decreases (eGuard) {
+          eGuard = eGuard - 1u64
+          val eu = curEdge.truncU32().toU64()
+          if (eu >= edgeCount) { break }
+          gcTryEnqueueVal(heap, queue, edgeVal[eu])
+          curEdge = edgeNext[eu]
         }
       }
     }
@@ -1055,6 +1149,12 @@ fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
     gcCollections = heap.gcCollections +% 1u32
   )
   reclaimed
+}
+
+fun vmCollectGarbage(heap: &mut VmHeap, roots: &Buf<U64>): U32 {
+  val emptySrc = Buf<U32>()
+  val emptyVal = Buf<U64>()
+  vmCollectGarbageWithEdges(heap, roots, emptySrc, emptyVal)
 }
 
 // Pops trailing dead (`!alive`) entries from `heap.objs` down to `minKeep`,

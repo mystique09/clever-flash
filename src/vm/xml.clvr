@@ -997,6 +997,14 @@ private fun xmlSerializeRec(store: &VmXmlStore, nodeId: U32, out: &mut Buf<U8>, 
 
   // XML_NODE_ELEMENT
   val qname = xmlJoinQName(store.nodes[u].prefix, store.nodes[u].name)
+  val cLen = store.nodes[u].children.len
+  // Anonymous document container root (`new XML()`): serialize top-level children concatenated
+  if (qname.utf8.len == 0u64) {
+    for (ci in 0u64 until cLen) {
+      xmlSerializeRec(store, store.nodes[u].children[ci], out, depth - 1u32)
+    }
+    return
+  }
   out.push(60u8) // '<'
   xmlBufPushStr(out, qname)
 
@@ -1009,7 +1017,6 @@ private fun xmlSerializeRec(store: &VmXmlStore, nodeId: U32, out: &mut Buf<U8>, 
     out.push(34u8) // '"'
   }
 
-  val cLen = store.nodes[u].children.len
   if (cLen == 0u64) {
     xmlBufPushBytes(out, b"/>")
     return
@@ -1302,6 +1309,40 @@ fun xmlPrependChild(store: &mut VmXmlStore, parentId: U32, childId: U32): Bool {
   store.nodes[pu].children[0u64] = childId
   val upd = store.nodes[childId.toU64()].share().copy(parentId = parentId)
   store.nodes[childId.toU64()] = upd
+  true
+}
+
+fun xmlInsertBefore(store: &mut VmXmlStore, parentId: U32, newChildId: U32, refChildId: U32): Bool {
+  if (refChildId == XML_NO_NODE) {
+    return xmlAppendChild(store, parentId, newChildId)
+  }
+  if (!xmlNodeValid(store, parentId) || !xmlNodeValid(store, newChildId) || !xmlNodeValid(store, refChildId)) {
+    return false
+  }
+  if (store.nodes[parentId.toU64()].kind != XML_NODE_ELEMENT) { return false }
+  if (xmlIsAncestor(store, newChildId, parentId)) { return false }
+  if (store.nodes[refChildId.toU64()].parentId != parentId) { return false }
+  if (newChildId == refChildId) { return true }
+  xmlDetachFromParent(store, newChildId)
+  val pu = parentId.toU64()
+  val n = store.nodes[pu].children.len
+  var refIdx = n
+  for (i in 0u64 until n) {
+    if (store.nodes[pu].children[i] == refChildId) { refIdx = i; break }
+  }
+  if (refIdx >= n) {
+    return xmlAppendChild(store, parentId, newChildId)
+  }
+  store.nodes[pu].children.push(newChildId)
+  var i = n
+  while (i > refIdx) decreases (i - refIdx) {
+    val prev = store.nodes[pu].children[i - 1u64]
+    store.nodes[pu].children[i] = prev
+    i = i - 1u64
+  }
+  store.nodes[pu].children[refIdx] = newChildId
+  val upd = store.nodes[newChildId.toU64()].share().copy(parentId = parentId)
+  store.nodes[newChildId.toU64()] = upd
   true
 }
 

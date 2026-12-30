@@ -20,7 +20,7 @@ import std.strings.*
 // ============================================================================
 
 const AVM1_DEFAULT_BUDGET: U32 = 1000000u32
-const AVM1_DEFAULT_DEPTH: U32  = 64u32
+const AVM1_DEFAULT_DEPTH: U32  = 128u32
 
 // ---- Complete AVM1 Virtual Machine State -----------------------------------
 
@@ -67,7 +67,17 @@ data Avm1Vm(
   val ioReqs: Buf<HostIoReq>,
   val nextIoReqId: U32,
   val focusObj: U32,
-  val swfTotalBytes: U32
+  val swfTotalBytes: U32,
+  val hitBody: Buf<Bytes>,
+  val hitShapes: Buf<SwfShapeTag>,
+  val hitParts: Buf<Avm1HitPart>,
+  val activeAccessors: Buf<U64>,
+  val swfBodyRef: Buf<Bytes>,
+  val swfSymbols: Buf<SwfSymbolEntry>,
+  val swfSprites: Buf<SwfSpriteIndexEntry>,
+  val swfBitmaps: Buf<SwfBitmapTag>,
+  val swfCharKinds: Buf<U32>,
+  val parrRootObj: U32
 )
 
 // ---- Internal Execution Frame Helper Structs -------------------------------
@@ -141,17 +151,29 @@ fun avm1New(swfVersion: U8, stageW: F32, stageH: F32, totalFrames: U32): Avm1Vm 
     Buf<HostIoReq>(),
     1u32,
     NO_OBJ,
-    1024u32
+    1024u32,
+    Buf<Bytes>(),
+    Buf<SwfShapeTag>(),
+    Buf<Avm1HitPart>(),
+    Buf<U64>(),
+    Buf<Bytes>(),
+    Buf<SwfSymbolEntry>(),
+    Buf<SwfSpriteIndexEntry>(),
+    Buf<SwfBitmapTag>(),
+    Buf<U32>(),
+    NO_OBJ
   )
   avm1InitBuiltins(vm)
   val tf = if (totalFrames == 0u32) { 1u32 } else { totalFrames }
   val rootObj = avm1RegisterClip(
-    vm, 0u32, 0u16, 0u16, "", NO_OBJ, AVM1_CLIP_MOVIECLIP,
+    vm, 0u32, 0u16, -16384i32, "", NO_OBJ, AVM1_CLIP_MOVIECLIP,
     0.0f32, 0.0f32, 100.0f32, 100.0f32, 0.0f32, 100.0f32, tf
   )
   vm = vm.copy(heap = vm.heap.share(), rootObj = rootObj)
   avm1SetPropForceStr(vm.heap, vm.globalObj, "_root", valObj(rootObj), PROP_DONT_ENUM, false)
   avm1SetPropForceStr(vm.heap, vm.globalObj, "_level0", valObj(rootObj), PROP_DONT_ENUM, false)
+  val verSid = vmIntern(vm.heap, "WIN 8,0,22,0")
+  avm1SetPropForceStr(vm.heap, rootObj, "\$version", valStr(verSid), PROP_DONT_ENUM, false)
   vm
 }
 
@@ -160,11 +182,267 @@ fun avm1SetSwfTotalBytes(vm: &mut Avm1Vm, totalBytes: U32) {
   vm = vm.copy(heap = vm.heap.share(), swfTotalBytes = n)
 }
 
+private fun avm1FindSpriteEntryIdx(sprites: &Buf<SwfSpriteIndexEntry>, charId: U16): U64 {
+  val n = sprites.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = sprites[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+private fun avm1FindBitmapTagIdx(bitmaps: &Buf<SwfBitmapTag>, charId: U16): U64 {
+  val n = bitmaps.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = bitmaps[mid].charId
+    if (id == charId) { return mid }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+private fun avm1PackExportedSpriteRec(
+  swfBody: &Bytes,
+  allSprites: &Buf<SwfSpriteIndexEntry>,
+  charId: U16,
+  packedBody: &mut Buf<U8>,
+  localSprites: &mut Buf<SwfSpriteIndexEntry>,
+  depthLeft: U32
+) decreases (depthLeft) {
+  if (depthLeft == 0u32 || charId == 0u16) { return }
+  var lo = 0u64
+  var hi = localSprites.len
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = localSprites[mid].charId
+    if (id == charId) { return }
+    if (id < charId) { lo = mid + 1u64 } else { hi = mid }
+  }
+  val sIdx = avm1FindSpriteEntryIdx(allSprites, charId)
+  if (sIdx >= allSprites.len) { return }
+  val st = allSprites[sIdx]
+  if (st.frameCount == 0u16 || st.len == 0u32) { return }
+  val offU = st.off.toU64()
+  val lenU = st.len.toU64()
+  if (offU > swfBody.len || lenU > swfBody.len - offU) { return }
+  if (packedBody.len + lenU > 2097152u64) { return }
+  val newOff = packedBody.len.truncU32()
+  packedBody.append(swfBody.sub(offU, lenU))
+  val entry = SwfSpriteIndexEntry(st.charId, newOff, st.len, st.frameCount)
+  val nCur = localSprites.len
+  localSprites.push(entry)
+  var j = nCur
+  while (j > lo) decreases (j - lo) {
+    val prev = localSprites[j - 1u64]
+    localSprites[j] = prev
+    j = j - 1u64
+  }
+  localSprites[lo] = entry
+  if (depthLeft > 1u32) {
+    val ops = decodeSpriteFrameOpsAt(packedBody, newOff, st.len, 0u32)
+    for (oi in 0u64 until ops.len) {
+      val op = ops[oi].share()
+      if (op.kind == OP_PLACE && op.charId > 0u16 && op.name.utf8.len > 0u64) {
+        avm1PackExportedSpriteRec(swfBody, allSprites, op.charId, packedBody, localSprites, depthLeft - 1u32)
+      }
+    }
+  }
+}
+
+private fun avm1InsertCharKindSorted(kinds: &mut Buf<U32>, charId: U16, kind: U8) {
+  if (charId == 0u16) { return }
+  val cid = charId.toU32()
+  var lo = 0u64
+  var hi = kinds.len
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val id = kinds[mid] >> 8u32
+    if (id == cid) { return }
+    if (id < cid) { lo = mid + 1u64 } else { hi = mid }
+  }
+  val entry = (cid << 8u32) | kind.toU32()
+  val nCur = kinds.len
+  kinds.push(entry)
+  var j = nCur
+  while (j > lo) decreases (j - lo) {
+    val prev = kinds[j - 1u64]
+    kinds[j] = prev
+    j = j - 1u64
+  }
+  kinds[lo] = entry
+}
+
+fun avm1SetSwfContext(
+  vm: &mut Avm1Vm,
+  swfBody: &Bytes,
+  symbols: &Buf<SwfSymbolEntry>,
+  sprites: &Buf<SwfSpriteIndexEntry>,
+  bitmaps: &Buf<SwfBitmapTag>
+) {
+  if (symbols.len == 0u64 || swfBody.len == 0u64) {
+    vm = vm.copy(
+      heap = vm.heap.share(),
+      swfBodyRef = Buf<Bytes>(),
+      swfSymbols = Buf<SwfSymbolEntry>(),
+      swfSprites = Buf<SwfSpriteIndexEntry>(),
+      swfBitmaps = Buf<SwfBitmapTag>(),
+      swfCharKinds = Buf<U32>()
+    )
+    return
+  }
+  var localCharKinds = Buf<U32>()
+  if (swfBody.len >= 13u64) {
+    val nbits = (swfBody[8u64] >> 3u8).toU64()
+    val rectBytes = (5u64 + 4u64 * nbits + 7u64) >> 3u64
+    var pos = 8u64 + rectBytes + 4u64
+    while (pos + 2u64 <= swfBody.len) decreases (swfBody.len - pos) {
+      val hdr = u16LeAt(swfBody, pos)
+      pos = pos + 2u64
+      val tagType = hdr >> 6u16
+      var tagLen = (hdr & 0x3Fu16).toU64()
+      if (tagLen == 0x3Fu64) {
+        if (pos + 4u64 > swfBody.len) { break }
+        tagLen = u32LeAt(swfBody, pos).toU64()
+        pos = pos + 4u64
+      }
+      if (tagType == 0u16) { break }
+      val tagEnd = if (pos + tagLen <= swfBody.len) { pos + tagLen } else { swfBody.len }
+      if (tagEnd - pos >= 2u64) {
+        if (tagType == 37u16) {
+          avm1InsertCharKindSorted(localCharKinds, u16LeAt(swfBody, pos), AVM1_CLIP_TEXTFIELD)
+        } else if (tagType == 7u16 || tagType == 34u16) {
+          avm1InsertCharKindSorted(localCharKinds, u16LeAt(swfBody, pos), AVM1_CLIP_BUTTON)
+        }
+      }
+      pos = tagEnd
+    }
+  }
+  var packedBody = Bytes.withCapacity(1024u64)
+  var localSprites = Buf<SwfSpriteIndexEntry>()
+  var localBitmaps = Buf<SwfBitmapTag>()
+  for (i in 0u64 until symbols.len) {
+    val cid = symbols[i].charId
+    if (cid != 0u16) {
+      avm1PackExportedSpriteRec(swfBody, sprites, cid, packedBody, localSprites, 4u32)
+      val bIdx = avm1FindBitmapTagIdx(bitmaps, cid)
+      if (bIdx < bitmaps.len) {
+        var lo = 0u64
+        var hi = localBitmaps.len
+        var exists = false
+        while (lo < hi) decreases (hi - lo) {
+          val mid = lo + ((hi - lo) >> 1u64)
+          val id = localBitmaps[mid].charId
+          if (id == cid) { exists = true; break }
+          if (id < cid) { lo = mid + 1u64 } else { hi = mid }
+        }
+        if (!exists) {
+          val bt = bitmaps[bIdx]
+          if (bt.tagStart <= swfBody.len && bt.tagLen <= swfBody.len - bt.tagStart &&
+              packedBody.len + bt.tagLen <= 4194304u64) {
+            val newOff = packedBody.len
+            packedBody.append(swfBody.sub(bt.tagStart, bt.tagLen))
+            val entry = SwfBitmapTag(bt.charId, bt.tagType, newOff, bt.tagLen)
+            val nCur = localBitmaps.len
+            localBitmaps.push(entry)
+            var j = nCur
+            while (j > lo) decreases (j - lo) {
+              val prev = localBitmaps[j - 1u64]
+              localBitmaps[j] = prev
+              j = j - 1u64
+            }
+            localBitmaps[lo] = entry
+          }
+        }
+      }
+    }
+  }
+  var sb = Buf<Bytes>.withCapacity(1u64)
+  if (packedBody.len > 0u64) { sb.push(packedBody) }
+  vm = vm.copy(
+    heap = vm.heap.share(),
+    swfBodyRef = sb,
+    swfSymbols = symbols.share(),
+    swfSprites = localSprites,
+    swfBitmaps = localBitmaps,
+    swfCharKinds = localCharKinds
+  )
+}
+
+fun avm1SetHitContext(
+  vm: &mut Avm1Vm,
+  swfBody: &Bytes,
+  shapes: &Buf<SwfShapeTag>,
+  parts: &Buf<Avm1HitPart>
+) {
+  if (parts.len == 0u64 || shapes.len == 0u64 || swfBody.len == 0u64) {
+    vm = vm.copy(
+      heap = vm.heap.share(),
+      hitBody = Buf<Bytes>(),
+      hitShapes = Buf<SwfShapeTag>(),
+      hitParts = parts.share()
+    )
+    return
+  }
+  var packedBody = Bytes.withCapacity(4096u64)
+  var localShapes = Buf<SwfShapeTag>()
+  for (i in 0u64 until parts.len) {
+    val cid = parts[i].charId
+    var lo = 0u64
+    var hi = localShapes.len
+    var exists = false
+    while (lo < hi) decreases (hi - lo) {
+      val mid = lo + ((hi - lo) >> 1u64)
+      val midId = localShapes[mid].charId
+      if (midId == cid) {
+        exists = true
+        break
+      }
+      if (midId < cid) { lo = mid + 1u64 } else { hi = mid }
+    }
+    if (!exists) {
+      val sIdx = avm1FindHitShapeIdx(shapes, cid)
+      if (sIdx < shapes.len) {
+        val st = shapes[sIdx]
+        if (st.tagStart <= swfBody.len && st.tagLen <= swfBody.len - st.tagStart &&
+            packedBody.len + st.tagLen <= 4194304u64) {
+          val newOff = packedBody.len
+          packedBody.append(swfBody.sub(st.tagStart, st.tagLen))
+          val entry = SwfShapeTag(st.charId, st.shapeVer, newOff, st.tagLen)
+          val nCur = localShapes.len
+          localShapes.push(entry)
+          var j = nCur
+          while (j > lo) decreases (j - lo) {
+            val prev = localShapes[j - 1u64]
+            localShapes[j] = prev
+            j = j - 1u64
+          }
+          localShapes[lo] = entry
+        }
+      }
+    }
+  }
+  var hb = Buf<Bytes>.withCapacity(1u64)
+  hb.push(packedBody)
+  vm = vm.copy(
+    heap = vm.heap.share(),
+    hitBody = hb,
+    hitShapes = localShapes,
+    hitParts = parts.share()
+  )
+}
+
 fun avm1RegisterClip(
   vm: &mut Avm1Vm,
   spriteIdx: U32,
   charId: U16,
-  depth: U16,
+  depth: I32,
   name: &String,
   parentObj: U32,
   clipKind: U8,
@@ -192,7 +470,7 @@ fun avm1RegisterClip(
     vmIntern(vm.heap, "MovieClip")
   }
   val oid = vmAllocObj(vm.heap, objKind, proto, clsName, NO_HANDLE)
-  if (clipKind == AVM1_CLIP_TEXTFIELD && charId == 0u16) {
+  if (clipKind == AVM1_CLIP_TEXTFIELD) {
     val tfId = vmAllocTextField(vm.heap, oid, 160.0f32, 24.0f32)
     vmObjSetNativeHandle(vm.heap, oid, tfId)
   }
@@ -214,10 +492,36 @@ fun avm1RegisterClip(
   if (reuseIdx < vm.clips.len) {
     vm.clips[reuseIdx] = mirror
   } else {
+    reuseIdx = vm.clips.len
     vm.clips.push(mirror)
   }
+  if (objKind == OBJ_DISPLAY) {
+    vmObjSetNativeHandle(vm.heap, oid, reuseIdx.truncU32())
+  }
   if (parentObj != NO_OBJ && name.utf8.len > 0u64) {
-    vmSetPropStr(vm.heap, parentObj, name, valObj(oid), avm1CaseInsensitive(vm))
+    val ci = avm1CaseInsensitive(vm)
+    var preserveVar = false
+    if (clipKind == AVM1_CLIP_TEXTFIELD) {
+      val kId = vmIntern(vm.heap, name)
+      if (vmHasPropOwn(vm.heap, parentObj, kId, ci)) {
+        val curV = vmGetPropOwn(vm.heap, parentObj, kId, ci)
+        val ct = valTag(curV)
+        if (ct != VAL_TAG_UNDEF && ct != VAL_TAG_OBJ && ct != VAL_TAG_DISPLAY) {
+          val txt = vmToString(vm.heap, curV, avm1EffVer(vm))
+          if (vmTextFieldValid(vm.heap, vmObjNativeHandle(vm.heap, oid))) {
+            val tfu = vmObjNativeHandle(vm.heap, oid).toU64()
+            var tfS = vm.heap.textFields[tfu].share()
+            tfSetText(tfS, txt)
+            vm.heap.textFields[tfu] = tfS
+          }
+          { val _u = vm.clips[reuseIdx].share().copy(text = txt, dirtyText = true); vm.clips[reuseIdx] = _u }
+          preserveVar = true
+        }
+      }
+    }
+    if (!preserveVar) {
+      vmSetPropStr(vm.heap, parentObj, name, valObj(oid), ci)
+    }
   }
   oid
 }
@@ -355,7 +659,13 @@ fun avm1CollectGarbage(vm: &mut Avm1Vm): U32 {
   if (p.txProto != NO_OBJ) { roots.push(valObj(p.txProto)) }
   if (p.filtProto != NO_OBJ) { roots.push(valObj(p.filtProto)) }
   if (p.asBroadObj != NO_OBJ) { roots.push(valObj(p.asBroadObj)) }
+  if (p.asBroadProto != NO_OBJ) { roots.push(valObj(p.asBroadProto)) }
   if (p.selObj != NO_OBJ) { roots.push(valObj(p.selObj)) }
+  if (p.lcProto != NO_OBJ) { roots.push(valObj(p.lcProto)) }
+  if (p.cmProto != NO_OBJ) { roots.push(valObj(p.cmProto)) }
+  if (p.cmiProto != NO_OBJ) { roots.push(valObj(p.cmiProto)) }
+  if (p.ncProto != NO_OBJ) { roots.push(valObj(p.ncProto)) }
+  if (p.nsProto != NO_OBJ) { roots.push(valObj(p.nsProto)) }
   if (vm.dragClipObj != NO_OBJ) { roots.push(valObj(vm.dragClipObj)) }
   if (vm.focusObj != NO_OBJ) { roots.push(valObj(vm.focusObj)) }
   for (i in 0u64 until vm.clips.len) {
@@ -456,25 +766,85 @@ private fun avm1FindColon(s: &String): U64 {
   b.len
 }
 
+private fun avm1FindDot(s: &String): U64 {
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    if (b[i] == 46u8) { return i }
+  }
+  b.len
+}
+
+private fun avm1FindLastDot(s: &String): U64 {
+  val b = s.utf8
+  var i = b.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (b[i] == 46u8) { return i }
+  }
+  b.len
+}
+
+private fun avm1HexU8(b: U8): String {
+  val hi = (b >> 4u8) & 0x0Fu8
+  val lo = b & 0x0Fu8
+  var out = Bytes.withCapacity(2u64)
+  out.push(if (hi < 10u8) { 48u8 + hi } else { 55u8 + hi })
+  out.push(if (lo < 10u8) { 48u8 + lo } else { 55u8 + lo })
+  fromUtf8Lossy(out)
+}
+
+private fun avm1IsCallable(vm: &Avm1Vm, v: U64): Bool {
+  if (valTag(v) != VAL_TAG_OBJ) { return false }
+  val oid = valPayloadU32(v)
+  vmObjValid(vm.heap, oid) && vmObjKind(vm.heap, oid) == OBJ_FUNCTION
+}
+
+private fun avm1ObjDesc(vm: &Avm1Vm, v: U64, ver: U8): String {
+  if (valTag(v) == VAL_TAG_DISPLAY) { return "Array" }
+  if (valTag(v) == VAL_TAG_OBJ) {
+    val oid = valPayloadU32(v)
+    if (vmObjValid(vm.heap, oid)) {
+      val clsId = vmObjClassName(vm.heap, oid)
+      if (clsId != NO_STR && clsId != STR_EMPTY) {
+        return vmGetStr(vm.heap, clsId)
+      }
+      return "Object"
+    }
+  }
+  vmTypeOfVer(vm.heap, v, ver)
+}
+
+private fun avm1DiagLogUncaught(vm: &mut Avm1Vm) {
+  if (vm.hasException && vmDiagEnabled(vm.heap)) {
+    val ver = avm1EffVer(vm)
+    val errStr = avm1ValToStr(vm, vm.thrownVal, ver)
+    var sb = stringBuilder()
+    sb.add("Uncaught exception: ")
+    sb.add(errStr)
+    val msg = sb.build()
+    vmDiagErr(vm.heap, "AVM1", msg)
+  }
+}
+
 private fun avm1IsInstanceOf(vm: &Avm1Vm, objVal: U64, ctorVal: U64): Bool {
-  if (valTag(objVal) != VAL_TAG_OBJ || valTag(ctorVal) != VAL_TAG_OBJ) { return false }
+  val oTag = valTag(objVal)
+  if ((oTag != VAL_TAG_OBJ && oTag != VAL_TAG_DISPLAY) || valTag(ctorVal) != VAL_TAG_OBJ) { return false }
   val ctorObj = valPayloadU32(ctorVal)
   val ci = avm1CaseInsensitive(vm)
   val ctorProtoVal = vmGetPropByName(vm.heap, ctorObj, "prototype", ci)
   if (valTag(ctorProtoVal) != VAL_TAG_OBJ) { return false }
   val targetProto = valPayloadU32(ctorProtoVal)
-  var cur = vmObjProto(vm.heap, valPayloadU32(objVal))
+  var cur = if (oTag == VAL_TAG_DISPLAY) { vm.protos.arrProto } else { vmObjProto(vm.heap, valPayloadU32(objVal)) }
   var guard = VM_PROTO_MAX_DEPTH
   while (cur != NO_OBJ && guard > 0u32) decreases (guard) {
     guard = guard - 1u32
     if (cur == targetProto) { return true }
     // Check implemented interfaces list if present
     val ifaces = vmGetPropByName(vm.heap, cur, "__interfaces", false)
-    if (valTag(ifaces) == VAL_TAG_OBJ) {
-      val iObj = valPayloadU32(ifaces)
-      val n = vmArrayLen(vm.heap, iObj)
+    if (avm1IsArrayLike(vm, ifaces)) {
+      val n = avm1ArrayValLen(vm, ifaces)
       for (k in 0u32 until n) {
-        val iv = vmGetElem(vm.heap, iObj, k)
+        val iv = avm1ArrayValGet(vm, ifaces, k)
         if (iv == ctorVal) { return true }
       }
     }
@@ -485,8 +855,17 @@ private fun avm1IsInstanceOf(vm: &Avm1Vm, objVal: U64, ctorVal: U64): Bool {
 
 // ---- Variable & Scope Chain Resolution -------------------------------------
 
+private fun avm1ResolveTargetVal(vm: &Avm1Vm, baseObj: U32, tgtVal: U64, ver: U8): U32 {
+  if (valTag(tgtVal) == VAL_TAG_OBJ) {
+    val oid = valPayloadU32(tgtVal)
+    if (avm1FindClipIdxByObj(vm, oid) < vm.clips.len) { return oid }
+  }
+  avm1ResolveTarget(vm, baseObj, vmToString(vm.heap, tgtVal, ver))
+}
+
 private fun avm1WithObjHasProp(vm: &Avm1Vm, wObj: U32, keyId: U32, name: &String, ci: Bool): Bool {
   if (vmHasProp(vm.heap, wObj, keyId, ci)) { return true }
+  if (avm1ObjHasAccessor(vm, wObj, name, ci)) { return true }
   if (avm1FindClipIdxByObj(vm, wObj) < vm.clips.len) {
     if (avm1ClipPropNameToIndex(name) >= 0i32) { return true }
     if (avm1StrEqCIVm(name, b"_parent") || avm1StrEqCIVm(name, b"text")) { return true }
@@ -495,15 +874,29 @@ private fun avm1WithObjHasProp(vm: &Avm1Vm, wObj: U32, keyId: U32, name: &String
   false
 }
 
-private fun avm1GetVar(
+private fun avm1ValToKeyId(heap: &mut VmHeap, v: U64, ver: U8, outStr: &mut String): U32 {
+  if (valTag(v) == VAL_TAG_STR) {
+    val sid = valPayloadU32(v)
+    outStr = vmGetStr(heap, sid)
+    return sid
+  }
+  outStr = vmToString(heap, v, ver)
+  vmIntern(heap, outStr)
+}
+
+private fun avm1GetVarWithKey(
   vm: &mut Avm1Vm,
+  keyIdIn: U32,
   name: &String,
   thisVal: U64,
   superVal: U64,
   targetObj: U32,
+  defClipObj: U32,
   scopeChain: &Buf<U64>,
-  withStack: &Buf<Avm1WithFrame>
-): U64 {
+  withStack: &Buf<Avm1WithFrame>,
+  depth: U32
+): U64 decreases (depth) {
+  if (depth == 0u32) { return valUndefined() }
   val ci = avm1CaseInsensitive(vm)
   if (avm1StrEqCIVm(name, b"this")) { return thisVal }
   if (avm1StrEqCIVm(name, b"_root") || avm1StrEqCIVm(name, b"_level0")) { return valObj(vm.rootObj) }
@@ -517,7 +910,7 @@ private fun avm1GetVar(
     val pathPart = if (colonPos == 0u64) { "" } else { fromUtf8Lossy(nb.sub(0u64, colonPos)) }
     val varPart = fromUtf8Lossy(nb.sub(colonPos + 1u64, nb.len - colonPos - 1u64))
     val resolved = avm1ResolveTarget(vm, targetObj, pathPart)
-    if (resolved != NO_OBJ) { return avm1GetMember(vm, valObj(resolved), varPart) }
+    if (resolved != NO_OBJ) { return avm1GetMemberDepth(vm, valObj(resolved), varPart, depth - 1u32) }
     return valUndefined()
   }
   if (nb.len > 0u64 && nb[0u64] == 47u8) {
@@ -525,7 +918,30 @@ private fun avm1GetVar(
     if (resolved != NO_OBJ) { return valObj(resolved) }
   }
 
-  val keyId = vmIntern(vm.heap, name)
+  // AS1/AS2 dot-path variable resolution (`GetVariable("mx.controls.MenuBar")`, `GetVariable("TextField.prototype")`)
+  val firstDot = avm1FindDot(name)
+  if (firstDot < nb.len) {
+    if (firstDot == 0u64 || depth <= 1u32) { return valUndefined() }
+    val headName = fromUtf8Lossy(nb.sub(0u64, firstDot))
+    var cur = avm1GetVarWithKey(vm, NO_STR, headName, thisVal, superVal, targetObj, defClipObj, scopeChain, withStack, depth - 1u32)
+    var p = firstDot + 1u64
+    while (p <= nb.len) decreases (nb.len + 1u64 - p) {
+      var q = p
+      while (q < nb.len && nb[q] != 46u8) decreases (nb.len - q) {
+        q = q + 1u64
+      }
+      if (q > p) {
+        val seg = fromUtf8Lossy(nb.sub(p, q - p))
+        cur = avm1GetMemberDepth(vm, cur, seg, depth - 1u32)
+      }
+      if (q >= nb.len) { break }
+      if (valTag(cur) == VAL_TAG_UNDEF || valTag(cur) == VAL_TAG_NULL) { return valUndefined() }
+      p = q + 1u64
+    }
+    return cur
+  }
+
+  val keyId = if (keyIdIn != NO_STR) { keyIdIn } else { vmIntern(vm.heap, name) }
 
   // 1. Active `With` blocks (top-down — incl. MovieClip built-in `_x`/`_y`/etc. & children!)
   var wi = withStack.len
@@ -535,7 +951,7 @@ private fun avm1GetVar(
     if (valTag(wv) == VAL_TAG_OBJ) {
       val wObj = valPayloadU32(wv)
       if (avm1WithObjHasProp(vm, wObj, keyId, name, ci)) {
-        return avm1GetMember(vm, wv, name)
+        return avm1GetMemberDepth(vm, wv, name, depth - 1u32)
       }
     }
   }
@@ -561,27 +977,52 @@ private fun avm1GetVar(
     }
   }
 
-  // 3. Target clip (own props, clip special props, child clips, prototype)
+  // 3. Target clip (own props — even if `undefined`! — clip special props, child clips, prototype)
   if (targetObj != NO_OBJ) {
-    val tv = avm1GetMember(vm, valObj(targetObj), name)
-    if (valTag(tv) != VAL_TAG_UNDEF) { return tv }
+    val tv = avm1GetMemberDepth(vm, valObj(targetObj), name, depth - 1u32)
+    if (valTag(tv) != VAL_TAG_UNDEF || vmHasProp(vm.heap, targetObj, keyId, ci)) { return tv }
+  }
+
+  // 3b. Closure definition clip (`cl.baseClipObj`, e.g. `_root` when component method calls `_root`-defined classes/helpers)
+  if (defClipObj != NO_OBJ && defClipObj != targetObj) {
+    val dv = avm1GetMemberDepth(vm, valObj(defClipObj), name, depth - 1u32)
+    if (valTag(dv) != VAL_TAG_UNDEF || vmHasProp(vm.heap, defClipObj, keyId, ci)) { return dv }
   }
 
   // 4. `_global`
-  vmGetProp(vm.heap, vm.globalObj, keyId, ci)
+  avm1GetMemberDepth(vm, valObj(vm.globalObj), name, depth - 1u32)
+}
+
+private fun avm1GetVar(
+  vm: &mut Avm1Vm,
+  name: &String,
+  thisVal: U64,
+  superVal: U64,
+  targetObj: U32,
+  defClipObj: U32,
+  scopeChain: &Buf<U64>,
+  withStack: &Buf<Avm1WithFrame>,
+  depth: U32
+): U64 decreases (depth) {
+  if (depth == 0u32) { return valUndefined() }
+  avm1GetVarWithKey(vm, NO_STR, name, thisVal, superVal, targetObj, defClipObj, scopeChain, withStack, depth - 1u32)
 }
 
 private fun avm1ResolveCallTarget(
   vm: &mut Avm1Vm,
+  keyIdIn: U32,
   name: &String,
   thisVal: U64,
   targetObj: U32,
+  defClipObj: U32,
   scopeChain: &Buf<U64>,
   withStack: &Buf<Avm1WithFrame>,
-  outThis: &mut U64
-): U64 {
+  outThis: &mut U64,
+  depth: U32
+): U64 decreases (depth) {
+  if (depth == 0u32) { return valUndefined() }
   val ci = avm1CaseInsensitive(vm)
-  val keyId = vmIntern(vm.heap, name)
+  val keyId = if (keyIdIn != NO_STR) { keyIdIn } else { vmIntern(vm.heap, name) }
 
   var wi = withStack.len
   while (wi > 0u64) decreases (wi) {
@@ -589,40 +1030,53 @@ private fun avm1ResolveCallTarget(
     val wv = withStack[wi].objVal
     if (valTag(wv) == VAL_TAG_OBJ && avm1WithObjHasProp(vm, valPayloadU32(wv), keyId, name, ci)) {
       outThis = wv
-      return avm1GetMember(vm, wv, name)
+      return avm1GetMemberDepth(vm, wv, name, depth - 1u32)
     }
   }
 
+  val baseThis = if (targetObj != NO_OBJ) { valObj(targetObj) } else { valUndefined() }
   var si = scopeChain.len
   while (si > 0u64) decreases (si) {
     si = si - 1u64
     val sv = scopeChain[si]
     if (valTag(sv) == VAL_TAG_OBJ && vmHasPropOwn(vm.heap, valPayloadU32(sv), keyId, ci)) {
-      outThis = valObj(targetObj)
+      outThis = baseThis
       return vmGetPropOwn(vm.heap, valPayloadU32(sv), keyId, ci)
     }
   }
 
   if (targetObj != NO_OBJ) {
-    val tv = avm1GetMember(vm, valObj(targetObj), name)
-    if (valTag(tv) != VAL_TAG_UNDEF) {
+    val tv = avm1GetMemberDepth(vm, valObj(targetObj), name, depth - 1u32)
+    if (valTag(tv) != VAL_TAG_UNDEF || vmHasProp(vm.heap, targetObj, keyId, ci)) {
       outThis = valObj(targetObj)
       return tv
     }
   }
 
-  outThis = valObj(targetObj)
-  vmGetProp(vm.heap, vm.globalObj, keyId, ci)
+  if (defClipObj != NO_OBJ && defClipObj != targetObj) {
+    val dv = avm1GetMemberDepth(vm, valObj(defClipObj), name, depth - 1u32)
+    if (valTag(dv) != VAL_TAG_UNDEF || vmHasProp(vm.heap, defClipObj, keyId, ci)) {
+      outThis = valObj(defClipObj)
+      return dv
+    }
+  }
+
+  outThis = baseThis
+  avm1GetMemberDepth(vm, valObj(vm.globalObj), name, depth - 1u32)
 }
 
-private fun avm1SetVar(
+private fun avm1SetVarWithKey(
   vm: &mut Avm1Vm,
+  keyIdIn: U32,
   name: &String,
   v: U64,
   targetObj: U32,
+  defClipObj: U32,
   scopeChain: &Buf<U64>,
-  withStack: &Buf<Avm1WithFrame>
-) {
+  withStack: &Buf<Avm1WithFrame>,
+  depth: U32
+) decreases (depth) {
+  if (depth == 0u32) { return }
   val ci = avm1CaseInsensitive(vm)
   val colonPos = avm1FindColon(name)
   val nb = name.utf8
@@ -630,11 +1084,11 @@ private fun avm1SetVar(
     val pathPart = if (colonPos == 0u64) { "" } else { fromUtf8Lossy(nb.sub(0u64, colonPos)) }
     val varPart = fromUtf8Lossy(nb.sub(colonPos + 1u64, nb.len - colonPos - 1u64))
     val resolved = avm1ResolveTarget(vm, targetObj, pathPart)
-    if (resolved != NO_OBJ) { avm1SetMember(vm, valObj(resolved), varPart, v) }
+    if (resolved != NO_OBJ) { avm1SetMemberDepth(vm, valObj(resolved), varPart, v, depth - 1u32) }
     return
   }
 
-  val keyId = vmIntern(vm.heap, name)
+  val keyId = if (keyIdIn != NO_STR) { keyIdIn } else { vmIntern(vm.heap, name) }
 
   // 1. Update in active `With` block if already exists (incl. MovieClip built-in `_x`/`_y`/etc.!)
   var wi = withStack.len
@@ -642,7 +1096,7 @@ private fun avm1SetVar(
     wi = wi - 1u64
     val wv = withStack[wi].objVal
     if (valTag(wv) == VAL_TAG_OBJ && avm1WithObjHasProp(vm, valPayloadU32(wv), keyId, name, ci)) {
-      avm1SetMember(vm, wv, name, v)
+      avm1SetMemberDepth(vm, wv, name, v, depth - 1u32)
       return
     }
   }
@@ -660,7 +1114,7 @@ private fun avm1SetVar(
 
   // 3. Set on target clip
   if (targetObj != NO_OBJ) {
-    avm1SetMember(vm, valObj(targetObj), name, v)
+    avm1SetMemberDepth(vm, valObj(targetObj), name, v, depth - 1u32)
   }
 }
 
@@ -699,9 +1153,32 @@ private fun avm1DeleteVar(
 }
 
 private fun avm1PushEnumKeys(vm: &mut Avm1Vm, stack: &mut Buf<U64>, objVal: U64) {
+  var effVal = objVal
+  if (valTag(effVal) == VAL_TAG_DISPLAY) {
+    val slot = valPayloadU32(effVal)
+    val prom = avm1PackedGetPromoted(vm, slot)
+    if (prom != NO_OBJ) {
+      effVal = valObj(prom)
+    } else {
+      stack.push(valNull())
+      val pKeys = vmEnumPropKeys(vm.heap, vm.protos.arrProto, true)
+      for (i in 0u64 until pKeys.len) {
+        stack.push(valStr(pKeys[i]))
+      }
+      val n = avm1PackedLen(vm, slot)
+      var i = n
+      while (i > 0u32) decreases (i) {
+        i = i - 1u32
+        var sb = stringBuilder()
+        sb.addU64(i.toU64())
+        stack.push(valStr(vmIntern(vm.heap, sb.build())))
+      }
+      return
+    }
+  }
   stack.push(valNull())
-  if (valTag(objVal) != VAL_TAG_OBJ) { return }
-  val oid = valPayloadU32(objVal)
+  if (valTag(effVal) != VAL_TAG_OBJ) { return }
+  val oid = valPayloadU32(effVal)
   if (!vmObjValid(vm.heap, oid)) { return }
 
   val keys = vmEnumPropKeys(vm.heap, oid, true)
@@ -731,11 +1208,23 @@ private fun avm1EnsureBlobId(
 ): U32 {
   if (cachedBlobId != NO_HANDLE) { return cachedBlobId }
   val copyLen = if (len > 0u64 && start <= src.len && len <= src.len - start) { len } else { 0u64 }
+  val hasBytes = copyLen > 0u64
+  val bFirst = if (hasBytes) { src[start] } else { 0u8 }
+  val bLast = if (hasBytes) { src[start + copyLen - 1u64] } else { 0u8 }
+  val bMid = if (hasBytes) { src[start + (copyLen >> 1u64)] } else { 0u8 }
   for (i in 0u64 until vm.codeBlobs.len) {
     if (vm.codeBlobs[i].len == copyLen) {
       var same = true
-      for (j in 0u64 until copyLen) {
-        if (vm.codeBlobs[i][j] != src[start + j]) { same = false; break }
+      if (hasBytes) {
+        if (vm.codeBlobs[i][0u64] != bFirst ||
+            vm.codeBlobs[i][copyLen - 1u64] != bLast ||
+            vm.codeBlobs[i][copyLen >> 1u64] != bMid) {
+          same = false
+        } else {
+          for (j in 0u64 until copyLen) {
+            if (vm.codeBlobs[i][j] != src[start + j]) { same = false; break }
+          }
+        }
       }
       if (same) {
         val found = i.truncU32()
@@ -756,11 +1245,23 @@ private fun avm1EnsureBlobId(
 
 private fun avm1SnapshotPool(vm: &mut Avm1Vm, pool: &Buf<U32>): U32 {
   val pLen = pool.len
+  val hasItems = pLen > 0u64
+  val pFirst = if (hasItems) { pool[0u64] } else { 0u32 }
+  val pLast = if (hasItems) { pool[pLen - 1u64] } else { 0u32 }
+  val pMid = if (hasItems) { pool[pLen >> 1u64] } else { 0u32 }
   for (i in 0u64 until vm.closurePools.len) {
     if (vm.closurePools[i].len == pLen) {
       var same = true
-      for (j in 0u64 until pLen) {
-        if (vm.closurePools[i][j] != pool[j]) { same = false; break }
+      if (hasItems) {
+        if (vm.closurePools[i][0u64] != pFirst ||
+            vm.closurePools[i][pLen - 1u64] != pLast ||
+            vm.closurePools[i][pLen >> 1u64] != pMid) {
+          same = false
+        } else {
+          for (j in 0u64 until pLen) {
+            if (vm.closurePools[i][j] != pool[j]) { same = false; break }
+          }
+        }
       }
       if (same) { return i.truncU32() }
     }
@@ -770,6 +1271,561 @@ private fun avm1SnapshotPool(vm: &mut Avm1Vm, pool: &Buf<U32>): U32 {
   for (i in 0u64 until pLen) { copy.push(pool[i]) }
   vm.closurePools.push(copy)
   idx
+}
+
+private fun avm1StrEndsWithLitVm(s: &String, suffix: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len < suffix.len) { return false }
+  val off = b.len - suffix.len
+  for (i in 0u64 until suffix.len) {
+    if (b[off + i] != suffix[i]) { return false }
+  }
+  true
+}
+
+private fun avm1IsMxOptionalHookNoop(
+  vm: &Avm1Vm,
+  mName: &String,
+  objVal: U64,
+  callArgs: &Buf<U64>,
+  ci: Bool
+): Bool {
+  if (valTag(objVal) != VAL_TAG_OBJ) { return false }
+  val oid = valPayloadU32(objVal)
+  if (!vmObjValid(vm.heap, oid)) { return false }
+  // `mx.events.EventDispatcher.prototype.dispatchEvent` unconditionally invokes
+  // `this[eventObj.type + "Handler"](eventObj)` before dispatching listener queues.
+  if (avm1StrEndsWithLitVm(mName, b"Handler") && mName.utf8.len > 7u64 &&
+      callArgs.len == 1u64 && valTag(callArgs[0u64]) == VAL_TAG_OBJ) {
+    val evObj = valPayloadU32(callArgs[0u64])
+    if (vmObjValid(vm.heap, evObj) && valTag(vmGetPropByName(vm.heap, evObj, "type", ci)) == VAL_TAG_STR) {
+      return true
+    }
+  }
+  // Adobe MX 2004 `UIObject` / `MenuBar` optional subclass / callback hooks
+  if (avm1StrEqLitVm(mName, b"createAccessibilityImplementation") ||
+      avm1StrEqLitVm(mName, b"_endInit") ||
+      avm1StrEqLitVm(mName, b"getClassStyleDeclaration") ||
+      avm1StrEqLitVm(mName, b"labelFunction")) {
+    return true
+  }
+  false
+}
+
+private fun avm1AllocSuperObj(
+  vm: &mut Avm1Vm,
+  realThis: U64,
+  superProto: U32,
+  superCtor: U64
+): U64 {
+  val spVal = if (superProto != NO_OBJ) { valObj(superProto) } else { valUndefined() }
+  val oid = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, superProto, "super", NO_HANDLE)
+  avm1SetPropForceStr(vm.heap, oid, "__cf_super_this", realThis, PROP_DONT_ENUM | PROP_DONT_DELETE | PROP_READ_ONLY, false)
+  avm1SetPropForceStr(vm.heap, oid, "__cf_super_proto", spVal, PROP_DONT_ENUM | PROP_DONT_DELETE | PROP_READ_ONLY, false)
+  avm1SetPropForceStr(vm.heap, oid, "__cf_super_ctor", superCtor, PROP_DONT_ENUM | PROP_DONT_DELETE | PROP_READ_ONLY, false)
+  valObj(oid)
+}
+
+private fun avm1FindPropOwnerProto(vm: &Avm1Vm, startObj: U32, keyStr: &String, ci: Bool): U32 {
+  val kId = vmFindStr(vm.heap, keyStr)
+  val hasAcc = avm1ObjHasAccessor(vm, startObj, keyStr, ci)
+  val accKey = if (hasAcc) {
+    var sb = stringBuilder()
+    sb.add("__cf_get_")
+    sb.add(keyStr)
+    vmFindStr(vm.heap, sb.build())
+  } else {
+    NO_STR
+  }
+  var cur = startObj
+  var guard = VM_PROTO_MAX_DEPTH
+  while (cur != NO_OBJ && guard > 0u32 && vmObjValid(vm.heap, cur)) decreases (guard) {
+    guard = guard - 1u32
+    if (accKey != NO_STR && vmHasPropOwn(vm.heap, cur, accKey, ci)) { return cur }
+    if (kId != NO_STR && vmHasPropOwn(vm.heap, cur, kId, ci)) { return cur }
+    if (ci && kId == NO_STR) {
+      val u = cur.toU64()
+      for (pi in 0u64 until vm.heap.objs[u].props.len) {
+        val pk = vmGetStr(vm.heap, vm.heap.objs[u].props[pi].keyStr)
+        if (avm1StrEqCIVm(pk, keyStr.toLowerAscii().utf8)) { return cur }
+      }
+    }
+    cur = vmObjProto(vm.heap, cur)
+  }
+  NO_OBJ
+}
+
+private fun avm1ResolveSuperForCall(
+  vm: &Avm1Vm,
+  fnVal: U64,
+  thisVal: U64,
+  callOwnerProto: U32,
+  ci: Bool,
+  outSuperProto: &mut U32,
+  outSuperCtor: &mut U64
+) {
+  outSuperProto = NO_OBJ
+  outSuperCtor = valUndefined()
+  if (valTag(thisVal) != VAL_TAG_OBJ) { return }
+  val thisObj = valPayloadU32(thisVal)
+  if (!vmObjValid(vm.heap, thisObj)) { return }
+
+  var curProto = callOwnerProto
+  if (curProto == NO_OBJ) {
+    // 1. Check if `fnVal` is a constructor whose `.prototype` lies on `thisObj` or its chain
+    if (valTag(fnVal) == VAL_TAG_OBJ) {
+      val fnProtoVal = vmGetPropByName(vm.heap, valPayloadU32(fnVal), "prototype", ci)
+      if (valTag(fnProtoVal) == VAL_TAG_OBJ) {
+        val targetP = valPayloadU32(fnProtoVal)
+        var walk = thisObj
+        var g = VM_PROTO_MAX_DEPTH
+        while (walk != NO_OBJ && g > 0u32) decreases (g) {
+          g = g - 1u32
+          if (walk == targetP) { curProto = walk; break }
+          walk = vmObjProto(vm.heap, walk)
+        }
+      }
+    }
+    // 2. Otherwise find the object on `thisObj` + proto chain owning `fnVal` (including getter/setter slots)
+    if (curProto == NO_OBJ) {
+      var walk = thisObj
+      var g = VM_PROTO_MAX_DEPTH
+      while (walk != NO_OBJ && g > 0u32 && vmObjValid(vm.heap, walk)) decreases (g) {
+        g = g - 1u32
+        val u = walk.toU64()
+        var hit = false
+        for (pi in 0u64 until vm.heap.objs[u].props.len) {
+          if (vm.heap.objs[u].props[pi].val64 == fnVal) { hit = true; break }
+        }
+        if (hit) { curProto = walk; break }
+        walk = vmObjProto(vm.heap, walk)
+      }
+    }
+    // 3. Fallback to `thisObj.__proto__`
+    if (curProto == NO_OBJ) {
+      curProto = vmObjProto(vm.heap, thisObj)
+    }
+  }
+  if (curProto == NO_OBJ || !vmObjValid(vm.heap, curProto)) { return }
+
+  val superProto = vmObjProto(vm.heap, curProto)
+  if (superProto == NO_OBJ || !vmObjValid(vm.heap, superProto)) { return }
+  outSuperProto = superProto
+
+  // Resolve superclass constructor strictly ABOVE `fnVal` (never self-recursive!)
+  val kSuperCtor = vmFindStr(vm.heap, "__constructor__")
+  if (kSuperCtor != NO_STR && vmHasPropOwn(vm.heap, curProto, kSuperCtor, ci)) {
+    val sc = vmGetPropOwn(vm.heap, curProto, kSuperCtor, ci)
+    if (avm1IsCallable(vm, sc) && sc != fnVal) {
+      outSuperCtor = sc
+      return
+    }
+  }
+  val kCtor = vmFindStr(vm.heap, "constructor")
+  if (kCtor != NO_STR && vmHasPropOwn(vm.heap, superProto, kCtor, ci)) {
+    val sc = vmGetPropOwn(vm.heap, superProto, kCtor, ci)
+    if (avm1IsCallable(vm, sc) && sc != fnVal) {
+      outSuperCtor = sc
+      return
+    }
+  }
+}
+
+// ---- `super` Proxy & Prototype-Level Resolution Helpers (End) --------------
+
+private fun avm1DiagWarnNotCallable(
+  vm: &mut Avm1Vm,
+  prefix: &String,
+  name: &String,
+  hasRecv: Bool,
+  recvVal: U64,
+  recvOverride: &String,
+  noun: &String,
+  gotVal: U64,
+  ver: U8
+) {
+  if (!vmDiagEnabled(vm.heap)) { return }
+  val gotType = vmTypeOfVer(vm.heap, gotVal, ver)
+  var sb = stringBuilder()
+  sb.add(prefix)
+  if (name.utf8.len > 0u64) {
+    sb.add("'")
+    sb.add(name)
+    sb.add("'")
+    if (hasRecv) {
+      sb.add(" on ")
+      if (recvOverride.utf8.len > 0u64) {
+        sb.add(recvOverride)
+      } else {
+        sb.add(avm1ObjDesc(vm, recvVal, ver))
+      }
+    }
+    sb.add(" is not a ")
+  } else {
+    sb.add("anonymous ")
+    sb.add(if (avm1StrEqLitVm(noun, b"constructor")) { "constructor" } else { "callee" })
+    sb.add(" is not a ")
+  }
+  sb.add(noun)
+  sb.add(" (got ")
+  sb.add(gotType)
+  sb.add(")")
+  val msg = sb.build()
+  vmDiagWarn(vm.heap, "AVM1", msg)
+}
+
+private fun avm1OpImplements(vm: &mut Avm1Vm, stack: &mut Buf<U64>, ci: Bool) {
+  val ctorVal = avm1Pop(stack)
+  val count = vmToUint32(vm.heap, avm1Pop(stack))
+  val clampedCnt = if (count > 256u32) { 256u32 } else { count }
+  var ifArr = Buf<U64>()
+  for (i in 0u32 until clampedCnt) { ifArr.push(avm1Pop(stack)) }
+  if (valTag(ctorVal) == VAL_TAG_OBJ) {
+    val pVal = vmGetPropByName(vm.heap, valPayloadU32(ctorVal), "prototype", ci)
+    if (valTag(pVal) == VAL_TAG_OBJ) {
+      val arrObj = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE)
+      for (i in 0u64 until ifArr.len) { val _l = vmArrayPush(vm.heap, arrObj, ifArr[i]) }
+      avm1SetPropForceStr(vm.heap, valPayloadU32(pVal), "__interfaces", valObj(arrObj), PROP_DONT_ENUM, false)
+    }
+  }
+}
+
+private fun avm1OpExtends(vm: &mut Avm1Vm, stack: &mut Buf<U64>, ci: Bool) {
+  val superValOp = avm1Pop(stack)
+  val subValOp = avm1Pop(stack)
+  if (valTag(superValOp) == VAL_TAG_OBJ && valTag(subValOp) == VAL_TAG_OBJ) {
+    val superObj = valPayloadU32(superValOp)
+    val subObj = valPayloadU32(subValOp)
+    val superProtoVal = vmGetPropByName(vm.heap, superObj, "prototype", ci)
+    val superProto = if (valTag(superProtoVal) == VAL_TAG_OBJ) {
+      valPayloadU32(superProtoVal)
+    } else {
+      vm.protos.objProto
+    }
+    val kProto = vmIntern(vm.heap, "prototype")
+    val existingSubProto = vmGetPropOwn(vm.heap, subObj, kProto, ci)
+    val subProto = if (valTag(existingSubProto) == VAL_TAG_OBJ) {
+      val sp = valPayloadU32(existingSubProto)
+      vmObjSetProto(vm.heap, sp, superProto)
+      sp
+    } else {
+      val sp = vmAllocObj(vm.heap, OBJ_PLAIN, superProto, vmObjClassName(vm.heap, subObj), NO_HANDLE)
+      vmSetPropForce(vm.heap, subObj, kProto, valObj(sp), PROP_DONT_ENUM, false)
+      sp
+    }
+    avm1SetPropForceStr(vm.heap, subProto, "__constructor__", superValOp, PROP_DONT_ENUM, false)
+    avm1SetPropForceStr(vm.heap, subProto, "constructor", subValOp, PROP_DONT_ENUM, false)
+  }
+}
+
+private fun avm1OpDefineFunction2(
+  vm: &mut Avm1Vm,
+  src: &Bytes,
+  payloadStart: U64,
+  nextPc: U64,
+  execLimit: U64,
+  existingBlobId: U32,
+  targetObj: U32,
+  localObj: U32,
+  scopeChain: &Buf<U64>,
+  activePool: &Buf<U32>,
+  ci: Bool,
+  stack: &mut Buf<U64>,
+  pc: &mut U64
+) {
+  var p = payloadStart
+  val fnName = avm1ReadCString(src, p, nextPc)
+  val numParams = if (p + 2u64 <= nextPc) { val v = u16LeAt(src, p); p = p + 2u64; v.toU64() } else { 0u64 }
+  val regCount = if (p < nextPc) { val v = src[p]; p = p + 1u64; v } else { 0u8 }
+  val flags = if (p + 2u64 <= nextPc) { val v = u16LeAt(src, p); p = p + 2u64; v.toU32() } else { 0u32 }
+  var pNames = Buf<U32>()
+  var pRegs = Buf<U8>()
+  for (i in 0u64 until numParams) {
+    if (p >= nextPc) { break }
+    val r = src[p]; p = p + 1u64
+    val pn = avm1ReadCString(src, p, nextPc)
+    pRegs.push(r)
+    pNames.push(vmIntern(vm.heap, pn))
+  }
+  val bodySize = if (p + 2u64 <= nextPc) { u16LeAt(src, p).toU64() } else { 0u64 }
+  val bodyStartAbs = nextPc
+  val bodyEndAbs = if (bodyStartAbs + bodySize <= execLimit) { bodyStartAbs + bodySize } else { execLimit }
+  val actualBodyLen = if (bodyEndAbs >= bodyStartAbs) { bodyEndAbs - bodyStartAbs } else { 0u64 }
+  pc = bodyEndAbs
+
+  var bId = 0u32
+  var relStart = 0u64
+  if (existingBlobId != NO_HANDLE) {
+    bId = existingBlobId
+    relStart = bodyStartAbs
+  } else {
+    var fnBlobId = NO_HANDLE
+    bId = avm1EnsureBlobId(vm, src, bodyStartAbs, actualBodyLen, fnBlobId)
+    relStart = 0u64
+  }
+  val poolIdx = avm1SnapshotPool(vm, activePool)
+
+  var capScopes = Buf<U64>.withCapacity(scopeChain.len)
+  for (i in 0u64 until scopeChain.len) { capScopes.push(scopeChain[i]) }
+
+  val fnNameStr = vmIntern(vm.heap, fnName)
+  val clFlags = flags | 0x10000u32
+  val cl = VmClosure(
+    true, CLOSURE_AVM1, bId, poolIdx, relStart, actualBodyLen,
+    fnNameStr, clFlags, regCount, pNames, pRegs, capScopes, valUndefined(), targetObj
+  )
+  val clId = vmAllocClosure(vm.heap, cl)
+  val fnObj = vmAllocObj(vm.heap, OBJ_FUNCTION, vm.protos.fnProto, fnNameStr, clId)
+  val fnProto = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "Object", NO_HANDLE)
+  avm1SetPropForceStr(vm.heap, fnObj, "prototype", valObj(fnProto), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, fnProto, "constructor", valObj(fnObj), PROP_DONT_ENUM, false)
+
+  if (fnName.utf8.len == 0u64) {
+    stack.push(valObj(fnObj))
+  } else {
+    val dst = if (localObj != NO_OBJ) { localObj } else { targetObj }
+    if (dst != NO_OBJ) { vmSetProp(vm.heap, dst, fnNameStr, valObj(fnObj), ci) }
+  }
+}
+
+private fun avm1OpDefineFunction(
+  vm: &mut Avm1Vm,
+  src: &Bytes,
+  payloadStart: U64,
+  nextPc: U64,
+  execLimit: U64,
+  existingBlobId: U32,
+  targetObj: U32,
+  localObj: U32,
+  scopeChain: &Buf<U64>,
+  activePool: &Buf<U32>,
+  ci: Bool,
+  stack: &mut Buf<U64>,
+  pc: &mut U64
+) {
+  var p = payloadStart
+  val fnName = avm1ReadCString(src, p, nextPc)
+  val numParams = if (p + 2u64 <= nextPc) { val v = u16LeAt(src, p); p = p + 2u64; v.toU64() } else { 0u64 }
+  var pNames = Buf<U32>()
+  var pRegs = Buf<U8>()
+  for (i in 0u64 until numParams) {
+    if (p >= nextPc) { break }
+    val pn = avm1ReadCString(src, p, nextPc)
+    pNames.push(vmIntern(vm.heap, pn))
+    pRegs.push(0u8)
+  }
+  val bodySize = if (p + 2u64 <= nextPc) { u16LeAt(src, p).toU64() } else { 0u64 }
+  val bodyStartAbs = nextPc
+  val bodyEndAbs = if (bodyStartAbs + bodySize <= execLimit) { bodyStartAbs + bodySize } else { execLimit }
+  val actualBodyLen = if (bodyEndAbs >= bodyStartAbs) { bodyEndAbs - bodyStartAbs } else { 0u64 }
+  pc = bodyEndAbs
+
+  var bId = 0u32
+  var relStart = 0u64
+  if (existingBlobId != NO_HANDLE) {
+    bId = existingBlobId
+    relStart = bodyStartAbs
+  } else {
+    var fnBlobId = NO_HANDLE
+    bId = avm1EnsureBlobId(vm, src, bodyStartAbs, actualBodyLen, fnBlobId)
+    relStart = 0u64
+  }
+  val poolIdx = avm1SnapshotPool(vm, activePool)
+
+  var capScopes = Buf<U64>.withCapacity(scopeChain.len)
+  for (i in 0u64 until scopeChain.len) { capScopes.push(scopeChain[i]) }
+
+  val fnNameStr = vmIntern(vm.heap, fnName)
+  val cl = VmClosure(
+    true, CLOSURE_AVM1, bId, poolIdx, relStart, actualBodyLen,
+    fnNameStr, 0u32, 4u8, pNames, pRegs, capScopes, valUndefined(), targetObj
+  )
+  val clId = vmAllocClosure(vm.heap, cl)
+  val fnObj = vmAllocObj(vm.heap, OBJ_FUNCTION, vm.protos.fnProto, fnNameStr, clId)
+  val fnProto = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "Object", NO_HANDLE)
+  avm1SetPropForceStr(vm.heap, fnObj, "prototype", valObj(fnProto), PROP_DONT_ENUM, false)
+  avm1SetPropForceStr(vm.heap, fnProto, "constructor", valObj(fnObj), PROP_DONT_ENUM, false)
+
+  if (fnName.utf8.len == 0u64) {
+    stack.push(valObj(fnObj))
+  } else {
+    val dst = if (localObj != NO_OBJ) { localObj } else { targetObj }
+    if (dst != NO_OBJ) { vmSetProp(vm.heap, dst, fnNameStr, valObj(fnObj), ci) }
+  }
+}
+
+private fun avm1OpTry(
+  vm: &mut Avm1Vm,
+  src: &Bytes,
+  payloadStart: U64,
+  nextPc: U64,
+  execLimit: U64,
+  tryStack: &mut Buf<Avm1TryFrame>,
+  pc: &mut U64
+) {
+  var p = payloadStart
+  if (p + 7u64 <= nextPc) {
+    val tFlags = src[p]; p = p + 1u64
+    val trySize = u16LeAt(src, p).toU64(); p = p + 2u64
+    val catchSize = u16LeAt(src, p).toU64(); p = p + 2u64
+    val finallySize = u16LeAt(src, p).toU64(); p = p + 2u64
+    val hasCatch = (tFlags & 0x01u8) != 0u8
+    val hasFinally = (tFlags & 0x02u8) != 0u8
+    val catchInReg = (tFlags & 0x04u8) != 0u8
+    var catchReg = 0u8
+    var catchNameStr = STR_EMPTY
+    if (catchInReg) {
+      if (p < nextPc) { catchReg = src[p] }
+    } else {
+      val cn = avm1ReadCString(src, p, nextPc)
+      catchNameStr = vmIntern(vm.heap, cn)
+    }
+    val tStart = nextPc
+    val tEnd = if (tStart + trySize <= execLimit) { tStart + trySize } else { execLimit }
+    val cStart = tEnd
+    val cEnd = if (cStart + catchSize <= execLimit) { cStart + catchSize } else { execLimit }
+    val fStart = cEnd
+    val fEnd = if (fStart + finallySize <= execLimit) { fStart + finallySize } else { execLimit }
+    tryStack.push(Avm1TryFrame(
+      tEnd, cStart, cEnd, fStart, fEnd,
+      0u8, hasCatch, hasFinally, catchInReg, catchReg, catchNameStr,
+      false, valUndefined(), false, valUndefined(), false, fEnd
+    ))
+    pc = tStart
+  }
+}
+
+private fun avm1OpPush(
+  vm: &mut Avm1Vm,
+  src: &Bytes,
+  payloadStart: U64,
+  nextPc: U64,
+  regs: &Buf<U64>,
+  activePool: &Buf<U32>,
+  stack: &mut Buf<U64>
+) {
+  var p = payloadStart
+  while (p < nextPc) decreases (nextPc - p) {
+    val pType = src[p]
+    p = p + 1u64
+    if (pType == 0u8) {
+      val s = avm1ReadCString(src, p, nextPc)
+      stack.push(valStr(vmIntern(vm.heap, s)))
+    } else if (pType == 1u8) {
+      if (p + 4u64 <= nextPc) {
+        val f = F32.fromBits(u32LeAt(src, p))
+        p = p + 4u64
+        stack.push(valFromF64(f.toF64()))
+      } else { break }
+    } else if (pType == 2u8) {
+      stack.push(valNull())
+    } else if (pType == 3u8) {
+      stack.push(valUndefined())
+    } else if (pType == 4u8) {
+      if (p < nextPc) {
+        val rIdx = src[p].toU64()
+        p = p + 1u64
+        if (rIdx < regs.len) { stack.push(regs[rIdx]) } else { stack.push(valUndefined()) }
+      } else { break }
+    } else if (pType == 5u8) {
+      if (p < nextPc) {
+        val b = src[p] != 0u8
+        p = p + 1u64
+        stack.push(valBool(b))
+      } else { break }
+    } else if (pType == 6u8) {
+      if (p + 8u64 <= nextPc) {
+        val hi = u32LeAt(src, p).toU64()
+        val lo = u32LeAt(src, p + 4u64).toU64()
+        p = p + 8u64
+        stack.push(valFromF64(F64.fromBits((hi << 32u64) | lo)))
+      } else { break }
+    } else if (pType == 7u8) {
+      if (p + 4u64 <= nextPc) {
+        val iv = u32LeAt(src, p).truncI32()
+        p = p + 4u64
+        stack.push(valInt32(iv))
+      } else { break }
+    } else if (pType == 8u8) {
+      if (p < nextPc) {
+        val cIdx = src[p].toU64()
+        p = p + 1u64
+        if (cIdx < activePool.len) { stack.push(valStr(activePool[cIdx])) }
+        else { stack.push(valUndefined()) }
+      } else { break }
+    } else if (pType == 9u8) {
+      if (p + 2u64 <= nextPc) {
+        val cIdx = u16LeAt(src, p).toU64()
+        p = p + 2u64
+        if (cIdx < activePool.len) { stack.push(valStr(activePool[cIdx])) }
+        else { stack.push(valUndefined()) }
+      } else { break }
+    } else {
+      break
+    }
+  }
+}
+
+private fun avm1OpConstPool(
+  vm: &mut Avm1Vm,
+  src: &Bytes,
+  payloadStart: U64,
+  nextPc: U64,
+  activePool: &mut Buf<U32>
+) {
+  if (payloadStart + 2u64 <= nextPc) {
+    val cnt = u16LeAt(src, payloadStart).toU64()
+    var p = payloadStart + 2u64
+    activePool.clear()
+    vm.constPool.clear()
+    for (i in 0u64 until cnt) {
+      if (p >= nextPc) { break }
+      val s = avm1ReadCString(src, p, nextPc)
+      val sid = vmIntern(vm.heap, s)
+      activePool.push(sid)
+      vm.constPool.push(sid)
+    }
+  }
+}
+
+private fun avm1OpGetUrl(
+  vm: &mut Avm1Vm,
+  src: &Bytes,
+  payloadStart: U64,
+  nextPc: U64,
+  targetObj: U32
+) {
+  var p = payloadStart
+  val url = avm1ReadCString(src, p, nextPc)
+  val win = avm1ReadCString(src, p, nextPc)
+  vm.cmds.push(Avm1HostCmd(AVM1_CMD_GET_URL, targetObj, 0u32, 0i32, 0u32, url.share(), win.share()))
+  avm1PushIoReq(vm, hostIoReqNavUrl(url, win))
+}
+
+private fun avm1OpGetUrl2(
+  vm: &mut Avm1Vm,
+  src: &Bytes,
+  payloadStart: U64,
+  nextPc: U64,
+  targetObj: U32,
+  ver: U8,
+  stack: &mut Buf<U64>
+) {
+  val fl = if (payloadStart < nextPc) { src[payloadStart] } else { 0u8 }
+  val tgt = vmToString(vm.heap, avm1Pop(stack), ver)
+  val url = vmToString(vm.heap, avm1Pop(stack), ver)
+  vm.cmds.push(Avm1HostCmd(AVM1_CMD_GET_URL, targetObj, 0u32, 0i32, 0u32, url.share(), tgt.share()))
+  val loadTarget = (fl & 0x02u8) != 0u8
+  val sendMethod = (fl >> 6u8) & 0x03u8
+  val httpMethod = if (sendMethod == 2u8) { IO_HTTP_POST } else { IO_HTTP_GET }
+  if (loadTarget) {
+    val resolved = if (tgt.utf8.len > 0u64) { avm1ResolveTarget(vm, targetObj, tgt) } else { targetObj }
+    val ownerObj = if (resolved != NO_OBJ) { resolved } else { targetObj }
+    val rid = avm1NextIoReqId(vm)
+    avm1PushIoReq(vm, hostIoReqHttp(rid, httpMethod, IO_OWNER_AVM1_LOADMOVIE, ownerObj, url, "", Bytes()))
+  } else {
+    avm1PushIoReq(vm, hostIoReqNavUrl(url, tgt))
+  }
 }
 
 // ---- Core AVM1 Bytecode Frame Executor -------------------------------------
@@ -783,13 +1839,19 @@ private fun avm1ExecFrame(
   thisVal: U64,
   superVal: U64,
   initialTargetObj: U32,
+  defClipObj: U32,
   localObj: U32,
   scopeChainIn: &Buf<U64>,
   regsIn: &Buf<U64>,
   constPoolIn: &Buf<U32>,
   depth: U32
 ): U64 decreases (depth) {
-  if (depth == 0u32) { return valUndefined() }
+  if (depth == 0u32) {
+    if (vmDiagEnabled(vm.heap)) {
+      vmDiagErr(vm.heap, "AVM1", "Max call recursion depth exceeded")
+    }
+    return valUndefined()
+  }
   val ver = avm1EffVer(vm)
   val ci = avm1CaseInsensitive(vm)
 
@@ -808,13 +1870,19 @@ private fun avm1ExecFrame(
   var withStack = Buf<Avm1WithFrame>()
   var targetObj = initialTargetObj
   var blobId = existingBlobId
+  val allowOutOfTag = existingBlobId == NO_HANDLE
+  val branchMin = if (allowOutOfTag) { 0u64 } else { codeStart }
+  val branchMax = if (allowOutOfTag) { src.len } else { codeEnd }
+  var jumpedOutside = false
+  var execLimit = codeEnd
   var pc = codeStart
   var retVal = valUndefined()
   var remaining = if (vm.stepBudget == 0u32) { AVM1_DEFAULT_BUDGET } else { vm.stepBudget }
+  var stepsRun = 0u32
 
-  while ((pc < codeEnd || vm.hasException || tryStack.len > 0u64) && remaining > 0u32) decreases (remaining) {
+  while ((pc < execLimit || vm.hasException || tryStack.len > 0u64) && remaining > 0u32) decreases (remaining) {
     remaining = remaining - 1u32
-    vm = vm.copy(heap = vm.heap.share(), stepsExecuted = vm.stepsExecuted +% 1u32)
+    stepsRun = stepsRun +% 1u32
 
     // Pop expired `With` frames
     var wGuard = withStack.len
@@ -921,7 +1989,7 @@ private fun avm1ExecFrame(
     }
 
     if (!controlHandled) {
-      if (pc >= codeEnd) { break }
+      if (pc >= execLimit) { break }
       val op = src[pc]
       pc = pc + 1u64
 
@@ -934,27 +2002,35 @@ private fun avm1ExecFrame(
       var payloadLen = 0u64
       var nextPc = pc
       if (op >= 0x80u8) {
-        if (pc + 2u64 > codeEnd) { break }
+        if (pc + 2u64 > execLimit) { break }
         payloadLen = u16LeAt(src, pc).toU64()
         payloadStart = pc + 2u64
         nextPc = payloadStart + payloadLen
-        if (nextPc > codeEnd) { nextPc = codeEnd }
+        if (nextPc > execLimit) { nextPc = execLimit }
         pc = nextPc
       }
 
       // ---- Single-Byte Timeline & Control Opcodes --------------------------
       if (op == 0x04u8) {
         // NextFrame
-        val _r = avm1CallNative(vm, NAT_MOVIECLIP, 5u32, valObj(targetObj), Buf<U64>(), false, depth - 1u32)
+        if (targetObj != NO_OBJ) {
+          val _r = avm1CallNative(vm, NAT_MOVIECLIP, 5u32, valObj(targetObj), Buf<U64>(), false, depth - 1u32)
+        }
       } else if (op == 0x05u8) {
         // PrevFrame
-        val _r = avm1CallNative(vm, NAT_MOVIECLIP, 6u32, valObj(targetObj), Buf<U64>(), false, depth - 1u32)
+        if (targetObj != NO_OBJ) {
+          val _r = avm1CallNative(vm, NAT_MOVIECLIP, 6u32, valObj(targetObj), Buf<U64>(), false, depth - 1u32)
+        }
       } else if (op == 0x06u8) {
         // Play
-        val _r = avm1CallNative(vm, NAT_MOVIECLIP, 1u32, valObj(targetObj), Buf<U64>(), false, depth - 1u32)
+        if (targetObj != NO_OBJ) {
+          val _r = avm1CallNative(vm, NAT_MOVIECLIP, 1u32, valObj(targetObj), Buf<U64>(), false, depth - 1u32)
+        }
       } else if (op == 0x07u8) {
         // Stop
-        val _r = avm1CallNative(vm, NAT_MOVIECLIP, 2u32, valObj(targetObj), Buf<U64>(), false, depth - 1u32)
+        if (targetObj != NO_OBJ) {
+          val _r = avm1CallNative(vm, NAT_MOVIECLIP, 2u32, valObj(targetObj), Buf<U64>(), false, depth - 1u32)
+        }
       } else if (op == 0x08u8) {
         // ToggleQuality
         vm.cmds.push(Avm1HostCmd(AVM1_CMD_TOGGLE_QUALITY, targetObj, 0u32, 0i32, 0u32, "", ""))
@@ -1044,48 +2120,85 @@ private fun avm1ExecFrame(
       // ---- Variables, Properties & Sprites ---------------------------------
       else if (op == 0x1Cu8) {
         // GetVariable
-        val name = vmToString(vm.heap, avm1Pop(stack), ver)
-        stack.push(avm1GetVar(vm, name, thisVal, superVal, targetObj, scopeChain, withStack))
+        var name = ""
+        val keyId = avm1ValToKeyId(vm.heap, avm1Pop(stack), ver, name)
+        stack.push(avm1GetVarWithKey(vm, keyId, name, thisVal, superVal, targetObj, defClipObj, scopeChain, withStack, depth - 1u32))
       } else if (op == 0x1Du8) {
         // SetVariable
         val v = avm1Pop(stack)
-        val name = vmToString(vm.heap, avm1Pop(stack), ver)
-        avm1SetVar(vm, name, v, targetObj, scopeChain, withStack)
+        var name = ""
+        val keyId = avm1ValToKeyId(vm.heap, avm1Pop(stack), ver, name)
+        avm1SetVarWithKey(vm, keyId, name, v, targetObj, defClipObj, scopeChain, withStack, depth - 1u32)
       } else if (op == 0x20u8) {
         // SetTarget2
-        val tgtStr = vmToString(vm.heap, avm1Pop(stack), ver)
-        if (tgtStr.utf8.len == 0u64) {
-          targetObj = initialTargetObj
+        val tgtVal = avm1Pop(stack)
+        val tgtTag = valTag(tgtVal)
+        if (tgtTag == VAL_TAG_OBJ) {
+          val oid = valPayloadU32(tgtVal)
+          if (avm1FindClipIdxByObj(vm, oid) < vm.clips.len) {
+            targetObj = oid
+          } else {
+            val tgtStr = vmToString(vm.heap, tgtVal, ver)
+            if (tgtStr.utf8.len == 0u64) {
+              targetObj = initialTargetObj
+            } else {
+              val resolved = avm1ResolveTarget(vm, targetObj, tgtStr)
+              targetObj = resolved
+              if (resolved == NO_OBJ && vmDiagEnabled(vm.heap)) {
+                var sb = stringBuilder()
+                sb.add("SetTarget2: unresolved target '")
+                sb.add(tgtStr)
+                sb.add("'")
+                val msg = sb.build()
+                vmDiagWarn(vm.heap, "AVM1", msg)
+              }
+            }
+          }
+        } else if (tgtTag == VAL_TAG_UNDEF || tgtTag == VAL_TAG_NULL) {
+          targetObj = NO_OBJ
+          if (vmDiagEnabled(vm.heap)) {
+            vmDiagWarn(vm.heap, "AVM1", "SetTarget2: null/undefined target")
+          }
         } else {
-          val resolved = avm1ResolveTarget(vm, targetObj, tgtStr)
-          if (resolved != NO_OBJ) { targetObj = resolved }
+          val tgtStr = vmToString(vm.heap, tgtVal, ver)
+          if (tgtStr.utf8.len == 0u64) {
+            targetObj = initialTargetObj
+          } else {
+            val resolved = avm1ResolveTarget(vm, targetObj, tgtStr)
+            targetObj = resolved
+            if (resolved == NO_OBJ && vmDiagEnabled(vm.heap)) {
+              var sb = stringBuilder()
+              sb.add("SetTarget2: unresolved target '")
+              sb.add(tgtStr)
+              sb.add("'")
+              val msg = sb.build()
+              vmDiagWarn(vm.heap, "AVM1", msg)
+            }
+          }
         }
       } else if (op == 0x21u8) {
         // StringAdd
-        val a = vmValToStrEx(vm.heap, avm1Pop(stack), ver)
-        val b = vmValToStrEx(vm.heap, avm1Pop(stack), ver)
+        val a = avm1ValToStr(vm, avm1Pop(stack), ver)
+        val b = avm1ValToStr(vm, avm1Pop(stack), ver)
         var sb = stringBuilder()
         sb.add(b); sb.add(a)
         stack.push(valStr(vmIntern(vm.heap, sb.build())))
       } else if (op == 0x22u8) {
         // GetProperty
         val pIdx = vmToInt32(vm.heap, avm1Pop(stack))
-        val tgtStr = vmToString(vm.heap, avm1Pop(stack), ver)
-        val resolved = avm1ResolveTarget(vm, targetObj, tgtStr)
+        val resolved = avm1ResolveTargetVal(vm, targetObj, avm1Pop(stack), ver)
         stack.push(avm1GetClipPropByIndex(vm, resolved, pIdx))
       } else if (op == 0x23u8) {
         // SetProperty
         val v = avm1Pop(stack)
         val pIdx = vmToInt32(vm.heap, avm1Pop(stack))
-        val tgtStr = vmToString(vm.heap, avm1Pop(stack), ver)
-        val resolved = avm1ResolveTarget(vm, targetObj, tgtStr)
+        val resolved = avm1ResolveTargetVal(vm, targetObj, avm1Pop(stack), ver)
         avm1SetClipPropByIndex(vm, resolved, pIdx, v)
       } else if (op == 0x24u8) {
         // CloneSprite
         val depthVal = avm1Pop(stack)
         val newNameVal = avm1Pop(stack)
-        val srcStr = vmToString(vm.heap, avm1Pop(stack), ver)
-        val srcObj = avm1ResolveTarget(vm, targetObj, srcStr)
+        val srcObj = avm1ResolveTargetVal(vm, targetObj, avm1Pop(stack), ver)
         if (srcObj != NO_OBJ) {
           var cArgs = Buf<U64>()
           cArgs.push(newNameVal); cArgs.push(depthVal)
@@ -1093,18 +2206,17 @@ private fun avm1ExecFrame(
         }
       } else if (op == 0x25u8) {
         // RemoveSprite
-        val tgtStr = vmToString(vm.heap, avm1Pop(stack), ver)
-        val tgtObj = avm1ResolveTarget(vm, targetObj, tgtStr)
+        val tgtObj = avm1ResolveTargetVal(vm, targetObj, avm1Pop(stack), ver)
         if (tgtObj != NO_OBJ) {
           val _r = avm1CallNative(vm, NAT_MOVIECLIP, 9u32, valObj(tgtObj), Buf<U64>(), false, depth - 1u32)
         }
       } else if (op == 0x26u8) {
         // Trace
-        val msg = vmValToStrEx(vm.heap, avm1Pop(stack), ver)
+        val msg = avm1ValToStr(vm, avm1Pop(stack), ver)
         vmTrace(vm.heap, msg)
       } else if (op == 0x27u8) {
         // StartDrag
-        val tgtStr = vmToString(vm.heap, avm1Pop(stack), ver)
+        val tgtVal = avm1Pop(stack)
         val lockVal = avm1Pop(stack)
         val constrainVal = avm1Pop(stack)
         var dArgs = Buf<U64>()
@@ -1116,7 +2228,7 @@ private fun avm1ExecFrame(
           val x1 = avm1Pop(stack)
           dArgs.push(x1); dArgs.push(y1); dArgs.push(x2); dArgs.push(y2)
         }
-        val tgtObj = avm1ResolveTarget(vm, targetObj, tgtStr)
+        val tgtObj = avm1ResolveTargetVal(vm, targetObj, tgtVal, ver)
         if (tgtObj != NO_OBJ) {
           val _r = avm1CallNative(vm, NAT_MOVIECLIP, 17u32, valObj(tgtObj), dArgs, false, depth - 1u32)
         }
@@ -1150,19 +2262,7 @@ private fun avm1ExecFrame(
         else { stack.push(valNull()) }
       } else if (op == 0x2Cu8) {
         // ImplementsOp
-        val ctorVal = avm1Pop(stack)
-        val count = vmToUint32(vm.heap, avm1Pop(stack))
-        val clampedCnt = if (count > 256u32) { 256u32 } else { count }
-        var ifArr = Buf<U64>()
-        for (i in 0u32 until clampedCnt) { ifArr.push(avm1Pop(stack)) }
-        if (valTag(ctorVal) == VAL_TAG_OBJ) {
-          val pVal = vmGetPropByName(vm.heap, valPayloadU32(ctorVal), "prototype", ci)
-          if (valTag(pVal) == VAL_TAG_OBJ) {
-            val arrObj = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE)
-            for (i in 0u64 until ifArr.len) { val _l = vmArrayPush(vm.heap, arrObj, ifArr[i]) }
-            avm1SetPropForceStr(vm.heap, valPayloadU32(pVal), "__interfaces", valObj(arrObj), PROP_DONT_ENUM, false)
-          }
-        }
+        avm1OpImplements(vm, stack, ci)
       } else if (op == 0x30u8) {
         // RandomNumber
         val maxN = vmToInt32(vm.heap, avm1Pop(stack))
@@ -1194,8 +2294,11 @@ private fun avm1ExecFrame(
         val propName = vmToString(vm.heap, avm1Pop(stack), ver)
         val objVal = avm1Pop(stack)
         if (valTag(objVal) == VAL_TAG_OBJ) {
+          val oid = valPayloadU32(objVal)
           val k = vmIntern(vm.heap, propName)
-          stack.push(valBool(vmDeleteProp(vm.heap, valPayloadU32(objVal), k, ci)))
+          val delAcc = avm1DeleteOwnAccessor(vm, oid, propName, ci)
+          val delProp = vmDeleteProp(vm.heap, oid, k, ci)
+          stack.push(valBool(delAcc || delProp))
         } else {
           stack.push(valBool(false))
         }
@@ -1206,20 +2309,43 @@ private fun avm1ExecFrame(
       } else if (op == 0x3Cu8) {
         // DefineLocal
         val v = avm1Pop(stack)
-        val name = vmToString(vm.heap, avm1Pop(stack), ver)
+        var name = ""
+        val k = avm1ValToKeyId(vm.heap, avm1Pop(stack), ver, name)
         val dst = if (localObj != NO_OBJ) { localObj } else { targetObj }
-        if (dst != NO_OBJ) { vmSetPropStr(vm.heap, dst, name, v, ci) }
+        if (dst != NO_OBJ) { vmSetProp(vm.heap, dst, k, v, ci) }
       } else if (op == 0x3Du8) {
         // CallFunction
-        val fnName = vmToString(vm.heap, avm1Pop(stack), ver)
+        var fnName = ""
+        val fnKeyId = avm1ValToKeyId(vm.heap, avm1Pop(stack), ver, fnName)
         val nArgs = vmToUint32(vm.heap, avm1Pop(stack))
         val clamped = if (nArgs > 256u32) { 256u32 } else { nArgs }
         var callArgs = Buf<U64>.withCapacity(clamped.toU64())
         for (i in 0u32 until clamped) { callArgs.push(avm1Pop(stack)) }
-        var callThis = valObj(targetObj)
-        val fnVal = avm1ResolveCallTarget(vm, fnName, thisVal, targetObj, scopeChain, withStack, callThis)
-        val res = avm1CallValue(vm, fnVal, callThis, callArgs, depth - 1u32)
-        stack.push(res)
+        if (avm1StrEqCIVm(fnName, b"super")) {
+          if (avm1IsSuperObj(vm, superVal)) {
+            val sObj = valPayloadU32(superVal)
+            val realThis = vmGetPropByName(vm.heap, sObj, "__cf_super_this", false)
+            val sProtoVal = vmGetPropByName(vm.heap, sObj, "__cf_super_proto", false)
+            val sCtor = vmGetPropByName(vm.heap, sObj, "__cf_super_ctor", false)
+            val sProto = if (valTag(sProtoVal) == VAL_TAG_OBJ) { valPayloadU32(sProtoVal) } else { NO_OBJ }
+            if (avm1IsCallable(vm, sCtor)) {
+              val res = avm1CallValueEx(vm, sCtor, realThis, sProto, callArgs, depth - 1u32)
+              stack.push(res)
+            } else {
+              stack.push(valUndefined())
+            }
+          } else {
+            stack.push(valUndefined())
+          }
+        } else {
+          var callThis = if (targetObj != NO_OBJ) { valObj(targetObj) } else { valUndefined() }
+          val fnVal = avm1ResolveCallTarget(vm, fnKeyId, fnName, thisVal, targetObj, defClipObj, scopeChain, withStack, callThis, depth - 1u32)
+          if (!avm1IsCallable(vm, fnVal)) {
+            avm1DiagWarnNotCallable(vm, "CallFunction: ", fnName, false, valUndefined(), "", "function", fnVal, ver)
+          }
+          val res = avm1CallValueEx(vm, fnVal, callThis, NO_OBJ, callArgs, depth - 1u32)
+          stack.push(res)
+        }
       } else if (op == 0x3Eu8) {
         // Return
         val rv = avm1Pop(stack)
@@ -1249,14 +2375,17 @@ private fun avm1ExecFrame(
         val clamped = if (nArgs > 256u32) { 256u32 } else { nArgs }
         var callArgs = Buf<U64>.withCapacity(clamped.toU64())
         for (i in 0u32 until clamped) { callArgs.push(avm1Pop(stack)) }
-        val ctorVal = avm1GetVar(vm, ctorName, thisVal, superVal, targetObj, scopeChain, withStack)
+        val ctorVal = avm1GetVar(vm, ctorName, thisVal, superVal, targetObj, defClipObj, scopeChain, withStack, depth - 1u32)
+        if (!avm1IsCallable(vm, ctorVal)) {
+          avm1DiagWarnNotCallable(vm, "NewObject: ", ctorName, false, valUndefined(), "", "constructor", ctorVal, ver)
+        }
         stack.push(avm1Construct(vm, ctorVal, callArgs, depth - 1u32))
       } else if (op == 0x41u8) {
         // DefineLocal2
-        val name = vmToString(vm.heap, avm1Pop(stack), ver)
+        var name = ""
+        val k = avm1ValToKeyId(vm.heap, avm1Pop(stack), ver, name)
         val dst = if (localObj != NO_OBJ) { localObj } else { targetObj }
         if (dst != NO_OBJ) {
-          val k = vmIntern(vm.heap, name)
           if (!vmHasPropOwn(vm.heap, dst, k, ci)) {
             vmSetProp(vm.heap, dst, k, valUndefined(), ci)
           }
@@ -1265,11 +2394,22 @@ private fun avm1ExecFrame(
         // InitArray
         val nArgs = vmToUint32(vm.heap, avm1Pop(stack))
         val clamped = if (nArgs > 65536u32) { 65536u32 } else { nArgs }
-        val arrObj = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE)
+        var allNum = clamped >= 2u32 && clamped <= 256u32
+        var elems = Buf<U64>.withCapacity(clamped.toU64())
         for (i in 0u32 until clamped) {
-          val _l = vmArrayPush(vm.heap, arrObj, avm1Pop(stack))
+          val ev = avm1Pop(stack)
+          if (allNum && !vmValIsNumeric(ev)) { allNum = false }
+          elems.push(ev)
         }
-        stack.push(valObj(arrObj))
+        if (allNum) {
+          stack.push(avm1AllocPackedNumArray(vm, elems))
+        } else {
+          val arrObj = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE)
+          for (i in 0u64 until elems.len) {
+            val _l = vmArrayPush(vm.heap, arrObj, elems[i])
+          }
+          stack.push(valObj(arrObj))
+        }
       } else if (op == 0x43u8) {
         // InitObject
         val nProps = vmToUint32(vm.heap, avm1Pop(stack))
@@ -1284,7 +2424,9 @@ private fun avm1ExecFrame(
       } else if (op == 0x44u8) {
         // TypeOf
         val v = avm1Pop(stack)
-        val ts = if (valTag(v) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(v)) == OBJ_DISPLAY) {
+        val ts = if (valTag(v) == VAL_TAG_DISPLAY) {
+          "object"
+        } else if (valTag(v) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(v)) == OBJ_DISPLAY) {
           "movieclip"
         } else {
           vmTypeOfVer(vm.heap, v, ver)
@@ -1302,7 +2444,7 @@ private fun avm1ExecFrame(
       } else if (op == 0x46u8) {
         // Enumerate
         val name = vmToString(vm.heap, avm1Pop(stack), ver)
-        val objVal = avm1GetVar(vm, name, thisVal, superVal, targetObj, scopeChain, withStack)
+        val objVal = avm1GetVar(vm, name, thisVal, superVal, targetObj, defClipObj, scopeChain, withStack, depth - 1u32)
         avm1PushEnumKeys(vm, stack, objVal)
       } else if (op == 0x47u8) {
         // Add2
@@ -1310,8 +2452,8 @@ private fun avm1ExecFrame(
         val b = avm1Pop(stack)
         if (valTag(a) == VAL_TAG_STR || valTag(b) == VAL_TAG_STR) {
           var sb = stringBuilder()
-          sb.add(vmValToStrEx(vm.heap, b, ver))
-          sb.add(vmValToStrEx(vm.heap, a, ver))
+          sb.add(avm1ValToStr(vm, b, ver))
+          sb.add(avm1ValToStr(vm, a, ver))
           stack.push(valStr(vmIntern(vm.heap, sb.build())))
         } else {
           stack.push(valFromF64(vmToF64(vm.heap, b, ver) + vmToF64(vm.heap, a, ver)))
@@ -1334,7 +2476,7 @@ private fun avm1ExecFrame(
       } else if (op == 0x4Bu8) {
         // ToString
         val a = avm1Pop(stack)
-        stack.push(valStr(avm1InternValStr(vm.heap, a, ver)))
+        stack.push(valStr(avm1InternValStrVm(vm, a, ver)))
       } else if (op == 0x4Cu8) {
         // PushDuplicate
         stack.push(avm1Peek(stack))
@@ -1350,13 +2492,13 @@ private fun avm1ExecFrame(
         // GetMember
         val key = vmToString(vm.heap, avm1Pop(stack), ver)
         val objVal = avm1Pop(stack)
-        stack.push(avm1GetMember(vm, objVal, key))
+        stack.push(avm1GetMemberDepth(vm, objVal, key, depth - 1u32))
       } else if (op == 0x4Fu8) {
         // SetMember
         val v = avm1Pop(stack)
         val key = vmToString(vm.heap, avm1Pop(stack), ver)
         val objVal = avm1Pop(stack)
-        avm1SetMember(vm, objVal, key, v)
+        avm1SetMemberDepth(vm, objVal, key, v, depth - 1u32)
       } else if (op == 0x50u8) {
         // Increment
         val a = vmToF64(vm.heap, avm1Pop(stack), ver)
@@ -1377,13 +2519,73 @@ private fun avm1ExecFrame(
         val emptyName = valTag(mNameVal) == VAL_TAG_UNDEF ||
           (valTag(mNameVal) == VAL_TAG_STR && vmGetStr(vm.heap, valPayloadU32(mNameVal)).utf8.len == 0u64)
         if (emptyName) {
-          val res = avm1CallValue(vm, objVal, thisVal, callArgs, depth - 1u32)
-          stack.push(res)
+          if (avm1IsSuperObj(vm, objVal)) {
+            val sObj = valPayloadU32(objVal)
+            val realThis = vmGetPropByName(vm.heap, sObj, "__cf_super_this", false)
+            val sProtoVal = vmGetPropByName(vm.heap, sObj, "__cf_super_proto", false)
+            val sCtor = vmGetPropByName(vm.heap, sObj, "__cf_super_ctor", false)
+            val sProto = if (valTag(sProtoVal) == VAL_TAG_OBJ) { valPayloadU32(sProtoVal) } else { NO_OBJ }
+            if (avm1IsCallable(vm, sCtor)) {
+              val res = avm1CallValueEx(vm, sCtor, realThis, sProto, callArgs, depth - 1u32)
+              stack.push(res)
+            } else {
+              stack.push(valUndefined())
+            }
+          } else {
+            if (!avm1IsCallable(vm, objVal)) {
+              avm1DiagWarnNotCallable(vm, "CallMethod: ", "", false, valUndefined(), "", "function", objVal, ver)
+            }
+            val res = avm1CallValueEx(vm, objVal, thisVal, NO_OBJ, callArgs, depth - 1u32)
+            stack.push(res)
+          }
         } else {
           val mName = vmToString(vm.heap, mNameVal, ver)
-          val fnVal = avm1GetMember(vm, objVal, mName)
-          val res = avm1CallValue(vm, fnVal, objVal, callArgs, depth - 1u32)
-          stack.push(res)
+          if (avm1IsSuperObj(vm, objVal)) {
+            val sObj = valPayloadU32(objVal)
+            val realThis = vmGetPropByName(vm.heap, sObj, "__cf_super_this", false)
+            val sProtoVal = vmGetPropByName(vm.heap, sObj, "__cf_super_proto", false)
+            val sProto = if (valTag(sProtoVal) == VAL_TAG_OBJ) { valPayloadU32(sProtoVal) } else { NO_OBJ }
+            val fnVal = avm1GetMemberDepth(vm, objVal, mName, depth - 1u32)
+            var foundOwner = if (sProto != NO_OBJ) { avm1FindPropOwnerProto(vm, sProto, mName, ci) } else { NO_OBJ }
+            if (foundOwner == NO_OBJ) { foundOwner = sProto }
+            if (!avm1IsCallable(vm, fnVal)) {
+              avm1DiagWarnNotCallable(vm, "CallMethod: ", mName, true, objVal, "super", "function", fnVal, ver)
+            }
+            val res = avm1CallValueEx(vm, fnVal, realThis, foundOwner, callArgs, depth - 1u32)
+            stack.push(res)
+          } else {
+            val fnVal = avm1GetMemberDepth(vm, objVal, mName, depth - 1u32)
+            val foundOwner = if (valTag(objVal) == VAL_TAG_OBJ) {
+              avm1FindPropOwnerProto(vm, valPayloadU32(objVal), mName, ci)
+            } else if (valTag(objVal) == VAL_TAG_DISPLAY) {
+              val prom = avm1PackedGetPromoted(vm, valPayloadU32(objVal))
+              val startProto = if (prom != NO_OBJ) { prom } else { vm.protos.arrProto }
+              avm1FindPropOwnerProto(vm, startProto, mName, ci)
+            } else {
+              NO_OBJ
+            }
+            if (!avm1IsCallable(vm, fnVal) && vmDiagEnabled(vm.heap)) {
+              // Suppress Adobe `mx.transitions.BroadcasterMX` intentional zero-listener / optional-callback no-ops
+              val isBroadcasterNoop = valTag(fnVal) == VAL_TAG_UNDEF &&
+                avm1StrEqLitVm(mName, b"broadcastMessage") &&
+                valTag(objVal) == VAL_TAG_OBJ &&
+                vmObjValid(vm.heap, valPayloadU32(objVal)) &&
+                (valTag(vmGetPropByName(vm.heap, valPayloadU32(objVal), "_listeners", ci)) == VAL_TAG_OBJ ||
+                 avm1IsCallable(vm, vmGetPropByName(vm.heap, valPayloadU32(objVal), "addListener", ci)))
+              val isBroadcasterApplyNoop = valTag(objVal) == VAL_TAG_UNDEF &&
+                avm1StrEqLitVm(mName, b"apply") &&
+                callArgs.len == 2u64 &&
+                valTag(callArgs[0u64]) == VAL_TAG_OBJ &&
+                avm1IsArrayLike(vm, callArgs[1u64])
+              val isMxHookNoop = valTag(fnVal) == VAL_TAG_UNDEF &&
+                avm1IsMxOptionalHookNoop(vm, mName, objVal, callArgs, ci)
+              if (!isBroadcasterNoop && !isBroadcasterApplyNoop && !isMxHookNoop) {
+                avm1DiagWarnNotCallable(vm, "CallMethod: ", mName, true, objVal, "", "function", fnVal, ver)
+              }
+            }
+            val res = avm1CallValueEx(vm, fnVal, objVal, foundOwner, callArgs, depth - 1u32)
+            stack.push(res)
+          }
         }
       } else if (op == 0x53u8) {
         // NewMethod
@@ -1396,13 +2598,19 @@ private fun avm1ExecFrame(
 
         val emptyName = valTag(mNameVal) == VAL_TAG_UNDEF ||
           (valTag(mNameVal) == VAL_TAG_STR && vmGetStr(vm.heap, valPayloadU32(mNameVal)).utf8.len == 0u64)
-        val ctorVal = if (emptyName) {
-          objVal
+        if (emptyName) {
+          if (!avm1IsCallable(vm, objVal)) {
+            avm1DiagWarnNotCallable(vm, "NewMethod: ", "", false, valUndefined(), "", "constructor", objVal, ver)
+          }
+          stack.push(avm1Construct(vm, objVal, callArgs, depth - 1u32))
         } else {
           val mNameStr = vmToString(vm.heap, mNameVal, ver)
-          avm1GetMember(vm, objVal, mNameStr)
+          val ctorVal = avm1GetMemberDepth(vm, objVal, mNameStr, depth - 1u32)
+          if (!avm1IsCallable(vm, ctorVal)) {
+            avm1DiagWarnNotCallable(vm, "NewMethod: ", mNameStr, true, objVal, "", "constructor", ctorVal, ver)
+          }
+          stack.push(avm1Construct(vm, ctorVal, callArgs, depth - 1u32))
         }
-        stack.push(avm1Construct(vm, ctorVal, callArgs, depth - 1u32))
       } else if (op == 0x54u8) {
         // InstanceOf
         val ctorVal = avm1Pop(stack)
@@ -1473,37 +2681,13 @@ private fun avm1ExecFrame(
         stack.push(valBool(cmp > 0i32))
       } else if (op == 0x69u8) {
         // Extends: pops superCtor, then subCtor
-        val superValOp = avm1Pop(stack)
-        val subValOp = avm1Pop(stack)
-        if (valTag(superValOp) == VAL_TAG_OBJ && valTag(subValOp) == VAL_TAG_OBJ) {
-          val superObj = valPayloadU32(superValOp)
-          val subObj = valPayloadU32(subValOp)
-          val superProtoVal = vmGetPropByName(vm.heap, superObj, "prototype", ci)
-          val superProto = if (valTag(superProtoVal) == VAL_TAG_OBJ) {
-            valPayloadU32(superProtoVal)
-          } else {
-            vm.protos.objProto
-          }
-          val kProto = vmIntern(vm.heap, "prototype")
-          val existingSubProto = vmGetPropOwn(vm.heap, subObj, kProto, ci)
-          val subProto = if (valTag(existingSubProto) == VAL_TAG_OBJ) {
-            val sp = valPayloadU32(existingSubProto)
-            vmObjSetProto(vm.heap, sp, superProto)
-            sp
-          } else {
-            val sp = vmAllocObj(vm.heap, OBJ_PLAIN, superProto, vmObjClassName(vm.heap, subObj), NO_HANDLE)
-            vmSetPropForce(vm.heap, subObj, kProto, valObj(sp), PROP_DONT_ENUM, false)
-            sp
-          }
-          avm1SetPropForceStr(vm.heap, subProto, "__constructor__", superValOp, PROP_DONT_ENUM, false)
-          avm1SetPropForceStr(vm.heap, subProto, "constructor", subValOp, PROP_DONT_ENUM, false)
-        }
+        avm1OpExtends(vm, stack, ci)
       }
 
       // ---- Multi-Byte Action Opcodes (>= 0x80) -----------------------------
       else if (op == 0x81u8) {
         // GotoFrame (u16 0-based frame index)
-        if (payloadStart + 2u64 <= nextPc) {
+        if (payloadStart + 2u64 <= nextPc && targetObj != NO_OBJ) {
           val frame0 = u16LeAt(src, payloadStart).toU32()
           var gArgs = Buf<U64>()
           gArgs.push(valFromF64((frame0 + 1u32).toF64()))
@@ -1511,11 +2695,7 @@ private fun avm1ExecFrame(
         }
       } else if (op == 0x83u8) {
         // GetURL
-        var p = payloadStart
-        val url = avm1ReadCString(src, p, nextPc)
-        val win = avm1ReadCString(src, p, nextPc)
-        vm.cmds.push(Avm1HostCmd(AVM1_CMD_GET_URL, targetObj, 0u32, 0i32, 0u32, url.share(), win.share()))
-        avm1PushIoReq(vm, hostIoReqNavUrl(url, win))
+        avm1OpGetUrl(vm, src, payloadStart, nextPc, targetObj)
       } else if (op == 0x87u8) {
         // StoreRegister (peeks top of stack, does NOT pop!)
         if (payloadStart < nextPc) {
@@ -1525,19 +2705,7 @@ private fun avm1ExecFrame(
         }
       } else if (op == 0x88u8) {
         // ConstantPool
-        if (payloadStart + 2u64 <= nextPc) {
-          val cnt = u16LeAt(src, payloadStart).toU64()
-          var p = payloadStart + 2u64
-          activePool.clear()
-          vm.constPool.clear()
-          for (i in 0u64 until cnt) {
-            if (p >= nextPc) { break }
-            val s = avm1ReadCString(src, p, nextPc)
-            val sid = vmIntern(vm.heap, s)
-            activePool.push(sid)
-            vm.constPool.push(sid)
-          }
-        }
+        avm1OpConstPool(vm, src, payloadStart, nextPc, activePool)
       } else if (op == 0x8Au8) {
         // WaitForFrame (all frames loaded in memory; never skips)
       } else if (op == 0x8Bu8) {
@@ -1548,104 +2716,39 @@ private fun avm1ExecFrame(
           targetObj = initialTargetObj
         } else {
           val resolved = avm1ResolveTarget(vm, targetObj, tgtName)
-          if (resolved != NO_OBJ) { targetObj = resolved }
+          targetObj = resolved
+          if (resolved == NO_OBJ && vmDiagEnabled(vm.heap)) {
+            var sb = stringBuilder()
+            sb.add("SetTarget: unresolved target '")
+            sb.add(tgtName)
+            sb.add("'")
+            val msg = sb.build()
+            vmDiagWarn(vm.heap, "AVM1", msg)
+          }
         }
       } else if (op == 0x8Cu8) {
         // GotoLabel
         var p = payloadStart
         val lbl = avm1ReadCString(src, p, nextPc)
-        var gArgs = Buf<U64>()
-        gArgs.push(valStr(vmIntern(vm.heap, lbl)))
-        val _r = avm1CallNative(vm, NAT_MOVIECLIP, 4u32, valObj(targetObj), gArgs, false, depth - 1u32)
+        if (targetObj != NO_OBJ) {
+          var gArgs = Buf<U64>()
+          gArgs.push(valStr(vmIntern(vm.heap, lbl)))
+          val _r = avm1CallNative(vm, NAT_MOVIECLIP, 4u32, valObj(targetObj), gArgs, false, depth - 1u32)
+        }
       } else if (op == 0x8Du8) {
         // WaitForFrame2
         val _f = avm1Pop(stack)
       } else if (op == 0x8Eu8) {
         // DefineFunction2
-        var p = payloadStart
-        val fnName = avm1ReadCString(src, p, nextPc)
-        val numParams = if (p + 2u64 <= nextPc) { val v = u16LeAt(src, p); p = p + 2u64; v.toU64() } else { 0u64 }
-        val regCount = if (p < nextPc) { val v = src[p]; p = p + 1u64; v } else { 0u8 }
-        val flags = if (p + 2u64 <= nextPc) { val v = u16LeAt(src, p); p = p + 2u64; v.toU32() } else { 0u32 }
-        var pNames = Buf<U32>()
-        var pRegs = Buf<U8>()
-        for (i in 0u64 until numParams) {
-          if (p >= nextPc) { break }
-          val r = src[p]; p = p + 1u64
-          val pn = avm1ReadCString(src, p, nextPc)
-          pRegs.push(r)
-          pNames.push(vmIntern(vm.heap, pn))
-        }
-        val bodySize = if (p + 2u64 <= nextPc) { u16LeAt(src, p).toU64() } else { 0u64 }
-        val bodyStartAbs = nextPc
-        val bodyEndAbs = if (bodyStartAbs + bodySize <= codeEnd) { bodyStartAbs + bodySize } else { codeEnd }
-        val actualBodyLen = bodyEndAbs - bodyStartAbs
-        pc = bodyEndAbs
-
-        val wasCached = existingBlobId != NO_HANDLE
-        val bId = avm1EnsureBlobId(vm, src, codeStart, codeEnd - codeStart, blobId)
-        val relStart = if (wasCached) { bodyStartAbs } else { bodyStartAbs - codeStart }
-        val poolIdx = avm1SnapshotPool(vm, activePool)
-
-        var capScopes = Buf<U64>.withCapacity(scopeChain.len)
-        for (i in 0u64 until scopeChain.len) { capScopes.push(scopeChain[i]) }
-
-        val fnNameStr = vmIntern(vm.heap, fnName)
-        // Encode DefineFunction2 marker bit (0x10000u32) in closure flags
-        val clFlags = flags | 0x10000u32
-        val cl = VmClosure(
-          true, CLOSURE_AVM1, bId, poolIdx, relStart, actualBodyLen,
-          fnNameStr, clFlags, regCount, pNames, pRegs, capScopes, valUndefined(), targetObj
-        )
-        val clId = vmAllocClosure(vm.heap, cl)
-        val fnObj = vmAllocObj(vm.heap, OBJ_FUNCTION, vm.protos.fnProto, fnNameStr, clId)
-        val fnProto = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "Object", NO_HANDLE)
-        avm1SetPropForceStr(vm.heap, fnObj, "prototype", valObj(fnProto), PROP_DONT_ENUM, false)
-        avm1SetPropForceStr(vm.heap, fnProto, "constructor", valObj(fnObj), PROP_DONT_ENUM, false)
-
-        if (fnName.utf8.len == 0u64) {
-          stack.push(valObj(fnObj))
-        } else {
-          val dst = if (localObj != NO_OBJ) { localObj } else { targetObj }
-          if (dst != NO_OBJ) { vmSetProp(vm.heap, dst, fnNameStr, valObj(fnObj), ci) }
-        }
+        avm1OpDefineFunction2(vm, src, payloadStart, nextPc, execLimit, existingBlobId, targetObj, localObj, scopeChain, activePool, ci, stack, pc)
       } else if (op == 0x8Fu8) {
         // Try
-        var p = payloadStart
-        if (p + 7u64 <= nextPc) {
-          val tFlags = src[p]; p = p + 1u64
-          val trySize = u16LeAt(src, p).toU64(); p = p + 2u64
-          val catchSize = u16LeAt(src, p).toU64(); p = p + 2u64
-          val finallySize = u16LeAt(src, p).toU64(); p = p + 2u64
-          val hasCatch = (tFlags & 0x01u8) != 0u8
-          val hasFinally = (tFlags & 0x02u8) != 0u8
-          val catchInReg = (tFlags & 0x04u8) != 0u8
-          var catchReg = 0u8
-          var catchNameStr = STR_EMPTY
-          if (catchInReg) {
-            if (p < nextPc) { catchReg = src[p] }
-          } else {
-            val cn = avm1ReadCString(src, p, nextPc)
-            catchNameStr = vmIntern(vm.heap, cn)
-          }
-          val tStart = nextPc
-          val tEnd = if (tStart + trySize <= codeEnd) { tStart + trySize } else { codeEnd }
-          val cStart = tEnd
-          val cEnd = if (cStart + catchSize <= codeEnd) { cStart + catchSize } else { codeEnd }
-          val fStart = cEnd
-          val fEnd = if (fStart + finallySize <= codeEnd) { fStart + finallySize } else { codeEnd }
-          tryStack.push(Avm1TryFrame(
-            tEnd, cStart, cEnd, fStart, fEnd,
-            0u8, hasCatch, hasFinally, catchInReg, catchReg, catchNameStr,
-            false, valUndefined(), false, valUndefined(), false, fEnd
-          ))
-          pc = tStart
-        }
+        avm1OpTry(vm, src, payloadStart, nextPc, execLimit, tryStack, pc)
       } else if (op == 0x94u8) {
         // With
         val blockSize = if (payloadStart + 2u64 <= nextPc) { u16LeAt(src, payloadStart).toU64() } else { 0u64 }
         val wObj = avm1Pop(stack)
-        val wEnd = if (nextPc + blockSize <= codeEnd) { nextPc + blockSize } else { codeEnd }
+        val wEnd = if (nextPc + blockSize <= execLimit) { nextPc + blockSize } else { execLimit }
         if (valTag(wObj) == VAL_TAG_OBJ) {
           withStack.push(Avm1WithFrame(wEnd, wObj))
         } else {
@@ -1653,151 +2756,38 @@ private fun avm1ExecFrame(
         }
       } else if (op == 0x96u8) {
         // Push (ALL 10 SWF push types!)
-        var p = payloadStart
-        while (p < nextPc) decreases (nextPc - p) {
-          val pType = src[p]
-          p = p + 1u64
-          if (pType == 0u8) {
-            // 0: String
-            val s = avm1ReadCString(src, p, nextPc)
-            stack.push(valStr(vmIntern(vm.heap, s)))
-          } else if (pType == 1u8) {
-            // 1: Float (IEEE-754 LE f32)
-            if (p + 4u64 <= nextPc) {
-              val f = F32.fromBits(u32LeAt(src, p))
-              p = p + 4u64
-              stack.push(valFromF64(f.toF64()))
-            } else { break }
-          } else if (pType == 2u8) {
-            // 2: Null
-            stack.push(valNull())
-          } else if (pType == 3u8) {
-            // 3: Undefined
-            stack.push(valUndefined())
-          } else if (pType == 4u8) {
-            // 4: Register
-            if (p < nextPc) {
-              val rIdx = src[p].toU64()
-              p = p + 1u64
-              if (rIdx < regs.len) { stack.push(regs[rIdx]) } else { stack.push(valUndefined()) }
-            } else { break }
-          } else if (pType == 5u8) {
-            // 5: Boolean
-            if (p < nextPc) {
-              val b = src[p] != 0u8
-              p = p + 1u64
-              stack.push(valBool(b))
-            } else { break }
-          } else if (pType == 6u8) {
-            // 6: Double (SWF mixed-endian: hi32 LE followed by lo32 LE!)
-            if (p + 8u64 <= nextPc) {
-              val hi = u32LeAt(src, p).toU64()
-              val lo = u32LeAt(src, p + 4u64).toU64()
-              p = p + 8u64
-              stack.push(valFromF64(F64.fromBits((hi << 32u64) | lo)))
-            } else { break }
-          } else if (pType == 7u8) {
-            // 7: Integer (I32 LE)
-            if (p + 4u64 <= nextPc) {
-              val iv = u32LeAt(src, p).truncI32()
-              p = p + 4u64
-              stack.push(valInt32(iv))
-            } else { break }
-          } else if (pType == 8u8) {
-            // 8: Constant8
-            if (p < nextPc) {
-              val cIdx = src[p].toU64()
-              p = p + 1u64
-              if (cIdx < activePool.len) { stack.push(valStr(activePool[cIdx])) }
-              else { stack.push(valUndefined()) }
-            } else { break }
-          } else if (pType == 9u8) {
-            // 9: Constant16
-            if (p + 2u64 <= nextPc) {
-              val cIdx = u16LeAt(src, p).toU64()
-              p = p + 2u64
-              if (cIdx < activePool.len) { stack.push(valStr(activePool[cIdx])) }
-              else { stack.push(valUndefined()) }
-            } else { break }
-          } else {
-            break
-          }
-        }
+        avm1OpPush(vm, src, payloadStart, nextPc, regs, activePool, stack)
       } else if (op == 0x99u8) {
-        // Jump
+        // Jump (supports Amayeta SWF Encrypt out-of-tag jumps into Tag 253)
         val off = avm1ReadI16At(src, payloadStart, nextPc)
-        pc = avm1ApplyBranch(nextPc, off, codeStart, codeEnd)
+        pc = avm1ApplyBranch(nextPc, off, branchMin, branchMax)
+        if (allowOutOfTag) {
+          jumpedOutside = pc < codeStart || pc > codeEnd
+          execLimit = if (jumpedOutside) { src.len } else { codeEnd }
+        }
       } else if (op == 0x9Au8) {
         // GetURL2
-        val fl = if (payloadStart < nextPc) { src[payloadStart] } else { 0u8 }
-        val tgt = vmToString(vm.heap, avm1Pop(stack), ver)
-        val url = vmToString(vm.heap, avm1Pop(stack), ver)
-        vm.cmds.push(Avm1HostCmd(AVM1_CMD_GET_URL, targetObj, 0u32, 0i32, 0u32, url.share(), tgt.share()))
-        val loadTarget = (fl & 0x02u8) != 0u8
-        val sendMethod = (fl >> 6u8) & 0x03u8
-        val httpMethod = if (sendMethod == 2u8) { IO_HTTP_POST } else { IO_HTTP_GET }
-        if (loadTarget) {
-          val resolved = if (tgt.utf8.len > 0u64) { avm1ResolveTarget(vm, targetObj, tgt) } else { targetObj }
-          val ownerObj = if (resolved != NO_OBJ) { resolved } else { targetObj }
-          val rid = avm1NextIoReqId(vm)
-          avm1PushIoReq(vm, hostIoReqHttp(rid, httpMethod, IO_OWNER_AVM1_LOADMOVIE, ownerObj, url, "", Bytes()))
-        } else {
-          avm1PushIoReq(vm, hostIoReqNavUrl(url, tgt))
-        }
+        avm1OpGetUrl2(vm, src, payloadStart, nextPc, targetObj, ver, stack)
       } else if (op == 0x9Bu8) {
         // DefineFunction
-        var p = payloadStart
-        val fnName = avm1ReadCString(src, p, nextPc)
-        val numParams = if (p + 2u64 <= nextPc) { val v = u16LeAt(src, p); p = p + 2u64; v.toU64() } else { 0u64 }
-        var pNames = Buf<U32>()
-        var pRegs = Buf<U8>()
-        for (i in 0u64 until numParams) {
-          if (p >= nextPc) { break }
-          val pn = avm1ReadCString(src, p, nextPc)
-          pNames.push(vmIntern(vm.heap, pn))
-          pRegs.push(0u8)
-        }
-        val bodySize = if (p + 2u64 <= nextPc) { u16LeAt(src, p).toU64() } else { 0u64 }
-        val bodyStartAbs = nextPc
-        val bodyEndAbs = if (bodyStartAbs + bodySize <= codeEnd) { bodyStartAbs + bodySize } else { codeEnd }
-        val actualBodyLen = bodyEndAbs - bodyStartAbs
-        pc = bodyEndAbs
-
-        val wasCached = existingBlobId != NO_HANDLE
-        val bId = avm1EnsureBlobId(vm, src, codeStart, codeEnd - codeStart, blobId)
-        val relStart = if (wasCached) { bodyStartAbs } else { bodyStartAbs - codeStart }
-        val poolIdx = avm1SnapshotPool(vm, activePool)
-
-        var capScopes = Buf<U64>.withCapacity(scopeChain.len)
-        for (i in 0u64 until scopeChain.len) { capScopes.push(scopeChain[i]) }
-
-        val fnNameStr = vmIntern(vm.heap, fnName)
-        val cl = VmClosure(
-          true, CLOSURE_AVM1, bId, poolIdx, relStart, actualBodyLen,
-          fnNameStr, 0u32, 4u8, pNames, pRegs, capScopes, valUndefined(), targetObj
-        )
-        val clId = vmAllocClosure(vm.heap, cl)
-        val fnObj = vmAllocObj(vm.heap, OBJ_FUNCTION, vm.protos.fnProto, fnNameStr, clId)
-        val fnProto = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "Object", NO_HANDLE)
-        avm1SetPropForceStr(vm.heap, fnObj, "prototype", valObj(fnProto), PROP_DONT_ENUM, false)
-        avm1SetPropForceStr(vm.heap, fnProto, "constructor", valObj(fnObj), PROP_DONT_ENUM, false)
-
-        if (fnName.utf8.len == 0u64) {
-          stack.push(valObj(fnObj))
-        } else {
-          val dst = if (localObj != NO_OBJ) { localObj } else { targetObj }
-          if (dst != NO_OBJ) { vmSetProp(vm.heap, dst, fnNameStr, valObj(fnObj), ci) }
-        }
+        avm1OpDefineFunction(vm, src, payloadStart, nextPc, execLimit, existingBlobId, targetObj, localObj, scopeChain, activePool, ci, stack, pc)
       } else if (op == 0x9Du8) {
-        // If
+        // If (supports Amayeta SWF Encrypt out-of-tag jumps into Tag 253)
         val off = avm1ReadI16At(src, payloadStart, nextPc)
         val cond = vmToBoolVer(vm.heap, avm1Pop(stack), ver)
         if (cond) {
-          pc = avm1ApplyBranch(nextPc, off, codeStart, codeEnd)
+          pc = avm1ApplyBranch(nextPc, off, branchMin, branchMax)
+          if (allowOutOfTag) {
+            jumpedOutside = pc < codeStart || pc > codeEnd
+            execLimit = if (jumpedOutside) { src.len } else { codeEnd }
+          }
         }
       } else if (op == 0x9Eu8) {
         // Call (Flash 4 frame-call; pop frame arg safely)
         val _f = avm1Pop(stack)
+        if (vmDiagEnabled(vm.heap)) {
+          vmDiagWarn(vm.heap, "AVM1", "ActionCall(0x9E) frame subroutine call unimplemented")
+        }
       } else if (op == 0x9Fu8) {
         // GotoFrame2
         val gFlags = if (payloadStart < nextPc) { src[payloadStart] } else { 0u8 }
@@ -1805,19 +2795,60 @@ private fun avm1ExecFrame(
         val hasBias = (gFlags & 0x02u8) != 0u8
         val bias = if (hasBias && payloadStart + 3u64 <= nextPc) { u16LeAt(src, payloadStart + 1u64).toI32() } else { 0i32 }
         val frameVal = avm1Pop(stack)
-        val mId = if (playFlag) { 3u32 } else { 4u32 }
-        var gArgs = Buf<U64>()
-        if (valTag(frameVal) == VAL_TAG_STR) {
-          gArgs.push(frameVal)
-        } else {
-          val fNum = vmToInt32(vm.heap, frameVal) +% bias
-          gArgs.push(valFromF64(fNum.toF64()))
+        if (targetObj != NO_OBJ) {
+          val fTag = valTag(frameVal)
+          if (fTag != VAL_TAG_UNDEF && fTag != VAL_TAG_NULL) {
+            val mId = if (playFlag) { 3u32 } else { 4u32 }
+            var gArgs = Buf<U64>()
+            if (fTag == VAL_TAG_STR) {
+              if (hasBias) {
+                val s = vmGetStr(vm.heap, valPayloadU32(frameVal))
+                val parsed = vmStrToF64(s, 8u8)
+                if (!f64IsNaN(parsed) && f64IsFinite(parsed)) {
+                  val fNum = vmF64ToInt32(parsed) +% bias
+                  gArgs.push(valFromF64(fNum.toF64()))
+                } else {
+                  gArgs.push(frameVal)
+                }
+              } else {
+                gArgs.push(frameVal)
+              }
+            } else {
+              val fRaw = vmToF64(vm.heap, frameVal, ver)
+              if (!f64IsNaN(fRaw)) {
+                val fNum = vmF64ToInt32(fRaw) +% bias
+                gArgs.push(valFromF64(fNum.toF64()))
+              }
+            }
+            if (gArgs.len > 0u64) {
+              val _r = avm1CallNative(vm, NAT_MOVIECLIP, mId, valObj(targetObj), gArgs, false, depth - 1u32)
+            }
+          }
         }
-        val _r = avm1CallNative(vm, NAT_MOVIECLIP, mId, valObj(targetObj), gArgs, false, depth - 1u32)
+      } else if (op == 0xFCu8) {
+        // Obfuscator dummy opcode (e.g. Chaos Faction 2 / SWF Encrypt):
+        // payload already skipped cleanly via `op >= 0x80u8`; no stack effect.
+      } else {
+        if (vmDiagEnabled(vm.heap)) {
+          var sb = stringBuilder()
+          sb.add("Unhandled AVM1 opcode 0x")
+          sb.add(avm1HexU8(op))
+          val msg = sb.build()
+          vmDiagWarn(vm.heap, "AVM1", msg)
+        }
+      }
+    }
+
+    if (remaining == 0u32 && (pc < execLimit || vm.hasException || tryStack.len > 0u64)) {
+      if (vmDiagEnabled(vm.heap)) {
+        vmDiagErr(vm.heap, "AVM1", "Step budget exhausted (possible infinite loop)")
       }
     }
   }
 
+  if (stepsRun != 0u32) {
+    vm = vm.copy(heap = vm.heap.share(), stepsExecuted = vm.stepsExecuted +% stepsRun)
+  }
   retVal
 }
 
@@ -1829,7 +2860,13 @@ fun avm1Construct(
   args: &Buf<U64>,
   depth: U32
 ): U64 decreases (depth) {
-  if (depth == 0u32 || valTag(ctorVal) != VAL_TAG_OBJ) { return valUndefined() }
+  if (depth == 0u32) {
+    if (vmDiagEnabled(vm.heap)) {
+      vmDiagErr(vm.heap, "AVM1", "Max call recursion depth exceeded")
+    }
+    return valUndefined()
+  }
+  if (valTag(ctorVal) != VAL_TAG_OBJ) { return valUndefined() }
   val ctorObj = valPayloadU32(ctorVal)
   if (!vmObjValid(vm.heap, ctorObj) || vmObjKind(vm.heap, ctorObj) != OBJ_FUNCTION) {
     return valUndefined()
@@ -1840,14 +2877,29 @@ fun avm1Construct(
   if (!cl.alive) { return valUndefined() }
 
   if (cl.kind == CLOSURE_NATIVE) {
-    return avm1CallNative(vm, cl.abcIdx, cl.methodIdx, valUndefined(), args, true, depth - 1u32)
+    val nRes = avm1CallNative(vm, cl.abcIdx, cl.methodIdx, valUndefined(), args, true, depth - 1u32)
+    if (valTag(nRes) == VAL_TAG_OBJ) {
+      val nObj = valPayloadU32(nRes)
+      val kSuperCtor = vmIntern(vm.heap, "__constructor__")
+      if (vmObjValid(vm.heap, nObj) && !vmHasPropOwn(vm.heap, nObj, kSuperCtor, false)) {
+        vmSetPropForce(vm.heap, nObj, kSuperCtor, ctorVal, PROP_DONT_ENUM, false)
+        if (vm.swfVersion <= 6u8) {
+          avm1SetPropForceStr(vm.heap, nObj, "constructor", ctorVal, PROP_DONT_ENUM, false)
+        }
+      }
+    }
+    return nRes
   }
 
   val ci = avm1CaseInsensitive(vm)
   val protoVal = vmGetPropByName(vm.heap, ctorObj, "prototype", ci)
   val instProto = if (valTag(protoVal) == VAL_TAG_OBJ) { valPayloadU32(protoVal) } else { vm.protos.objProto }
   val inst = vmAllocObj(vm.heap, OBJ_PLAIN, instProto, vmObjClassName(vm.heap, ctorObj), NO_HANDLE)
-  val res = avm1CallValue(vm, ctorVal, valObj(inst), args, depth - 1u32)
+  avm1SetPropForceStr(vm.heap, inst, "__constructor__", ctorVal, PROP_DONT_ENUM, false)
+  if (vm.swfVersion <= 6u8) {
+    avm1SetPropForceStr(vm.heap, inst, "constructor", ctorVal, PROP_DONT_ENUM, false)
+  }
+  val res = avm1CallValueEx(vm, ctorVal, valObj(inst), instProto, args, depth - 1u32)
   if (valTag(res) == VAL_TAG_OBJ) { res } else { valObj(inst) }
 }
 
@@ -1858,7 +2910,30 @@ fun avm1CallValue(
   args: &Buf<U64>,
   depth: U32
 ): U64 decreases (depth) {
-  if (depth == 0u32 || valTag(fnVal) != VAL_TAG_OBJ) { return valUndefined() }
+  if (depth == 0u32) {
+    if (vmDiagEnabled(vm.heap)) {
+      vmDiagErr(vm.heap, "AVM1", "Max call recursion depth exceeded")
+    }
+    return valUndefined()
+  }
+  avm1CallValueEx(vm, fnVal, thisVal, NO_OBJ, args, depth - 1u32)
+}
+
+fun avm1CallValueEx(
+  vm: &mut Avm1Vm,
+  fnVal: U64,
+  thisVal: U64,
+  callOwnerProto: U32,
+  args: &Buf<U64>,
+  depth: U32
+): U64 decreases (depth) {
+  if (depth == 0u32) {
+    if (vmDiagEnabled(vm.heap)) {
+      vmDiagErr(vm.heap, "AVM1", "Max call recursion depth exceeded")
+    }
+    return valUndefined()
+  }
+  if (valTag(fnVal) != VAL_TAG_OBJ) { return valUndefined() }
   val fnObj = valPayloadU32(fnVal)
   if (!vmObjValid(vm.heap, fnObj) || vmObjKind(vm.heap, fnObj) != OBJ_FUNCTION) {
     return valUndefined()
@@ -1874,22 +2949,40 @@ fun avm1CallValue(
   if (cl.kind != CLOSURE_AVM1) { return valUndefined() }
   if (cl.abcIdx.toU64() >= vm.codeBlobs.len) { return valUndefined() }
 
+  // Skip duplicate deferred `avm1ApplyRegisteredClassNow` constructor invocation when `attachMovie`
+  // or `UIObject.createClassObject` (`childrenCreated == true`) already initialized the instance.
+  if (callOwnerProto == NO_OBJ && args.len == 0u64 && valTag(thisVal) == VAL_TAG_OBJ) {
+    val tObj = valPayloadU32(thisVal)
+    if (vmObjValid(vm.heap, tObj)) {
+      val kOnce = vmFindStr(vm.heap, "__cf_reg_ctor_once")
+      if (kOnce != NO_STR && vmHasPropOwn(vm.heap, tObj, kOnce, false)) {
+        val onceVal = vmGetPropOwn(vm.heap, tObj, kOnce, false)
+        val _d = vmDeleteProp(vm.heap, tObj, kOnce, false)
+        if (onceVal == fnVal) { return valUndefined() }
+      }
+      val kCc = vmFindStr(vm.heap, "childrenCreated")
+      if (kCc != NO_STR && vmHasPropOwn(vm.heap, tObj, kCc, false)) {
+        if (vmToBoolVer(vm.heap, vmGetPropOwn(vm.heap, tObj, kCc, false), avm1EffVer(vm))) {
+          return valUndefined()
+        }
+      }
+    }
+  }
+
   val ci = avm1CaseInsensitive(vm)
   val isFn2 = (cl.flags & 0x10000u32) != 0u32
   val fFlags = cl.flags & 0xFFFFu32
 
-  // Compute `super` value from `thisVal`'s prototype chain
+  // Compute `super` proxy strictly above `callOwnerProto` (zero self-recursion across inheritance chains!)
+  // Always allocate a `super` proxy (even a terminal one above `Object.prototype` with `sProto == NO_OBJ`)
+  // so base-class `super()` calls in AS1/AS2 constructors execute as clean Flash no-ops instead of `undefined`.
   var superVal = valUndefined()
-  if (valTag(thisVal) == VAL_TAG_OBJ) {
-    val p = vmObjProto(vm.heap, valPayloadU32(thisVal))
-    if (p != NO_OBJ) {
-      val sc = vmGetPropByName(vm.heap, p, "__constructor__", ci)
-      if (valTag(sc) == VAL_TAG_OBJ) { superVal = sc }
-      else {
-        val pp = vmObjProto(vm.heap, p)
-        if (pp != NO_OBJ) { superVal = valObj(pp) }
-      }
-    }
+  val needSuper = !isFn2 || ((fFlags & 0x0010u32) != 0u32) || ((fFlags & 0x0020u32) == 0u32)
+  if (needSuper && valTag(thisVal) == VAL_TAG_OBJ) {
+    var sProto = NO_OBJ
+    var sCtor = valUndefined()
+    avm1ResolveSuperForCall(vm, fnVal, thisVal, callOwnerProto, ci, sProto, sCtor)
+    superVal = avm1AllocSuperObj(vm, thisVal, sProto, sCtor)
   }
 
   val localObj = vmAllocObj(vm.heap, OBJ_PLAIN, NO_OBJ, STR_EMPTY, NO_HANDLE)
@@ -1901,18 +2994,34 @@ fun avm1CallValue(
   var regs = Buf<U64>.withCapacity(regCount)
   for (i in 0u64 until regCount) { regs.push(valUndefined()) }
 
-  val thisClip = if (valTag(thisVal) == VAL_TAG_OBJ && avm1FindClipIdxByObj(vm, valPayloadU32(thisVal)) < vm.clips.len) {
-    valPayloadU32(thisVal)
-  } else {
-    NO_OBJ
+  // Only `MovieClip` instances own a timeline target (`thisClip`). For `Button` (`proto == btnProto`)
+  // and `TextField` (`OBJ_TEXTFIELD`) event handlers (e.g. `play.onPress = function() { GotoFrame 2 }`
+  // in `line-rider.swf`), `this` remains the Button/TextField while unqualified timeline actions target
+  // `cl.baseClipObj` (the defining timeline clip) or the Button/TextField's parent clip!
+  var thisClip = NO_OBJ
+  var nonMcParentClip = NO_OBJ
+  if (valTag(thisVal) == VAL_TAG_OBJ) {
+    val tOid = valPayloadU32(thisVal)
+    val tCIdx = avm1FindClipIdxByObj(vm, tOid)
+    if (tCIdx < vm.clips.len) {
+      val isMc = vmObjKind(vm.heap, tOid) == OBJ_DISPLAY && vmObjProto(vm.heap, tOid) != vm.protos.btnProto
+      if (isMc) {
+        thisClip = tOid
+      } else {
+        nonMcParentClip = vm.clips[tCIdx].parentObj
+      }
+    }
   }
   val baseClip = if (thisClip != NO_OBJ) {
     thisClip
   } else if (cl.baseClipObj != NO_OBJ) {
     cl.baseClipObj
+  } else if (nonMcParentClip != NO_OBJ) {
+    nonMcParentClip
   } else {
     vm.rootObj
   }
+  val defClip = if (cl.baseClipObj != NO_OBJ) { cl.baseClipObj } else { baseClip }
   val parentClipVal = {
     val cIdx = avm1FindClipIdxByObj(vm, baseClip)
     if (cIdx < vm.clips.len && vm.clips[cIdx].parentObj != NO_OBJ) {
@@ -1991,7 +3100,7 @@ fun avm1CallValue(
 
   avm1ExecFrame(
     vm, blob, bodyStart, bodyEnd, cl.abcIdx,
-    effThis, superVal, baseClip, localObj,
+    effThis, superVal, baseClip, defClip, localObj,
     nextScopes, regs, pool, depth - 1u32
   )
 }
@@ -2012,11 +3121,13 @@ fun avm1ExecBytes(
   val emptyScopes = Buf<U64>()
   val emptyRegs = Buf<U64>()
   val curPool = vm.constPool.share()
-  avm1ExecFrame(
+  val res = avm1ExecFrame(
     vm, src, start, end, NO_HANDLE,
-    valObj(tgt), valUndefined(), tgt, NO_OBJ,
+    valObj(tgt), valUndefined(), tgt, tgt, NO_OBJ,
     emptyScopes, emptyRegs, curPool, AVM1_DEFAULT_DEPTH
   )
+  avm1DiagLogUncaught(vm)
+  res
 }
 
 fun avm1TickFrame(vm: &mut Avm1Vm, dtMs: U32) {
@@ -2036,6 +3147,7 @@ fun avm1TickFrame(vm: &mut Avm1Vm, dtMs: U32) {
       if (valTag(handler) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(handler)) == OBJ_FUNCTION) {
         vm = vm.copy(heap = vm.heap.share(), hasException = false, thrownVal = valUndefined())
         val _r = avm1CallValue(vm, handler, valObj(oid), emptyArgs, AVM1_DEFAULT_DEPTH)
+        avm1DiagLogUncaught(vm)
       }
     }
   }
@@ -2055,6 +3167,7 @@ fun avm1TickFrame(vm: &mut Avm1Vm, dtMs: U32) {
         }
         vm = vm.copy(heap = vm.heap.share(), hasException = false, thrownVal = valUndefined())
         val _r = avm1CallValue(vm, iv.callbackVal, iv.thisVal, iv.args, AVM1_DEFAULT_DEPTH)
+        avm1DiagLogUncaught(vm)
       } else {
         vm.intervals[i] = iv.copy(accumMs = nextAccum)
       }
@@ -2086,55 +3199,127 @@ fun avm1FireMouseEvent(
       if (valTag(lv) == VAL_TAG_OBJ) {
         val h = vmGetPropByName(vm.heap, valPayloadU32(lv), eventName, ci)
         if (valTag(h) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h)) == OBJ_FUNCTION) {
+          vm = vm.copy(heap = vm.heap.share(), hasException = false, thrownVal = valUndefined())
           val _r = avm1CallValue(vm, h, lv, emptyArgs, AVM1_DEFAULT_DEPTH)
+          avm1DiagLogUncaught(vm)
         }
       }
     }
   }
 
-  // 2. Fire on live clips (hit-tested for onPress/onRelease/onRollOver/onRollOut)
-  var clipIds = Buf<U32>.withCapacity(vm.clips.len)
-  for (i in 0u64 until vm.clips.len) {
-    val c = vm.clips[i].share()
-    if (c.objId != NO_OBJ) {
-      if (!isHitEvent) {
-        clipIds.push(c.objId)
-      } else if (c.visible) {
-        val enV = vmGetPropByName(vm.heap, c.objId, "enabled", ci)
-        val isEnabled = valTag(enV) == VAL_TAG_UNDEF || vmToBoolVer(vm.heap, enV, avm1EffVer(vm))
-        if (isEnabled) {
-          // Check ancestor visibility so hidden subtrees never consume clicks
-          var worldVis = true
-          var anc = c.parentObj
-          var vGuard = 32u32
-          while (anc != NO_OBJ && vGuard > 0u32) decreases (vGuard) {
-            vGuard = vGuard - 1u32
-            val aci = avm1FindClipIdxByObj(vm, anc)
-            if (aci >= vm.clips.len || !vm.clips[aci].visible) { worldVis = false; break }
-            anc = vm.clips[aci].parentObj
-          }
-          if (worldVis) {
-            val m = avm1ClipWorldAffine(vm, c.objId)
-            val bx = m.tx; val by = m.ty
-            val bw = if (c.width > 0.0f32) { c.width } else if (c.gfxId != NO_HANDLE) { 100.0f32 } else { 0.0f32 }
-            val bh = if (c.height > 0.0f32) { c.height } else if (c.gfxId != NO_HANDLE) { 100.0f32 } else { 0.0f32 }
-            if (bw > 0.0f32 && bh > 0.0f32 && x >= bx && x <= bx + bw && y >= by && y <= by + bh) {
-              clipIds.push(c.objId)
-            }
-          }
+  // 2. Fire on live clips (topmost depth-occluded hit for onPress/onRelease/onRollOver/onRollOut)
+  if (!isHitEvent) {
+    var clipIds = Buf<U32>.withCapacity(vm.clips.len)
+    for (i in 0u64 until vm.clips.len) {
+      if (vm.clips[i].objId != NO_OBJ) {
+        clipIds.push(vm.clips[i].objId)
+      }
+    }
+    for (i in 0u64 until clipIds.len) {
+      val oid = clipIds[i]
+      if (vmObjValid(vm.heap, oid)) {
+        val h = vmGetPropByName(vm.heap, oid, eventName, ci)
+        if (valTag(h) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h)) == OBJ_FUNCTION) {
+          vm = vm.copy(heap = vm.heap.share(), hasException = false, thrownVal = valUndefined())
+          val _r = avm1CallValue(vm, h, valObj(oid), emptyArgs, AVM1_DEFAULT_DEPTH)
+          avm1DiagLogUncaught(vm)
         }
       }
     }
-  }
-  for (i in 0u64 until clipIds.len) {
-    val oid = clipIds[i]
-    if (vmObjValid(vm.heap, oid)) {
-      val h = vmGetPropByName(vm.heap, oid, eventName, ci)
+  } else {
+    val topHit = avm1FindTopmostScriptHitClipRec(vm, vm.rootObj, x, y, ci, 16u32)
+    if (topHit != NO_OBJ && vmObjValid(vm.heap, topHit)) {
+      val h = vmGetPropByName(vm.heap, topHit, eventName, ci)
       if (valTag(h) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h)) == OBJ_FUNCTION) {
-        val _r = avm1CallValue(vm, h, valObj(oid), emptyArgs, AVM1_DEFAULT_DEPTH)
+        vm = vm.copy(heap = vm.heap.share(), hasException = false, thrownVal = valUndefined())
+        val _r = avm1CallValue(vm, h, valObj(topHit), emptyArgs, AVM1_DEFAULT_DEPTH)
+        avm1DiagLogUncaught(vm)
       }
     }
   }
+}
+
+private fun avm1ClipHasAnyMouseProp(vm: &Avm1Vm, oid: U32, ci: Bool): Bool {
+  if (!vmObjValid(vm.heap, oid)) { return false }
+  val h1 = vmGetPropByName(vm.heap, oid, "onPress", ci)
+  if (valTag(h1) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h1)) == OBJ_FUNCTION) { return true }
+  val h2 = vmGetPropByName(vm.heap, oid, "onRelease", ci)
+  if (valTag(h2) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h2)) == OBJ_FUNCTION) { return true }
+  val h3 = vmGetPropByName(vm.heap, oid, "onRollOver", ci)
+  if (valTag(h3) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h3)) == OBJ_FUNCTION) { return true }
+  val h4 = vmGetPropByName(vm.heap, oid, "onRollOut", ci)
+  valTag(h4) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h4)) == OBJ_FUNCTION
+}
+
+private fun avm1ClipContainsPoint(vm: &Avm1Vm, clipIdx: U64, x: F32, y: F32): Bool {
+  val c = vm.clips[clipIdx].share()
+  val wb = avm1ClipWorldBounds(vm, clipIdx)
+  val xf = x.toF64()
+  val yf = y.toF64()
+  if (wb.width > 0.0f64 && wb.height > 0.0f64) {
+    return xf >= wb.x && xf <= wb.x + wb.width && yf >= wb.y && yf <= wb.y + wb.height
+  }
+  if (c.gfxId != NO_HANDLE) {
+    val m = avm1ClipWorldAffine(vm, c.objId)
+    val bx = m.tx; val by = m.ty
+    return x >= bx && x <= bx + 100.0f32 && y >= by && y <= by + 100.0f32
+  }
+  false
+}
+
+// Reverse-painter's-order (highest depth first, children before parent) hit-test for scripted
+// `onPress` / `onRelease` / `onRollOver` / `onRollOut` handlers so overlapping buttons & modals
+// never click through to underlying clips!
+fun avm1FindTopmostScriptHitClipRec(
+  vm: &Avm1Vm,
+  parentObj: U32,
+  x: F32,
+  y: F32,
+  ci: Bool,
+  depthLimit: U32
+): U32 decreases (depthLimit) {
+  if (depthLimit == 0u32 || parentObj == NO_OBJ) { return NO_OBJ }
+  val pCi = avm1FindClipIdxByObj(vm, parentObj)
+  if (pCi < vm.clips.len && !vm.clips[pCi].visible) { return NO_OBJ }
+
+  // Collect direct children of `parentObj`, sorted ascending by `depth`, then walk in reverse!
+  var childIdxs = Buf<U64>()
+  for (i in 0u64 until vm.clips.len) {
+    if (vm.clips[i].objId != NO_OBJ && vm.clips[i].objId != parentObj && vm.clips[i].parentObj == parentObj && vm.clips[i].visible) {
+      childIdxs.push(i)
+    }
+  }
+  for (i in 1u64 until childIdxs.len) {
+    val key = childIdxs[i]
+    val kd = vm.clips[key].depth
+    var j = i
+    while (j > 0u64 && vm.clips[childIdxs[j - 1u64]].depth > kd) decreases (j) {
+      childIdxs[j] = childIdxs[j - 1u64]
+      j = j - 1u64
+    }
+    childIdxs[j] = key
+  }
+  var k = childIdxs.len
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    val cIdx = childIdxs[k]
+    val cObj = vm.clips[cIdx].objId
+    val subHit = avm1FindTopmostScriptHitClipRec(vm, cObj, x, y, ci, depthLimit - 1u32)
+    if (subHit != NO_OBJ) { return subHit }
+    val enV = vmGetPropByName(vm.heap, cObj, "enabled", ci)
+    val isEn = valTag(enV) == VAL_TAG_UNDEF || vmToBoolVer(vm.heap, enV, avm1EffVer(vm))
+    if (isEn && avm1ClipHasAnyMouseProp(vm, cObj, ci) && avm1ClipContainsPoint(vm, cIdx, x, y)) {
+      return cObj
+    }
+  }
+  if (parentObj != vm.rootObj && pCi < vm.clips.len) {
+    val enV = vmGetPropByName(vm.heap, parentObj, "enabled", ci)
+    val isEn = valTag(enV) == VAL_TAG_UNDEF || vmToBoolVer(vm.heap, enV, avm1EffVer(vm))
+    if (isEn && avm1ClipHasAnyMouseProp(vm, parentObj, ci) && avm1ClipContainsPoint(vm, pCi, x, y)) {
+      return parentObj
+    }
+  }
+  NO_OBJ
 }
 
 fun avm1FireKeyEvent(vm: &mut Avm1Vm, keyCode: U16, isDown: Bool) {
@@ -2150,7 +3335,9 @@ fun avm1FireKeyEvent(vm: &mut Avm1Vm, keyCode: U16, isDown: Bool) {
     if (valTag(lv) == VAL_TAG_OBJ) {
       val h = vmGetPropByName(vm.heap, valPayloadU32(lv), evName, ci)
       if (valTag(h) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h)) == OBJ_FUNCTION) {
+        vm = vm.copy(heap = vm.heap.share(), hasException = false, thrownVal = valUndefined())
         val _r = avm1CallValue(vm, h, lv, emptyArgs, AVM1_DEFAULT_DEPTH)
+        avm1DiagLogUncaught(vm)
       }
     }
   }
@@ -2164,7 +3351,9 @@ fun avm1FireKeyEvent(vm: &mut Avm1Vm, keyCode: U16, isDown: Bool) {
     if (vmObjValid(vm.heap, oid)) {
       val h = vmGetPropByName(vm.heap, oid, evName, ci)
       if (valTag(h) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(h)) == OBJ_FUNCTION) {
+        vm = vm.copy(heap = vm.heap.share(), hasException = false, thrownVal = valUndefined())
         val _r = avm1CallValue(vm, h, valObj(oid), emptyArgs, AVM1_DEFAULT_DEPTH)
+        avm1DiagLogUncaught(vm)
       }
     }
   }
@@ -2650,6 +3839,21 @@ fun avm1ExecClipActions(
   pos = pos + flagBytes
   if ((allFlags & eventMask) == 0u32) { return 0u32 }
 
+  var effMask = eventMask
+  val initBits = eventMask & 0x00040200u32
+  if (initBits != 0u32 && targetObj != NO_OBJ && vmObjValid(vm.heap, targetObj)) {
+    val kMask = vmIntern(vm.heap, "__cf_clip_init_mask")
+    val alreadyRan = if (vmHasPropOwn(vm.heap, targetObj, kMask, false)) {
+      vmToUint32(vm.heap, vmGetPropOwn(vm.heap, targetObj, kMask, false))
+    } else {
+      0u32
+    }
+    effMask = eventMask & (~alreadyRan)
+    if ((allFlags & effMask) == 0u32) { return 0u32 }
+    val nextRan = alreadyRan | (allFlags & initBits)
+    vmSetPropForce(vm.heap, targetObj, kMask, valInt32(nextRan.truncI32()), PROP_DONT_ENUM, false)
+  }
+
   var ran = 0u32
   var guard = 64u32
   while (pos + flagBytes <= endPos && guard > 0u32) decreases (guard) {
@@ -2666,7 +3870,7 @@ fun avm1ExecClipActions(
     if (flagBytes == 4u64 && (evFlags & 0x00020000u32) != 0u32 && codeStart < recEnd) {
       codeStart = codeStart + 1u64
     }
-    if (codeStart < recEnd && (evFlags & eventMask) != 0u32) {
+    if (codeStart < recEnd && (evFlags & effMask) != 0u32) {
       val _r = avm1ExecBytes(vm, swfBody, codeStart, recEnd - codeStart, targetObj)
       ran = ran + 1u32
     }
