@@ -75,6 +75,18 @@ data SwfEditTextOverride(
   val depth: U16
 )
 
+const HTTP_OFFLINE_TIMEOUT_FRAMES: U32 = 30u32
+const MAX_PENDING_IO_REQS: U64         = 64u64
+const MAX_EXPIRED_IO_REQ_IDS: U64      = 32u64
+
+data PendingIoReq(
+  val reqId: U32,
+  val ownerKind: U8,
+  val ownerObjId: U32,
+  val url: String,
+  val ageFrames: U32
+)
+
 data PlayerState(
   val frameTick: U32,
   val accumMs: F32,
@@ -97,7 +109,9 @@ data PlayerState(
   val editOverrides: Buf<SwfEditTextOverride>,
   val previewInited: Bool,
   val previewMat: Affine2D,
-  val audioFracSamples: F32
+  val audioFracSamples: F32,
+  val pendingIoReqs: Buf<PendingIoReq>,
+  val expiredIoReqIds: Buf<U32>
 )
 
 data FrameTelemetry(
@@ -163,7 +177,9 @@ fun createInitialPlayerState(movie: &SwfMovie): PlayerState {
     Buf<SwfEditTextOverride>(),
     false,
     affineIdentity(),
-    0.0f32
+    0.0f32,
+    Buf<PendingIoReq>(),
+    Buf<U32>()
   )
 }
 
@@ -172,7 +188,11 @@ fun encodePlayerState(st: &PlayerState): Bytes {
   for (i in 0u64 until st.sprites.len) {
     estNodes = estNodes + st.sprites[i].nodes.len
   }
-  val cap = 160u64 + st.resources.len * 40u64 + st.sprites.len * 20u64 + estNodes * 72u64 + st.vmBytes.len
+  var childBytesEst = 0u64
+  for (ci in 0u64 until st.childSwfs.len) {
+    childBytesEst = childBytesEst + 32u64 + st.childSwfs[ci].rawBytes.len + st.childSwfs[ci].metaBytes.len + st.childSwfs[ci].body.len
+  }
+  val cap = 160u64 + st.resources.len * 40u64 + st.sprites.len * 20u64 + estNodes * 72u64 + st.vmBytes.len + childBytesEst
   var out = Bytes.withCapacity(cap)
   binPushU32(out, CFST_MAGIC)
   binPushU32(out, st.frameTick)
@@ -316,6 +336,23 @@ fun encodePlayerState(st: &PlayerState): Bytes {
     binPushBytes(out, cs.body)
   }
   binPushF32(out, st.audioFracSamples)
+  if (st.pendingIoReqs.len > 0u64 || st.expiredIoReqIds.len > 0u64) {
+    val pCnt = if (st.pendingIoReqs.len > MAX_PENDING_IO_REQS) { MAX_PENDING_IO_REQS } else { st.pendingIoReqs.len }
+    binPushU16(out, pCnt.truncU16())
+    for (pi in 0u64 until pCnt) {
+      val pr = st.pendingIoReqs[pi].share()
+      binPushU32(out, pr.reqId)
+      binPushU8(out, pr.ownerKind)
+      binPushU32(out, pr.ownerObjId)
+      binPushStr(out, pr.url)
+      binPushU32(out, pr.ageFrames)
+    }
+    val eCnt = if (st.expiredIoReqIds.len > MAX_EXPIRED_IO_REQ_IDS) { MAX_EXPIRED_IO_REQ_IDS } else { st.expiredIoReqIds.len }
+    binPushU16(out, eCnt.truncU16())
+    for (ei in 0u64 until eCnt) {
+      binPushU32(out, st.expiredIoReqIds[ei])
+    }
+  }
   out
 }
 
@@ -325,7 +362,7 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
   val magic = curReadU32(raw, cur)
   if (magic != CFST_MAGIC) { return createInitialPlayerState(movie) }
   val tick = curReadU32(raw, cur)
-  val accumMs = curReadF32(raw, cur)
+  val accumMs = safeFiniteF32(curReadF32(raw, cur), 0.0f32)
   val playing = curReadU8(raw, cur) != 0u8
   val lruUsed = curReadU64(raw, cur)
   val lruLim = curReadU64(raw, cur)
@@ -333,7 +370,8 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
   val lruEv = curReadU32(raw, cur)
 
   val resCnt = curReadU32(raw, cur).toU64()
-  var resources = Buf<CachedResource>()
+  val resCap = if (resCnt > 4096u64) { 4096u64 } else { resCnt }
+  var resources = Buf<CachedResource>.withCapacity(resCap)
   for (i in 0u64 until resCnt) {
     if (cur.pos >= raw.len) { break }
     val kind = curReadU8(raw, cur)
@@ -351,7 +389,8 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
   }
 
   val spCnt = curReadU32(raw, cur).toU64()
-  var sprites = Buf<SpriteInstance>()
+  val spCap = if (spCnt > 8192u64) { 8192u64 } else { spCnt }
+  var sprites = Buf<SpriteInstance>.withCapacity(spCap)
   for (i in 0u64 until spCnt) {
     if (cur.pos >= raw.len) { break }
     val alive = curReadU8(raw, cur) != 0u8
@@ -363,7 +402,8 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
     val lsf = curReadU32(raw, cur)
     val spUid = curReadU32(raw, cur)
     val nCnt = curReadU32(raw, cur).toU64()
-    var nodes = Buf<DisplayNode>()
+    val nCap = if (nCnt > 4096u64) { 4096u64 } else { nCnt }
+    var nodes = Buf<DisplayNode>.withCapacity(nCap)
     for (ni in 0u64 until nCnt) {
       if (cur.pos >= raw.len) { break }
       val depth = curReadU16(raw, cur)
@@ -445,10 +485,11 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
   var lastSndF = 0xFFFFFFFFu32
   var audChans = Buf<ActiveAudioChannel>()
   if (cur.pos + 16u64 <= raw.len) {
-    audMaster = curReadF32(raw, cur)
+    audMaster = safeAudioVol(curReadF32(raw, cur))
     nextAudId = curReadU32(raw, cur)
     lastSndF = curReadU32(raw, cur)
-    val acCnt = curReadU32(raw, cur).toU64()
+    val acCntRaw = curReadU32(raw, cur).toU64()
+    val acCnt = if (acCntRaw > MIXER_MAX_CHANNELS) { MIXER_MAX_CHANNELS } else { acCntRaw }
     for (ai in 0u64 until acCnt) {
       if (cur.pos + 63u64 > raw.len) { break }
       val cid = curReadU32(raw, cur)
@@ -458,8 +499,8 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
       val inp = curReadU32(raw, cur)
       val outp = curReadU32(raw, cur)
       val lrem = curReadU32(raw, cur)
-      val vol = curReadF32(raw, cur)
-      val pan = curReadF32(raw, cur)
+      val vol = safeAudioVol(curReadF32(raw, cur))
+      val pan = safeAudioPan(curReadF32(raw, cur))
       val ifl = curReadU8(raw, cur)
       val vco = curReadU32(raw, cur)
       val hbo = curReadU64(raw, cur)
@@ -508,14 +549,40 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
 
   var audioFrac = 0.0f32
   if (cur.pos + 4u64 <= raw.len) {
-    audioFrac = curReadF32(raw, cur)
+    val afRaw = safeFiniteF32(curReadF32(raw, cur), 0.0f32)
+    audioFrac = if (afRaw < 0.0f32) { 0.0f32 } else if (afRaw > 1.0f32) { 0.0f32 } else { afRaw }
+  }
+
+  var pendingIoReqs = Buf<PendingIoReq>()
+  var expiredIoReqIds = Buf<U32>()
+  if (cur.pos + 2u64 <= raw.len) {
+    val pCntRaw = curReadU16(raw, cur).toU64()
+    val pCnt = if (pCntRaw > MAX_PENDING_IO_REQS) { MAX_PENDING_IO_REQS } else { pCntRaw }
+    for (pi in 0u64 until pCnt) {
+      if (cur.pos + 15u64 > raw.len) { break }
+      val rid = curReadU32(raw, cur)
+      val okind = curReadU8(raw, cur)
+      val ooid = curReadU32(raw, cur)
+      val purl = curReadStr(raw, cur)
+      val page = curReadU32(raw, cur)
+      pendingIoReqs.push(PendingIoReq(rid, okind, ooid, purl, page))
+    }
+    if (cur.pos + 2u64 <= raw.len) {
+      val eCntRaw = curReadU16(raw, cur).toU64()
+      val eCnt = if (eCntRaw > MAX_EXPIRED_IO_REQ_IDS) { MAX_EXPIRED_IO_REQ_IDS } else { eCntRaw }
+      for (ei in 0u64 until eCnt) {
+        if (cur.pos + 4u64 > raw.len) { break }
+        expiredIoReqIds.push(curReadU32(raw, cur))
+      }
+    }
   }
 
   PlayerState(
     tick, accumMs, playing, LruBudget(lruUsed, lruLim, lruPeak, lruEv),
     resources, sprites, vmBytes, prevMx, prevMy, prevMb, prevKm,
     audChans, audMaster, nextAudId, lastSndF,
-    childSwfs, streamLastF, focusedEditCid, editOverrides, previewInited, previewMat, audioFrac
+    childSwfs, streamLastF, focusedEditCid, editOverrides, previewInited, previewMat, audioFrac,
+    pendingIoReqs, expiredIoReqIds
   )
 }
 
@@ -791,8 +858,13 @@ private fun ensureEditTextUploaded(
   } else {
     charId
   }
-  val isEmptyOv = hasOv && ovText.utf8.len == 0u64
-  val verKey = if (isEmptyOv) { 0xFFFFu16 } else if (hasOv) { hashEditTextU16(ovText) } else { 0u16 }
+  val tagIdx = findEditTextTagIdx(movie, charId)
+  if (tagIdx >= movie.editTexts.len) { return null }
+  val tag = movie.editTexts[tagIdx]
+  val meta = parseEditTextMeta(swfBody, tag)
+  val isEmptyOv = hasOv && ovText.utf8.len == 0u64 && !meta.hasBorder
+  val verKey = if (hasOv && ovText.utf8.len == 0u64) { 0xFFFFu16 } else if (hasOv) { hashEditTextU16(ovText) } else { 0u16 }
+  val compileTxt = if (hasOv && ovText.utf8.len == 0u64) { " " } else { ovText.share() }
   val idx = findResourceIdx(resources, RES_KIND_SHAPE, gpuCharId)
   if (idx < resources.len) {
     val cur = resources[idx]
@@ -807,11 +879,7 @@ private fun ensureEditTextUploaded(
       resources[idx] = updated
       return updated
     }
-    val tagIdx = findEditTextTagIdx(movie, charId)
-    if (tagIdx >= movie.editTexts.len) { return cur }
-    val tag = movie.editTexts[tagIdx]
-    val meta = parseEditTextMeta(swfBody, tag)
-    val compiledRaw = compileEditTextShapeWithInfos(swfBody, meta, ovText, movie.fonts, movie.fontInfos)
+    val compiledRaw = compileEditTextShapeWithInfos(swfBody, meta, compileTxt, movie.fonts, movie.fontInfos)
     val compiled = if (gpuCharId != charId) { compiledRaw.copy(charId = gpuCharId) } else { compiledRaw }
     cmdUploadShape(cmd, compiled)
     val updated = CachedResource(
@@ -827,11 +895,7 @@ private fun ensureEditTextUploaded(
     admitResource(frameTick, lruBudget, resources, rec, cmd)
     return rec
   }
-  val tagIdx = findEditTextTagIdx(movie, charId)
-  if (tagIdx >= movie.editTexts.len) { return null }
-  val tag = movie.editTexts[tagIdx]
-  val meta = parseEditTextMeta(swfBody, tag)
-  val compiledRaw = compileEditTextShapeWithInfos(swfBody, meta, ovText, movie.fonts, movie.fontInfos)
+  val compiledRaw = compileEditTextShapeWithInfos(swfBody, meta, compileTxt, movie.fonts, movie.fontInfos)
   val compiled = if (gpuCharId != charId) { compiledRaw.copy(charId = gpuCharId) } else { compiledRaw }
   cmdUploadShape(cmd, compiled)
   val rec = CachedResource(
@@ -866,8 +930,12 @@ private fun ensureScale9ShapeUploaded(
 ): CachedResource? {
   val tagIdx = findShapeTagIdx(movie, charId)
   if (tagIdx >= movie.shapes.len) { return null }
-  val qx = clampU16I32((sx * 16.0f32 + 0.5f32).truncI32())
-  val qy = clampU16I32((sy * 16.0f32 + 0.5f32).truncI32())
+  val sxSafe = safeFiniteF32(sx, 1.0f32)
+  val sySafe = safeFiniteF32(sy, 1.0f32)
+  val sxCl = if (sxSafe < 0.0f32) { 0.0f32 } else if (sxSafe > 4095.0f32) { 4095.0f32 } else { sxSafe }
+  val syCl = if (sySafe < 0.0f32) { 0.0f32 } else if (sySafe > 4095.0f32) { 4095.0f32 } else { sySafe }
+  val qx = clampU16I32((sxCl * 16.0f32 + 0.5f32).truncI32())
+  val qy = clampU16I32((syCl * 16.0f32 + 0.5f32).truncI32())
   val slot = ((charId.toU32() *% 37u32) +% (qx.toU32() *% 7u32) +% qy.toU32()) & 0x07FFu32
   val s9Id = (0xE000u32 + slot).truncU16()
   val keyRatio = ((qx & 0xFFu16) | ((qy & 0xFFu16) << 8u16))
@@ -1234,6 +1302,7 @@ private fun mixStreamBlockIntoPcm(
   val outLen = if (base.len >= dstBytes) { base.len } else { dstBytes }
   var mixed = Bytes.withCapacity(outLen)
   val outFrames = outLen / 4u64
+  val mVol = safeAudioVol(masterVol)
   for (fi in 0u64 until outFrames) {
     var lAcc = 0i32
     var rAcc = 0i32
@@ -1247,8 +1316,8 @@ private fun mixStreamBlockIntoPcm(
         val k = (fi * srcFrames) / dstFrames
         if (k >= srcFrames) { srcFrames - 1u64 } else { k }
       }
-      val sl = (rawStereo[sIdx * 2u64].toF32() * masterVol).truncI32()
-      val sr = (rawStereo[sIdx * 2u64 + 1u64].toF32() * masterVol).truncI32()
+      val sl = (rawStereo[sIdx * 2u64].toF32() * mVol).truncI32()
+      val sr = (rawStereo[sIdx * 2u64 + 1u64].toF32() * mVol).truncI32()
       lAcc = lAcc + sl
       rAcc = rAcc + sr
     }
@@ -1260,6 +1329,19 @@ private fun mixStreamBlockIntoPcm(
   audioOut = AudioRenderOut(mixed, audioOut.activeCount + 1u32)
 }
 
+private fun safeFiniteF32(v: F32, fallback: F32): F32 =
+  if (v == v && v > -1.0e20f32 && v < 1.0e20f32) { v } else { fallback }
+
+private fun safeAudioVol(v: F32): F32 {
+  val f = safeFiniteF32(v, 0.0f32)
+  if (f <= 0.0f32) { 0.0f32 } else if (f > 8.0f32) { 8.0f32 } else { f }
+}
+
+private fun safeAudioPan(v: F32): F32 {
+  val f = safeFiniteF32(v, 0.0f32)
+  if (f < -1.0f32) { -1.0f32 } else if (f > 1.0f32) { 1.0f32 } else { f }
+}
+
 private fun playerStrEq(a: &String, b: &String): Bool {
   val ba = a.utf8
   val bb = b.utf8
@@ -1268,6 +1350,30 @@ private fun playerStrEq(a: &String, b: &String): Bool {
     if (ba[i] != bb[i]) { return false }
   }
   true
+}
+
+private fun playerStrEqCI(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  if (ba.len != bb.len) { return false }
+  for (i in 0u64 until ba.len) {
+    var ca = ba[i]
+    var cb = bb[i]
+    if (ca >= 65u8 && ca <= 90u8) { ca = ca + 32u8 }
+    if (cb >= 65u8 && cb <= 90u8) { cb = cb + 32u8 }
+    if (ca != cb) { return false }
+  }
+  true
+}
+
+private fun playerFindSymbolId(syms: &Buf<SwfSymbolEntry>, name: &String): U16 {
+  for (si in 0u64 until syms.len) {
+    if (playerStrEq(syms[si].name, name)) { return syms[si].charId }
+  }
+  for (si in 0u64 until syms.len) {
+    if (playerStrEqCI(syms[si].name, name)) { return syms[si].charId }
+  }
+  0u16
 }
 
 private fun applyVmAudioCmds(
@@ -1295,22 +1401,22 @@ private fun applyVmAudioCmds(
       var sid = c.soundId
       if (sid == 0u16 && c.linkage.utf8.len > 0u64) {
         if (!symsLoaded) { syms = decodeSwfSymbols(metaBytes); symsLoaded = true }
-        for (si in 0u64 until syms.len) {
-          if (playerStrEq(syms[si].name, c.linkage)) { sid = syms[si].charId; break }
-        }
+        sid = playerFindSymbolId(syms, c.linkage)
       }
       var kept = Buf<ActiveAudioChannel>()
       for (ci in 0u64 until channels.len) {
-        if (channels[ci].soundId != sid && channels[ci].vmChanObj != c.vmChanObj) {
+        val matchSid = sid > 0u16 && channels[ci].soundId == sid
+        val matchObj = c.vmChanObj != NO_OBJ && channels[ci].vmChanObj == c.vmChanObj
+        if (!matchSid && !matchObj) {
           kept.push(channels[ci])
         }
       }
       channels = kept
     } else if (c.kind == VM_AUD_MASTER_VOL) {
-      masterVol = if (c.volume < 0.0f32) { 0.0f32 } else { c.volume }
+      masterVol = safeAudioVol(c.volume)
     } else if (c.kind == VM_AUD_TRANSFORM) {
-      val vol = if (c.volume < 0.0f32) { 0.0f32 } else { c.volume }
-      val pan = if (c.pan < -1.0f32) { -1.0f32 } else if (c.pan > 1.0f32) { 1.0f32 } else { c.pan }
+      val vol = safeAudioVol(c.volume)
+      val pan = safeAudioPan(c.pan)
       for (ci in 0u64 until channels.len) {
         if (channels[ci].vmChanObj == c.vmChanObj) {
           channels[ci] = channels[ci].copy(volume = vol, pan = pan)
@@ -1320,26 +1426,50 @@ private fun applyVmAudioCmds(
       var sid = c.soundId
       if (sid == 0u16 && c.linkage.utf8.len > 0u64) {
         if (!symsLoaded) { syms = decodeSwfSymbols(metaBytes); symsLoaded = true }
-        for (si in 0u64 until syms.len) {
-          if (playerStrEq(syms[si].name, c.linkage)) { sid = syms[si].charId; break }
-        }
+        sid = playerFindSymbolId(syms, c.linkage)
       }
       if (sid > 0u16 && findSoundSpanIdx(movie, sid) < movie.sounds.len) {
-        if (channels.len >= MIXER_MAX_CHANNELS) {
-          var trimmed = Buf<ActiveAudioChannel>()
-          for (ci in 1u64 until channels.len) { trimmed.push(channels[ci]) }
-          channels = trimmed
-        }
-        val cid = nextChanId
-        nextChanId = if (cid == 0xFFFFFFFFu32) { 1u32 } else { cid + 1u32 }
         val inPt44 = ((c.startMs.toU64() * 44100u64) / 1000u64).truncU32()
         val infoFl = if (inPt44 > 0u32) { SOUNDINFO_HAS_IN_POINT | SOUNDINFO_HAS_LOOPS } else { SOUNDINFO_HAS_LOOPS }
-        val vol = if (c.volume < 0.0f32) { 0.0f32 } else { c.volume }
-        val pan = if (c.pan < -1.0f32) { -1.0f32 } else if (c.pan > 1.0f32) { 1.0f32 } else { c.pan }
-        channels.push(ActiveAudioChannel(
-          cid, sid, 0u64, 0u64, inPt44, 0u32,
-          if (c.loops == 0u32) { 1u32 } else { c.loops }, vol, pan, infoFl, c.vmChanObj, 0u64, 0u64
-        ))
+        val vol = safeAudioVol(c.volume)
+        val pan = safeAudioPan(c.pan)
+        val loops = if (c.loops == 0u32) { 1u32 } else { c.loops }
+
+        // Deduplicate same-frame identical starts and cap per-soundId polyphony at 8
+        // so rapid SFX spam cannot saturate all 32 mixer channels.
+        var dupSameFrame = false
+        var sameIdCnt = 0u32
+        var oldestSameIdx = channels.len
+        for (ci in 0u64 until channels.len) {
+          if (channels[ci].soundId == sid) {
+            if (channels[ci].posFixed == 0u64 && channels[ci].outPos44 == 0u64 && channels[ci].inPoint44 == inPt44) {
+              dupSameFrame = true
+              break
+            }
+            if (sameIdCnt == 0u32) { oldestSameIdx = ci }
+            sameIdCnt = sameIdCnt + 1u32
+          }
+        }
+        if (!dupSameFrame) {
+          if (sameIdCnt >= 8u32 && oldestSameIdx < channels.len) {
+            var pruned = Buf<ActiveAudioChannel>.withCapacity(channels.len)
+            for (ci in 0u64 until channels.len) {
+              if (ci != oldestSameIdx) { pruned.push(channels[ci]) }
+            }
+            channels = pruned
+          }
+          if (channels.len >= MIXER_MAX_CHANNELS) {
+            var trimmed = Buf<ActiveAudioChannel>()
+            for (ci in 1u64 until channels.len) { trimmed.push(channels[ci]) }
+            channels = trimmed
+          }
+          val cid = nextChanId
+          nextChanId = if (cid == 0xFFFFFFFFu32) { 1u32 } else { cid + 1u32 }
+          channels.push(ActiveAudioChannel(
+            cid, sid, 0u64, 0u64, inPt44, 0u32,
+            loops, vol, pan, infoFl, c.vmChanObj, 0u64, 0u64
+          ))
+        }
       }
     }
   }
@@ -1357,9 +1487,15 @@ private fun renderFrameAudio(
     audioFracSamples = 0.0f32
     return AudioRenderOut(Bytes(), 0u32)
   }
-  val effDt = if (dtMs <= 0.1f32) { 16.666667f32 } else if (dtMs > 200.0f32) { 200.0f32 } else { dtMs }
-  val exactSamp = effDt * 44.1f32 + audioFracSamples
-  var rawSamp = exactSamp.truncI32()
+  val effDt = if (!(dtMs > 0.1f32)) { 16.666667f32 } else if (dtMs > 200.0f32) { 200.0f32 } else { dtMs }
+  val fracIn = safeFiniteF32(audioFracSamples, 0.0f32)
+  val fracCl = if (fracIn < 0.0f32 || fracIn > 1.0f32) { 0.0f32 } else { fracIn }
+  val exactSamp = effDt * 44.1f32 + fracCl
+  var rawSamp = if (exactSamp == exactSamp && exactSamp >= 0.0f32 && exactSamp <= 9000.0f32) {
+    exactSamp.truncI32()
+  } else {
+    735i32
+  }
   if (rawSamp < 0i32) { rawSamp = 0i32 }
   if (rawSamp > 8820i32) {
     rawSamp = 8820i32
@@ -1373,7 +1509,7 @@ private fun renderFrameAudio(
   val numSamples = rawSamp.truncU32()
 
   var mixer = audioMixerNew()
-  mixerSetMasterVolume(mixer, masterVol)
+  mixerSetMasterVolume(mixer, safeAudioVol(masterVol))
 
   // Streaming O(1) windowed slice decoding: NEVER decode full multi-minute MP3/ADPCM tracks!
   // Each active channel decodes ONLY the ~300..2200 source samples needed for this single frame
@@ -1463,7 +1599,7 @@ private fun renderFrameAudio(
           ac.channelId, ac.soundId, true, pcmWin, rate,
           fracBits, step, ac.outPos44, 0u64, winFrames,
           1u32,
-          ac.volume, ac.pan, 1.0f32, 0.0f32, 0.0f32, 1.0f32,
+          safeAudioVol(ac.volume), safeAudioPan(ac.pan), 1.0f32, 0.0f32, 0.0f32, 1.0f32,
           Buf<SwfSoundEnvelopePoint>()
         )
         slotMeta.push(ac)
@@ -1642,10 +1778,14 @@ private fun pointInButtonHit(
   val lx = inv.a * mouseX + inv.c * mouseY + inv.tx
   val ly = inv.b * mouseX + inv.d * mouseY + inv.ty
 
+  var hasExplicitHit = false
+  for (ri in 0u64 until btn.records.len) {
+    if ((btn.records[ri].stateMask & BTN_STATE_HIT) != 0u8) { hasExplicitHit = true; break }
+  }
+  val testMask = if (hasExplicitHit) { BTN_STATE_HIT } else { BTN_STATE_UP }
   for (ri in 0u64 until btn.records.len) {
     val rec = btn.records[ri]
-    val checkState = (rec.stateMask & BTN_STATE_HIT) != 0u8 || (rec.stateMask & BTN_STATE_UP) != 0u8
-    if (checkState) {
+    if ((rec.stateMask & testMask) != 0u8) {
       val rKind = classifyCharId(movie, rec.charId)
       val shRes = ensureDrawableUploaded(movie, swfBody, frameTick, lruBudget, resources, rKind, rec.charId, 0u16, 0u32, 0u16, editOverrides, cmd)
       if (shRes != null) {
@@ -1783,11 +1923,18 @@ private fun renderCharRec(
   }
 
   if (kind == CHAR_SPRITE && depthLimit > 1u32) {
-    // Render frame-0 ops of an un-instantiated DefineSprite (e.g. parent symbol instantiated via `new Cls()`)
+    // Render un-instantiated DefineSprite at `curTimelineFrame` (e.g. parent symbol instantiated via `new Cls()`)
     val sIdx = findSpriteDefIdx(movie, charId)
     if (sIdx < movie.sprites.len) {
       val entry = movie.sprites[sIdx]
-      val frameOps = decodeSpriteFrameOpsAt(swfBody, entry.off, entry.len, 0u32)
+      val sfc = if (entry.frameCount > 0u16) { entry.frameCount.toU32() } else { 1u32 }
+      val targetF = curTimelineFrame % sfc
+      val frameOps = if (targetF == 0u32) {
+        decodeSpriteFrameOpsAt(swfBody, entry.off, entry.len, 0u32)
+      } else {
+        parseSpriteTimeline(swfBody, entry.off.toU64(), entry.off.toU64() + entry.len.toU64(), charId, entry.frameCount).ops.share()
+      }
+      val resolvedNodes = evalTimelineOpsUpToFrame(frameOps, targetF)
       var nextHasS9 = hasInheritedS9
       var nextS9 = inheritedS9.share()
       val s9Idx = scale9FindGridForChar(movie.scalingGrids, charId)
@@ -1795,19 +1942,62 @@ private fun renderCharRec(
         nextHasS9 = true
         nextS9 = movie.scalingGrids[s9Idx]
       }
-      for (oi in 0u64 until frameOps.len) {
-        val op = frameOps[oi].share()
-        if (op.kind == OP_PLACE && op.charId > 0u16) {
-          val cm = affineMul(worldMat, op.matrix)
-          val ccx = cxformMul(worldCx, op.cxform)
+      var clipEnds = Buf<U16>()
+      var curClip = clipLevel
+      for (ni in 0u64 until resolvedNodes.len) {
+        val nd = resolvedNodes[ni].share()
+        var popGuard = clipEnds.len
+        while (clipEnds.len > 0u64 && popGuard > 0u64) decreases (popGuard) {
+          popGuard = popGuard - 1u64
+          val topIdx = clipEnds.len - 1u64
+          if (clipEnds[topIdx] < nd.depth) {
+            var nextEnds = Buf<U16>()
+            for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+            clipEnds = nextEnds
+            if (curClip > 0u8) {
+              curClip = curClip - 1u8
+              cmdClipPop(cmd, curClip)
+            }
+          } else {
+            break
+          }
+        }
+        if (nd.visible && nd.charId > 0u16) {
+          val cm = affineMul(worldMat, nd.matrix)
+          val ccx = cxformMul(worldCx, nd.cxform)
           activeNodes = activeNodes + 1u32
-          renderCharRec(
-            movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
-            op.charId, op.ratio, NO_SPRITE, 0u32, op.depth, cm, ccx, clipLevel, isMaskPush,
-            mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
-            audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
-            curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
-          )
+          val isMaskNode = !isMaskPush && nd.clipDepth > 0u16 && curClip < 125u8
+          if (isMaskNode) {
+            renderCharRec(
+              movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
+              nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, true,
+              mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
+              audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
+              curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+            )
+            curClip = curClip + 1u8
+            clipEnds.push(nd.clipDepth)
+          } else {
+            renderCharRec(
+              movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
+              nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, isMaskPush,
+              mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
+              audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
+              curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+            )
+          }
+        }
+      }
+      var endGuard = clipEnds.len
+      while (clipEnds.len > 0u64 && endGuard > 0u64) decreases (endGuard) {
+        endGuard = endGuard - 1u64
+        val topIdx = clipEnds.len - 1u64
+        var nextEnds = Buf<U16>()
+        for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+        clipEnds = nextEnds
+        if (curClip > 0u8) {
+          curClip = curClip - 1u8
+          cmdClipPop(cmd, curClip)
         }
       }
     }
@@ -1930,23 +2120,28 @@ private fun renderSpriteList(
       val worldCx = cxformMul(parentCx, ndCx)
       activeNodes = activeNodes + 1u32
 
-      // Trigger DefineButtonSound (Tag 17) on live button state transitions
+      // Trigger DefineButtonSound (Tag 17) on live non-scripted button state transitions
+      // (scripted buttons with `actionLen > 0` manage `btnState` inside AVM1 dispatch so
+      // mismatched hit/enabled states cannot re-trigger a sound every frame!)
       if (!forceMaskPush && movie.buttonSounds.len > 0u64 && findButtonDefIdx(movie, ndCharId) < movie.buttons.len) {
         val bTag = movie.buttons[findButtonDefIdx(movie, ndCharId)]
-        val btn = parseDefineButton(swfBody, bTag.tagStart, bTag.tagLen, bTag.isBtn2 != 0u8)
-        val hovered = pointInButtonHit(movie, swfBody, frameTick, lruBudget, resources, btn, worldMat, mouseX, mouseY, editOverrides, cmd)
-        val newSt = if (hovered && mouseDown) { BTN_STATE_DOWN } else if (hovered) { BTN_STATE_OVER } else { BTN_STATE_UP }
-        if (newSt != ndBtnState) {
-          triggerButtonTransitionSound(movie, swfBody, ndCharId, ndBtnState, newSt, audioChannels, nextAudioChanId)
-          if (ni < sprites[su].nodes.len) {
-            { val _u = sprites[su].nodes[ni].share().copy(btnState = newSt); sprites[su].nodes[ni] = _u }
+        if (bTag.actionLen == 0u64) {
+          val btn = parseDefineButton(swfBody, bTag.tagStart, bTag.tagLen, bTag.isBtn2 != 0u8)
+          val hovered = pointInButtonHit(movie, swfBody, frameTick, lruBudget, resources, btn, worldMat, mouseX, mouseY, editOverrides, cmd)
+          val newSt = if (hovered && mouseDown) { BTN_STATE_DOWN } else if (hovered) { BTN_STATE_OVER } else { BTN_STATE_UP }
+          if (newSt != ndBtnState) {
+            triggerButtonTransitionSound(movie, swfBody, ndCharId, ndBtnState, newSt, audioChannels, nextAudioChanId)
+            if (ni < sprites[su].nodes.len) {
+              { val _u = sprites[su].nodes[ni].share().copy(btnState = newSt); sprites[su].nodes[ni] = _u }
+            }
           }
         }
       }
 
       val isMaskNode = !forceMaskPush && ndClipDepth > 0u16 && curClip < 125u8
       val hasFilt = !forceMaskPush && !isMaskNode && ndFilters.len > 0u64
-      val targetBlend = normBlendMode(ndBlend)
+      val ownBlend = normBlendMode(ndBlend)
+      val targetBlend = if (ownBlend != 0u8) { ownBlend } else { curBlend }
       val changedBlend = !forceMaskPush && !isMaskNode && targetBlend != curBlend
       val savedBlend = curBlend
 
@@ -1955,8 +2150,8 @@ private fun renderSpriteList(
         cmdFilterBegin(cmd, fCnt)
       }
       if (changedBlend) {
-        cmdSetBlend(cmd, ndBlend)
-        curBlend = targetBlend
+        cmdSetBlend(cmd, targetBlend)
+        if (!hasFilt) { curBlend = targetBlend }
       }
 
       if (isMaskNode) {
@@ -1969,6 +2164,16 @@ private fun renderSpriteList(
         )
         curClip = curClip + 1u8
         clipEnds.push(ndClipDepth)
+      } else if (hasFilt) {
+        var innerBlend = 0u8
+        renderCharRec(
+          movie, swfBody, frameTick, sp.curFrame, lruBudget, resources, sprites,
+          ndCharId, ndRatio, ndChildSp, sp.uid, ndDepth, worldMat, worldCx,
+          curClip, forceMaskPush, mouseX, mouseY, mouseDown, hasInheritedS9, inheritedS9,
+          editOverrides, audioChannels, nextAudioChanId, depthLimit - 1u32,
+          cmd, innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+        if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
       } else {
         renderCharRec(
           movie, swfBody, frameTick, sp.curFrame, lruBudget, resources, sprites,
@@ -1979,13 +2184,16 @@ private fun renderSpriteList(
         )
       }
 
-      if (changedBlend) {
-        cmdSetBlend(cmd, savedBlend)
-        curBlend = savedBlend
-      }
       if (hasFilt) {
         cmdFilterEnd(cmd, ndFilters)
         filterPassCount = filterPassCount + countFilterPasses(ndFilters)
+        if (changedBlend || savedBlend != 0u8) {
+          cmdSetBlend(cmd, savedBlend)
+          curBlend = savedBlend
+        }
+      } else if (changedBlend) {
+        cmdSetBlend(cmd, savedBlend)
+        curBlend = savedBlend
       }
     }
   }
@@ -2005,11 +2213,132 @@ private fun renderSpriteList(
   }
 }
 
-// ---- Multi-SWF Child Renderer (Namespaced GPU IDs: 0x8000 + slot * 0x0600) -
+// ---- Multi-SWF Child Renderer (Namespaced GPU IDs: Slot0 0x8000..0xBFFF, Slots1+ 0xC000..0xDFFF) -
 
 private fun childNamespacedId(slotIdx: U8, localCharId: U16): U16 {
-  val base = 0x8000u32 + (slotIdx.toU32() & 0x0Fu32) * 0x0600u32
-  (base + (localCharId.toU32() % 0x0600u32)).truncU16()
+  if (slotIdx == 0u8) {
+    return (0x8000u32 + (localCharId.toU32() & 0x3FFFu32)).truncU16()
+  }
+  val subSlot = (slotIdx.toU32() - 1u32) & 0x07u32
+  (0xC000u32 + subSlot * 0x0400u32 + (localCharId.toU32() & 0x03FFu32)).truncU16()
+}
+
+private data ChildDisplayNode(
+  val depth: U16,
+  val charId: U16,
+  val matrix: Affine2D,
+  val cxform: SwfCxform,
+  val ratio: U16,
+  val clipDepth: U16,
+  val blendMode: U8,
+  val filters: Buf<SwfFilter>,
+  val name: String,
+  val visible: Bool
+)
+
+private fun findChildNodeIdx(nodes: &Buf<ChildDisplayNode>, depth: U16): U64 {
+  val n = nodes.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val d = nodes[mid].depth
+    if (d == depth) { return mid }
+    if (d < depth) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+private fun upsertChildNode(nodes: &mut Buf<ChildDisplayNode>, node: ChildDisplayNode) {
+  val existing = findChildNodeIdx(nodes, node.depth)
+  if (existing < nodes.len) {
+    nodes[existing] = node
+    return
+  }
+  nodes.push(node)
+  var j = nodes.len - 1u64
+  while (j > 0u64 && nodes[j - 1u64].depth > nodes[j].depth) decreases (j) {
+    val tmp = nodes[j].share()
+    val prev = nodes[j - 1u64].share()
+    nodes[j] = prev
+    nodes[j - 1u64] = tmp
+    j = j - 1u64
+  }
+}
+
+private fun removeChildNodeAtDepth(nodes: &mut Buf<ChildDisplayNode>, depth: U16) {
+  val idx = findChildNodeIdx(nodes, depth)
+  if (idx >= nodes.len) { return }
+  val last = nodes.len - 1u64
+  for (i in idx until last) {
+    val nxt = nodes[i + 1u64].share()
+    nodes[i] = nxt
+  }
+  nodes.truncate(last)
+}
+
+// Single-pass O(ops) display-list evaluation for frames 0..targetFrame (ascending depth order).
+private fun evalTimelineOpsUpToFrame(ops: &Buf<SwfTimelineOp>, targetFrame: U32): Buf<ChildDisplayNode> {
+  var nodes = Buf<ChildDisplayNode>()
+  for (oi in 0u64 until ops.len) {
+    val op = ops[oi].share()
+    if (op.frameIdx > targetFrame) { break }
+    if (op.kind == OP_REMOVE) {
+      removeChildNodeAtDepth(nodes, op.depth)
+    } else if (op.kind == OP_PLACE) {
+      val hasMove    = (op.flags & 0x01u8) != 0u8
+      val hasChar    = (op.flags & 0x02u8) != 0u8
+      val hasMat     = (op.flags & 0x04u8) != 0u8
+      val hasCx      = (op.flags & 0x08u8) != 0u8
+      val hasName    = (op.flags & 0x10u8) != 0u8
+      val hasClip    = (op.flags & 0x20u8) != 0u8
+      val hasRatio   = (op.flags & 0x40u8) != 0u8
+      val hasFilters = (op.flags2 & 0x01u8) != 0u8
+      val hasBlend   = (op.flags2 & 0x02u8) != 0u8
+      val hasVisible = (op.flags2 & 0x08u8) != 0u8
+      val visibleVal = (op.flags2 & 0x10u8) != 0u8
+
+      val prevIdx = findChildNodeIdx(nodes, op.depth)
+      val hasPrev = prevIdx < nodes.len
+
+      var cid    = if (hasPrev && hasMove) { nodes[prevIdx].charId } else { 0u16 }
+      var mat    = if (hasPrev && hasMove) { nodes[prevIdx].matrix } else { affineIdentity() }
+      var cx     = if (hasPrev && hasMove) { nodes[prevIdx].cxform } else { cxformIdentity() }
+      var ratio  = if (hasPrev && hasMove) { nodes[prevIdx].ratio } else { 0u16 }
+      var clip   = if (hasPrev && hasMove) { nodes[prevIdx].clipDepth } else { 0u16 }
+      var blendM = if (hasPrev && hasMove) { nodes[prevIdx].blendMode } else { 0u8 }
+      var filts  = if (hasPrev && hasMove) { nodes[prevIdx].filters.share() } else { Buf<SwfFilter>() }
+      var nm     = if (hasPrev && hasMove) { nodes[prevIdx].name.share() } else { "" }
+      var vis    = if (hasPrev && hasMove) { nodes[prevIdx].visible } else { true }
+
+      if (hasChar) {
+        cid = op.charId
+        if (!hasMove) {
+          mat = affineIdentity()
+          cx = cxformIdentity()
+          ratio = 0u16
+          clip = 0u16
+          blendM = 0u8
+          filts = Buf<SwfFilter>()
+          nm = ""
+          vis = true
+        }
+      }
+      if (hasMat) { mat = op.matrix }
+      if (hasCx) { cx = op.cxform }
+      if (hasRatio) { ratio = op.ratio }
+      if (hasName) { nm = op.name.share() }
+      if (hasClip) { clip = op.clipDepth }
+      if (hasBlend) { blendM = op.blendMode }
+      if (hasFilters) { filts = op.filters.share() }
+      if (hasVisible) { vis = visibleVal }
+
+      if (cid != 0u16) {
+        upsertChildNode(nodes, ChildDisplayNode(op.depth, cid, mat, cx, ratio, clip, blendM, filts, nm, vis))
+      }
+    }
+  }
+  nodes
 }
 
 private fun ensureChildTextureUploaded(
@@ -2080,17 +2409,306 @@ private fun remapCompiledShapeIds(
   compiled.share().copy(charId = nsShapeId, layers = newLayers)
 }
 
+private fun ensureChildLeafUploaded(
+  cMovie: &SwfMovie,
+  cBody: &Bytes,
+  slotIdx: U8,
+  kind: U8,
+  charId: U16,
+  ratio: U16,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val nsId = childNamespacedId(slotIdx, charId)
+  val rIdx = findResourceIdx(resources, RES_KIND_SHAPE, nsId)
+  if (rIdx < resources.len) {
+    val cur = resources[rIdx]
+    if (kind != CHAR_MORPH || cur.ratio == ratio) {
+      if (cur.lastFrame != frameTick) { resources[rIdx] = cur.copy(lastFrame = frameTick) }
+      return cur
+    }
+    // Dynamic morph ratio changed inside child SWF: recompile & replace in-place!
+    val mIdx = findMorphTagIdx(cMovie, charId)
+    if (mIdx >= cMovie.morphs.len) { return cur }
+    val comp = compileMorphShape(cBody, cMovie.morphs[mIdx], ratio)
+    val remapped = remapCompiledShapeIds(cMovie, cBody, slotIdx, nsId, comp, frameTick, lruBudget, resources, cmd)
+    if (remapped.totalTris > 0u32) { cmdUploadShape(cmd, remapped) }
+    val newBytes = remapped.memBytes.truncU32()
+    val adjusted = satSubU64(lruBudget.usedBytes, cur.byteSize.toU64()) + newBytes.toU64()
+    val nextPeak = if (adjusted > lruBudget.peakBytes) { adjusted } else { lruBudget.peakBytes }
+    lruBudget = LruBudget(adjusted, lruBudget.limitBytes, nextPeak, lruBudget.evictions)
+    val updated = CachedResource(
+      RES_KIND_SHAPE, nsId, ratio, newBytes, frameTick,
+      remapped.totalTris, remapped.totalCurves,
+      remapped.boundsMinX, remapped.boundsMinY, remapped.boundsMaxX, remapped.boundsMaxY
+    )
+    resources[rIdx] = updated
+    return updated
+  }
+
+  var compiledOpt: CompiledShape? = null
+  if (kind == CHAR_SHAPE) {
+    val tIdx = findShapeTagIdx(cMovie, charId)
+    if (tIdx < cMovie.shapes.len) {
+      val st = cMovie.shapes[tIdx]
+      compiledOpt = compileDefineShape(cBody, st.tagStart, st.tagLen, st.shapeVer)
+    }
+  } else if (kind == CHAR_TEXT) {
+    val tIdx = findTextTagIdx(cMovie, charId)
+    if (tIdx < cMovie.texts.len) {
+      compiledOpt = compileDefineText(cBody, cMovie.texts[tIdx], cMovie.fonts)
+    }
+  } else if (kind == CHAR_EDIT_TEXT) {
+    val tIdx = findEditTextTagIdx(cMovie, charId)
+    if (tIdx < cMovie.editTexts.len) {
+      val meta = parseEditTextMeta(cBody, cMovie.editTexts[tIdx])
+      compiledOpt = compileEditTextShapeWithInfos(cBody, meta, "", cMovie.fonts, cMovie.fontInfos)
+    }
+  } else if (kind == CHAR_MORPH) {
+    val mIdx = findMorphTagIdx(cMovie, charId)
+    if (mIdx < cMovie.morphs.len) {
+      compiledOpt = compileMorphShape(cBody, cMovie.morphs[mIdx], ratio)
+    }
+  }
+  val comp = compiledOpt
+  if (comp == null) { return null }
+  val remapped = remapCompiledShapeIds(cMovie, cBody, slotIdx, nsId, comp, frameTick, lruBudget, resources, cmd)
+  if (remapped.totalTris == 0u32) { return null }
+  cmdUploadShape(cmd, remapped)
+  val rec = CachedResource(
+    RES_KIND_SHAPE, nsId, if (kind == CHAR_MORPH) { ratio } else { 0u16 },
+    remapped.memBytes.truncU32(), frameTick,
+    remapped.totalTris, remapped.totalCurves,
+    remapped.boundsMinX, remapped.boundsMinY, remapped.boundsMaxX, remapped.boundsMaxY
+  )
+  admitResource(frameTick, lruBudget, resources, rec, cmd)
+  rec
+}
+
+private fun pointInChildButtonHit(
+  cMovie: &SwfMovie,
+  cBody: &Bytes,
+  slotIdx: U8,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  btn: &SwfButtonDef,
+  btnWorldMat: &Affine2D,
+  mouseX: F32,
+  mouseY: F32,
+  cmd: &mut Buf<U8>
+): Bool {
+  val inv = affineInvert(btnWorldMat)
+  val lx = inv.a * mouseX + inv.c * mouseY + inv.tx
+  val ly = inv.b * mouseX + inv.d * mouseY + inv.ty
+  var hasExplicitHit = false
+  for (ri in 0u64 until btn.records.len) {
+    if ((btn.records[ri].stateMask & BTN_STATE_HIT) != 0u8) { hasExplicitHit = true; break }
+  }
+  val testMask = if (hasExplicitHit) { BTN_STATE_HIT } else { BTN_STATE_UP }
+  for (ri in 0u64 until btn.records.len) {
+    val rec = btn.records[ri]
+    if ((rec.stateMask & testMask) != 0u8) {
+      val rKind = classifyCharId(cMovie, rec.charId)
+      if (rKind == CHAR_SHAPE || rKind == CHAR_TEXT || rKind == CHAR_EDIT_TEXT || rKind == CHAR_MORPH) {
+        val shRes = ensureChildLeafUploaded(cMovie, cBody, slotIdx, rKind, rec.charId, 0u16, frameTick, lruBudget, resources, cmd)
+        if (shRes != null) {
+          val rInv = affineInvert(rec.matrix)
+          val sx = rInv.a * lx + rInv.c * ly + rInv.tx
+          val sy = rInv.b * lx + rInv.d * ly + rInv.ty
+          if (sx >= shRes.minX && sx <= shRes.maxX && sy >= shRes.minY && sy <= shRes.maxY) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+private fun skipEntryMatchesCharId(entry: &String, charId: U16): Bool {
+  val b = entry.utf8
+  if (b.len <= 9u64) { return false }
+  if (b[0] != 95u8 || b[1] != 95u8 || b[2] != 99u8 || b[3] != 102u8 ||
+      b[4] != 95u8 || b[5] != 99u8 || b[6] != 105u8 || b[7] != 100u8 || b[8] != 58u8) {
+    return false
+  }
+  var acc = 0u32
+  for (i in 9u64 until b.len) {
+    val ch = b[i]
+    if (ch < 48u8 || ch > 57u8) { return false }
+    acc = acc * 10u32 + (ch - 48u8).toU32()
+    if (acc > 65535u32) { return false }
+  }
+  acc == charId.toU32()
+}
+
+private fun nameInSkipList(skipNames: &Buf<String>, nm: &String): Bool {
+  if (skipNames.len == 0u64 || nm.utf8.len == 0u64) { return false }
+  for (i in 0u64 until skipNames.len) {
+    if (playerStrEq(skipNames[i], nm)) { return true }
+  }
+  false
+}
+
+private fun nodeInSkipList(skipNames: &Buf<String>, nm: &String, charId: U16): Bool {
+  if (skipNames.len == 0u64) { return false }
+  if (nm.utf8.len > 0u64) {
+    return nameInSkipList(skipNames, nm)
+  }
+  if (charId > 0u16) {
+    for (i in 0u64 until skipNames.len) {
+      if (skipEntryMatchesCharId(skipNames[i], charId)) { return true }
+    }
+  }
+  false
+}
+
+private fun renderChildNodeList(
+  cMovie: &SwfMovie,
+  cBody: &Bytes,
+  slotIdx: U8,
+  nodes: &Buf<ChildDisplayNode>,
+  skipNames: &Buf<String>,
+  parentMat: &Affine2D,
+  parentCx: &SwfCxform,
+  baseClipLevel: U8,
+  forceMaskPush: Bool,
+  mouseX: F32,
+  mouseY: F32,
+  mouseDown: Bool,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>,
+  curBlend: &mut U8,
+  filterPassCount: &mut U32,
+  activeNodes: &mut U32,
+  drawCalls: &mut U32,
+  visTris: &mut U32,
+  visCurves: &mut U32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32) { return }
+  var clipEnds = Buf<U16>()
+  var curClip = baseClipLevel
+
+  for (ni in 0u64 until nodes.len) {
+    val nd = nodes[ni].share()
+    var popGuard = clipEnds.len
+    while (clipEnds.len > 0u64 && popGuard > 0u64) decreases (popGuard) {
+      popGuard = popGuard - 1u64
+      val topIdx = clipEnds.len - 1u64
+      if (clipEnds[topIdx] < nd.depth) {
+        var nextEnds = Buf<U16>()
+        for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+        clipEnds = nextEnds
+        if (curClip > 0u8) {
+          curClip = curClip - 1u8
+          cmdClipPop(cmd, curClip)
+        }
+      } else {
+        break
+      }
+    }
+
+    if (nd.visible && nd.charId > 0u16 && !nodeInSkipList(skipNames, nd.name, nd.charId)) {
+      val wm = affineMul(parentMat, nd.matrix)
+      val wcx = cxformMul(parentCx, nd.cxform)
+      val isMaskNode = !forceMaskPush && nd.clipDepth > 0u16 && curClip < 125u8
+      val hasFilt = !forceMaskPush && !isMaskNode && nd.filters.len > 0u64
+      val ownBlend = normBlendMode(nd.blendMode)
+      val targetBlend = if (ownBlend != 0u8) { ownBlend } else { curBlend }
+      val changedBlend = !forceMaskPush && !isMaskNode && targetBlend != curBlend
+      val savedBlend = curBlend
+
+      if (hasFilt) {
+        val fCnt = if (nd.filters.len > 8u64) { 8u8 } else { nd.filters.len.truncU8() }
+        cmdFilterBegin(cmd, fCnt)
+      }
+      if (changedBlend) {
+        cmdSetBlend(cmd, targetBlend)
+        if (!hasFilt) { curBlend = targetBlend }
+      }
+
+      if (isMaskNode) {
+        renderChildCharRec(
+          cMovie, cBody, slotIdx, nd.charId, nd.ratio, 0u32, Buf<String>(), wm, wcx,
+          curClip, true, mouseX, mouseY, mouseDown, frameTick,
+          lruBudget, resources, cmd, curBlend, filterPassCount,
+          activeNodes, drawCalls, visTris, visCurves, depthLimit - 1u32
+        )
+        curClip = curClip + 1u8
+        clipEnds.push(nd.clipDepth)
+      } else if (hasFilt) {
+        var innerBlend = 0u8
+        renderChildCharRec(
+          cMovie, cBody, slotIdx, nd.charId, nd.ratio, 0u32, Buf<String>(), wm, wcx,
+          curClip, forceMaskPush, mouseX, mouseY, mouseDown, frameTick,
+          lruBudget, resources, cmd, innerBlend, filterPassCount,
+          activeNodes, drawCalls, visTris, visCurves, depthLimit - 1u32
+        )
+        if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
+      } else {
+        renderChildCharRec(
+          cMovie, cBody, slotIdx, nd.charId, nd.ratio, 0u32, Buf<String>(), wm, wcx,
+          curClip, forceMaskPush, mouseX, mouseY, mouseDown, frameTick,
+          lruBudget, resources, cmd, curBlend, filterPassCount,
+          activeNodes, drawCalls, visTris, visCurves, depthLimit - 1u32
+        )
+      }
+
+      if (hasFilt) {
+        cmdFilterEnd(cmd, nd.filters)
+        filterPassCount = filterPassCount + countFilterPasses(nd.filters)
+        if (changedBlend || savedBlend != 0u8) {
+          cmdSetBlend(cmd, savedBlend)
+          curBlend = savedBlend
+        }
+      } else if (changedBlend) {
+        cmdSetBlend(cmd, savedBlend)
+        curBlend = savedBlend
+      }
+    }
+  }
+
+  var endGuard = clipEnds.len
+  while (clipEnds.len > 0u64 && endGuard > 0u64) decreases (endGuard) {
+    endGuard = endGuard - 1u64
+    val topIdx = clipEnds.len - 1u64
+    var nextEnds = Buf<U16>()
+    for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+    clipEnds = nextEnds
+    if (curClip > 0u8) {
+      curClip = curClip - 1u8
+      cmdClipPop(cmd, curClip)
+    }
+  }
+}
+
 private fun renderChildCharRec(
   cMovie: &SwfMovie,
   cBody: &Bytes,
   slotIdx: U8,
   charId: U16,
+  ratio: U16,
+  spriteFrame0: U32,
+  topSkipNames: &Buf<String>,
   worldMat: &Affine2D,
   worldCx: &SwfCxform,
+  clipLevel: U8,
+  isMaskPush: Bool,
+  mouseX: F32,
+  mouseY: F32,
+  mouseDown: Bool,
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
   cmd: &mut Buf<U8>,
+  curBlend: &mut U8,
+  filterPassCount: &mut U32,
   activeNodes: &mut U32,
   drawCalls: &mut U32,
   visTris: &mut U32,
@@ -2099,56 +2717,43 @@ private fun renderChildCharRec(
 ) decreases (depthLimit) {
   if (depthLimit == 0u32) { return }
   val kind = classifyCharId(cMovie, charId)
-  if (kind == CHAR_SHAPE || kind == CHAR_TEXT || kind == CHAR_EDIT_TEXT) {
-    val nsId = childNamespacedId(slotIdx, charId)
-    val rIdx = findResourceIdx(resources, RES_KIND_SHAPE, nsId)
-    if (rIdx < resources.len) {
-      val cur = resources[rIdx]
-      if (cur.lastFrame != frameTick) { resources[rIdx] = cur.copy(lastFrame = frameTick) }
-      if (cur.tris > 0u32) {
-        cmdDrawShape(cmd, nsId, 0u8, false, worldMat, worldCx)
-        activeNodes = activeNodes + 1u32
-        drawCalls = drawCalls + 1u32
-        visTris = visTris + cur.tris
-        visCurves = visCurves + cur.curves
-      }
-      return
+  if (kind == CHAR_SHAPE || kind == CHAR_TEXT || kind == CHAR_EDIT_TEXT || kind == CHAR_MORPH) {
+    val shOpt = ensureChildLeafUploaded(cMovie, cBody, slotIdx, kind, charId, ratio, frameTick, lruBudget, resources, cmd)
+    if (shOpt != null && shOpt.tris > 0u32) {
+      cmdDrawShape(cmd, shOpt.charId, clipLevel, isMaskPush, worldMat, worldCx)
+      activeNodes = activeNodes + 1u32
+      drawCalls = drawCalls + 1u32
+      visTris = visTris + shOpt.tris
+      visCurves = visCurves + shOpt.curves
     }
-    var compiledOpt: CompiledShape? = null
-    if (kind == CHAR_SHAPE) {
-      val tIdx = findShapeTagIdx(cMovie, charId)
-      if (tIdx < cMovie.shapes.len) {
-        val st = cMovie.shapes[tIdx]
-        compiledOpt = compileDefineShape(cBody, st.tagStart, st.tagLen, st.shapeVer)
-      }
-    } else if (kind == CHAR_TEXT) {
-      val tIdx = findTextTagIdx(cMovie, charId)
-      if (tIdx < cMovie.texts.len) {
-        compiledOpt = compileDefineText(cBody, cMovie.texts[tIdx], cMovie.fonts)
-      }
+    return
+  }
+  if (kind == CHAR_BUTTON && depthLimit > 1u32) {
+    val bIdx = findButtonDefIdx(cMovie, charId)
+    if (bIdx >= cMovie.buttons.len) { return }
+    val bTag = cMovie.buttons[bIdx]
+    val btn = parseDefineButton(cBody, bTag.tagStart, bTag.tagLen, bTag.isBtn2 != 0u8)
+    val hovered = !isMaskPush && pointInChildButtonHit(
+      cMovie, cBody, slotIdx, frameTick, lruBudget, resources, btn, worldMat, mouseX, mouseY, cmd
+    )
+    val wantedMask = if (hovered && mouseDown) {
+      BTN_STATE_DOWN
+    } else if (hovered) {
+      BTN_STATE_OVER
     } else {
-      val tIdx = findEditTextTagIdx(cMovie, charId)
-      if (tIdx < cMovie.editTexts.len) {
-        val meta = parseEditTextMeta(cBody, cMovie.editTexts[tIdx])
-        compiledOpt = compileEditTextShapeWithInfos(cBody, meta, "", cMovie.fonts, cMovie.fontInfos)
-      }
+      BTN_STATE_UP
     }
-    val comp = compiledOpt
-    if (comp != null) {
-      val remapped = remapCompiledShapeIds(cMovie, cBody, slotIdx, nsId, comp, frameTick, lruBudget, resources, cmd)
-      if (remapped.totalTris > 0u32) {
-        cmdUploadShape(cmd, remapped)
-        val rec = CachedResource(
-          RES_KIND_SHAPE, nsId, 0u16, remapped.memBytes.truncU32(), frameTick,
-          remapped.totalTris, remapped.totalCurves,
-          remapped.boundsMinX, remapped.boundsMinY, remapped.boundsMaxX, remapped.boundsMaxY
+    for (ri in 0u64 until btn.records.len) {
+      val rec = btn.records[ri]
+      if ((rec.stateMask & wantedMask) != 0u8 && rec.charId > 0u16) {
+        val rm = affineMul(worldMat, rec.matrix)
+        val rcx = cxformMul(worldCx, rec.cxform)
+        renderChildCharRec(
+          cMovie, cBody, slotIdx, rec.charId, 0u16, 0u32, Buf<String>(), rm, rcx,
+          clipLevel, isMaskPush, mouseX, mouseY, mouseDown, frameTick,
+          lruBudget, resources, cmd, curBlend, filterPassCount,
+          activeNodes, drawCalls, visTris, visCurves, depthLimit - 1u32
         )
-        admitResource(frameTick, lruBudget, resources, rec, cmd)
-        cmdDrawShape(cmd, nsId, 0u8, false, worldMat, worldCx)
-        activeNodes = activeNodes + 1u32
-        drawCalls = drawCalls + 1u32
-        visTris = visTris + remapped.totalTris
-        visCurves = visCurves + remapped.totalCurves
       }
     }
     return
@@ -2157,18 +2762,20 @@ private fun renderChildCharRec(
     val sIdx = findSpriteDefIdx(cMovie, charId)
     if (sIdx < cMovie.sprites.len) {
       val entry = cMovie.sprites[sIdx]
-      val ops = decodeSpriteFrameOpsAt(cBody, entry.off, entry.len, 0u32)
-      for (oi in 0u64 until ops.len) {
-        val op = ops[oi].share()
-        if (op.kind == OP_PLACE && op.charId > 0u16) {
-          val cm = affineMul(worldMat, op.matrix)
-          val ccx = cxformMul(worldCx, op.cxform)
-          renderChildCharRec(
-            cMovie, cBody, slotIdx, op.charId, cm, ccx, frameTick,
-            lruBudget, resources, cmd, activeNodes, drawCalls, visTris, visCurves, depthLimit - 1u32
-          )
-        }
+      val sfc = if (entry.frameCount > 0u16) { entry.frameCount.toU32() } else { 1u32 }
+      val targetF = spriteFrame0 % sfc
+      val ops = if (targetF == 0u32) {
+        decodeSpriteFrameOpsAt(cBody, entry.off, entry.len, 0u32)
+      } else {
+        parseSpriteTimeline(cBody, entry.off.toU64(), entry.off.toU64() + entry.len.toU64(), charId, entry.frameCount).ops.share()
       }
+      val resolvedNodes = evalTimelineOpsUpToFrame(ops, targetF)
+      renderChildNodeList(
+        cMovie, cBody, slotIdx, resolvedNodes, topSkipNames, worldMat, worldCx,
+        clipLevel, isMaskPush, mouseX, mouseY, mouseDown, frameTick,
+        lruBudget, resources, cmd, curBlend, filterPassCount,
+        activeNodes, drawCalls, visTris, visCurves, depthLimit - 1u32
+      )
     }
   }
 }
@@ -2177,12 +2784,19 @@ private fun renderChildSwfDraw(
   childSwfs: &Buf<ChildSwfSlot>,
   slotIdx: I32,
   symbolCharId: U16,
+  curFrame: U32,
+  skipNames: &Buf<String>,
   worldMat: &Affine2D,
   worldCx: &SwfCxform,
+  mouseX: F32,
+  mouseY: F32,
+  mouseDown: Bool,
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
   cmd: &mut Buf<U8>,
+  curBlend: &mut U8,
+  filterPassCount: &mut U32,
   activeNodes: &mut U32,
   drawCalls: &mut U32,
   visTris: &mut U32,
@@ -2199,34 +2813,189 @@ private fun renderChildSwfDraw(
   val cMovieOpt = decodeSwfMovieMeta(slot.metaBytes)
   if (cMovieOpt == null) { return }
   val cMovie = cMovieOpt.share()
+  val targetFrame0 = if (curFrame > 0u32) { curFrame - 1u32 } else { 0u32 }
   if (symbolCharId > 0u16) {
     renderChildCharRec(
-      cMovie, slot.body, su, symbolCharId, worldMat, worldCx, frameTick,
-      lruBudget, resources, cmd, activeNodes, drawCalls, visTris, visCurves, 8u32
+      cMovie, slot.body, su, symbolCharId, 0u16, targetFrame0, skipNames, worldMat, worldCx,
+      0u8, false, mouseX, mouseY, mouseDown, frameTick,
+      lruBudget, resources, cmd, curBlend, filterPassCount,
+      activeNodes, drawCalls, visTris, visCurves, 12u32
     )
   } else {
-    // Render frame-0 placed objects on child root timeline
+    val tf = if (cMovie.frameCount > 0u16) { cMovie.frameCount.toU32() } else { 1u32 }
+    val rootF0 = targetFrame0 % tf
     val ops = cMovie.rootTimeline.ops.share()
-    var placedAny = false
-    for (oi in 0u64 until ops.len) {
-      val op = ops[oi].share()
-      if (op.frameIdx == 0u32 && op.kind == OP_PLACE && op.charId > 0u16) {
-        val cm = affineMul(worldMat, op.matrix)
-        val ccx = cxformMul(worldCx, op.cxform)
-        renderChildCharRec(
-          cMovie, slot.body, su, op.charId, cm, ccx, frameTick,
-          lruBudget, resources, cmd, activeNodes, drawCalls, visTris, visCurves, 8u32
-        )
-        placedAny = true
-      }
-    }
-    if (!placedAny && cMovie.shapes.len > 0u64) {
+    if (ops.len > 0u64) {
+      val resolvedNodes = evalTimelineOpsUpToFrame(ops, rootF0)
+      renderChildNodeList(
+        cMovie, slot.body, su, resolvedNodes, skipNames, worldMat, worldCx,
+        0u8, false, mouseX, mouseY, mouseDown, frameTick,
+        lruBudget, resources, cmd, curBlend, filterPassCount,
+        activeNodes, drawCalls, visTris, visCurves, 12u32
+      )
+    } else if (cMovie.shapes.len > 0u64) {
       renderChildCharRec(
-        cMovie, slot.body, su, cMovie.shapes[0u64].charId, worldMat, worldCx, frameTick,
-        lruBudget, resources, cmd, activeNodes, drawCalls, visTris, visCurves, 8u32
+        cMovie, slot.body, su, cMovie.shapes[0u64].charId, 0u16, 0u32, Buf<String>(), worldMat, worldCx,
+        0u8, false, mouseX, mouseY, mouseDown, frameTick,
+        lruBudget, resources, cmd, curBlend, filterPassCount,
+        activeNodes, drawCalls, visTris, visCurves, 12u32
       )
     }
   }
+}
+
+private fun renderParentSymDraw(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  symFrame0: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  sprites: &mut Buf<SpriteInstance>,
+  charId: U16,
+  skipNames: &Buf<String>,
+  worldMat: &Affine2D,
+  worldCx: &SwfCxform,
+  mouseX: F32,
+  mouseY: F32,
+  mouseDown: Bool,
+  hasScale9: Bool,
+  ovS9: &SwfScalingGridTag,
+  editOverrides: &Buf<SwfEditTextOverride>,
+  audioChannels: &mut Buf<ActiveAudioChannel>,
+  nextAudioChanId: &mut U32,
+  cmd: &mut Buf<U8>,
+  curBlend: &mut U8,
+  filterPassCount: &mut U32,
+  activeNodes: &mut U32,
+  drawCalls: &mut U32,
+  visTris: &mut U32,
+  visCurves: &mut U32
+) {
+  if (skipNames.len > 0u64 && classifyCharId(movie, charId) == CHAR_SPRITE) {
+    val sIdx = findSpriteDefIdx(movie, charId)
+    if (sIdx < movie.sprites.len) {
+      val entry = movie.sprites[sIdx]
+      val sfc = if (entry.frameCount > 0u16) { entry.frameCount.toU32() } else { 1u32 }
+      val targetF = symFrame0 % sfc
+      val frameOps = if (targetF == 0u32) {
+        decodeSpriteFrameOpsAt(swfBody, entry.off, entry.len, 0u32)
+      } else {
+        parseSpriteTimeline(swfBody, entry.off.toU64(), entry.off.toU64() + entry.len.toU64(), charId, entry.frameCount).ops.share()
+      }
+      val resolvedNodes = evalTimelineOpsUpToFrame(frameOps, targetF)
+      var nextHasS9 = hasScale9
+      var nextS9 = ovS9.share()
+      val s9Idx = scale9FindGridForChar(movie.scalingGrids, charId)
+      if (s9Idx < movie.scalingGrids.len && scale9IsValidGrid(movie.scalingGrids[s9Idx])) {
+        nextHasS9 = true
+        nextS9 = movie.scalingGrids[s9Idx]
+      }
+      var clipEnds = Buf<U16>()
+      var curClip = 0u8
+      for (ni in 0u64 until resolvedNodes.len) {
+        val nd = resolvedNodes[ni].share()
+        var popGuard = clipEnds.len
+        while (clipEnds.len > 0u64 && popGuard > 0u64) decreases (popGuard) {
+          popGuard = popGuard - 1u64
+          val topIdx = clipEnds.len - 1u64
+          if (clipEnds[topIdx] < nd.depth) {
+            var nextEnds = Buf<U16>()
+            for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+            clipEnds = nextEnds
+            if (curClip > 0u8) {
+              curClip = curClip - 1u8
+              cmdClipPop(cmd, curClip)
+            }
+          } else {
+            break
+          }
+        }
+        if (nd.visible && nd.charId > 0u16 && !nodeInSkipList(skipNames, nd.name, nd.charId)) {
+          val cm = affineMul(worldMat, nd.matrix)
+          val ccx = cxformMul(worldCx, nd.cxform)
+          activeNodes = activeNodes + 1u32
+          val isMaskNode = nd.clipDepth > 0u16 && curClip < 125u8
+          val hasFilt = !isMaskNode && nd.filters.len > 0u64
+          val ownBlend = normBlendMode(nd.blendMode)
+          val targetBlend = if (ownBlend != 0u8) { ownBlend } else { curBlend }
+          val changedBlend = !isMaskNode && targetBlend != curBlend
+          val savedBlend = curBlend
+
+          if (hasFilt) {
+            val fCnt = if (nd.filters.len > 8u64) { 8u8 } else { nd.filters.len.truncU8() }
+            cmdFilterBegin(cmd, fCnt)
+          }
+          if (changedBlend) {
+            cmdSetBlend(cmd, targetBlend)
+            if (!hasFilt) { curBlend = targetBlend }
+          }
+
+          if (isMaskNode) {
+            renderCharRec(
+              movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
+              nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, true,
+              mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
+              audioChannels, nextAudioChanId, 7u32, cmd,
+              curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+            )
+            curClip = curClip + 1u8
+            clipEnds.push(nd.clipDepth)
+          } else if (hasFilt) {
+            var innerBlend = 0u8
+            renderCharRec(
+              movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
+              nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, false,
+              mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
+              audioChannels, nextAudioChanId, 7u32, cmd,
+              innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+            )
+            if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
+          } else {
+            renderCharRec(
+              movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
+              nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, false,
+              mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
+              audioChannels, nextAudioChanId, 7u32, cmd,
+              curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+            )
+          }
+
+          if (hasFilt) {
+            cmdFilterEnd(cmd, nd.filters)
+            filterPassCount = filterPassCount + countFilterPasses(nd.filters)
+            if (changedBlend || savedBlend != 0u8) {
+              cmdSetBlend(cmd, savedBlend)
+              curBlend = savedBlend
+            }
+          } else if (changedBlend) {
+            cmdSetBlend(cmd, savedBlend)
+            curBlend = savedBlend
+          }
+        }
+      }
+      var endGuard = clipEnds.len
+      while (clipEnds.len > 0u64 && endGuard > 0u64) decreases (endGuard) {
+        endGuard = endGuard - 1u64
+        val topIdx = clipEnds.len - 1u64
+        var nextEnds = Buf<U16>()
+        for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+        clipEnds = nextEnds
+        if (curClip > 0u8) {
+          curClip = curClip - 1u8
+          cmdClipPop(cmd, curClip)
+        }
+      }
+      return
+    }
+  }
+  renderCharRec(
+    movie, swfBody, frameTick, symFrame0, lruBudget, resources, sprites,
+    charId, 0u16, NO_SPRITE, 0u32, 0u16, worldMat, worldCx, 0u8, false,
+    mouseX, mouseY, mouseDown, hasScale9, ovS9, editOverrides,
+    audioChannels, nextAudioChanId, 8u32, cmd,
+    curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+  )
 }
 
 // ---- Editable SWF `DefineEditText` Focus & Typing --------------------------
@@ -2531,6 +3300,8 @@ fun stepPlayerFrameEx(
   var previewInited = st0.previewInited
   var previewMat = st0.previewMat
   var audioFracSamples = st0.audioFracSamples
+  var pendingIoReqs = st0.pendingIoReqs.share()
+  var expiredIoReqIds = st0.expiredIoReqIds.share()
   // Drop `st0`'s refs so buffers have unique RC=1 (in-place mutation!)
   st0 = PlayerState(
     0u32, 0.0f32, false, lruBudgetNew(0u64),
@@ -2538,7 +3309,7 @@ fun stepPlayerFrameEx(
     -1000.0f32, -1000.0f32, 0u8, 0u32,
     Buf<ActiveAudioChannel>(), 1.0f32, 1u32, 0xFFFFFFFFu32,
     Buf<ChildSwfSlot>(), 0xFFFFFFFFu32, 0u16, Buf<SwfEditTextOverride>(),
-    false, affineIdentity(), 0.0f32
+    false, affineIdentity(), 0.0f32, Buf<PendingIoReq>(), Buf<U32>()
   )
 
   if ((ctrlFlags & 0x01u8) != 0u8) { playing = !playing }
@@ -2594,6 +3365,8 @@ fun stepPlayerFrameEx(
     editOverrides = Buf<SwfEditTextOverride>()
     previewInited = false
     previewMat = affineIdentity()
+    pendingIoReqs = Buf<PendingIoReq>()
+    expiredIoReqIds = Buf<U32>()
     if ((previewFlags & 0x03u8) != 0u8) {
       previewMat = initPreviewSymbolsAndAutoFit(metaBytes, movie, swfBody, sprites, previewFlags)
       previewInited = true
@@ -2656,16 +3429,68 @@ fun stepPlayerFrameEx(
     evictDynamicVmShapes(lruBudget, resources, cmd)
   }
 
-  // Decode incoming `CFIO` host responses (0 cost when empty!)
-  val ioResps = if (ioInBytes.len >= 10u64) { cfioDecodeResps(ioInBytes) } else { Buf<HostIoResp>() }
+  // Decode incoming `CFIO` host responses & age in-flight HTTP requests so headless/offline hosts
+  // (or dead external domains) automatically receive a clean 404 ioError after ~1s (`30` frames)
+  // while real async WinHTTP / Web `fetch` responses arriving in <30 frames cancel the timer cleanly!
+  val rawIoResps = if (ioInBytes.len >= 10u64) { cfioDecodeResps(ioInBytes) } else { Buf<HostIoResp>() }
+  var ioResps = Buf<HostIoResp>()
+  for (ri in 0u64 until rawIoResps.len) {
+    val resp = rawIoResps[ri].share()
+    if (resp.kind == IO_RESP_HTTP) {
+      var wasExpired = false
+      for (ei in 0u64 until expiredIoReqIds.len) {
+        if (expiredIoReqIds[ei] == resp.reqId) { wasExpired = true; break }
+      }
+      if (!wasExpired) {
+        var keptPending = Buf<PendingIoReq>.withCapacity(pendingIoReqs.len)
+        for (pi in 0u64 until pendingIoReqs.len) {
+          if (pendingIoReqs[pi].reqId != resp.reqId) {
+            keptPending.push(pendingIoReqs[pi].share())
+          }
+        }
+        pendingIoReqs = keptPending
+        ioResps.push(resp)
+      }
+    } else {
+      ioResps.push(resp)
+    }
+  }
+  if (pendingIoReqs.len > 0u64) {
+    var nextPending = Buf<PendingIoReq>.withCapacity(pendingIoReqs.len)
+    for (pi in 0u64 until pendingIoReqs.len) {
+      val pr = pendingIoReqs[pi].share()
+      val nextAge = pr.ageFrames + 1u32
+      if (nextAge >= HTTP_OFFLINE_TIMEOUT_FRAMES) {
+        ioResps.push(hostIoRespHttp(pr.reqId, pr.ownerKind, pr.ownerObjId, 404u16, 0u8, pr.url, Bytes()))
+        if (expiredIoReqIds.len >= MAX_EXPIRED_IO_REQ_IDS) {
+          var ring = Buf<U32>.withCapacity(MAX_EXPIRED_IO_REQ_IDS)
+          for (ei in 1u64 until expiredIoReqIds.len) { ring.push(expiredIoReqIds[ei]) }
+          ring.push(pr.reqId)
+          expiredIoReqIds = ring
+        } else {
+          expiredIoReqIds.push(pr.reqId)
+        }
+      } else {
+        nextPending.push(pr.copy(ageFrames = nextAge))
+      }
+    }
+    pendingIoReqs = nextPending
+  }
 
   // Step AVM1 / AVM2 VM (boot/tick/input/IO/TextField/BitmapData/ChildSWF/Stage3D)
+  val diagFlags = (previewFlags >> 2u8) & 0x03u8
   val vmOut = stepVmPreRender(
     metaBytes, movie, swfBody, vmBytesIn, nextTick, vmFrameTicks, frameDurMs,
     mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
-    keysMask, prevKeysMask, lastKeyCode, lastCharCode, ioResps, childSwfs,
-    editOverrides, lruBudget, resources, sprites, cmd
+    keysMask, prevKeysMask, lastKeyCode, lastCharCode, ioResps, pendingIoReqs, childSwfs,
+    editOverrides, lruBudget, resources, sprites, cmd, diagFlags
   )
+  for (qi in 0u64 until vmOut.ioReqs.len) {
+    val req = vmOut.ioReqs[qi].share()
+    if (req.kind == IO_REQ_HTTP && pendingIoReqs.len < MAX_PENDING_IO_REQS) {
+      pendingIoReqs.push(PendingIoReq(req.reqId, req.ownerKind, req.ownerObjId, req.strA.share(), 0u32))
+    }
+  }
 
   // Apply ActionScript Sound commands + render DefineSound mixer + mix SoundStreamBlock!
   applyVmAudioCmds(metaBytes, movie, vmOut.audioCmds, audioChannels, audioMasterVol, nextAudioChanId)
@@ -2699,30 +3524,56 @@ fun stepPlayerFrameEx(
   for (di in 0u64 until vmOut.dynDraws.len) {
     val dd = vmOut.dynDraws[di].share()
     val hasFilt = dd.filters.len > 0u64
-    val tb = normBlendMode(dd.blendMode)
+    val ownBlend = normBlendMode(dd.blendMode)
+    val tb = if (ownBlend != 0u8) { ownBlend } else { curBlend }
+    val changedBlend = tb != curBlend
     val savedBlend = curBlend
     if (hasFilt) {
       val fCnt = if (dd.filters.len > 8u64) { 8u8 } else { dd.filters.len.truncU8() }
       cmdFilterBegin(cmd, fCnt)
     }
-    if (tb != curBlend) {
-      cmdSetBlend(cmd, dd.blendMode)
-      curBlend = tb
+    if (changedBlend) {
+      cmdSetBlend(cmd, tb)
+      if (!hasFilt) { curBlend = tb }
     }
     if (dd.kind == DYN_DRAW_CHILD_SWF) {
-      renderChildSwfDraw(
-        childSwfs, dd.childSlotIdx, dd.charId, dd.worldMat, dd.worldCx, nextTick,
-        lruBudget, resources, cmd, activeNodes, drawCalls, visTris, visCurves
-      )
+      if (hasFilt) {
+        var innerBlend = 0u8
+        renderChildSwfDraw(
+          childSwfs, dd.childSlotIdx, dd.charId, dd.curFrame, dd.skipNames, dd.worldMat, dd.worldCx,
+          mouseX, mouseY, mouseDown, nextTick, lruBudget, resources, cmd,
+          innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+        if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
+      } else {
+        renderChildSwfDraw(
+          childSwfs, dd.childSlotIdx, dd.charId, dd.curFrame, dd.skipNames, dd.worldMat, dd.worldCx,
+          mouseX, mouseY, mouseDown, nextTick, lruBudget, resources, cmd,
+          curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+      }
     } else if (dd.kind == DYN_DRAW_PARENT_SYM) {
       val ovS9 = SwfScalingGridTag(dd.charId, dd.s9MinX, dd.s9MinY, dd.s9MaxX, dd.s9MaxY)
-      renderCharRec(
-        movie, swfBody, nextTick, curRootFPre, lruBudget, resources, sprites,
-        dd.charId, 0u16, NO_SPRITE, 0u32, 0u16, dd.worldMat, dd.worldCx, 0u8, false,
-        mouseX, mouseY, mouseDown, dd.hasScale9, ovS9, editOverrides,
-        audioChannels, nextAudioChanId, 8u32, cmd,
-        curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
-      )
+      val symFrame0 = if (dd.curFrame > 0u32) { dd.curFrame - 1u32 } else { 0u32 }
+      if (hasFilt) {
+        var innerBlend = 0u8
+        renderParentSymDraw(
+          movie, swfBody, nextTick, symFrame0, lruBudget, resources, sprites,
+          dd.charId, dd.skipNames, dd.worldMat, dd.worldCx,
+          mouseX, mouseY, mouseDown, dd.hasScale9, ovS9, editOverrides,
+          audioChannels, nextAudioChanId, cmd,
+          innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+        if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
+      } else {
+        renderParentSymDraw(
+          movie, swfBody, nextTick, symFrame0, lruBudget, resources, sprites,
+          dd.charId, dd.skipNames, dd.worldMat, dd.worldCx,
+          mouseX, mouseY, mouseDown, dd.hasScale9, ovS9, editOverrides,
+          audioChannels, nextAudioChanId, cmd,
+          curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+      }
     } else {
       cmdDrawShape(cmd, dd.charId, 0u8, false, dd.worldMat, dd.worldCx)
       activeNodes = activeNodes + 1u32
@@ -2730,13 +3581,16 @@ fun stepPlayerFrameEx(
       visTris = visTris + dd.tris
       visCurves = visCurves + dd.curves
     }
-    if (tb != savedBlend) {
-      cmdSetBlend(cmd, savedBlend)
-      curBlend = savedBlend
-    }
     if (hasFilt) {
       cmdFilterEnd(cmd, dd.filters)
       filterPassCount = filterPassCount + countFilterPasses(dd.filters)
+      if (changedBlend || savedBlend != 0u8) {
+        cmdSetBlend(cmd, savedBlend)
+        curBlend = savedBlend
+      }
+    } else if (changedBlend) {
+      cmdSetBlend(cmd, savedBlend)
+      curBlend = savedBlend
     }
   }
   if (curBlend != 0u8) {
@@ -2755,7 +3609,11 @@ fun stepPlayerFrameEx(
 
   val curFrame = if (sprites.len > 0u64) { sprites[0u64].curFrame } else { 0u32 }
   val childSwfCount = childSwfs.len.truncU32()
-  val pendingIoCount = vmOut.pendingIoCount
+  var nonHttpOutCnt = 0u32
+  for (qi in 0u64 until vmOut.ioReqs.len) {
+    if (vmOut.ioReqs[qi].kind != IO_REQ_HTTP) { nonHttpOutCnt = nonHttpOutCnt + 1u32 }
+  }
+  val pendingIoCount = pendingIoReqs.len.truncU32() + nonHttpOutCnt
   val ioOutBytes = if (vmOut.ioReqs.len > 0u64) { cfioEncodeReqs(vmOut.ioReqs) } else { Bytes() }
 
   val nextState = PlayerState(
@@ -2763,7 +3621,8 @@ fun stepPlayerFrameEx(
     vmOut.nextVmBytes.share(), mouseX, mouseY, mouseButtons, keysMask,
     audioChannels, audioMasterVol, nextAudioChanId, lastSoundFrame,
     childSwfs, streamLastFrame, focusedEditCharId, editOverrides,
-    previewInited, previewMat, audioFracSamples
+    previewInited, previewMat, audioFracSamples,
+    pendingIoReqs, expiredIoReqIds
   )
   val nextStateBytes = encodePlayerState(nextState)
   val tel = FrameTelemetry(
