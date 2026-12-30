@@ -83,11 +83,37 @@ private fun swfSoundEffectiveRateHz(format: U8, rateCode: U8): U32 {
   if (hz == 0u32) { MIXER_SAMPLE_RATE } else { hz }
 }
 
-private fun makeSilenceStereoPcm(frameCount: U64): Buf<I16> {
-  val capped = if (frameCount > 65536u64) { 65536u64 } else { frameCount }
-  var out = Buf<I16>.withCapacity(capped * 2u64)
-  for (i in 0u64 until capped * 2u64) {
-    out.push(0i16)
+// Linearly resamples interleaved stereo I16 PCM from `srcRateHz` to `dstRateHz` (e.g. 44100 Hz).
+fun pcmResampleStereoI16(pcmStereo: &Buf<I16>, srcRateHz: U32, dstRateHz: U32): Buf<I16> {
+  val srcFrames = pcmStereo.len / 2u64
+  if (srcFrames == 0u64) { return Buf<I16>() }
+  val sRate = if (srcRateHz == 0u32) { MIXER_SAMPLE_RATE } else { srcRateHz }
+  val dRate = if (dstRateHz == 0u32) { MIXER_SAMPLE_RATE } else { dstRateHz }
+  if (sRate == dRate) {
+    var copyOut = Buf<I16>.withCapacity(srcFrames * 2u64)
+    for (i in 0u64 until srcFrames * 2u64) { copyOut.push(pcmStereo[i]) }
+    return copyOut
+  }
+  val dstFramesRaw = (srcFrames * dRate.toU64() + (sRate.toU64() >> 1u64)) / sRate.toU64()
+  val dstFrames = if (dstFramesRaw == 0u64) { 1u64 } else { dstFramesRaw }
+  val stepFixed = ((sRate.toU64() << 16u64) + (dRate.toU64() >> 1u64)) / dRate.toU64()
+  var out = Buf<I16>.withCapacity(dstFrames * 2u64)
+  var posFixed = 0u64
+  for (f in 0u64 until dstFrames) {
+    val idx = posFixed >> 16u64
+    val frac = (posFixed & 0xFFFFu64).truncI32()
+    val i0 = if (idx < srcFrames) { idx } else { srcFrames - 1u64 }
+    val i1 = if (i0 + 1u64 < srcFrames) { i0 + 1u64 } else { i0 }
+    val l0 = pcmStereo[i0 * 2u64].toI64()
+    val r0 = pcmStereo[i0 * 2u64 + 1u64].toI64()
+    val l1 = pcmStereo[i1 * 2u64].toI64()
+    val r1 = pcmStereo[i1 * 2u64 + 1u64].toI64()
+    val frac64 = frac.toI64()
+    val l = (l0 + ((l1 - l0) * frac64) / 65536i64).truncI32()
+    val r = (r0 + ((r1 - r0) * frac64) / 65536i64).truncI32()
+    out.push(pcmClampI16(l))
+    out.push(pcmClampI16(r))
+    posFixed = posFixed + stepFixed
   }
   out
 }
@@ -218,8 +244,10 @@ fun parseSoundStreamHeadTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfStreamH
   SwfStreamHead(format, swfSoundEffectiveRateHz(format, rateCode), is16Bit, isStereo, avgSamples, latencySeek)
 }
 
-// Decodes a `SwfSoundTag` payload (ADPCM, uncompressed PCM, MP3, or silence-framed Nellymoser/Speex)
-// into interleaved stereo I16 PCM.
+// Decodes a `SwfSoundTag` payload across ALL 10 SWF audio formats:
+// Uncompressed NE (0), ADPCM (1), MP3 (2), Uncompressed LE (3),
+// Nellymoser 16kHz (4), Nellymoser 8kHz (5), Nellymoser (6), AAC-LC (10), Speex Wideband (11)
+// into interleaved stereo I16 PCM at the tag's native sample rate.
 fun decodeSwfSoundToStereo(swfBody: &Bytes, tag: &SwfSoundTag): Buf<I16> {
   if (tag.dataLen == 0u64 || tag.dataStart >= swfBody.len) { return Buf<I16>() }
   val rem = swfBody.len - tag.dataStart
@@ -260,14 +288,48 @@ fun decodeSwfSoundToStereo(swfBody: &Bytes, tag: &SwfSoundTag): Buf<I16> {
     return pcm
   }
   if (isNellymoserFormat(tag.format)) {
-    val totalF = nellymoserTotalFrames(tag.sampleCount, effLen)
-    return makeSilenceStereoPcm(totalF)
+    return nellyDecodeAllStereo(swfBody, tag.dataStart, effLen, tag.sampleCount.toU64())
+  }
+  if (tag.format == SOUND_FMT_AAC) {
+    val dec = aacDecodeAllStereo(swfBody, tag.dataStart, effLen, tag.rateHz, tag.isStereo, tag.sampleCount.toU64())
+    return dec.pcmStereo.share()
   }
   if (tag.format == SOUND_FMT_SPEEX) {
-    val totalF = speexTotalFrames(tag.sampleCount, effLen)
-    return makeSilenceStereoPcm(totalF)
+    return speexWbDecodeAllStereo(swfBody, tag.dataStart, effLen, tag.sampleCount.toU64())
   }
   Buf<I16>()
+}
+
+// Decodes any SWF `DefineSound` tag into 44100 Hz interleaved stereo I16 PCM.
+fun decodeSwfSoundToStereo44k(swfBody: &Bytes, tag: &SwfSoundTag): Buf<I16> {
+  if (tag.dataLen == 0u64 || tag.dataStart >= swfBody.len) { return Buf<I16>() }
+  val rem = swfBody.len - tag.dataStart
+  val effLen = if (tag.dataLen <= rem) { tag.dataLen } else { rem }
+  if (effLen == 0u64) { return Buf<I16>() }
+  if (tag.format == SOUND_FMT_MP3 && effLen > 2u64) {
+    val seekSamples = u16LeAt(swfBody, tag.dataStart).truncI16()
+    val dec = mp3DecodeAll(swfBody, tag.dataStart + 2u64, effLen - 2u64, seekSamples)
+    if (!dec.ok) { return Buf<I16>() }
+    val rate = if (dec.sampleRateHz > 0u32) { dec.sampleRateHz } else { tag.rateHz }
+    return pcmResampleStereoI16(dec.pcmStereo, rate, MIXER_SAMPLE_RATE)
+  }
+  if (tag.format == SOUND_FMT_AAC) {
+    val dec = aacDecodeAllStereo(swfBody, tag.dataStart, effLen, tag.rateHz, tag.isStereo, tag.sampleCount.toU64())
+    if (!dec.ok) { return Buf<I16>() }
+    val rate = if (dec.sampleRateHz > 0u32) { dec.sampleRateHz } else { tag.rateHz }
+    return pcmResampleStereoI16(dec.pcmStereo, rate, MIXER_SAMPLE_RATE)
+  }
+  val pcm = decodeSwfSoundToStereo(swfBody, tag)
+  val srcRate = if (tag.format == SOUND_FMT_NELLYMOSER_16K || tag.format == SOUND_FMT_SPEEX) {
+    16000u32
+  } else if (tag.format == SOUND_FMT_NELLYMOSER_8K) {
+    8000u32
+  } else if (tag.rateHz > 0u32) {
+    tag.rateHz
+  } else {
+    MIXER_SAMPLE_RATE
+  }
+  pcmResampleStereoI16(pcm, srcRate, MIXER_SAMPLE_RATE)
 }
 
 // O(1) streaming windowed slice result for real-time DefineSound playback (zero full-track decode!).
@@ -375,31 +437,49 @@ fun decodeSwfSoundSliceStereo(
   }
 
   if (isNellymoserFormat(tag.format)) {
-    // Timing-accurate zero-PCM silence framing so SoundChannel.position & SOUND_COMPLETE fire on time!
+    // Real Nellymoser Asao O(1) windowed slice decode with 1-block IMDCT overlap pre-roll!
     val totalF = nellymoserTotalFrames(tag.sampleCount, effLen)
     if (totalF == 0u64 || targetFrame >= totalF) {
       return SwfSoundSlice(Buf<I16>(), targetFrame, totalF, safeRate, effLen, totalF, true)
     }
     val remFrames = totalF - targetFrame
     val take = if (reqFrames < remFrames) { reqFrames } else { remFrames }
-    val pcm = makeSilenceStereoPcm(take)
-    val nextF = targetFrame + take
+    val pcm = nellyDecodeSliceStereo(swfBody, tag.dataStart, effLen, targetFrame, take, totalF)
+    val gotF = pcm.len / 2u64
+    val nextF = targetFrame + gotF
     val nextOff = (nextF / 256u64) * 64u64
     val clampedOff = if (nextOff <= effLen) { nextOff } else { effLen }
-    return SwfSoundSlice(pcm, targetFrame, totalF, safeRate, clampedOff, nextF, nextF >= totalF)
+    return SwfSoundSlice(pcm, targetFrame, totalF, safeRate, clampedOff, nextF, gotF == 0u64 || nextF >= totalF)
+  }
+
+  if (tag.format == SOUND_FMT_AAC) {
+    // Real AAC-LC O(1) windowed slice decode (ADTS / AudioSpecificConfig / raw frame)
+    if (tag.sampleCount > 0u32 && targetFrame >= tag.sampleCount.toU64()) {
+      return SwfSoundSlice(Buf<I16>(), targetFrame, tag.sampleCount.toU64(), safeRate, hintByteOff, hintSampleFrame, true)
+    }
+    val sl = aacDecodeSliceStereo(
+      swfBody, tag.dataStart, effLen, safeRate, tag.isStereo,
+      targetFrame, reqFrames, tag.sampleCount.toU64(), hintByteOff, hintSampleFrame
+    )
+    val rate = if (sl.sampleRateHz > 0u32) { sl.sampleRateHz } else { safeRate }
+    val gotF = sl.pcmStereo.len / 2u64
+    val eof = sl.reachedEof || gotF == 0u64 || (tag.sampleCount > 0u32 && targetFrame + gotF >= sl.totalFrames)
+    return SwfSoundSlice(sl.pcmStereo.share(), targetFrame, sl.totalFrames, rate, sl.nextHintByteOff, sl.nextHintSampleFrame, eof)
   }
 
   if (tag.format == SOUND_FMT_SPEEX) {
-    // Timing-accurate zero-PCM silence framing (16 kHz wideband Speex) so channels retire cleanly!
-    val totalF = speexTotalFrames(tag.sampleCount, effLen)
-    if (totalF == 0u64 || targetFrame >= totalF) {
-      return SwfSoundSlice(Buf<I16>(), targetFrame, totalF, 16000u32, effLen, totalF, true)
+    // Real Speex Wideband (16 kHz, 320 samples / 20 ms) windowed slice decode with CELP/QMF pre-roll!
+    val knownTotal = tag.sampleCount.toU64()
+    if (knownTotal > 0u64 && targetFrame >= knownTotal) {
+      return SwfSoundSlice(Buf<I16>(), targetFrame, knownTotal, 16000u32, hintByteOff, hintSampleFrame, true)
     }
-    val remFrames = totalF - targetFrame
-    val take = if (reqFrames < remFrames) { reqFrames } else { remFrames }
-    val pcm = makeSilenceStereoPcm(take)
-    val nextF = targetFrame + take
-    return SwfSoundSlice(pcm, targetFrame, totalF, 16000u32, 0u64, nextF, nextF >= totalF)
+    val sl = speexWbDecodeSliceStereo(
+      swfBody, tag.dataStart, effLen, targetFrame, reqFrames, knownTotal, hintByteOff, hintSampleFrame
+    )
+    val gotF = sl.pcmStereo.len / 2u64
+    val totalF = if (sl.totalFrames > 0u64) { sl.totalFrames } else { speexTotalFrames(tag.sampleCount, effLen) }
+    val eof = sl.reachedEof || gotF == 0u64 || (knownTotal > 0u64 && targetFrame + gotF >= knownTotal)
+    return SwfSoundSlice(sl.pcmStereo.share(), targetFrame, totalF, 16000u32, sl.nextHintByteOff, sl.nextHintSampleFrame, eof)
   }
 
   empty
@@ -461,15 +541,19 @@ fun decodeSwfSoundStreamBlock(
     return out
   }
   if (isNellymoserFormat(head.format)) {
-    val blkFrames = (avail / 64u64) * 256u64
-    val frames = if (blkFrames > 0u64) { blkFrames } else { head.avgSamplesPerFrame.toU64() }
-    val capped = if (frames > 4096u64) { 4096u64 } else { frames }
-    return makeSilenceStereoPcm(capped)
+    return nellyDecodeAllStereo(src, start, avail, 0u64)
+  }
+  if (head.format == SOUND_FMT_AAC) {
+    val dec = aacDecodeAllStereo(src, start, avail, head.rateHz, head.isStereo, 0u64)
+    if (!dec.ok) { return Buf<I16>() }
+    val targetRate = if (head.rateHz > 0u32) { head.rateHz } else { MIXER_SAMPLE_RATE }
+    if (dec.sampleRateHz > 0u32 && dec.sampleRateHz != targetRate) {
+      return pcmResampleStereoI16(dec.pcmStereo, dec.sampleRateHz, targetRate)
+    }
+    return dec.pcmStereo.share()
   }
   if (head.format == SOUND_FMT_SPEEX) {
-    val frames = if (head.avgSamplesPerFrame > 0u16) { head.avgSamplesPerFrame.toU64() } else { 320u64 }
-    val capped = if (frames > 4096u64) { 4096u64 } else { frames }
-    return makeSilenceStereoPcm(capped)
+    return speexWbDecodeAllStereo(src, start, avail, 0u64)
   }
   Buf<I16>()
 }
@@ -528,21 +612,42 @@ fun decodeMp3StreamBlockWithPreroll(
 }
 
 // Persistent frame-synced SWF timeline sound stream player (`SoundStreamHead` + `SoundStreamBlock`).
+// Maintains stateful MP3, Nellymoser Asao, Speex Wideband, and AAC-LC decoder continuity across blocks!
 data SwfStreamPlayer(
   val head: SwfStreamHead,
   val mp3St: Mp3DecoderState,
+  val nellySt: NellyDecoderState,
+  val speexSt: SpeexWbDecoderState,
+  val aacSt: AacDecoderState,
   val pendingPcm: Buf<I16>,
   val readPos: U64,
   val blocksDecoded: U32
 )
 
-fun swfStreamPlayerNew(head: &SwfStreamHead): SwfStreamPlayer =
-  SwfStreamPlayer(head.share(), mp3DecoderNew(), Buf<I16>(), 0u64, 0u32)
+fun swfStreamPlayerNew(head: &SwfStreamHead): SwfStreamPlayer {
+  val initRate = if (head.rateHz > 0u32) { head.rateHz } else { MIXER_SAMPLE_RATE }
+  val initCfg = AacAudioConfig(
+    true, 2u8, aacSampleRateIdxFromHz(initRate), initRate,
+    if (head.isStereo) { 2u8 } else { 1u8 },
+    if (head.isStereo) { 2u8 } else { 1u8 },
+    false, 0u32
+  )
+  SwfStreamPlayer(
+    head.share(), mp3DecoderNew(), nellyDecoderNew(), speexWbDecoderNew(),
+    aacDecoderNew(initCfg), Buf<I16>(), 0u64, 0u32
+  )
+}
 
 fun swfStreamPlayerReset(player: &mut SwfStreamPlayer) {
   var mp3 = player.mp3St.share()
   mp3DecoderReset(mp3)
-  player = SwfStreamPlayer(player.head.share(), mp3, Buf<I16>(), 0u64, 0u32)
+  var nelly = player.nellySt.share()
+  nellyDecoderReset(nelly)
+  var spx = player.speexSt.share()
+  speexWbDecoderReset(spx)
+  var aac = player.aacSt.share()
+  aacDecoderReset(aac)
+  player = SwfStreamPlayer(player.head.share(), mp3, nelly, spx, aac, Buf<I16>(), 0u64, 0u32)
 }
 
 // Decodes one `SoundStreamBlock` into persistent stream state, appends stereo I16 PCM to
@@ -553,13 +658,72 @@ fun swfStreamPlayerDecodeBlock(
   start: U64,
   len: U64
 ): Buf<I16> {
+  val head = player.head.share()
   var mp3 = player.mp3St.share()
-  val decoded = decodeSwfSoundStreamBlock(player.head, src, start, len, mp3)
+  var nelly = player.nellySt.share()
+  var spx = player.speexSt.share()
+  var aac = player.aacSt.share()
+
+  val end = if (start < src.len) {
+    if (start + len <= src.len) { start + len } else { src.len }
+  } else {
+    src.len
+  }
+  val avail = if (end > start) { end - start } else { 0u64 }
+
+  var decoded = Buf<I16>()
+  if (avail > 0u64) {
+    if (isNellymoserFormat(head.format)) {
+      val numBlks = avail / NELLY_BLOCK_LEN
+      for (bi in 0u64 until numBlks) {
+        nellyDecodeBlockStereo(nelly, src, start + bi * NELLY_BLOCK_LEN, decoded)
+      }
+    } else if (head.format == SOUND_FMT_SPEEX) {
+      var bitPos = start * 8u64
+      val endBit = end * 8u64
+      var guard = 256u32
+      while (bitPos + 5u64 <= endBit && guard > 0u32) decreases (guard) {
+        guard = guard - 1u32
+        val fr = speexWbDecodeFrame(spx, src, start, end, bitPos, decoded, true)
+        if (fr.nextBitPos > bitPos) { bitPos = fr.nextBitPos } else { break }
+      }
+    } else if (head.format == SOUND_FMT_AAC) {
+      val adts = aacParseAdtsHeader(src, start, end)
+      if (adts.ok) {
+        var pos = start
+        var guard = 64u32
+        while (pos + 7u64 <= end && guard > 0u32) decreases (guard) {
+          guard = guard - 1u32
+          val fr = aacDecodeAdtsFrame(aac, src, pos, end)
+          if (fr.ok) {
+            val fp = fr.pcmStereo.share()
+            for (i in 0u64 until fp.len) { decoded.push(fp[i]) }
+          }
+          if (fr.nextPos > pos) { pos = fr.nextPos } else { break }
+        }
+      } else if (src[start] == 0u8 && avail >= 3u64) {
+        val asc = aacParseAudioSpecificConfig(src, start + 1u64, avail - 1u64)
+        if (asc.ok) {
+          aac = aacDecoderNew(asc)
+        }
+      } else {
+        val rawStart = if (src[start] == 1u8 && avail >= 4u64) { start + 1u64 } else { start }
+        val fr = aacDecodeRawFrame(aac, src, rawStart, end)
+        if (fr.ok) {
+          val fp = fr.pcmStereo.share()
+          for (i in 0u64 until fp.len) { decoded.push(fp[i]) }
+        }
+      }
+    } else {
+      decoded = decodeSwfSoundStreamBlock(head, src, start, avail, mp3)
+    }
+  }
+
   var queue = player.pendingPcm.share()
   for (i in 0u64 until decoded.len) {
     queue.push(decoded[i])
   }
-  player = SwfStreamPlayer(player.head.share(), mp3, queue, player.readPos, player.blocksDecoded + 1u32)
+  player = SwfStreamPlayer(head, mp3, nelly, spx, aac, queue, player.readPos, player.blocksDecoded + 1u32)
   decoded
 }
 
@@ -583,16 +747,19 @@ fun swfStreamPlayerReadStereo(player: &mut SwfStreamPlayer, numSampleFrames: U32
   // Compact queue once consumed prefix reaches >= 8192 samples or empties completely
   val nextHead = player.head.share()
   val nextMp3 = player.mp3St.share()
+  val nextNelly = player.nellySt.share()
+  val nextSpx = player.speexSt.share()
+  val nextAac = player.aacSt.share()
   val blkCnt = player.blocksDecoded
   if (rp >= queue.len) {
-    player = SwfStreamPlayer(nextHead, nextMp3, Buf<I16>(), 0u64, blkCnt)
+    player = SwfStreamPlayer(nextHead, nextMp3, nextNelly, nextSpx, nextAac, Buf<I16>(), 0u64, blkCnt)
   } else if (rp >= 8192u64) {
     val rem = queue.len - rp
     var nextQ = Buf<I16>.withCapacity(rem)
     for (i in 0u64 until rem) { nextQ.push(queue[rp + i]) }
-    player = SwfStreamPlayer(nextHead, nextMp3, nextQ, 0u64, blkCnt)
+    player = SwfStreamPlayer(nextHead, nextMp3, nextNelly, nextSpx, nextAac, nextQ, 0u64, blkCnt)
   } else {
-    player = SwfStreamPlayer(nextHead, nextMp3, queue, rp, blkCnt)
+    player = SwfStreamPlayer(nextHead, nextMp3, nextNelly, nextSpx, nextAac, queue, rp, blkCnt)
   }
   out
 }
@@ -721,9 +888,27 @@ fun mixerRegisterSwfSound(mixer: &mut AudioMixer, swfBody: &Bytes, tag: &SwfSoun
     mixerRegisterSound(mixer, tag.charId, pcm, rate)
     return true
   }
+  if (tag.format == SOUND_FMT_AAC) {
+    val end = if (tag.dataStart + tag.dataLen <= swfBody.len) { tag.dataStart + tag.dataLen } else { swfBody.len }
+    if (tag.dataStart + 2u64 > end) { return false }
+    val dec = aacDecodeAllStereo(
+      swfBody, tag.dataStart, end - tag.dataStart, tag.rateHz, tag.isStereo, tag.sampleCount.toU64()
+    )
+    if (!dec.ok || dec.pcmStereo.len < 2u64) { return false }
+    val rate = if (dec.sampleRateHz > 0u32) { dec.sampleRateHz } else { tag.rateHz }
+    mixerRegisterSound(mixer, tag.charId, dec.pcmStereo, rate)
+    return true
+  }
   val pcm = decodeSwfSoundToStereo(swfBody, tag)
   if (pcm.len < 2u64) { return false }
-  mixerRegisterSound(mixer, tag.charId, pcm, tag.rateHz)
+  val effRate = if (tag.format == SOUND_FMT_NELLYMOSER_16K || tag.format == SOUND_FMT_SPEEX) {
+    16000u32
+  } else if (tag.format == SOUND_FMT_NELLYMOSER_8K) {
+    8000u32
+  } else {
+    tag.rateHz
+  }
+  mixerRegisterSound(mixer, tag.charId, pcm, effRate)
   true
 }
 
@@ -1160,6 +1345,115 @@ fun synthChimePcm(baseFreqHz: F32, durMs: U32, rateHz: U32, amp: F32): Buf<I16> 
     val w2 = (twoPi * safeFreq * 1.5f32 * t).sin() * 0.13f32
     val sample = (w0 + w1 + w2) * envAttack * envDecay * scale
     out.push(pcmClampI16(sample.truncI32()))
+  }
+  out
+}
+
+// ---- Flash `SoundMixer.computeSpectrum` (512-Float Stereo Waveform / FFT) ---
+
+// Computes Flash `SoundMixer.computeSpectrum(outputArray, FFTMode, stretchFactor)`:
+// Returns exactly 512 `F32` floats: indices `0..255` = Left channel, `256..511` = Right channel.
+// - `fftMode == false`: normalized time-domain waveform in `[-1.0, +1.0]`, downsampled by
+//   `2^stretchFactor` (0 = 44.1 kHz, 1 = 22.05 kHz, 2 = 11.025 kHz, ...).
+// - `fftMode == true`: 256-bin radix-2 FFT magnitude spectrum in `[0.0, 1.0]` computed from a
+//   512-point Hann-windowed FFT per channel (zoomed/stretched by `2^stretchFactor` when > 0).
+fun mixerComputeSpectrum(
+  pcmStereoI16: &Buf<I16>,
+  fftMode: Bool,
+  stretchFactor: U32
+): Buf<F32> {
+  var out = Buf<F32>.withCapacity(512u64)
+  for (i in 0u64 until 512u64) { out.push(0.0f32) }
+
+  val totalFrames = pcmStereoI16.len / 2u64
+  if (totalFrames == 0u64) { return out }
+
+  val clampedStretch = if (stretchFactor > 6u32) { 6u32 } else { stretchFactor }
+  val stretch = 1u64 << clampedStretch.toU64()
+  val inv32k = 1.0f64 / 32768.0f64
+
+  if (!fftMode) {
+    // Time-domain stereo waveform in [-1.0, +1.0]
+    val needSrc = 256u64 * stretch
+    val startFrame = if (totalFrames > needSrc) { totalFrames - needSrc } else { 0u64 }
+    val invStretch = 1.0f64 / stretch.toF64()
+    for (i in 0u64 until 256u64) {
+      var accL = 0.0f64
+      var accR = 0.0f64
+      var count = 0u64
+      val blkBase = startFrame + i * stretch
+      for (s in 0u64 until stretch) {
+        val fi = blkBase + s
+        if (fi < totalFrames) {
+          accL = accL + pcmStereoI16[fi * 2u64].toF64() * inv32k
+          accR = accR + pcmStereoI16[fi * 2u64 + 1u64].toF64() * inv32k
+          count = count + 1u64
+        }
+      }
+      if (count > 0u64) {
+        val vL = (accL * invStretch).toF32()
+        val vR = (accR * invStretch).toF32()
+        out[i] = clampF32(vL, -1.0f32, 1.0f32)
+        out[256u64 + i] = clampF32(vR, -1.0f32, 1.0f32)
+      }
+    }
+    return out
+  }
+
+  // Frequency-domain 256-bin spectrum via 512-point Hann-windowed radix-2 FFT per channel
+  val fftN = 512u64
+  val twoPiOverNm1 = 6.28318530717958647692f64 / 511.0f64
+  val canDecimate = (stretch > 1u64 && totalFrames >= fftN * stretch)
+  val decStep = if (canDecimate) { stretch } else { 1u64 }
+  val binStretch = if (canDecimate) { 1u64 } else { stretch }
+  val spanSrc = fftN * decStep
+  val startFrame = if (totalFrames > spanSrc) { totalFrames - spanSrc } else { 0u64 }
+  val invDec = 1.0f64 / decStep.toF64()
+
+  for (ch in 0u64 until 2u64) {
+    var re = Buf<F64>.withCapacity(fftN)
+    var im = Buf<F64>.withCapacity(fftN)
+    for (n in 0u64 until fftN) {
+      var samp = 0.0f64
+      val baseF = startFrame + n * decStep
+      for (s in 0u64 until decStep) {
+        val fi = baseF + s
+        if (fi < totalFrames) {
+          samp = samp + pcmStereoI16[fi * 2u64 + ch].toF64() * inv32k
+        }
+      }
+      samp = samp * invDec
+      // Hann window suppresses spectral leakage (coherent gain = 0.5 -> full-scale sine peak = 128.0)
+      val win = 0.5f64 * (1.0f64 - (twoPiOverNm1 * n.toF64()).cos())
+      re.push(samp * win)
+      im.push(0.0f64)
+    }
+
+    mediaFftRadix2(re, im, fftN, false)
+
+    var mag = Buf<F32>.withCapacity(256u64)
+    for (k in 0u64 until 256u64) {
+      val m = (re[k] * re[k] + im[k] * im[k]).sqrt()
+      val norm = if (k == 0u64) { m / 256.0f64 } else { m / 128.0f64 }
+      mag.push(clampF32(norm.toF32(), 0.0f32, 1.0f32))
+    }
+
+    val dstBase = ch * 256u64
+    if (binStretch == 1u64) {
+      for (k in 0u64 until 256u64) {
+        out[dstBase + k] = mag[k]
+      }
+    } else {
+      val invBs = 1.0f32 / binStretch.toF32()
+      for (k in 0u64 until 256u64) {
+        val srcPos = k.toF32() * invBs
+        val i0 = srcPos.floor().truncI32().truncU32().toU64()
+        val frac = srcPos - i0.toF32()
+        val c0 = if (i0 < 256u64) { mag[i0] } else { 0.0f32 }
+        val c1 = if (i0 + 1u64 < 256u64) { mag[i0 + 1u64] } else { c0 }
+        out[dstBase + k] = clampF32(c0 + (c1 - c0) * frac, 0.0f32, 1.0f32)
+      }
+    }
   }
   out
 }

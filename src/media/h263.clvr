@@ -1,0 +1,1111 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+
+// ============================================================================
+// Pure-CleverLang Sorenson Spark (Flash H.263, `codecId == 2`) Video Decoder
+// Zero unsafe, zero extern, caps = [].
+//
+// Implements Adobe SWF v19 / FLV Sorenson Spark (H.263v1 Flash variant):
+// - Picture header: 17-bit PSC (`00000000000000001`), 5-bit version (0 or 1),
+//   8-bit TemporalReference, 3-bit PictureSize (`0..6` incl. custom 8/16-bit),
+//   2-bit PictureType (0=Intra, 1=Inter, 2=Disposable Inter), DeblockingFlag,
+//   5-bit PQUANT (`1..31`), ExtraInformation skip loop
+// - Full ITU-T H.263 VLC tables:
+//     * Table 7  (Intra MCBPC)
+//     * Table 8  (Inter MCBPC, incl. Inter4V & Inter4VQ & stuffing)
+//     * Table 13 (CBPY Intra & Inter)
+//     * Table 14 (MVD 33-entry signed half-pel motion vector differences)
+//     * Table 16 (3D TCOEF 102-entry run/level/last + Spark v0 8-bit &
+//                 Spark v1 7/11-bit `is11` extended ESCAPE codes!)
+// - Median MV prediction (1MV & 4MV), ITU-T H.263 chroma MV rounding,
+//   half-pel bilinear motion compensation with edge clamping
+// - Exact H.263 dequantizer, IEEE-1180 Chen-Wang 2D 8x8 integer IDCT,
+//   disposable interframe reference preservation, and BT.601 YUV420p -> RGBA8
+// ============================================================================
+
+// ---- ITU-T H.263 & Sorenson Spark Constant Tables --------------------------
+
+private const H263_ZIGZAG: Array<U8, 64> = [
+   0u8,  1u8,  8u8, 16u8,  9u8,  2u8,  3u8, 10u8,
+  17u8, 24u8, 32u8, 25u8, 18u8, 11u8,  4u8,  5u8,
+  12u8, 19u8, 26u8, 33u8, 40u8, 48u8, 41u8, 34u8,
+  27u8, 20u8, 13u8,  6u8,  7u8, 14u8, 21u8, 28u8,
+  35u8, 42u8, 49u8, 56u8, 57u8, 50u8, 43u8, 36u8,
+  29u8, 22u8, 15u8, 23u8, 30u8, 37u8, 44u8, 51u8,
+  58u8, 59u8, 52u8, 45u8, 38u8, 31u8, 39u8, 46u8,
+  53u8, 60u8, 61u8, 54u8, 47u8, 55u8, 62u8, 63u8
+]
+
+// Table 7: Intra MCBPC (9 entries: 0..3=Intra cbpc 0..3, 4..7=IntraQ cbpc 0..3, 8=Stuffing)
+private const H263_INTRA_MCBPC_CODE: Array<U8, 9> = [
+  1u8, 1u8, 2u8, 3u8, 1u8, 1u8, 2u8, 3u8, 1u8
+]
+private const H263_INTRA_MCBPC_BITS: Array<U8, 9> = [
+  1u8, 3u8, 3u8, 3u8, 4u8, 6u8, 6u8, 6u8, 9u8
+]
+
+// Table 8: Inter MCBPC (28 entries):
+//   0..3  : Inter   (mbtype=0)  cbpc=0..3
+//   4..7  : Intra   (mbtype=3)  cbpc=0..3
+//   8..11 : InterQ  (mbtype=1)  cbpc=0..3
+//  12..15 : IntraQ  (mbtype=4)  cbpc=0..3
+//  16..19 : Inter4V (mbtype=2)  cbpc=0..3
+//  20     : Stuffing
+//  24..27 : Inter4Q (mbtype=5)  cbpc=0..3
+private const H263_INTER_MCBPC_CODE: Array<U8, 28> = [
+  1u8,  3u8,  2u8,  5u8,
+  3u8,  4u8,  3u8,  3u8,
+  3u8,  7u8,  6u8,  5u8,
+  4u8,  4u8,  3u8,  2u8,
+  2u8,  5u8,  4u8,  5u8,
+  1u8,  0u8,  0u8,  0u8,
+  2u8, 12u8, 14u8, 15u8
+]
+private const H263_INTER_MCBPC_BITS: Array<U8, 28> = [
+   1u8,  4u8,  4u8,  6u8,
+   5u8,  8u8,  8u8,  7u8,
+   3u8,  7u8,  7u8,  9u8,
+   6u8,  9u8,  9u8,  9u8,
+   3u8,  7u8,  7u8,  8u8,
+   9u8,  0u8,  0u8,  0u8,
+  11u8, 13u8, 13u8, 13u8
+]
+
+// Table 13: CBPY (16 entries -> intra CBPY value 0..15; inter = 15 - intra)
+private const H263_CBPY_CODE: Array<U8, 16> = [
+   3u8,  5u8,  4u8,  9u8,  3u8,  7u8,  2u8, 11u8,
+   2u8,  3u8,  5u8, 10u8,  4u8,  8u8,  6u8,  3u8
+]
+private const H263_CBPY_BITS: Array<U8, 16> = [
+  4u8, 5u8, 5u8, 4u8, 5u8, 4u8, 6u8, 4u8,
+  5u8, 6u8, 4u8, 4u8, 4u8, 4u8, 4u8, 2u8
+]
+
+// Table 14: MVD magnitude VLC (33 entries: 0..32; non-zero followed by 1 sign bit)
+private const H263_MVD_CODE: Array<U8, 33> = [
+   1u8,  1u8,  1u8,  1u8,  3u8,  5u8,  4u8,  3u8,
+  11u8, 10u8,  9u8, 17u8, 16u8, 15u8, 14u8, 13u8,
+  12u8, 11u8, 10u8,  9u8,  8u8,  7u8,  6u8,  5u8,
+   4u8,  7u8,  6u8,  5u8,  4u8,  3u8,  2u8,  3u8,
+   2u8
+]
+private const H263_MVD_BITS: Array<U8, 33> = [
+   1u8,  2u8,  3u8,  4u8,  6u8,  7u8,  7u8,  7u8,
+   9u8,  9u8,  9u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+  10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+  10u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 12u8,
+  12u8
+]
+
+// Table 16: TCOEF (103 entries: 0..57 last=0, 58..101 last=1, 102=ESCAPE `0000011`)
+private const H263_TCOEF_CODE: Array<U16, 103> = [
+  0x02u16, 0x0Fu16, 0x15u16, 0x17u16, 0x1Fu16, 0x25u16, 0x24u16, 0x21u16,
+  0x20u16, 0x07u16, 0x06u16, 0x20u16, 0x06u16, 0x14u16, 0x1Eu16, 0x0Fu16,
+  0x21u16, 0x50u16, 0x0Eu16, 0x1Du16, 0x0Eu16, 0x51u16, 0x0Du16, 0x23u16,
+  0x0Du16, 0x0Cu16, 0x22u16, 0x52u16, 0x0Bu16, 0x0Cu16, 0x53u16, 0x13u16,
+  0x0Bu16, 0x54u16, 0x12u16, 0x0Au16, 0x11u16, 0x09u16, 0x10u16, 0x08u16,
+  0x16u16, 0x55u16, 0x15u16, 0x14u16, 0x1Cu16, 0x1Bu16, 0x21u16, 0x20u16,
+  0x1Fu16, 0x1Eu16, 0x1Du16, 0x1Cu16, 0x1Bu16, 0x1Au16, 0x22u16, 0x23u16,
+  0x56u16, 0x57u16, 0x07u16, 0x19u16, 0x05u16, 0x0Fu16, 0x04u16, 0x0Eu16,
+  0x0Du16, 0x0Cu16, 0x13u16, 0x12u16, 0x11u16, 0x10u16, 0x1Au16, 0x19u16,
+  0x18u16, 0x17u16, 0x16u16, 0x15u16, 0x14u16, 0x13u16, 0x18u16, 0x17u16,
+  0x16u16, 0x15u16, 0x14u16, 0x13u16, 0x12u16, 0x11u16, 0x07u16, 0x06u16,
+  0x05u16, 0x04u16, 0x24u16, 0x25u16, 0x26u16, 0x27u16, 0x58u16, 0x59u16,
+  0x5Au16, 0x5Bu16, 0x5Cu16, 0x5Du16, 0x5Eu16, 0x5Fu16, 0x03u16
+]
+private const H263_TCOEF_BITS: Array<U8, 103> = [
+   2u8,  4u8,  6u8,  7u8,  8u8,  9u8,  9u8, 10u8,
+  10u8, 11u8, 11u8, 11u8,  3u8,  6u8,  8u8, 10u8,
+  11u8, 12u8,  4u8,  8u8, 10u8, 12u8,  5u8,  9u8,
+  10u8,  5u8,  9u8, 12u8,  5u8, 10u8, 12u8,  6u8,
+  10u8, 12u8,  6u8, 10u8,  6u8, 10u8,  6u8, 10u8,
+   7u8, 12u8,  7u8,  7u8,  8u8,  8u8,  9u8,  9u8,
+   9u8,  9u8,  9u8,  9u8,  9u8,  9u8, 11u8, 11u8,
+  12u8, 12u8,  4u8,  9u8, 11u8,  6u8, 11u8,  6u8,
+   6u8,  6u8,  7u8,  7u8,  7u8,  7u8,  8u8,  8u8,
+   8u8,  8u8,  8u8,  8u8,  8u8,  8u8,  9u8,  9u8,
+   9u8,  9u8,  9u8,  9u8,  9u8,  9u8, 10u8, 10u8,
+  10u8, 10u8, 11u8, 11u8, 11u8, 11u8, 12u8, 12u8,
+  12u8, 12u8, 12u8, 12u8, 12u8, 12u8,  7u8
+]
+private const H263_TCOEF_LEVEL: Array<U8, 102> = [
+  1u8,  2u8,  3u8,  4u8, 5u8, 6u8, 7u8, 8u8,
+  9u8, 10u8, 11u8, 12u8, 1u8, 2u8, 3u8, 4u8,
+  5u8,  6u8,  1u8,  2u8, 3u8, 4u8, 1u8, 2u8,
+  3u8,  1u8,  2u8,  3u8, 1u8, 2u8, 3u8, 1u8,
+  2u8,  3u8,  1u8,  2u8, 1u8, 2u8, 1u8, 2u8,
+  1u8,  2u8,  1u8,  1u8, 1u8, 1u8, 1u8, 1u8,
+  1u8,  1u8,  1u8,  1u8, 1u8, 1u8, 1u8, 1u8,
+  1u8,  1u8,  1u8,  2u8, 3u8, 1u8, 2u8, 1u8,
+  1u8,  1u8,  1u8,  1u8, 1u8, 1u8, 1u8, 1u8,
+  1u8,  1u8,  1u8,  1u8, 1u8, 1u8, 1u8, 1u8,
+  1u8,  1u8,  1u8,  1u8, 1u8, 1u8, 1u8, 1u8,
+  1u8,  1u8,  1u8,  1u8, 1u8, 1u8, 1u8, 1u8,
+  1u8,  1u8,  1u8,  1u8, 1u8, 1u8
+]
+private const H263_TCOEF_RUN: Array<U8, 102> = [
+   0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+   0u8,  0u8,  0u8,  0u8,  1u8,  1u8,  1u8,  1u8,
+   1u8,  1u8,  2u8,  2u8,  2u8,  2u8,  3u8,  3u8,
+   3u8,  4u8,  4u8,  4u8,  5u8,  5u8,  5u8,  6u8,
+   6u8,  6u8,  7u8,  7u8,  8u8,  8u8,  9u8,  9u8,
+  10u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+  17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+  25u8, 26u8,  0u8,  0u8,  0u8,  1u8,  1u8,  2u8,
+   3u8,  4u8,  5u8,  6u8,  7u8,  8u8,  9u8, 10u8,
+  11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8,
+  19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8,
+  27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8,
+  35u8, 36u8, 37u8, 38u8, 39u8, 40u8
+]
+
+private const H263_DQUANT_TAB: Array<I32, 4> = [-1i32, -2i32, 1i32, 2i32]
+
+// ITU-T H.263 Table 16: 4MV chroma rounding table
+private const H263_CHROMA_ROUND16: Array<I32, 16> = [
+  0i32, 0i32, 0i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+  1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 2i32, 2i32
+]
+
+// ---- Persistent Sorenson Spark Decoder State -------------------------------
+
+data H263DecoderState(
+  val width: U32,
+  val height: U32,
+  val codedW: U32,
+  val codedH: U32,
+  val prevY: Buf<U8>,
+  val prevU: Buf<U8>,
+  val prevV: Buf<U8>,
+  val curY: Buf<U8>,
+  val curU: Buf<U8>,
+  val curV: Buf<U8>,
+  val hasRef: Bool,
+  val framesDecoded: U32
+)
+
+fun createH263DecoderState(): H263DecoderState =
+  H263DecoderState(
+    0u32, 0u32, 0u32, 0u32,
+    Buf<U8>(), Buf<U8>(), Buf<U8>(),
+    Buf<U8>(), Buf<U8>(), Buf<U8>(),
+    false, 0u32
+  )
+
+private fun h263AllocFillU8(n: U64, fill: U8): Buf<U8> {
+  var b = Buf<U8>.withCapacity(n)
+  for (i in 0u64 until n) { b.push(fill) }
+  b
+}
+
+private fun h263EnsurePlanes(st: &mut H263DecoderState, width: U32, height: U32) {
+  val mbW = (width + 15u32) / 16u32
+  val mbH = (height + 15u32) / 16u32
+  val cW = mbW * 16u32
+  val cH = mbH * 16u32
+  val ySz = cW.toU64() * cH.toU64()
+  val uvSz = (cW / 2u32).toU64() * (cH / 2u32).toU64()
+  if (st.codedW == cW && st.codedH == cH &&
+      st.prevY.len == ySz && st.curY.len == ySz &&
+      st.prevU.len == uvSz && st.curU.len == uvSz) {
+    if (st.width != width || st.height != height) {
+      st = st.copy(width = width, height = height)
+    }
+    return
+  }
+  st = H263DecoderState(
+    width, height, cW, cH,
+    h263AllocFillU8(ySz, 16u8),
+    h263AllocFillU8(uvSz, 128u8),
+    h263AllocFillU8(uvSz, 128u8),
+    h263AllocFillU8(ySz, 16u8),
+    h263AllocFillU8(uvSz, 128u8),
+    h263AllocFillU8(uvSz, 128u8),
+    false, st.framesDecoded
+  )
+}
+
+// ---- Fast Bounded MSB-First Bitstream Reader -------------------------------
+
+data H263Bits(
+  val bitPos: U64,
+  val bitEnd: U64
+)
+
+private fun h263PeekBits(src: &Bytes, bs: &H263Bits, n: U32): U32 {
+  if (n == 0u32 || bs.bitPos >= bs.bitEnd) { return 0u32 }
+  var acc = 0u32
+  var bp = bs.bitPos
+  for (i in 0u32 until n) {
+    acc = acc << 1u32
+    if (bp < bs.bitEnd) {
+      val byteIdx = bp >> 3u64
+      val bitIdx = 7u32 - (bp & 7u64).truncU32()
+      val bit = (src[byteIdx].toU32() >> bitIdx) & 1u32
+      acc = acc | bit
+      bp = bp + 1u64
+    }
+  }
+  acc
+}
+
+private fun h263SkipBits(bs: &mut H263Bits, n: U32) {
+  val next = bs.bitPos + n.toU64()
+  bs = H263Bits(if (next <= bs.bitEnd) { next } else { bs.bitEnd }, bs.bitEnd)
+}
+
+private fun h263ReadBits(src: &Bytes, bs: &mut H263Bits, n: U32): U32 {
+  val v = h263PeekBits(src, bs, n)
+  h263SkipBits(bs, n)
+  v
+}
+
+private fun h263ReadSBits(src: &Bytes, bs: &mut H263Bits, n: U32): I32 {
+  val u = h263ReadBits(src, bs, n)
+  signExtendU32(u, n)
+}
+
+// ---- H.263 VLC Decoders ----------------------------------------------------
+
+// Returns 0..8 (0..3=Intra cbpc, 4..7=IntraQ cbpc, 8=Stuffing) or -1 on error.
+private fun h263DecodeIntraMcbpc(src: &Bytes, bs: &mut H263Bits): I32 {
+  val peek = h263PeekBits(src, bs, 9u32)
+  for (i in 0u64 until 9u64) {
+    val len = H263_INTRA_MCBPC_BITS[i].toU32()
+    val shift = 9u32 - len
+    if ((peek >> shift) == H263_INTRA_MCBPC_CODE[i].toU32()) {
+      h263SkipBits(bs, len)
+      return i.truncU32().truncI32()
+    }
+  }
+  -1i32
+}
+
+// Returns 0..27 (see H263_INTER_MCBPC_CODE layout) or -1 on error.
+private fun h263DecodeInterMcbpc(src: &Bytes, bs: &mut H263Bits): I32 {
+  val peek = h263PeekBits(src, bs, 13u32)
+  for (i in 0u64 until 28u64) {
+    val len = H263_INTER_MCBPC_BITS[i].toU32()
+    if (len > 0u32) {
+      val shift = 13u32 - len
+      if ((peek >> shift) == H263_INTER_MCBPC_CODE[i].toU32()) {
+        h263SkipBits(bs, len)
+        return i.truncU32().truncI32()
+      }
+    }
+  }
+  -1i32
+}
+
+// Returns 0..15 (raw Table 13 intra CBPY) or -1 on error.
+private fun h263DecodeCbpy(src: &Bytes, bs: &mut H263Bits): I32 {
+  val peek = h263PeekBits(src, bs, 6u32)
+  for (i in 0u64 until 16u64) {
+    val len = H263_CBPY_BITS[i].toU32()
+    val shift = 6u32 - len
+    if ((peek >> shift) == H263_CBPY_CODE[i].toU32()) {
+      h263SkipBits(bs, len)
+      return i.truncU32().truncI32()
+    }
+  }
+  -1i32
+}
+
+// Returns signed MVD in [-32, 32] or 999 on error.
+private fun h263DecodeMvd(src: &Bytes, bs: &mut H263Bits): I32 {
+  val peek = h263PeekBits(src, bs, 12u32)
+  for (i in 0u64 until 33u64) {
+    val len = H263_MVD_BITS[i].toU32()
+    val shift = 12u32 - len
+    if ((peek >> shift) == H263_MVD_CODE[i].toU32()) {
+      h263SkipBits(bs, len)
+      val mag = i.truncU32().truncI32()
+      if (mag == 0i32) { return 0i32 }
+      val sign = h263ReadBits(src, bs, 1u32)
+      return if (sign != 0u32) { 0i32 - mag } else { mag }
+    }
+  }
+  999i32
+}
+
+// Returns 0..102 (102 = ESCAPE) or -1 on error.
+private fun h263DecodeTcoefVlc(src: &Bytes, bs: &mut H263Bits): I32 {
+  val peek = h263PeekBits(src, bs, 12u32)
+  for (i in 0u64 until 103u64) {
+    val len = H263_TCOEF_BITS[i].toU32()
+    val shift = 12u32 - len
+    if ((peek >> shift) == H263_TCOEF_CODE[i].toU32()) {
+      h263SkipBits(bs, len)
+      return i.truncU32().truncI32()
+    }
+  }
+  -1i32
+}
+
+// ---- H.263 Motion Vector Helpers & Half-Pel Motion Compensation ------------
+
+private fun h263Median3(a: I32, b: I32, c: I32): I32 {
+  if (a > b) {
+    if (b > c) { b } else if (a > c) { c } else { a }
+  } else {
+    if (a > c) { a } else if (b > c) { c } else { b }
+  }
+}
+
+private fun h263WrapMv(v: I32): I32 {
+  if (v < -32i32) { v + 64i32 }
+  else if (v >= 32i32) { v - 64i32 }
+  else { v }
+}
+
+// ITU-T H.263 Table 15 chroma MV rounding for 1MV (half-pel luma -> half-pel chroma).
+private fun h263ChromaMv1(mv: I32): I32 {
+  if (mv >= 0i32) {
+    val u = mv.truncU32()
+    ((u >> 1u32) | (u & 1u32)).truncI32()
+  } else {
+    val u = (0i32 - mv).truncU32()
+    0i32 - ((u >> 1u32) | (u & 1u32)).truncI32()
+  }
+}
+
+// ITU-T H.263 Table 16 chroma MV rounding for 4MV sum.
+private fun h263ChromaMv4(sum: I32): I32 {
+  if (sum >= 0i32) {
+    val u = sum.truncU32()
+    (((u >> 4u32) << 1u32).truncI32()) + H263_CHROMA_ROUND16[(u & 15u32).toU64()]
+  } else {
+    val u = (0i32 - sum).truncU32()
+    0i32 - ((((u >> 4u32) << 1u32).truncI32()) + H263_CHROMA_ROUND16[(u & 15u32).toU64()])
+  }
+}
+
+private fun h263SampleClamped(
+  plane: &Buf<U8>, stride: I32, maxX: I32, maxY: I32, x: I32, y: I32
+): I32 {
+  val cx = if (x < 0i32) { 0i32 } else if (x > maxX) { maxX } else { x }
+  val cy = if (y < 0i32) { 0i32 } else if (y > maxY) { maxY } else { y }
+  plane[(cy * stride + cx).truncU32().toU64()].toI32()
+}
+
+// Copies an 8x8 half-pel motion-compensated block from `refPlane` into `dstPlane`.
+private fun h263McBlock8x8(
+  dstPlane: &mut Buf<U8>,
+  refPlane: &Buf<U8>,
+  stride: I32,
+  planeW: I32,
+  planeH: I32,
+  dstX: I32,
+  dstY: I32,
+  mvX: I32,
+  mvY: I32
+) {
+  val dx = mvX >> 1u32
+  val fx = mvX & 1i32
+  val dy = mvY >> 1u32
+  val fy = mvY & 1i32
+  val maxX = planeW - 1i32
+  val maxY = planeH - 1i32
+
+  for (rowU in 0u32 until 8u32) {
+    val row = rowU.truncI32()
+    val sy = dstY + row + dy
+    val dRow = (dstY + row) * stride + dstX
+    for (colU in 0u32 until 8u32) {
+      val col = colU.truncI32()
+      val sx = dstX + col + dx
+      val p = if (fx == 0i32 && fy == 0i32) {
+        h263SampleClamped(refPlane, stride, maxX, maxY, sx, sy)
+      } else if (fx != 0i32 && fy == 0i32) {
+        val a = h263SampleClamped(refPlane, stride, maxX, maxY, sx, sy)
+        val b = h263SampleClamped(refPlane, stride, maxX, maxY, sx + 1i32, sy)
+        (a + b + 1i32) >> 1u32
+      } else if (fx == 0i32 && fy != 0i32) {
+        val a = h263SampleClamped(refPlane, stride, maxX, maxY, sx, sy)
+        val b = h263SampleClamped(refPlane, stride, maxX, maxY, sx, sy + 1i32)
+        (a + b + 1i32) >> 1u32
+      } else {
+        val a = h263SampleClamped(refPlane, stride, maxX, maxY, sx, sy)
+        val b = h263SampleClamped(refPlane, stride, maxX, maxY, sx + 1i32, sy)
+        val c = h263SampleClamped(refPlane, stride, maxX, maxY, sx, sy + 1i32)
+        val d = h263SampleClamped(refPlane, stride, maxX, maxY, sx + 1i32, sy + 1i32)
+        (a + b + c + d + 2i32) >> 2u32
+      }
+      dstPlane[(dRow + col).truncU32().toU64()] = clampU8I32(p)
+    }
+  }
+}
+
+// ---- Exact IEEE-1180 Chen-Wang 2D 8x8 Integer IDCT -------------------------
+
+private const IDCT_W1: I32 = 2841i32
+private const IDCT_W2: I32 = 2676i32
+private const IDCT_W3: I32 = 2408i32
+private const IDCT_W5: I32 = 1609i32
+private const IDCT_W6: I32 = 1108i32
+private const IDCT_W7: I32 = 565i32
+
+private fun h263IdctRow(blk: &mut Buf<I32>, off: U64) {
+  val b0 = blk[off]
+  val b1 = blk[off + 1u64]
+  val b2 = blk[off + 2u64]
+  val b3 = blk[off + 3u64]
+  val b4 = blk[off + 4u64]
+  val b5 = blk[off + 5u64]
+  val b6 = blk[off + 6u64]
+  val b7 = blk[off + 7u64]
+
+  if ((b1 | b2 | b3 | b4 | b5 | b6 | b7) == 0i32) {
+    val dc = b0 << 3u32
+    for (k in 0u64 until 8u64) { blk[off + k] = dc }
+    return
+  }
+
+  var x0 = (b0 << 11u32) + 128i32
+  var x1 = b4 << 11u32
+  var x2 = b6
+  var x3 = b2
+  var x4 = b1
+  var x5 = b7
+  var x6 = b5
+  var x7 = b3
+
+  // Stage 1
+  var x8 = IDCT_W7 * (x4 + x5)
+  x4 = x8 + (IDCT_W1 - IDCT_W7) * x4
+  x5 = x8 - (IDCT_W1 + IDCT_W7) * x5
+  x8 = IDCT_W3 * (x6 + x7)
+  x6 = x8 - (IDCT_W3 - IDCT_W5) * x6
+  x7 = x8 - (IDCT_W3 + IDCT_W5) * x7
+
+  // Stage 2
+  x8 = x0 + x1
+  x0 = x0 - x1
+  x1 = IDCT_W6 * (x3 + x2)
+  x2 = x1 - (IDCT_W2 + IDCT_W6) * x2
+  x3 = x1 + (IDCT_W2 - IDCT_W6) * x3
+  x1 = x4 + x6
+  x4 = x4 - x6
+  x6 = x5 + x7
+  x5 = x5 - x7
+
+  // Stage 3
+  x7 = x8 + x3
+  x8 = x8 - x3
+  x3 = x0 + x2
+  x0 = x0 - x2
+  x2 = (181i32 * (x4 + x5) + 128i32) >> 8u32
+  x4 = (181i32 * (x4 - x5) + 128i32) >> 8u32
+
+  // Stage 4
+  blk[off + 0u64] = (x7 + x1) >> 8u32
+  blk[off + 1u64] = (x3 + x2) >> 8u32
+  blk[off + 2u64] = (x0 + x4) >> 8u32
+  blk[off + 3u64] = (x8 + x6) >> 8u32
+  blk[off + 4u64] = (x8 - x6) >> 8u32
+  blk[off + 5u64] = (x0 - x4) >> 8u32
+  blk[off + 6u64] = (x3 - x2) >> 8u32
+  blk[off + 7u64] = (x7 - x1) >> 8u32
+}
+
+private fun h263IdctCol(blk: &mut Buf<I32>, col: U64) {
+  val b0 = blk[col + 0u64]
+  val b1 = blk[col + 8u64]
+  val b2 = blk[col + 16u64]
+  val b3 = blk[col + 24u64]
+  val b4 = blk[col + 32u64]
+  val b5 = blk[col + 40u64]
+  val b6 = blk[col + 48u64]
+  val b7 = blk[col + 56u64]
+
+  if ((b1 | b2 | b3 | b4 | b5 | b6 | b7) == 0i32) {
+    val dc = (b0 + 32i32) >> 6u32
+    for (r in 0u64 until 8u64) { blk[col + r * 8u64] = dc }
+    return
+  }
+
+  var x0 = (b0 << 8u32) + 8192i32
+  var x1 = b4 << 8u32
+  var x2 = b6
+  var x3 = b2
+  var x4 = b1
+  var x5 = b7
+  var x6 = b5
+  var x7 = b3
+
+  // Stage 1
+  var x8 = IDCT_W7 * (x4 + x5) + 4i32
+  x4 = (x8 + (IDCT_W1 - IDCT_W7) * x4) >> 3u32
+  x5 = (x8 - (IDCT_W1 + IDCT_W7) * x5) >> 3u32
+  x8 = IDCT_W3 * (x6 + x7) + 4i32
+  x6 = (x8 - (IDCT_W3 - IDCT_W5) * x6) >> 3u32
+  x7 = (x8 - (IDCT_W3 + IDCT_W5) * x7) >> 3u32
+
+  // Stage 2
+  x8 = x0 + x1
+  x0 = x0 - x1
+  x1 = IDCT_W6 * (x3 + x2) + 4i32
+  x2 = (x1 - (IDCT_W2 + IDCT_W6) * x2) >> 3u32
+  x3 = (x1 + (IDCT_W2 - IDCT_W6) * x3) >> 3u32
+  x1 = x4 + x6
+  x4 = x4 - x6
+  x6 = x5 + x7
+  x5 = x5 - x7
+
+  // Stage 3
+  x7 = x8 + x3
+  x8 = x8 - x3
+  x3 = x0 + x2
+  x0 = x0 - x2
+  x2 = (181i32 * (x4 + x5) + 128i32) >> 8u32
+  x4 = (181i32 * (x4 - x5) + 128i32) >> 8u32
+
+  // Stage 4
+  blk[col + 0u64]  = (x7 + x1) >> 14u32
+  blk[col + 8u64]  = (x3 + x2) >> 14u32
+  blk[col + 16u64] = (x0 + x4) >> 14u32
+  blk[col + 24u64] = (x8 + x6) >> 14u32
+  blk[col + 32u64] = (x8 - x6) >> 14u32
+  blk[col + 40u64] = (x0 - x4) >> 14u32
+  blk[col + 48u64] = (x3 - x2) >> 14u32
+  blk[col + 56u64] = (x7 - x1) >> 14u32
+}
+
+private fun h263Idct8x8(blk: &mut Buf<I32>) {
+  for (r in 0u64 until 8u64) { h263IdctRow(blk, r * 8u64) }
+  for (c in 0u64 until 8u64) { h263IdctCol(blk, c) }
+}
+
+// ---- H.263 Block Coefficient Decoder & Dequantizer -------------------------
+
+private fun h263DequantCoeff(level: I32, quant: I32): I32 {
+  val qAdd = if ((quant & 1i32) != 0i32) { quant } else { quant - 1i32 }
+  val raw = if (level > 0i32) {
+    level * 2i32 * quant + qAdd
+  } else if (level < 0i32) {
+    level * 2i32 * quant - qAdd
+  } else {
+    0i32
+  }
+  if (raw < -2048i32) { -2048i32 } else if (raw > 2047i32) { 2047i32 } else { raw }
+}
+
+// Decodes one 8x8 block's coefficients into `blk[0..63]` (cleared beforehand).
+// Returns `true` on success, `false` on bitstream error.
+private fun h263DecodeBlock(
+  src: &Bytes,
+  bs: &mut H263Bits,
+  blk: &mut Buf<I32>,
+  isIntra: Bool,
+  hasAc: Bool,
+  quant: I32,
+  sparkVersion: U32
+): Bool {
+  for (i in 0u64 until 64u64) { blk[i] = 0i32 }
+  var idx = 0i32
+  if (isIntra) {
+    var dc = h263ReadBits(src, bs, 8u32).truncI32()
+    if (dc == 255i32) { dc = 128i32 }
+    blk[0u64] = dc * 8i32
+    idx = 1i32
+  }
+  if (!hasAc) { return true }
+
+  var guard = 65u32
+  while (guard > 0u32 && bs.bitPos < bs.bitEnd) decreases (guard) {
+    guard = guard - 1u32
+    val code = h263DecodeTcoefVlc(src, bs)
+    if (code < 0i32) { return false }
+
+    var last = 0u32
+    var run = 0i32
+    var level = 0i32
+
+    if (code == 102i32) {
+      // ESCAPE
+      if (sparkVersion >= 1u32) {
+        // Sorenson Spark v1 extended escape (`ff_flv2_decode_ac_esc`)
+        val is11 = h263ReadBits(src, bs, 1u32)
+        last = h263ReadBits(src, bs, 1u32)
+        run = h263ReadBits(src, bs, 6u32).truncI32()
+        level = if (is11 != 0u32) {
+          h263ReadSBits(src, bs, 11u32)
+        } else {
+          h263ReadSBits(src, bs, 7u32)
+        }
+      } else {
+        // Standard H.263 / Spark v0 escape
+        last = h263ReadBits(src, bs, 1u32)
+        run = h263ReadBits(src, bs, 6u32).truncI32()
+        level = h263ReadSBits(src, bs, 8u32)
+      }
+    } else {
+      val ci = code.truncU32().toU64()
+      last = if (code >= 58i32) { 1u32 } else { 0u32 }
+      run = H263_TCOEF_RUN[ci].toI32()
+      val mag = H263_TCOEF_LEVEL[ci].toI32()
+      val sign = h263ReadBits(src, bs, 1u32)
+      level = if (sign != 0u32) { 0i32 - mag } else { mag }
+    }
+
+    idx = idx + run
+    if (idx < 0i32 || idx >= 64i32) { return false }
+    val pos = H263_ZIGZAG[idx.truncU32().toU64()].toU64()
+    blk[pos] = h263DequantCoeff(level, quant)
+    idx = idx + 1i32
+    if (last != 0u32) { break }
+  }
+  true
+}
+
+private fun h263PutBlock8x8(
+  dstPlane: &mut Buf<U8>,
+  blk: &Buf<I32>,
+  stride: I32,
+  dstX: I32,
+  dstY: I32
+) {
+  for (rU in 0u32 until 8u32) {
+    val r = rU.truncI32()
+    val dOff = (dstY + r) * stride + dstX
+    val sOff = rU.toU64() * 8u64
+    for (cU in 0u32 until 8u32) {
+      val c = cU.truncI32()
+      dstPlane[(dOff + c).truncU32().toU64()] = clampU8I32(blk[sOff + cU.toU64()])
+    }
+  }
+}
+
+private fun h263AddBlock8x8(
+  dstPlane: &mut Buf<U8>,
+  blk: &Buf<I32>,
+  stride: I32,
+  dstX: I32,
+  dstY: I32
+) {
+  for (rU in 0u32 until 8u32) {
+    val r = rU.truncI32()
+    val dOff = (dstY + r) * stride + dstX
+    val sOff = rU.toU64() * 8u64
+    for (cU in 0u32 until 8u32) {
+      val c = cU.truncI32()
+      val idx = (dOff + c).truncU32().toU64()
+      val v = dstPlane[idx].toI32() + blk[sOff + cU.toU64()]
+      dstPlane[idx] = clampU8I32(v)
+    }
+  }
+}
+
+// ---- Shared YUV420p -> Top-Down RGBA8 Converter (BT.601 Limited Range) -----
+
+fun yuv420pToRgba8(
+  yPlane: &Buf<U8>,
+  uPlane: &Buf<U8>,
+  vPlane: &Buf<U8>,
+  yStride: U32,
+  uvStride: U32,
+  width: U32,
+  height: U32,
+  frameRgba: &mut Buf<U8>
+) {
+  val wU = width.toU64()
+  val hU = height.toU64()
+  val need = wU * hU * 4u64
+  if (frameRgba.len != need) {
+    var fresh = Buf<U8>.withCapacity(need)
+    for (i in 0u64 until need) { fresh.push(0u8) }
+    frameRgba = fresh
+  }
+  val ysU = yStride.toU64()
+  val uvsU = uvStride.toU64()
+  for (y in 0u64 until hU) {
+    val yRow = y * ysU
+    val uvRow = (y >> 1u64) * uvsU
+    val dstRow = y * wU * 4u64
+    for (x in 0u64 until wU) {
+      val yy = yPlane[yRow + x].toI32()
+      val uu = uPlane[uvRow + (x >> 1u64)].toI32()
+      val vv = vPlane[uvRow + (x >> 1u64)].toI32()
+      val c = yy - 16i32
+      val d = uu - 128i32
+      val e = vv - 128i32
+      val r = (298i32 * c + 409i32 * e + 128i32) >> 8u32
+      val g = (298i32 * c - 100i32 * d - 208i32 * e + 128i32) >> 8u32
+      val b = (298i32 * c + 516i32 * d + 128i32) >> 8u32
+      val dp = dstRow + x * 4u64
+      frameRgba[dp]        = clampU8I32(r)
+      frameRgba[dp + 1u64] = clampU8I32(g)
+      frameRgba[dp + 2u64] = clampU8I32(b)
+      frameRgba[dp + 3u64] = 255u8
+    }
+  }
+}
+
+// ---- Main Sorenson Spark H.263 Frame Decoder -------------------------------
+
+// Decodes one Sorenson Spark (`H263VIDEOPACKET`, `codecId == 2`) frame from
+// `src[start .. start+len]` into `st` and writes top-down RGBA8 into `frameRgba`.
+fun decodeH263Frame(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  st: &mut H263DecoderState,
+  frameRgba: &mut Buf<U8>
+): ScreenVideoDecodeResult {
+  val fail = ScreenVideoDecodeResult(false, 0u32, 0u32, 16u32, 16u32, 0u32, 0u32, 0u32)
+  if (len < 6u64 || start >= src.len) { return fail }
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  if (start + 6u64 > end) { return fail }
+
+  var bs = H263Bits(start * 8u64, end * 8u64)
+
+  // 17-bit Picture Start Code (`00000000000000001`)
+  val psc = h263ReadBits(src, bs, 17u32)
+  if (psc != 1u32) { return fail }
+
+  // 5-bit Sorenson Spark Version (0 or 1)
+  val sparkVer = h263ReadBits(src, bs, 5u32)
+  if (sparkVer > 1u32) { return fail }
+
+  // 8-bit Temporal Reference
+  val _tr = h263ReadBits(src, bs, 8u32)
+
+  // 3-bit Picture Size code
+  val sizeCode = h263ReadBits(src, bs, 3u32)
+  var width = 0u32
+  var height = 0u32
+  if (sizeCode == 0u32) {
+    width = h263ReadBits(src, bs, 8u32)
+    height = h263ReadBits(src, bs, 8u32)
+  } else if (sizeCode == 1u32) {
+    width = h263ReadBits(src, bs, 16u32)
+    height = h263ReadBits(src, bs, 16u32)
+  } else if (sizeCode == 2u32) {
+    width = 352u32; height = 288u32
+  } else if (sizeCode == 3u32) {
+    width = 176u32; height = 144u32
+  } else if (sizeCode == 4u32) {
+    width = 128u32; height = 96u32
+  } else if (sizeCode == 5u32) {
+    width = 320u32; height = 240u32
+  } else if (sizeCode == 6u32) {
+    width = 160u32; height = 120u32
+  } else {
+    return fail
+  }
+
+  if (width == 0u32 || height == 0u32 || width > 4096u32 || height > 4096u32) {
+    return fail
+  }
+
+  // 2-bit Picture Type: 0=Intra, 1=Inter, 2=Disposable Inter
+  val ptype = h263ReadBits(src, bs, 2u32)
+  if (ptype > 2u32) { return fail }
+  val isIntraPic = ptype == 0u32
+  val isDisposable = ptype == 2u32
+
+  // 1-bit Deblocking Flag, 5-bit PQUANT (1..31)
+  val _deblock = h263ReadBits(src, bs, 1u32)
+  var quant = h263ReadBits(src, bs, 5u32).truncI32()
+  if (quant < 1i32) { quant = 1i32 }
+
+  // ExtraInformation skip loop
+  var extraGuard = 1024u32
+  while (extraGuard > 0u32 && bs.bitPos < bs.bitEnd && h263ReadBits(src, bs, 1u32) != 0u32) decreases (extraGuard) {
+    extraGuard = extraGuard - 1u32
+    val _ei = h263ReadBits(src, bs, 8u32)
+  }
+
+  h263EnsurePlanes(st, width, height)
+
+  val mbW = (st.codedW / 16u32).truncI32()
+  val mbH = (st.codedH / 16u32).truncI32()
+  val yStride = st.codedW.truncI32()
+  val uvStride = (st.codedW / 2u32).truncI32()
+  val uvH = (st.codedH / 2u32).truncI32()
+  val totalMbs = (mbW * mbH).truncU32()
+
+  // Motion vector cache per 8x8 luma block: stride = mbW * 2, rows = mbH * 2
+  val bW = (mbW * 2i32).truncU32().toU64()
+  val bH = (mbH * 2i32).truncU32().toU64()
+  val mvSlots = bW * bH
+  var mvXArr = Buf<I32>.withCapacity(mvSlots)
+  var mvYArr = Buf<I32>.withCapacity(mvSlots)
+  for (i in 0u64 until mvSlots) {
+    mvXArr.push(0i32)
+    mvYArr.push(0i32)
+  }
+
+  var blk = Buf<I32>.withCapacity(64u64)
+  for (i in 0u64 until 64u64) { blk.push(0i32) }
+
+  val refY = st.prevY.share()
+  val refU = st.prevU.share()
+  val refV = st.prevV.share()
+  val codedHI = st.codedH.truncI32()
+
+  var updatedBlocks = 0u32
+  var skippedBlocks = 0u32
+  var streamOk = true
+
+  for (mbYU in 0u32 until mbH.truncU32()) {
+    val mbY = mbYU.truncI32()
+    if (!streamOk) { break }
+    for (mbXU in 0u32 until mbW.truncU32()) {
+      val mbX = mbXU.truncI32()
+      if (bs.bitPos >= bs.bitEnd) { streamOk = false; break }
+
+      val bx0 = (mbX * 2i32).truncU32().toU64()
+      val by0 = (mbY * 2i32).truncU32().toU64()
+      val px = mbX * 16i32
+      val py = mbY * 16i32
+      val cx = mbX * 8i32
+      val cy = mbY * 8i32
+
+      var skipped = false
+      var mbType = 3i32 // 0=Inter, 1=InterQ, 2=Inter4V, 3=Intra, 4=IntraQ, 5=Inter4Q
+      var cbpc = 0i32
+
+      // Decode COD + MCBPC (with stuffing retry loop)
+      var stuffGuard = 64u32
+      var gotMb = false
+      while (stuffGuard > 0u32 && !gotMb && bs.bitPos < bs.bitEnd) decreases (stuffGuard) {
+        stuffGuard = stuffGuard - 1u32
+        if (isIntraPic) {
+          val m = h263DecodeIntraMcbpc(src, bs)
+          if (m < 0i32) { streamOk = false; break }
+          if (m == 8i32) {
+            // Stuffing -> retry
+          } else if (m < 4i32) {
+            mbType = 3i32; cbpc = m; gotMb = true
+          } else {
+            mbType = 4i32; cbpc = m - 4i32; gotMb = true
+          }
+        } else {
+          val cod = h263ReadBits(src, bs, 1u32)
+          if (cod != 0u32) {
+            skipped = true
+            gotMb = true
+          } else {
+            val m = h263DecodeInterMcbpc(src, bs)
+            if (m < 0i32) { streamOk = false; break }
+            if (m == 20i32) {
+              // Stuffing -> retry
+            } else if (m < 4i32) {
+              mbType = 0i32; cbpc = m; gotMb = true
+            } else if (m < 8i32) {
+              mbType = 3i32; cbpc = m - 4i32; gotMb = true
+            } else if (m < 12i32) {
+              mbType = 1i32; cbpc = m - 8i32; gotMb = true
+            } else if (m < 16i32) {
+              mbType = 4i32; cbpc = m - 12i32; gotMb = true
+            } else if (m < 20i32) {
+              mbType = 2i32; cbpc = m - 16i32; gotMb = true
+            } else if (m >= 24i32) {
+              mbType = 5i32; cbpc = m - 24i32; gotMb = true
+            } else {
+              streamOk = false; break
+            }
+          }
+        }
+      }
+
+      if (!streamOk || !gotMb) { streamOk = false; break }
+
+      if (skipped) {
+        // Copy 16x16 Y and 8x8 U, V directly from reference plane
+        for (rU in 0u32 until 16u32) {
+          val r = rU.truncI32()
+          val rowOff = ((py + r) * yStride + px).truncU32().toU64()
+          for (c in 0u64 until 16u64) {
+            st.curY[rowOff + c] = st.prevY[rowOff + c]
+          }
+        }
+        for (rU in 0u32 until 8u32) {
+          val r = rU.truncI32()
+          val rowOff = ((cy + r) * uvStride + cx).truncU32().toU64()
+          for (c in 0u64 until 8u64) {
+            st.curU[rowOff + c] = st.prevU[rowOff + c]
+            st.curV[rowOff + c] = st.prevV[rowOff + c]
+          }
+        }
+        // Zero all 4 block MVs
+        mvXArr[by0 * bW + bx0] = 0i32; mvYArr[by0 * bW + bx0] = 0i32
+        mvXArr[by0 * bW + bx0 + 1u64] = 0i32; mvYArr[by0 * bW + bx0 + 1u64] = 0i32
+        mvXArr[(by0 + 1u64) * bW + bx0] = 0i32; mvYArr[(by0 + 1u64) * bW + bx0] = 0i32
+        mvXArr[(by0 + 1u64) * bW + bx0 + 1u64] = 0i32; mvYArr[(by0 + 1u64) * bW + bx0 + 1u64] = 0i32
+        skippedBlocks = skippedBlocks + 1u32
+      } else {
+        val isIntraMb = (mbType == 3i32 || mbType == 4i32)
+        val hasDquant = (mbType == 1i32 || mbType == 4i32 || mbType == 5i32)
+        val is4V = (mbType == 2i32 || mbType == 5i32)
+
+        val rawCbpy = h263DecodeCbpy(src, bs)
+        if (rawCbpy < 0i32) { streamOk = false; break }
+        val cbpy = if (isIntraMb) { rawCbpy } else { 15i32 - rawCbpy }
+        val cbp = (cbpy << 2u32) | cbpc // bit5=Y0, bit4=Y1, bit3=Y2, bit2=Y3, bit1=U, bit0=V
+
+        if (hasDquant) {
+          val dq = h263ReadBits(src, bs, 2u32).toU64()
+          quant = quant + H263_DQUANT_TAB[dq]
+          if (quant < 1i32) { quant = 1i32 }
+          if (quant > 31i32) { quant = 31i32 }
+        }
+
+        if (isIntraMb) {
+          // Zero block MVs for intra macroblocks
+          mvXArr[by0 * bW + bx0] = 0i32; mvYArr[by0 * bW + bx0] = 0i32
+          mvXArr[by0 * bW + bx0 + 1u64] = 0i32; mvYArr[by0 * bW + bx0 + 1u64] = 0i32
+          mvXArr[(by0 + 1u64) * bW + bx0] = 0i32; mvYArr[(by0 + 1u64) * bW + bx0] = 0i32
+          mvXArr[(by0 + 1u64) * bW + bx0 + 1u64] = 0i32; mvYArr[(by0 + 1u64) * bW + bx0 + 1u64] = 0i32
+
+          // Decode 4 luma + 2 chroma Intra blocks
+          for (bU in 0u32 until 6u32) {
+            val b = bU.truncI32()
+            val hasAc = ((cbp >> (5u32 - bU)) & 1i32) != 0i32
+            if (!h263DecodeBlock(src, bs, blk, true, hasAc, quant, sparkVer)) {
+              streamOk = false; break
+            }
+            h263Idct8x8(blk)
+            if (b == 0i32) { h263PutBlock8x8(st.curY, blk, yStride, px, py) }
+            else if (b == 1i32) { h263PutBlock8x8(st.curY, blk, yStride, px + 8i32, py) }
+            else if (b == 2i32) { h263PutBlock8x8(st.curY, blk, yStride, px, py + 8i32) }
+            else if (b == 3i32) { h263PutBlock8x8(st.curY, blk, yStride, px + 8i32, py + 8i32) }
+            else if (b == 4i32) { h263PutBlock8x8(st.curU, blk, uvStride, cx, cy) }
+            else { h263PutBlock8x8(st.curV, blk, uvStride, cx, cy) }
+          }
+        } else {
+          // Inter macroblock: decode 1 MV or 4 MVs
+          var mv0x = 0i32; var mv0y = 0i32
+          var mv1x = 0i32; var mv1y = 0i32
+          var mv2x = 0i32; var mv2y = 0i32
+          var mv3x = 0i32; var mv3y = 0i32
+          var cmvX = 0i32; var cmvY = 0i32
+
+          if (!is4V) {
+            val lX = if (mbX > 0i32) { mvXArr[by0 * bW + bx0 - 1u64] } else { 0i32 }
+            val lY = if (mbX > 0i32) { mvYArr[by0 * bW + bx0 - 1u64] } else { 0i32 }
+            val tX = if (mbY > 0i32) { mvXArr[(by0 - 1u64) * bW + bx0] } else { lX }
+            val tY = if (mbY > 0i32) { mvYArr[(by0 - 1u64) * bW + bx0] } else { lY }
+            val trX = if (mbY > 0i32) {
+              if (mbX + 1i32 < mbW) { mvXArr[(by0 - 1u64) * bW + bx0 + 2u64] } else { 0i32 }
+            } else { lX }
+            val trY = if (mbY > 0i32) {
+              if (mbX + 1i32 < mbW) { mvYArr[(by0 - 1u64) * bW + bx0 + 2u64] } else { 0i32 }
+            } else { lY }
+            val predX = h263Median3(lX, tX, trX)
+            val predY = h263Median3(lY, tY, trY)
+            val dX = h263DecodeMvd(src, bs)
+            val dY = h263DecodeMvd(src, bs)
+            if (dX == 999i32 || dY == 999i32) { streamOk = false; break }
+            val fx = h263WrapMv(predX + dX)
+            val fy = h263WrapMv(predY + dY)
+            mv0x = fx; mv0y = fy
+            mv1x = fx; mv1y = fy
+            mv2x = fx; mv2y = fy
+            mv3x = fx; mv3y = fy
+            cmvX = h263ChromaMv1(fx)
+            cmvY = h263ChromaMv1(fy)
+            mvXArr[by0 * bW + bx0] = fx; mvYArr[by0 * bW + bx0] = fy
+            mvXArr[by0 * bW + bx0 + 1u64] = fx; mvYArr[by0 * bW + bx0 + 1u64] = fy
+            mvXArr[(by0 + 1u64) * bW + bx0] = fx; mvYArr[(by0 + 1u64) * bW + bx0] = fy
+            mvXArr[(by0 + 1u64) * bW + bx0 + 1u64] = fx; mvYArr[(by0 + 1u64) * bW + bx0 + 1u64] = fy
+          } else {
+            // Inter4V: decode 4 separate 8x8 luma motion vectors with exact H.263 block neighbors
+            for (biU in 0u32 until 4u32) {
+              val bi = biU.truncI32()
+              val subX = bx0 + (biU & 1u32).toU64()
+              val subY = by0 + ((biU >> 1u32) & 1u32).toU64()
+              val lX = if (subX > 0u64) { mvXArr[subY * bW + subX - 1u64] } else { 0i32 }
+              val lY = if (subX > 0u64) { mvYArr[subY * bW + subX - 1u64] } else { 0i32 }
+              val tX = if (subY > 0u64) { mvXArr[(subY - 1u64) * bW + subX] } else { lX }
+              val tY = if (subY > 0u64) { mvYArr[(subY - 1u64) * bW + subX] } else { lY }
+              val trX = if (subY > 0u64) {
+                if (bi == 0i32) {
+                  mvXArr[(subY - 1u64) * bW + subX + 1u64]
+                } else if (bi == 1i32) {
+                  if (mbX + 1i32 < mbW) { mvXArr[(subY - 1u64) * bW + subX + 1u64] } else { 0i32 }
+                } else if (bi == 2i32) {
+                  mvXArr[(subY - 1u64) * bW + subX + 1u64]
+                } else {
+                  mvXArr[(subY - 1u64) * bW + subX - 1u64] // block 3 uses top-left (block 0)
+                }
+              } else { lX }
+              val trY = if (subY > 0u64) {
+                if (bi == 0i32) {
+                  mvYArr[(subY - 1u64) * bW + subX + 1u64]
+                } else if (bi == 1i32) {
+                  if (mbX + 1i32 < mbW) { mvYArr[(subY - 1u64) * bW + subX + 1u64] } else { 0i32 }
+                } else if (bi == 2i32) {
+                  mvYArr[(subY - 1u64) * bW + subX + 1u64]
+                } else {
+                  mvYArr[(subY - 1u64) * bW + subX - 1u64]
+                }
+              } else { lY }
+              val predX = h263Median3(lX, tX, trX)
+              val predY = h263Median3(lY, tY, trY)
+              val dX = h263DecodeMvd(src, bs)
+              val dY = h263DecodeMvd(src, bs)
+              if (dX == 999i32 || dY == 999i32) { streamOk = false; break }
+              val fx = h263WrapMv(predX + dX)
+              val fy = h263WrapMv(predY + dY)
+              mvXArr[subY * bW + subX] = fx
+              mvYArr[subY * bW + subX] = fy
+              if (bi == 0i32) { mv0x = fx; mv0y = fy }
+              else if (bi == 1i32) { mv1x = fx; mv1y = fy }
+              else if (bi == 2i32) { mv2x = fx; mv2y = fy }
+              else { mv3x = fx; mv3y = fy }
+            }
+            if (!streamOk) { break }
+            cmvX = h263ChromaMv4(mv0x + mv1x + mv2x + mv3x)
+            cmvY = h263ChromaMv4(mv0y + mv1y + mv2y + mv3y)
+          }
+
+          // Motion-compensate 4 luma + 2 chroma blocks from `refY/U/V`
+          h263McBlock8x8(st.curY, refY, yStride, yStride, codedHI, px, py, mv0x, mv0y)
+          h263McBlock8x8(st.curY, refY, yStride, yStride, codedHI, px + 8i32, py, mv1x, mv1y)
+          h263McBlock8x8(st.curY, refY, yStride, yStride, codedHI, px, py + 8i32, mv2x, mv2y)
+          h263McBlock8x8(st.curY, refY, yStride, yStride, codedHI, px + 8i32, py + 8i32, mv3x, mv3y)
+          h263McBlock8x8(st.curU, refU, uvStride, uvStride, uvH, cx, cy, cmvX, cmvY)
+          h263McBlock8x8(st.curV, refV, uvStride, uvStride, uvH, cx, cy, cmvX, cmvY)
+
+          // Add coded DCT residuals for blocks with CBP bit set
+          for (bU in 0u32 until 6u32) {
+            val b = bU.truncI32()
+            val hasCoeff = ((cbp >> (5u32 - bU)) & 1i32) != 0i32
+            if (hasCoeff) {
+              if (!h263DecodeBlock(src, bs, blk, false, true, quant, sparkVer)) {
+                streamOk = false; break
+              }
+              h263Idct8x8(blk)
+              if (b == 0i32) { h263AddBlock8x8(st.curY, blk, yStride, px, py) }
+              else if (b == 1i32) { h263AddBlock8x8(st.curY, blk, yStride, px + 8i32, py) }
+              else if (b == 2i32) { h263AddBlock8x8(st.curY, blk, yStride, px, py + 8i32) }
+              else if (b == 3i32) { h263AddBlock8x8(st.curY, blk, yStride, px + 8i32, py + 8i32) }
+              else if (b == 4i32) { h263AddBlock8x8(st.curU, blk, uvStride, cx, cy) }
+              else { h263AddBlock8x8(st.curV, blk, uvStride, cx, cy) }
+            }
+          }
+        }
+        updatedBlocks = updatedBlocks + 1u32
+      }
+    }
+  }
+
+  // Convert decoded YUV420p (`curY/U/V`) -> top-down RGBA8 (`frameRgba`)
+  yuv420pToRgba8(st.curY, st.curU, st.curV, st.codedW, st.codedW / 2u32, width, height, frameRgba)
+
+  // Commit `cur -> prev` unless this was a disposable interframe (`ptype == 2`)
+  if (!isDisposable) {
+    for (i in 0u64 until st.curY.len) { st.prevY[i] = st.curY[i] }
+    for (i in 0u64 until st.curU.len) { st.prevU[i] = st.curU[i] }
+    for (i in 0u64 until st.curV.len) { st.prevV[i] = st.curV[i] }
+    st = st.copy(hasRef = true, framesDecoded = st.framesDecoded + 1u32)
+  } else {
+    st = st.copy(framesDecoded = st.framesDecoded + 1u32)
+  }
+
+  ScreenVideoDecodeResult(streamOk, width, height, 16u32, 16u32, totalMbs, updatedBlocks, skippedBlocks)
+}

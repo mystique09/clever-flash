@@ -4,20 +4,24 @@ import self.core.*
 import self.swf.*
 
 // ============================================================================
-// Pure-CleverLang SWF Video Tags & Screen Video v1 (`codecId == 3`) Decoder
+// Pure-CleverLang Embedded SWF/FLV Video Decoders & FLV Container Demuxer
 // Zero unsafe, zero extern, caps = [].
 //
-// Implements Adobe SWF v19 Specification video structures & codec:
+// Complete SWF v19 / FLV Video Codec Suite:
 // - `DefineVideoStream` (tag 60) & `VideoFrame` (tag 61) tag parsers
-// - All SWF Video Codec ID constants (H.263, Screen v1, VP6, VP6A, Screen v2, AVC)
-// - Full Screen Video v1 (`SCREENVIDEOPACKET`) decoder:
-//     * Reads UB[4] blockWidth, UB[12] imageWidth, UB[4] blockHeight, UB[12] imageHeight
-//     * Decodes big-endian UI16 `DataSize` per tile (left-to-right, bottom-to-top)
-//     * Skips `DataSize == 0` unchanged tiles cleanly (delta interframe updates!)
-//     * Inflates zlib BGR24 tiles via `inflateZlibRange` into persistent top-down
-//       RGBA8 framebuffer (`Buf<U8>`)
-// - Matching Screen Video v1 encoder (`encodeScreenVideoFrame`) with delta tile
-//   skipping for self-tests and embedded SWF video generation
+// - Sorenson Spark H.263 (`VIDEO_CODEC_H263 = 2`, via `src/media/h263.clvr`)
+// - Screen Video v1 (`VIDEO_CODEC_SCREEN = 3`): zlib BGR24 tile + delta skips
+// - On2 VP6 (`VIDEO_CODEC_VP6 = 4`) & VP6-Alpha (`VIDEO_CODEC_VP6A = 5`,
+//   via `src/media/vp6.clvr`)
+// - Screen Video v2 (`VIDEO_CODEC_SCREEN2 = 6`): 128-color palette + 15/7-bit
+//   hybrid & 24-bit BGR zlib tiles + diff-row sub-block updates
+// - H.264 / AVC (`VIDEO_CODEC_AVC = 7`): `AVCDecoderConfigurationRecord`
+//   (SPS/PPS), Annex-B & AVCC length-prefixed NALUs, EBSP->RBSP unescaping,
+//   Baseline Profile CAVLC I/P slice decoding (I_16x16, I_4x4, I_PCM, P_Skip,
+//   P_L0_16x16/16x8/8x16, 4x4 Hadamard & integer IDCT, YUV420p -> RGBA8)
+// - FLV Container Demuxer (`"FLV\x01"` header + Tag 8 Audio / Tag 9 Video /
+//   Tag 18 ScriptData extraction & `decodeFlvVideoTag` for `NetStream`)
+// - Unified `VideoDecoderState` + `decodeSwfVideoPacket` / `decodeSwfVideoFrameAny`
 // ============================================================================
 
 // ---- SWF Video Codec ID Constants ------------------------------------------
@@ -28,6 +32,11 @@ const VIDEO_CODEC_VP6: U8     = 4u8
 const VIDEO_CODEC_VP6A: U8    = 5u8
 const VIDEO_CODEC_SCREEN2: U8 = 6u8
 const VIDEO_CODEC_AVC: U8     = 7u8
+
+// FLV Tag Types
+const FLV_TAG_AUDIO: U8       = 8u8
+const FLV_TAG_VIDEO: U8       = 9u8
+const FLV_TAG_SCRIPT: U8      = 18u8
 
 // ---- SWF Video Tag Data Structures -----------------------------------------
 
@@ -58,6 +67,15 @@ data ScreenVideoDecodeResult(
   val updatedBlocks: U32,
   val skippedBlocks: U32
 )
+
+// Returns `true` for every SWF/FLV video codec decoded by CleverFlash (`2..7`).
+fun isSupportedSwfVideoCodec(codecId: U8): Bool =
+  codecId == VIDEO_CODEC_H263 ||
+  codecId == VIDEO_CODEC_SCREEN ||
+  codecId == VIDEO_CODEC_VP6 ||
+  codecId == VIDEO_CODEC_VP6A ||
+  codecId == VIDEO_CODEC_SCREEN2 ||
+  codecId == VIDEO_CODEC_AVC
 
 // ---- SWF Video Tag Parsers -------------------------------------------------
 
@@ -208,6 +226,2288 @@ fun decodeScreenVideoFrame(
   }
 
   ScreenVideoDecodeResult(true, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+}
+
+// ---- Pure-CleverLang Screen Video v2 Decoder (`codecId == 6`) --------------
+
+data ScreenVideo2State(
+  val hasPalette: Bool,
+  val paletteBgr: Buf<U8> // 128 * 3 = 384 bytes (BGR24)
+)
+
+fun createScreenVideo2State(): ScreenVideo2State {
+  var pal = Buf<U8>.withCapacity(384u64)
+  for (i in 0u64 until 384u64) { pal.push(0u8) }
+  ScreenVideo2State(false, pal)
+}
+
+// Decodes one Screen Video v2 (`SCREENV2VIDEOPACKET`, `codecId == 6`) packet
+// into persistent `frameRgba`, updating the 128-color palette when signalled.
+fun decodeScreenVideo2Frame(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  st: &mut ScreenVideo2State,
+  frameRgba: &mut Buf<U8>
+): ScreenVideoDecodeResult {
+  val fail = ScreenVideoDecodeResult(false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+  if (len < 5u64 || start >= src.len) { return fail }
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  if (start + 5u64 > end) { return fail }
+
+  var br = bitReaderAt(start)
+  val bwCode = brReadUB(src, br, 4u32)
+  val imgW = brReadUB(src, br, 12u32)
+  val bhCode = brReadUB(src, br, 4u32)
+  val imgH = brReadUB(src, br, 12u32)
+  val blockW = (bwCode + 1u32) * 16u32
+  val blockH = (bhCode + 1u32) * 16u32
+  if (imgW == 0u32 || imgH == 0u32 || imgW > 4096u32 || imgH > 4096u32) {
+    return fail
+  }
+
+  val v2Flags = src[start + 4u64]
+  val hasPaletteInfo = (v2Flags & 0x01u8) != 0u8
+  var pos = start + 5u64
+
+  // Optional 128-color palette IMAGEBLOCKV2
+  if (hasPaletteInfo) {
+    if (pos + 2u64 > end) { return fail }
+    val palSize = (src[pos].toU64() << 8u64) | src[pos + 1u64].toU64()
+    pos = pos + 2u64
+    if (palSize > 0u64) {
+      if (pos + palSize > end) { return fail }
+      if (palSize > 1u64) {
+        val _palFmt = src[pos]
+        val palOpt = inflateZlibRange(src, pos + 1u64, pos + palSize, 384u64)
+        if (palOpt != null) {
+          val palRaw = palOpt
+          val copyLen = if (palRaw.len < 384u64) { palRaw.len } else { 384u64 }
+          for (pi in 0u64 until copyLen) { st.paletteBgr[pi] = palRaw[pi] }
+          st = st.copy(hasPalette = true)
+        }
+      }
+      pos = pos + palSize
+    }
+  }
+
+  ensureRgbaFrameBuf(frameRgba, imgW, imgH)
+
+  val cols = (imgW + blockW - 1u32) / blockW
+  val rows = (imgH + blockH - 1u32) / blockH
+  val totalBlocks = cols * rows
+  val imgWu = imgW.toU64()
+  val imgHu = imgH.toU64()
+  val bwU = blockW.toU64()
+  val bhU = blockH.toU64()
+
+  var updated = 0u32
+  var skipped = 0u32
+
+  for (row in 0u64 until rows.toU64()) {
+    val bottomY0 = row * bhU
+    val tileH = if (bottomY0 + bhU <= imgHu) { bhU } else { imgHu - bottomY0 }
+    for (col in 0u64 until cols.toU64()) {
+      if (pos + 2u64 > end) {
+        return ScreenVideoDecodeResult(false, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+      }
+      val dataSize = (src[pos].toU64() << 8u64) | src[pos + 1u64].toU64()
+      pos = pos + 2u64
+
+      if (dataSize == 0u64) {
+        skipped = skipped + 1u32
+      } else {
+        if (pos + dataSize > end) {
+          return ScreenVideoDecodeResult(false, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+        }
+        val blockEnd = pos + dataSize
+        val tileFmt = src[pos]
+        pos = pos + 1u64
+        val colorDepth = (tileFmt >> 3u8) & 0x03u8
+        val hasDiffBlocks = (tileFmt & 0x04u8) != 0u8
+        val hasZlibPrimePrev = (tileFmt & 0x01u8) != 0u8
+
+        var startRow = 0u64
+        var subH = tileH
+        if (hasDiffBlocks && pos + 2u64 <= blockEnd) {
+          startRow = src[pos].toU64()
+          val dh = src[pos + 1u64].toU64()
+          pos = pos + 2u64
+          if (startRow < tileH && dh > 0u64) {
+            subH = if (startRow + dh <= tileH) { dh } else { tileH - startRow }
+          }
+        }
+        if (hasZlibPrimePrev && pos + 2u64 <= blockEnd) {
+          // Optional prime-block coordinate reference (col, row)
+          pos = pos + 2u64
+        }
+
+        val x0 = col * bwU
+        val tileW = if (x0 + bwU <= imgWu) { bwU } else { imgWu - x0 }
+        val expected = tileW * subH * 3u64
+        val rawOpt = if (pos < blockEnd) {
+          inflateZlibRange(src, pos, blockEnd, expected)
+        } else {
+          null
+        }
+        pos = blockEnd
+
+        if (rawOpt != null) {
+          val raw = rawOpt
+          if (colorDepth == 0u8) {
+            // 24-bit BGR scanlines (bottom-up)
+            if (raw.len >= tileW * subH * 3u64) {
+              for (ty in 0u64 until subH) {
+                val dstY = (imgHu - 1u64) - (bottomY0 + startRow + ty)
+                val srcRowOff = ty * tileW * 3u64
+                val dstRowOff = (dstY * imgWu + x0) * 4u64
+                for (tx in 0u64 until tileW) {
+                  val sp = srcRowOff + tx * 3u64
+                  val dp = dstRowOff + tx * 4u64
+                  frameRgba[dp]        = raw[sp + 2u64]
+                  frameRgba[dp + 1u64] = raw[sp + 1u64]
+                  frameRgba[dp + 2u64] = raw[sp]
+                  frameRgba[dp + 3u64] = 255u8
+                }
+              }
+            }
+          } else if (colorDepth == 2u8) {
+            // 15/7-bit hybrid palette + RGB555 stream (MSB=0 -> 7-bit palette index, MSB=1 -> 15-bit RGB555)
+            var rp = 0u64
+            for (ty in 0u64 until subH) {
+              val dstY = (imgHu - 1u64) - (bottomY0 + startRow + ty)
+              val dstRowOff = (dstY * imgWu + x0) * 4u64
+              for (tx in 0u64 until tileW) {
+                if (rp >= raw.len) { break }
+                val b0 = raw[rp]
+                rp = rp + 1u64
+                val dp = dstRowOff + tx * 4u64
+                if ((b0 & 0x80u8) == 0u8) {
+                  val pi = (b0 & 0x7Fu8).toU64() * 3u64
+                  frameRgba[dp]        = st.paletteBgr[pi + 2u64]
+                  frameRgba[dp + 1u64] = st.paletteBgr[pi + 1u64]
+                  frameRgba[dp + 2u64] = st.paletteBgr[pi]
+                  frameRgba[dp + 3u64] = 255u8
+                } else if (rp < raw.len) {
+                  val b1 = raw[rp]
+                  rp = rp + 1u64
+                  val pix = ((b0 & 0x7Fu8).toU32() << 8u32) | b1.toU32()
+                  val r5 = (pix >> 10u32) & 31u32
+                  val g5 = (pix >> 5u32) & 31u32
+                  val b5 = pix & 31u32
+                  frameRgba[dp]        = ((r5 << 3u32) | (r5 >> 2u32)).truncU8()
+                  frameRgba[dp + 1u64] = ((g5 << 3u32) | (g5 >> 2u32)).truncU8()
+                  frameRgba[dp + 2u64] = ((b5 << 3u32) | (b5 >> 2u32)).truncU8()
+                  frameRgba[dp + 3u64] = 255u8
+                }
+              }
+            }
+          }
+          updated = updated + 1u32
+        }
+      }
+    }
+  }
+
+  ScreenVideoDecodeResult(true, imgW, imgH, blockW, blockH, totalBlocks, updated, skipped)
+}
+
+// ---- Pure-CleverLang H.264 / AVC Baseline Decoder (`codecId == 7`) ---------
+
+// ITU-T H.264 4x4 zigzag scan (row-major offsets 0..15)
+private const AVC_ZIGZAG_4X4: Array<U8, 16> = [
+  0u8,  1u8,  4u8,  8u8,  5u8,  2u8,  3u8,  6u8,
+  9u8, 12u8, 13u8, 10u8,  7u8, 11u8, 14u8, 15u8
+]
+
+// H.264 block index 0..15 -> (x, y) in 4x4 units inside a 16x16 macroblock
+private const AVC_BLK_X: Array<U8, 16> = [
+  0u8, 1u8, 0u8, 1u8, 2u8, 3u8, 2u8, 3u8,
+  0u8, 1u8, 0u8, 1u8, 2u8, 3u8, 2u8, 3u8
+]
+private const AVC_BLK_Y: Array<U8, 16> = [
+  0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8,
+  2u8, 2u8, 3u8, 3u8, 2u8, 2u8, 3u8, 3u8
+]
+
+// ITU-T H.264 Table 9-4: me(v) coded_block_pattern (4:2:0)
+private const AVC_CBP_INTRA: Array<U8, 48> = [
+  47u8, 31u8, 15u8,  0u8, 23u8, 27u8, 29u8, 30u8,
+   7u8, 11u8, 13u8, 14u8, 39u8, 43u8, 45u8, 46u8,
+  16u8,  3u8,  5u8, 10u8, 12u8, 19u8, 21u8, 26u8,
+  28u8, 35u8, 37u8, 42u8, 44u8,  1u8,  2u8,  4u8,
+   8u8, 17u8, 18u8, 20u8, 24u8,  6u8,  9u8, 22u8,
+  25u8, 32u8, 33u8, 34u8, 36u8, 40u8, 38u8, 41u8
+]
+private const AVC_CBP_INTER: Array<U8, 48> = [
+   0u8, 16u8,  1u8,  2u8,  4u8,  8u8, 32u8,  3u8,
+   5u8, 10u8, 12u8, 15u8, 47u8,  7u8, 11u8, 13u8,
+  14u8,  6u8,  9u8, 31u8, 35u8, 37u8, 42u8, 44u8,
+  33u8, 34u8, 36u8, 40u8, 39u8, 43u8, 45u8, 46u8,
+  17u8, 18u8, 20u8, 24u8, 19u8, 21u8, 26u8, 28u8,
+  23u8, 27u8, 29u8, 30u8, 22u8, 25u8, 38u8, 41u8
+]
+
+// ITU-T H.264 Table 8-15: Chroma QP mapping (`0..51`)
+private const AVC_CHROMA_QP: Array<I32, 52> = [
+   0i32,  1i32,  2i32,  3i32,  4i32,  5i32,  6i32,  7i32,  8i32,  9i32,
+  10i32, 11i32, 12i32, 13i32, 14i32, 15i32, 16i32, 17i32, 18i32, 19i32,
+  20i32, 21i32, 22i32, 23i32, 24i32, 25i32, 26i32, 27i32, 28i32, 29i32,
+  29i32, 30i32, 31i32, 32i32, 32i32, 33i32, 34i32, 34i32, 35i32, 35i32,
+  36i32, 36i32, 37i32, 37i32, 37i32, 38i32, 38i32, 38i32, 39i32, 39i32,
+  39i32, 39i32
+]
+
+// ITU-T H.264 4x4 dequantization matrix: [qp%6][3] -> (pos0/2/8/10, pos5/7/13/15, other)
+private const AVC_DEQUANT_V: Array<I32, 18> = [
+  10i32, 16i32, 13i32,
+  11i32, 18i32, 14i32,
+  13i32, 20i32, 16i32,
+  14i32, 23i32, 18i32,
+  16i32, 25i32, 20i32,
+  18i32, 29i32, 23i32
+]
+
+// CAVLC Chroma DC (2x2) coeff_token (`[totalCoeff*4 + trailingOnes]`, 20 entries)
+private const AVC_CHROMA_DC_CT_LEN: Array<U8, 20> = [
+  2u8, 0u8, 0u8, 0u8,  6u8, 1u8, 0u8, 0u8,  6u8, 6u8, 3u8, 0u8,
+  6u8, 7u8, 7u8, 6u8,  6u8, 8u8, 8u8, 7u8
+]
+private const AVC_CHROMA_DC_CT_BITS: Array<U8, 20> = [
+  1u8, 0u8, 0u8, 0u8,  7u8, 1u8, 0u8, 0u8,  4u8, 6u8, 1u8, 0u8,
+  3u8, 3u8, 2u8, 5u8,  2u8, 3u8, 2u8, 0u8
+]
+
+// CAVLC Luma / Chroma AC coeff_token (`[tab:4][totalCoeff*4 + trailingOnes]`, 272 entries)
+private const AVC_CT_LEN: Array<U8, 272> = [
+  // tab 0 (0 <= nC < 2)
+   1u8, 0u8, 0u8, 0u8,   6u8, 2u8, 0u8, 0u8,   8u8, 6u8, 3u8, 0u8,   9u8, 8u8, 7u8, 5u8,
+  10u8, 9u8, 8u8, 6u8,  11u8,10u8, 9u8, 7u8,  13u8,11u8,10u8, 8u8,  13u8,13u8,11u8, 9u8,
+  13u8,13u8,13u8,10u8,  14u8,14u8,13u8,11u8,  14u8,14u8,14u8,13u8,  15u8,15u8,14u8,14u8,
+  15u8,15u8,15u8,14u8,  16u8,15u8,15u8,15u8,  16u8,16u8,16u8,15u8,  16u8,16u8,16u8,16u8,
+  16u8,16u8,16u8,16u8,
+  // tab 1 (2 <= nC < 4)
+   2u8, 0u8, 0u8, 0u8,   6u8, 2u8, 0u8, 0u8,   6u8, 5u8, 3u8, 0u8,   7u8, 6u8, 6u8, 4u8,
+   8u8, 6u8, 6u8, 4u8,   8u8, 7u8, 7u8, 5u8,   9u8, 8u8, 8u8, 6u8,  11u8, 9u8, 9u8, 6u8,
+  11u8,11u8,11u8, 7u8,  12u8,11u8,11u8, 9u8,  12u8,12u8,12u8,11u8,  12u8,12u8,12u8,11u8,
+  13u8,13u8,13u8,12u8,  13u8,13u8,13u8,13u8,  13u8,14u8,13u8,13u8,  14u8,14u8,14u8,13u8,
+  14u8,14u8,14u8,14u8,
+  // tab 2 (4 <= nC < 8)
+   4u8, 0u8, 0u8, 0u8,   6u8, 4u8, 0u8, 0u8,   6u8, 5u8, 4u8, 0u8,   6u8, 5u8, 5u8, 4u8,
+   7u8, 5u8, 5u8, 4u8,   7u8, 5u8, 5u8, 4u8,   7u8, 6u8, 6u8, 4u8,   7u8, 6u8, 6u8, 4u8,
+   8u8, 7u8, 7u8, 5u8,   8u8, 8u8, 7u8, 6u8,   9u8, 8u8, 8u8, 7u8,   9u8, 9u8, 8u8, 8u8,
+   9u8, 9u8, 9u8, 8u8,  10u8, 9u8, 9u8, 9u8,  10u8,10u8,10u8,10u8,  10u8,10u8,10u8,10u8,
+  10u8,10u8,10u8,10u8,
+  // tab 3 (nC >= 8, 6-bit FLC)
+   6u8, 0u8, 0u8, 0u8,   6u8, 6u8, 0u8, 0u8,   6u8, 6u8, 6u8, 0u8,   6u8, 6u8, 6u8, 6u8,
+   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,
+   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,
+   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,   6u8, 6u8, 6u8, 6u8,
+   6u8, 6u8, 6u8, 6u8
+]
+private const AVC_CT_BITS: Array<U8, 272> = [
+  // tab 0
+   1u8, 0u8, 0u8, 0u8,   5u8, 1u8, 0u8, 0u8,   7u8, 4u8, 1u8, 0u8,   7u8, 6u8, 5u8, 3u8,
+   7u8, 6u8, 5u8, 3u8,   7u8, 6u8, 5u8, 4u8,  15u8, 6u8, 5u8, 4u8,  11u8,14u8, 5u8, 4u8,
+   8u8,10u8,13u8, 4u8,  15u8,14u8, 9u8, 4u8,  11u8,10u8,13u8,12u8,  15u8,14u8, 9u8,12u8,
+  11u8,10u8,13u8, 8u8,  15u8, 1u8, 9u8,12u8,  11u8,14u8,13u8, 8u8,   7u8,10u8, 9u8,12u8,
+   4u8, 6u8, 5u8, 8u8,
+  // tab 1
+   3u8, 0u8, 0u8, 0u8,  11u8, 2u8, 0u8, 0u8,   7u8, 7u8, 3u8, 0u8,   7u8,10u8, 9u8, 5u8,
+   7u8, 6u8, 5u8, 4u8,   4u8, 6u8, 5u8, 6u8,   7u8, 6u8, 5u8, 8u8,  15u8, 6u8, 5u8, 4u8,
+  11u8,14u8,13u8, 4u8,  15u8,10u8, 9u8, 4u8,  11u8,14u8,13u8,12u8,   8u8,10u8, 9u8, 8u8,
+  15u8,14u8,13u8,12u8,  11u8,10u8, 9u8,12u8,   7u8,11u8, 6u8, 8u8,   9u8, 8u8,10u8, 1u8,
+   7u8, 6u8, 5u8, 4u8,
+  // tab 2
+  15u8, 0u8, 0u8, 0u8,  15u8,14u8, 0u8, 0u8,  11u8,15u8,13u8, 0u8,   8u8,12u8,14u8,12u8,
+  15u8,10u8,11u8,11u8,  11u8, 8u8, 9u8,10u8,   9u8,14u8,13u8, 9u8,   8u8,10u8, 9u8, 8u8,
+  15u8,14u8,13u8,13u8,  11u8,14u8,10u8,12u8,  15u8,10u8,13u8,12u8,  11u8,14u8, 9u8,12u8,
+   8u8,10u8,13u8, 8u8,  13u8, 7u8, 9u8,12u8,   9u8,12u8,11u8,10u8,   5u8, 8u8, 7u8, 6u8,
+   1u8, 4u8, 3u8, 2u8,
+  // tab 3
+   3u8, 0u8, 0u8, 0u8,   0u8, 1u8, 0u8, 0u8,   4u8, 5u8, 6u8, 0u8,   8u8, 9u8,10u8,11u8,
+  12u8,13u8,14u8,15u8,  16u8,17u8,18u8,19u8,  20u8,21u8,22u8,23u8,  24u8,25u8,26u8,27u8,
+  28u8,29u8,30u8,31u8,  32u8,33u8,34u8,35u8,  36u8,37u8,38u8,39u8,  40u8,41u8,42u8,43u8,
+  44u8,45u8,46u8,47u8,  48u8,49u8,50u8,51u8,  52u8,53u8,54u8,55u8,  56u8,57u8,58u8,59u8,
+  60u8,61u8,62u8,63u8
+]
+
+// CAVLC total_zeros for 4x4 blocks: [totalCoeff-1:15][totalZeros:16] = 240 entries
+private const AVC_TZ_LEN: Array<U8, 240> = [
+  1u8,3u8,3u8,4u8,4u8,5u8,5u8,6u8,6u8,7u8,7u8,8u8,8u8,9u8,9u8,9u8,
+  3u8,3u8,3u8,3u8,3u8,4u8,4u8,4u8,4u8,5u8,5u8,6u8,6u8,6u8,6u8,0u8,
+  4u8,3u8,3u8,3u8,4u8,4u8,3u8,3u8,4u8,5u8,5u8,6u8,5u8,6u8,0u8,0u8,
+  5u8,3u8,4u8,4u8,3u8,3u8,3u8,4u8,3u8,4u8,5u8,5u8,5u8,0u8,0u8,0u8,
+  4u8,4u8,4u8,3u8,3u8,3u8,3u8,3u8,4u8,5u8,4u8,5u8,0u8,0u8,0u8,0u8,
+  6u8,5u8,3u8,3u8,3u8,3u8,3u8,3u8,4u8,3u8,6u8,0u8,0u8,0u8,0u8,0u8,
+  6u8,5u8,3u8,3u8,3u8,2u8,3u8,4u8,3u8,6u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  6u8,4u8,5u8,3u8,2u8,2u8,3u8,3u8,6u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  6u8,6u8,4u8,2u8,2u8,3u8,2u8,5u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  5u8,5u8,3u8,2u8,2u8,2u8,4u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  4u8,4u8,3u8,3u8,1u8,3u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  4u8,4u8,2u8,1u8,3u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  3u8,3u8,1u8,2u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  2u8,2u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8
+]
+private const AVC_TZ_BITS: Array<U8, 240> = [
+  1u8,3u8,2u8,3u8,2u8,3u8,2u8,3u8,2u8,3u8,2u8,3u8,2u8,3u8,2u8,1u8,
+  7u8,6u8,5u8,4u8,3u8,5u8,4u8,3u8,2u8,3u8,2u8,3u8,2u8,1u8,0u8,0u8,
+  5u8,7u8,6u8,5u8,4u8,3u8,4u8,3u8,2u8,3u8,2u8,1u8,1u8,0u8,0u8,0u8,
+  3u8,7u8,5u8,4u8,6u8,5u8,4u8,3u8,3u8,2u8,2u8,1u8,0u8,0u8,0u8,0u8,
+  5u8,4u8,3u8,7u8,6u8,5u8,4u8,3u8,2u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,
+  1u8,1u8,7u8,6u8,5u8,4u8,3u8,2u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  1u8,1u8,5u8,4u8,3u8,3u8,2u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  1u8,1u8,1u8,3u8,3u8,2u8,2u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  1u8,0u8,1u8,3u8,2u8,1u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  1u8,0u8,1u8,3u8,2u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  0u8,1u8,1u8,2u8,1u8,3u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  0u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  0u8,1u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  0u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  0u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8
+]
+
+// CAVLC total_zeros for 2x2 chroma DC: [totalCoeff-1:3][totalZeros:4] = 12 entries
+private const AVC_CHROMA_TZ_LEN: Array<U8, 12> = [
+  1u8, 2u8, 3u8, 3u8,  1u8, 2u8, 2u8, 0u8,  1u8, 1u8, 0u8, 0u8
+]
+private const AVC_CHROMA_TZ_BITS: Array<U8, 12> = [
+  1u8, 1u8, 1u8, 0u8,  1u8, 1u8, 0u8, 0u8,  1u8, 0u8, 0u8, 0u8
+]
+
+// CAVLC run_before: [min(zerosLeft,7)-1:7][run:16] = 112 entries
+private const AVC_RUN_LEN: Array<U8, 112> = [
+  1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  1u8,2u8,2u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  2u8,2u8,2u8,2u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  2u8,2u8,2u8,3u8,3u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  2u8,2u8,3u8,3u8,3u8,3u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  2u8,3u8,3u8,3u8,3u8,3u8,3u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  3u8,3u8,3u8,3u8,3u8,3u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,0u8
+]
+private const AVC_RUN_BITS: Array<U8, 112> = [
+  1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  3u8,2u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  3u8,2u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  3u8,2u8,3u8,2u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  3u8,0u8,1u8,3u8,2u8,5u8,4u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+  7u8,6u8,5u8,4u8,3u8,2u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8
+]
+
+data AvcDecoderState(
+  val nalLenSize: U32,
+  val spsValid: Bool,
+  val ppsValid: Bool,
+  val width: U32,
+  val height: U32,
+  val codedW: U32,
+  val codedH: U32,
+  val mbW: U32,
+  val mbH: U32,
+  val log2MaxFrameNum: U32,
+  val picOrderCntType: U32,
+  val log2MaxPicOrderCntLsb: U32,
+  val chromaFormatIdc: U32,
+  val ppsInitQp: I32,
+  val ppsChromaQpOffset: I32,
+  val ppsDeblockCtrlPresent: Bool,
+  val ppsCabac: Bool,
+  val ppsRedundantPicCntPresent: Bool,
+  val ppsWeightedPred: Bool,
+  val ppsNumRefIdxL0Default: U32,
+  val curY: Buf<U8>,
+  val curU: Buf<U8>,
+  val curV: Buf<U8>,
+  val prevY: Buf<U8>,
+  val prevU: Buf<U8>,
+  val prevV: Buf<U8>,
+  val framesDecoded: U32
+)
+
+fun createAvcDecoderState(): AvcDecoderState =
+  AvcDecoderState(
+    4u32, false, false,
+    0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    4u32, 0u32, 4u32, 1u32,
+    26i32, 0i32, false, false, false, false, 1u32,
+    Buf<U8>(), Buf<U8>(), Buf<U8>(),
+    Buf<U8>(), Buf<U8>(), Buf<U8>(),
+    0u32
+  )
+
+// Converts EBSP (with 00 00 03 emulation prevention bytes) to clean RBSP.
+private fun avcEbspToRbsp(src: &Bytes, start: U64, len: U64): Bytes {
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  if (start >= end) { return Bytes() }
+  var out = Bytes.withCapacity(end - start)
+  var zeros = 0u32
+  for (p in start until end) {
+    val b = src[p]
+    if (zeros >= 2u32 && b == 0x03u8) {
+      zeros = 0u32
+    } else {
+      out.push(b)
+      if (b == 0u8) { zeros = zeros + 1u32 } else { zeros = 0u32 }
+    }
+  }
+  out
+}
+
+data AvcBits(val bitPos: U64, val bitEnd: U64)
+
+private fun avcPeekBits(rbsp: &Bytes, bs: &AvcBits, n: U32): U32 {
+  if (n == 0u32 || bs.bitPos >= bs.bitEnd) { return 0u32 }
+  var acc = 0u32
+  var bp = bs.bitPos
+  for (i in 0u32 until n) {
+    acc = acc << 1u32
+    if (bp < bs.bitEnd) {
+      val byteIdx = bp >> 3u64
+      val bitIdx = 7u32 - (bp & 7u64).truncU32()
+      acc = acc | ((rbsp[byteIdx].toU32() >> bitIdx) & 1u32)
+      bp = bp + 1u64
+    }
+  }
+  acc
+}
+
+private fun avcSkipBits(bs: &mut AvcBits, n: U32) {
+  val next = bs.bitPos + n.toU64()
+  bs = AvcBits(if (next <= bs.bitEnd) { next } else { bs.bitEnd }, bs.bitEnd)
+}
+
+private fun avcReadU(rbsp: &Bytes, bs: &mut AvcBits, n: U32): U32 {
+  val v = avcPeekBits(rbsp, bs, n)
+  avcSkipBits(bs, n)
+  v
+}
+
+private fun avcReadUe(rbsp: &Bytes, bs: &mut AvcBits): U32 {
+  var lz = 0u32
+  var guard = 32u32
+  while (guard > 0u32 && bs.bitPos < bs.bitEnd) decreases (guard) {
+    guard = guard - 1u32
+    if (avcReadU(rbsp, bs, 1u32) != 0u32) { break }
+    lz = lz + 1u32
+  }
+  if (lz == 0u32) { return 0u32 }
+  if (lz >= 31u32) { return 0u32 }
+  val tail = avcReadU(rbsp, bs, lz)
+  ((1u32 << lz) - 1u32) + tail
+}
+
+private fun avcReadSe(rbsp: &Bytes, bs: &mut AvcBits): I32 {
+  val k = avcReadUe(rbsp, bs)
+  if (k == 0u32) { return 0i32 }
+  val mag = ((k + 1u32) >> 1u32).truncI32()
+  if ((k & 1u32) != 0u32) { mag } else { 0i32 - mag }
+}
+
+private fun avcAllocFill(n: U64, fill: U8): Buf<U8> {
+  var b = Buf<U8>.withCapacity(n)
+  for (i in 0u64 until n) { b.push(fill) }
+  b
+}
+
+private fun avcEnsurePlanes(st: &mut AvcDecoderState, mbW: U32, mbH: U32, width: U32, height: U32) {
+  val cW = mbW * 16u32
+  val cH = mbH * 16u32
+  val ySz = cW.toU64() * cH.toU64()
+  val uvSz = (cW / 2u32).toU64() * (cH / 2u32).toU64()
+  if (st.codedW == cW && st.codedH == cH && st.curY.len == ySz && st.prevY.len == ySz) {
+    st = st.copy(width = width, height = height)
+    return
+  }
+  st = st.copy(
+    width = width, height = height, codedW = cW, codedH = cH, mbW = mbW, mbH = mbH,
+    curY = avcAllocFill(ySz, 16u8), curU = avcAllocFill(uvSz, 128u8), curV = avcAllocFill(uvSz, 128u8),
+    prevY = avcAllocFill(ySz, 16u8), prevU = avcAllocFill(uvSz, 128u8), prevV = avcAllocFill(uvSz, 128u8)
+  )
+}
+
+private fun avcSkipScalingList(rbsp: &Bytes, bs: &mut AvcBits, size: U32) {
+  var lastScale = 8i32
+  var nextScale = 8i32
+  for (j in 0u32 until size) {
+    if (nextScale != 0i32) {
+      val delta = avcReadSe(rbsp, bs)
+      nextScale = (lastScale + delta + 256i32) % 256i32
+    }
+    if (nextScale != 0i32) { lastScale = nextScale }
+  }
+}
+
+private fun avcParseSps(rbsp: &Bytes, st: &mut AvcDecoderState): Bool {
+  if (rbsp.len < 4u64) { return false }
+  var bs = AvcBits(8u64, rbsp.len * 8u64) // skip NAL header byte
+  val profileIdc = avcReadU(rbsp, bs, 8u32)
+  val _constraintFlags = avcReadU(rbsp, bs, 8u32)
+  val _levelIdc = avcReadU(rbsp, bs, 8u32)
+  val _spsId = avcReadUe(rbsp, bs)
+
+  var chromaFmt = 1u32
+  if (profileIdc == 100u32 || profileIdc == 110u32 || profileIdc == 122u32 ||
+      profileIdc == 244u32 || profileIdc == 44u32  || profileIdc == 83u32  ||
+      profileIdc == 86u32  || profileIdc == 118u32 || profileIdc == 128u32) {
+    chromaFmt = avcReadUe(rbsp, bs)
+    if (chromaFmt == 3u32) { val _sep = avcReadU(rbsp, bs, 1u32) }
+    val _bitDepthLuma = avcReadUe(rbsp, bs)
+    val _bitDepthChroma = avcReadUe(rbsp, bs)
+    val _qpprimeZero = avcReadU(rbsp, bs, 1u32)
+    val seqScalePresent = avcReadU(rbsp, bs, 1u32)
+    if (seqScalePresent != 0u32) {
+      val cnt = if (chromaFmt != 3u32) { 8u32 } else { 12u32 }
+      for (i in 0u32 until cnt) {
+        if (avcReadU(rbsp, bs, 1u32) != 0u32) {
+          avcSkipScalingList(rbsp, bs, if (i < 6u32) { 16u32 } else { 64u32 })
+        }
+      }
+    }
+  }
+
+  val log2MaxFn = avcReadUe(rbsp, bs) + 4u32
+  val pocType = avcReadUe(rbsp, bs)
+  var log2MaxPoc = 4u32
+  if (pocType == 0u32) {
+    log2MaxPoc = avcReadUe(rbsp, bs) + 4u32
+  } else if (pocType == 1u32) {
+    val _d = avcReadU(rbsp, bs, 1u32)
+    val _o1 = avcReadSe(rbsp, bs)
+    val _o2 = avcReadSe(rbsp, bs)
+    val nRef = avcReadUe(rbsp, bs)
+    val capped = if (nRef > 256u32) { 256u32 } else { nRef }
+    for (i in 0u32 until capped) { val _or = avcReadSe(rbsp, bs) }
+  }
+  val _maxRefFrames = avcReadUe(rbsp, bs)
+  val _gaps = avcReadU(rbsp, bs, 1u32)
+  val mbW = avcReadUe(rbsp, bs) + 1u32
+  val mbHUnits = avcReadUe(rbsp, bs) + 1u32
+  val frameMbsOnly = avcReadU(rbsp, bs, 1u32)
+  if (frameMbsOnly == 0u32) { val _mbaff = avcReadU(rbsp, bs, 1u32) }
+  val _direct8x8 = avcReadU(rbsp, bs, 1u32)
+  val mbH = if (frameMbsOnly != 0u32) { mbHUnits } else { mbHUnits * 2u32 }
+  if (mbW == 0u32 || mbH == 0u32 || mbW > 256u32 || mbH > 256u32) { return false }
+
+  var cropL = 0u32; var cropR = 0u32; var cropT = 0u32; var cropB = 0u32
+  if (avcReadU(rbsp, bs, 1u32) != 0u32) {
+    val subW = if (chromaFmt == 1u32 || chromaFmt == 2u32) { 2u32 } else { 1u32 }
+    val subH = if (chromaFmt == 1u32) { 2u32 } else { 1u32 }
+    val fMul = if (frameMbsOnly != 0u32) { 1u32 } else { 2u32 }
+    cropL = avcReadUe(rbsp, bs) * subW
+    cropR = avcReadUe(rbsp, bs) * subW
+    cropT = avcReadUe(rbsp, bs) * subH * fMul
+    cropB = avcReadUe(rbsp, bs) * subH * fMul
+  }
+
+  val codedW = mbW * 16u32
+  val codedH = mbH * 16u32
+  val visW = if (cropL + cropR < codedW) { codedW - cropL - cropR } else { codedW }
+  val visH = if (cropT + cropB < codedH) { codedH - cropT - cropB } else { codedH }
+
+  avcEnsurePlanes(st, mbW, mbH, visW, visH)
+  st = st.copy(
+    spsValid = true,
+    log2MaxFrameNum = log2MaxFn,
+    picOrderCntType = pocType,
+    log2MaxPicOrderCntLsb = log2MaxPoc,
+    chromaFormatIdc = chromaFmt
+  )
+  true
+}
+
+private fun avcParsePps(rbsp: &Bytes, st: &mut AvcDecoderState): Bool {
+  if (rbsp.len < 2u64) { return false }
+  var bs = AvcBits(8u64, rbsp.len * 8u64)
+  val _ppsId = avcReadUe(rbsp, bs)
+  val _spsId = avcReadUe(rbsp, bs)
+  val cabac = avcReadU(rbsp, bs, 1u32) != 0u32
+  val _bottomFieldOrder = avcReadU(rbsp, bs, 1u32)
+  val numSliceGroupsM1 = avcReadUe(rbsp, bs)
+  if (numSliceGroupsM1 > 0u32) { return false }
+  val numRefL0 = avcReadUe(rbsp, bs) + 1u32
+  val _numRefL1 = avcReadUe(rbsp, bs) + 1u32
+  val weightedPred = avcReadU(rbsp, bs, 1u32) != 0u32
+  val _weightedBipred = avcReadU(rbsp, bs, 2u32)
+  val initQp = 26i32 + avcReadSe(rbsp, bs)
+  val _initQs = avcReadSe(rbsp, bs)
+  val chromaQpOff = avcReadSe(rbsp, bs)
+  val deblockCtrl = avcReadU(rbsp, bs, 1u32) != 0u32
+  val _constrainedIntra = avcReadU(rbsp, bs, 1u32)
+  val redundantPic = avcReadU(rbsp, bs, 1u32) != 0u32
+
+  st = st.copy(
+    ppsValid = true,
+    ppsInitQp = initQp,
+    ppsChromaQpOffset = chromaQpOff,
+    ppsDeblockCtrlPresent = deblockCtrl,
+    ppsCabac = cabac,
+    ppsRedundantPicCntPresent = redundantPic,
+    ppsWeightedPred = weightedPred,
+    ppsNumRefIdxL0Default = numRefL0
+  )
+  true
+}
+
+// ---- H.264 CAVLC Residual Block Decoder ------------------------------------
+
+// Returns packed `(totalCoeff << 4) | trailingOnes`, or -1 on error.
+private fun avcCavlcDecodeCoeffToken(rbsp: &Bytes, bs: &mut AvcBits, nC: I32): I32 {
+  if (nC < 0i32) {
+    // 2x2 Chroma DC
+    val peek = avcPeekBits(rbsp, bs, 8u32)
+    for (i in 0u64 until 20u64) {
+      val l = AVC_CHROMA_DC_CT_LEN[i].toU32()
+      if (l > 0u32 && (peek >> (8u32 - l)) == AVC_CHROMA_DC_CT_BITS[i].toU32()) {
+        avcSkipBits(bs, l)
+        val tc = (i >> 2u64).truncU32().truncI32()
+        val t1 = (i & 3u64).truncU32().truncI32()
+        return (tc << 4u32) | t1
+      }
+    }
+    return -1i32
+  }
+  val tab = if (nC < 2i32) { 0u64 } else if (nC < 4i32) { 1u64 } else if (nC < 8i32) { 2u64 } else { 3u64 }
+  val base = tab * 68u64
+  val peek = avcPeekBits(rbsp, bs, 16u32)
+  for (i in 0u64 until 68u64) {
+    val l = AVC_CT_LEN[base + i].toU32()
+    if (l > 0u32 && (peek >> (16u32 - l)) == AVC_CT_BITS[base + i].toU32()) {
+      avcSkipBits(bs, l)
+      val tc = (i >> 2u64).truncU32().truncI32()
+      val t1 = (i & 3u64).truncU32().truncI32()
+      return (tc << 4u32) | t1
+    }
+  }
+  -1i32
+}
+
+private fun avcCavlcDecodeTotalZeros(rbsp: &Bytes, bs: &mut AvcBits, totalCoeff: I32, isChromaDc: Bool): I32 {
+  if (isChromaDc) {
+    val row = (totalCoeff - 1i32).truncU32().toU64() * 4u64
+    val peek = avcPeekBits(rbsp, bs, 3u32)
+    for (z in 0u64 until 4u64) {
+      val l = AVC_CHROMA_TZ_LEN[row + z].toU32()
+      if (l > 0u32 && (peek >> (3u32 - l)) == AVC_CHROMA_TZ_BITS[row + z].toU32()) {
+        avcSkipBits(bs, l)
+        return z.truncU32().truncI32()
+      }
+    }
+    return 0i32
+  }
+  val row = (totalCoeff - 1i32).truncU32().toU64() * 16u64
+  val peek = avcPeekBits(rbsp, bs, 9u32)
+  for (z in 0u64 until 16u64) {
+    val l = AVC_TZ_LEN[row + z].toU32()
+    if (l > 0u32 && (peek >> (9u32 - l)) == AVC_TZ_BITS[row + z].toU32()) {
+      avcSkipBits(bs, l)
+      return z.truncU32().truncI32()
+    }
+  }
+  0i32
+}
+
+private fun avcCavlcDecodeRunBefore(rbsp: &Bytes, bs: &mut AvcBits, zerosLeft: I32): I32 {
+  val zl = if (zerosLeft > 7i32) { 7i32 } else if (zerosLeft < 1i32) { 1i32 } else { zerosLeft }
+  val row = (zl - 1i32).truncU32().toU64() * 16u64
+  val peek = avcPeekBits(rbsp, bs, 11u32)
+  for (r in 0u64 until 16u64) {
+    val l = AVC_RUN_LEN[row + r].toU32()
+    if (l > 0u32 && (peek >> (11u32 - l)) == AVC_RUN_BITS[row + r].toU32()) {
+      avcSkipBits(bs, l)
+      return r.truncU32().truncI32()
+    }
+  }
+  0i32
+}
+
+// Decodes one CAVLC block into `coeffs[0..maxNumCoeff-1]` (in zigzag order starting at `startIdx`).
+// Returns `totalCoeff` (0..maxNumCoeff), or -1 on error.
+private fun avcCavlcDecodeBlock(
+  rbsp: &Bytes,
+  bs: &mut AvcBits,
+  nC: I32,
+  maxNumCoeff: I32,
+  startIdx: I32,
+  coeffs: &mut Buf<I32>
+): I32 {
+  for (i in 0u64 until 16u64) { coeffs[i] = 0i32 }
+  val ct = avcCavlcDecodeCoeffToken(rbsp, bs, nC)
+  if (ct < 0i32) { return -1i32 }
+  val totalCoeff = ct >> 4u32
+  val trailingOnes = ct & 15i32
+  if (totalCoeff == 0i32) { return 0i32 }
+  if (totalCoeff > maxNumCoeff) { return -1i32 }
+
+  var levels = Buf<I32>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) { levels.push(0i32) }
+
+  for (iU in 0u32 until trailingOnes.truncU32()) {
+    val sign = avcReadU(rbsp, bs, 1u32)
+    levels[iU.toU64()] = if (sign != 0u32) { -1i32 } else { 1i32 }
+  }
+
+  var suffixLen = if (totalCoeff > 10i32 && trailingOnes < 3i32) { 1u32 } else { 0u32 }
+  for (iU in trailingOnes.truncU32() until totalCoeff.truncU32()) {
+    val i = iU.truncI32()
+    var prefix = 0u32
+    var pGuard = 24u32
+    while (pGuard > 0u32 && bs.bitPos < bs.bitEnd) decreases (pGuard) {
+      pGuard = pGuard - 1u32
+      if (avcReadU(rbsp, bs, 1u32) != 0u32) { break }
+      prefix = prefix + 1u32
+    }
+    var levelCode = 0u32
+    if (prefix < 14u32) {
+      val suf = if (suffixLen > 0u32) { avcReadU(rbsp, bs, suffixLen) } else { 0u32 }
+      levelCode = (prefix << suffixLen) + suf
+    } else if (prefix == 14u32 && suffixLen == 0u32) {
+      levelCode = 14u32 + avcReadU(rbsp, bs, 4u32)
+    } else if (prefix >= 15u32) {
+      val sufBits = if (prefix == 15u32) { 12u32 } else { prefix - 3u32 }
+      val clampedSuf = if (sufBits > 24u32) { 24u32 } else { sufBits }
+      val base = if (suffixLen == 0u32) { 15u32 } else { 0u32 }
+      levelCode = (15u32 << suffixLen) + avcReadU(rbsp, bs, clampedSuf) + base
+      if (prefix > 15u32) {
+        levelCode = levelCode + ((1u32 << (clampedSuf - 1u32)) - 4096u32)
+      }
+    } else {
+      val suf = avcReadU(rbsp, bs, suffixLen)
+      levelCode = (prefix << suffixLen) + suf
+    }
+    if (i == trailingOnes && trailingOnes < 3i32) {
+      levelCode = levelCode + 2u32
+    }
+    val lv = if ((levelCode & 1u32) == 0u32) {
+      ((levelCode + 2u32) >> 1u32).truncI32()
+    } else {
+      0i32 - ((levelCode + 1u32) >> 1u32).truncI32()
+    }
+    levels[i.truncU32().toU64()] = lv
+
+    if (suffixLen == 0u32) { suffixLen = 1u32 }
+    val absLv = if (lv < 0i32) { 0i32 - lv } else { lv }
+    val thresh = 3i32 << (suffixLen - 1u32)
+    if (absLv > thresh && suffixLen < 6u32) {
+      suffixLen = suffixLen + 1u32
+    }
+  }
+
+  var zerosLeft = if (totalCoeff < maxNumCoeff) {
+    avcCavlcDecodeTotalZeros(rbsp, bs, totalCoeff, nC < 0i32)
+  } else {
+    0i32
+  }
+
+  var runs = Buf<I32>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) { runs.push(0i32) }
+  if (totalCoeff > 1i32) {
+    for (iU in 0u32 until (totalCoeff - 1i32).truncU32()) {
+      if (zerosLeft > 0i32) {
+        val rb = avcCavlcDecodeRunBefore(rbsp, bs, zerosLeft)
+        runs[iU.toU64()] = rb
+        zerosLeft = zerosLeft - rb
+      }
+    }
+  }
+  if (totalCoeff > 0i32) {
+    runs[(totalCoeff - 1i32).truncU32().toU64()] = if (zerosLeft > 0i32) { zerosLeft } else { 0i32 }
+  }
+
+  var coeffIdx = -1i32
+  var k = totalCoeff - 1i32
+  while (k >= 0i32) decreases ((k + 1i32).truncU32()) {
+    val ku = k.truncU32().toU64()
+    coeffIdx = coeffIdx + runs[ku] + 1i32
+    val pos = startIdx + coeffIdx
+    if (pos >= 0i32 && pos < 16i32) {
+      coeffs[pos.truncU32().toU64()] = levels[ku]
+    }
+    k = k - 1i32
+  }
+  totalCoeff
+}
+
+// ---- H.264 4x4 Integer Dequantization, Hadamard & Inverse Transform --------
+
+private fun avcDequantPosClass(pos: U64): U64 {
+  val r = pos >> 2u64
+  val c = pos & 3u64
+  val rEven = (r & 1u64) == 0u64
+  val cEven = (c & 1u64) == 0u64
+  if (rEven && cEven) { 0u64 } else if (!rEven && !cEven) { 1u64 } else { 2u64 }
+}
+
+private fun avcDequant4x4(zig: &Buf<I32>, out4x4: &mut Buf<I32>, qp: I32, skipDc: Bool) {
+  val qpClamped = if (qp < 0i32) { 0i32 } else if (qp > 51i32) { 51i32 } else { qp }
+  val qMod = (qpClamped % 6i32).truncU32().toU64()
+  val qDiv = (qpClamped / 6i32).truncU32()
+  val startI = if (skipDc) { 1u64 } else { 0u64 }
+  for (i in startI until 16u64) {
+    val pos = AVC_ZIGZAG_4X4[i].toU64()
+    val cls = avcDequantPosClass(pos)
+    val scale = AVC_DEQUANT_V[qMod * 3u64 + cls]
+    out4x4[pos] = (zig[i] * scale) << qDiv
+  }
+}
+
+private fun avcHadamard4x4Dequant(zigDc: &Buf<I32>, outDc: &mut Buf<I32>, qp: I32) {
+  var m = Buf<I32>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) { m.push(0i32) }
+  for (i in 0u64 until 16u64) { m[AVC_ZIGZAG_4X4[i].toU64()] = zigDc[i] }
+
+  // Rows
+  for (r in 0u64 until 4u64) {
+    val o = r * 4u64
+    val a = m[o] + m[o + 2u64]
+    val b = m[o] - m[o + 2u64]
+    val c = m[o + 1u64] + m[o + 3u64]
+    val d = m[o + 1u64] - m[o + 3u64]
+    m[o] = a + c; m[o + 1u64] = b + d; m[o + 2u64] = b - d; m[o + 3u64] = a - c
+  }
+  // Columns + dequant
+  val qpC = if (qp < 0i32) { 0i32 } else if (qp > 51i32) { 51i32 } else { qp }
+  val qMod = (qpC % 6i32).truncU32().toU64()
+  val qDiv = qpC / 6i32
+  val scale = AVC_DEQUANT_V[qMod * 3u64]
+  for (c in 0u64 until 4u64) {
+    val a = m[c] + m[c + 8u64]
+    val b = m[c] - m[c + 8u64]
+    val g = m[c + 4u64] + m[c + 12u64]
+    val d = m[c + 4u64] - m[c + 12u64]
+    val v0 = a + g; val v1 = b + d; val v2 = b - d; val v3 = a - g
+    if (qDiv >= 2i32) {
+      val sh = (qDiv - 2i32).truncU32()
+      outDc[c]        = (v0 * scale) << sh
+      outDc[c + 4u64] = (v1 * scale) << sh
+      outDc[c + 8u64] = (v2 * scale) << sh
+      outDc[c + 12u64]= (v3 * scale) << sh
+    } else {
+      val sh = (2i32 - qDiv).truncU32()
+      val rnd = 1i32 << (sh - 1u32)
+      outDc[c]        = (v0 * scale + rnd) >> sh
+      outDc[c + 4u64] = (v1 * scale + rnd) >> sh
+      outDc[c + 8u64] = (v2 * scale + rnd) >> sh
+      outDc[c + 12u64]= (v3 * scale + rnd) >> sh
+    }
+  }
+}
+
+private fun avcHadamard2x2Dequant(dcIn: &Buf<I32>, outDc: &mut Buf<I32>, chromaQp: I32) {
+  val qpC = if (chromaQp < 0i32) { 0i32 } else if (chromaQp > 51i32) { 51i32 } else { chromaQp }
+  val qMod = (qpC % 6i32).truncU32().toU64()
+  val qDiv = qpC / 6i32
+  val scale = AVC_DEQUANT_V[qMod * 3u64]
+  val c0 = dcIn[0u64]; val c1 = dcIn[1u64]; val c2 = dcIn[2u64]; val c3 = dcIn[3u64]
+  val h0 = c0 + c1 + c2 + c3
+  val h1 = c0 - c1 + c2 - c3
+  val h2 = c0 + c1 - c2 - c3
+  val h3 = c0 - c1 - c2 + c3
+  if (qDiv >= 1i32) {
+    val sh = (qDiv - 1i32).truncU32()
+    outDc[0u64] = (h0 * scale) << sh
+    outDc[1u64] = (h1 * scale) << sh
+    outDc[2u64] = (h2 * scale) << sh
+    outDc[3u64] = (h3 * scale) << sh
+  } else {
+    outDc[0u64] = (h0 * scale) >> 1u32
+    outDc[1u64] = (h1 * scale) >> 1u32
+    outDc[2u64] = (h2 * scale) >> 1u32
+    outDc[3u64] = (h3 * scale) >> 1u32
+  }
+}
+
+// H.264 4x4 integer inverse transform added onto `plane[y0..y0+3, x0..x0+3]`
+private fun avcIdct4x4Add(
+  plane: &mut Buf<U8>,
+  stride: U64,
+  x0: U64,
+  y0: U64,
+  blk: &mut Buf<I32>
+) {
+  // Horizontal 1D inverse transform
+  for (r in 0u64 until 4u64) {
+    val o = r * 4u64
+    val e0 = blk[o] + blk[o + 2u64]
+    val e1 = blk[o] - blk[o + 2u64]
+    val e2 = (blk[o + 1u64] >> 1u32) - blk[o + 3u64]
+    val e3 = blk[o + 1u64] + (blk[o + 3u64] >> 1u32)
+    blk[o]        = e0 + e3
+    blk[o + 1u64] = e1 + e2
+    blk[o + 2u64] = e1 - e2
+    blk[o + 3u64] = e0 - e3
+  }
+  // Vertical 1D inverse transform + `(v + 32) >> 6` add & clamp
+  for (c in 0u64 until 4u64) {
+    val f0 = blk[c] + blk[c + 8u64]
+    val f1 = blk[c] - blk[c + 8u64]
+    val f2 = (blk[c + 4u64] >> 1u32) - blk[c + 12u64]
+    val f3 = blk[c + 4u64] + (blk[c + 12u64] >> 1u32)
+    val r0 = (f0 + f3 + 32i32) >> 6u32
+    val r1 = (f1 + f2 + 32i32) >> 6u32
+    val r2 = (f1 - f2 + 32i32) >> 6u32
+    val r3 = (f0 - f3 + 32i32) >> 6u32
+    val p0 = (y0 + 0u64) * stride + x0 + c
+    val p1 = (y0 + 1u64) * stride + x0 + c
+    val p2 = (y0 + 2u64) * stride + x0 + c
+    val p3 = (y0 + 3u64) * stride + x0 + c
+    plane[p0] = clampU8I32(plane[p0].toI32() + r0)
+    plane[p1] = clampU8I32(plane[p1].toI32() + r1)
+    plane[p2] = clampU8I32(plane[p2].toI32() + r2)
+    plane[p3] = clampU8I32(plane[p3].toI32() + r3)
+  }
+}
+
+// ---- H.264 Intra Prediction (I_16x16, I_4x4, Intra_Chroma_8x8) -------------
+
+private fun avcPredIntra16x16(
+  plane: &mut Buf<U8>, stride: U64, x0: U64, y0: U64, mode: U32, hasLeft: Bool, hasTop: Bool
+) {
+  if (mode == 0u32 && hasTop) {
+    // Vertical
+    val topRow = (y0 - 1u64) * stride + x0
+    for (r in 0u64 until 16u64) {
+      val dst = (y0 + r) * stride + x0
+      for (c in 0u64 until 16u64) { plane[dst + c] = plane[topRow + c] }
+    }
+  } else if (mode == 1u32 && hasLeft) {
+    // Horizontal
+    for (r in 0u64 until 16u64) {
+      val dst = (y0 + r) * stride + x0
+      val lv = plane[dst - 1u64]
+      for (c in 0u64 until 16u64) { plane[dst + c] = lv }
+    }
+  } else if (mode == 3u32 && hasLeft && hasTop) {
+    // Plane prediction
+    val topRow = (y0 - 1u64) * stride + x0
+    var hSum = 0i32
+    var vSum = 0i32
+    for (iU in 0u32 until 8u32) {
+      val i = iU.truncI32()
+      val iu = iU.toU64()
+      val tr = plane[topRow + 8u64 + iu].toI32()
+      val tl = if (i < 7i32) { plane[topRow + 6u64 - iu].toI32() } else { plane[topRow - 1u64].toI32() }
+      hSum = hSum + (i + 1i32) * (tr - tl)
+      val lb = plane[(y0 + 8u64 + iu) * stride + x0 - 1u64].toI32()
+      val lt = if (i < 7i32) { plane[(y0 + 6u64 - iu) * stride + x0 - 1u64].toI32() } else { plane[topRow - 1u64].toI32() }
+      vSum = vSum + (i + 1i32) * (lb - lt)
+    }
+    val a = 16i32 * (plane[(y0 + 15u64) * stride + x0 - 1u64].toI32() + plane[topRow + 15u64].toI32())
+    val b = (5i32 * hSum + 32i32) >> 6u32
+    val c = (5i32 * vSum + 32i32) >> 6u32
+    for (rU in 0u32 until 16u32) {
+      val r = rU.truncI32()
+      val dst = (y0 + rU.toU64()) * stride + x0
+      for (colU in 0u32 until 16u32) {
+        val col = colU.truncI32()
+        val v = (a + b * (col - 7i32) + c * (r - 7i32) + 16i32) >> 5u32
+        plane[dst + colU.toU64()] = clampU8I32(v)
+      }
+    }
+  } else {
+    // DC
+    var sum = 0i32
+    var dc = 128i32
+    if (hasTop && hasLeft) {
+      val topRow = (y0 - 1u64) * stride + x0
+      for (i in 0u64 until 16u64) {
+        sum = sum + plane[topRow + i].toI32() + plane[(y0 + i) * stride + x0 - 1u64].toI32()
+      }
+      dc = (sum + 16i32) >> 5u32
+    } else if (hasTop) {
+      val topRow = (y0 - 1u64) * stride + x0
+      for (i in 0u64 until 16u64) { sum = sum + plane[topRow + i].toI32() }
+      dc = (sum + 8i32) >> 4u32
+    } else if (hasLeft) {
+      for (i in 0u64 until 16u64) { sum = sum + plane[(y0 + i) * stride + x0 - 1u64].toI32() }
+      dc = (sum + 8i32) >> 4u32
+    }
+    val dc8 = clampU8I32(dc)
+    for (r in 0u64 until 16u64) {
+      val dst = (y0 + r) * stride + x0
+      for (c in 0u64 until 16u64) { plane[dst + c] = dc8 }
+    }
+  }
+}
+
+private fun avcPredIntra4x4(
+  plane: &mut Buf<U8>, stride: U64, x0: U64, y0: U64, mode: U32,
+  hasLeft: Bool, hasTop: Bool, hasTopRight: Bool
+) {
+  val topRow = if (hasTop) { (y0 - 1u64) * stride + x0 } else { 0u64 }
+  val t0 = if (hasTop) { plane[topRow].toI32() } else { 128i32 }
+  val t1 = if (hasTop) { plane[topRow + 1u64].toI32() } else { 128i32 }
+  val t2 = if (hasTop) { plane[topRow + 2u64].toI32() } else { 128i32 }
+  val t3 = if (hasTop) { plane[topRow + 3u64].toI32() } else { 128i32 }
+  val t4 = if (hasTopRight) { plane[topRow + 4u64].toI32() } else { t3 }
+  val t5 = if (hasTopRight) { plane[topRow + 5u64].toI32() } else { t3 }
+  val t6 = if (hasTopRight) { plane[topRow + 6u64].toI32() } else { t3 }
+  val t7 = if (hasTopRight) { plane[topRow + 7u64].toI32() } else { t3 }
+  val l0 = if (hasLeft) { plane[(y0 + 0u64) * stride + x0 - 1u64].toI32() } else { 128i32 }
+  val l1 = if (hasLeft) { plane[(y0 + 1u64) * stride + x0 - 1u64].toI32() } else { 128i32 }
+  val l2 = if (hasLeft) { plane[(y0 + 2u64) * stride + x0 - 1u64].toI32() } else { 128i32 }
+  val l3 = if (hasLeft) { plane[(y0 + 3u64) * stride + x0 - 1u64].toI32() } else { 128i32 }
+  val lt = if (hasTop && hasLeft) { plane[topRow - 1u64].toI32() } else if (hasTop) { t0 } else { l0 }
+
+  val r0 = (y0 + 0u64) * stride + x0
+  val r1 = (y0 + 1u64) * stride + x0
+  val r2 = (y0 + 2u64) * stride + x0
+  val r3 = (y0 + 3u64) * stride + x0
+
+  if (mode == 0u32 && hasTop) {
+    for (r in 0u64 until 4u64) {
+      val dst = (y0 + r) * stride + x0
+      plane[dst] = t0.truncU8(); plane[dst + 1u64] = t1.truncU8()
+      plane[dst + 2u64] = t2.truncU8(); plane[dst + 3u64] = t3.truncU8()
+    }
+  } else if (mode == 1u32 && hasLeft) {
+    for (c in 0u64 until 4u64) {
+      plane[r0 + c] = l0.truncU8(); plane[r1 + c] = l1.truncU8()
+      plane[r2 + c] = l2.truncU8(); plane[r3 + c] = l3.truncU8()
+    }
+  } else if (mode == 3u32 && hasTop) {
+    // Diagonal Down-Left
+    val p0 = ((t0 + 2i32 * t1 + t2 + 2i32) >> 2u32).truncU8()
+    val p1 = ((t1 + 2i32 * t2 + t3 + 2i32) >> 2u32).truncU8()
+    val p2 = ((t2 + 2i32 * t3 + t4 + 2i32) >> 2u32).truncU8()
+    val p3 = ((t3 + 2i32 * t4 + t5 + 2i32) >> 2u32).truncU8()
+    val p4 = ((t4 + 2i32 * t5 + t6 + 2i32) >> 2u32).truncU8()
+    val p5 = ((t5 + 2i32 * t6 + t7 + 2i32) >> 2u32).truncU8()
+    val p6 = ((t6 + 3i32 * t7 + 2i32) >> 2u32).truncU8()
+    plane[r0] = p0; plane[r0+1u64] = p1; plane[r0+2u64] = p2; plane[r0+3u64] = p3
+    plane[r1] = p1; plane[r1+1u64] = p2; plane[r1+2u64] = p3; plane[r1+3u64] = p4
+    plane[r2] = p2; plane[r2+1u64] = p3; plane[r2+2u64] = p4; plane[r2+3u64] = p5
+    plane[r3] = p3; plane[r3+1u64] = p4; plane[r3+2u64] = p5; plane[r3+3u64] = p6
+  } else if (mode == 4u32 && hasTop && hasLeft) {
+    // Diagonal Down-Right
+    val d0 = ((l3 + 2i32 * l2 + l1 + 2i32) >> 2u32).truncU8()
+    val d1 = ((l2 + 2i32 * l1 + l0 + 2i32) >> 2u32).truncU8()
+    val d2 = ((l1 + 2i32 * l0 + lt + 2i32) >> 2u32).truncU8()
+    val d3 = ((l0 + 2i32 * lt + t0 + 2i32) >> 2u32).truncU8()
+    val d4 = ((lt + 2i32 * t0 + t1 + 2i32) >> 2u32).truncU8()
+    val d5 = ((t0 + 2i32 * t1 + t2 + 2i32) >> 2u32).truncU8()
+    val d6 = ((t1 + 2i32 * t2 + t3 + 2i32) >> 2u32).truncU8()
+    plane[r0] = d3; plane[r0+1u64] = d4; plane[r0+2u64] = d5; plane[r0+3u64] = d6
+    plane[r1] = d2; plane[r1+1u64] = d3; plane[r1+2u64] = d4; plane[r1+3u64] = d5
+    plane[r2] = d1; plane[r2+1u64] = d2; plane[r2+2u64] = d3; plane[r2+3u64] = d4
+    plane[r3] = d0; plane[r3+1u64] = d1; plane[r3+2u64] = d2; plane[r3+3u64] = d3
+  } else if (mode == 5u32 && hasTop && hasLeft) {
+    // Vertical-Right
+    val a0 = ((lt + t0 + 1i32) >> 1u32).truncU8()
+    val a1 = ((t0 + t1 + 1i32) >> 1u32).truncU8()
+    val a2 = ((t1 + t2 + 1i32) >> 1u32).truncU8()
+    val a3 = ((t2 + t3 + 1i32) >> 1u32).truncU8()
+    val b0 = ((l0 + 2i32 * lt + t0 + 2i32) >> 2u32).truncU8()
+    val b1 = ((lt + 2i32 * t0 + t1 + 2i32) >> 2u32).truncU8()
+    val b2 = ((t0 + 2i32 * t1 + t2 + 2i32) >> 2u32).truncU8()
+    val b3 = ((t1 + 2i32 * t2 + t3 + 2i32) >> 2u32).truncU8()
+    val c0 = ((l1 + 2i32 * l0 + lt + 2i32) >> 2u32).truncU8()
+    val c1 = ((l2 + 2i32 * l1 + l0 + 2i32) >> 2u32).truncU8()
+    plane[r0] = a0; plane[r0+1u64] = a1; plane[r0+2u64] = a2; plane[r0+3u64] = a3
+    plane[r1] = b0; plane[r1+1u64] = b1; plane[r1+2u64] = b2; plane[r1+3u64] = b3
+    plane[r2] = c0; plane[r2+1u64] = a0; plane[r2+2u64] = a1; plane[r2+3u64] = a2
+    plane[r3] = c1; plane[r3+1u64] = b0; plane[r3+2u64] = b1; plane[r3+3u64] = b2
+  } else if (mode == 6u32 && hasTop && hasLeft) {
+    // Horizontal-Down
+    val a0 = ((lt + l0 + 1i32) >> 1u32).truncU8()
+    val a1 = ((l0 + l1 + 1i32) >> 1u32).truncU8()
+    val a2 = ((l1 + l2 + 1i32) >> 1u32).truncU8()
+    val a3 = ((l2 + l3 + 1i32) >> 1u32).truncU8()
+    val b0 = ((l0 + 2i32 * lt + t0 + 2i32) >> 2u32).truncU8()
+    val b1 = ((l1 + 2i32 * l0 + lt + 2i32) >> 2u32).truncU8()
+    val b2 = ((l2 + 2i32 * l1 + l0 + 2i32) >> 2u32).truncU8()
+    val b3 = ((l3 + 2i32 * l2 + l1 + 2i32) >> 2u32).truncU8()
+    val c0 = ((lt + 2i32 * t0 + t1 + 2i32) >> 2u32).truncU8()
+    val c1 = ((t0 + 2i32 * t1 + t2 + 2i32) >> 2u32).truncU8()
+    plane[r0] = a0; plane[r0+1u64] = b0; plane[r0+2u64] = c0; plane[r0+3u64] = c1
+    plane[r1] = a1; plane[r1+1u64] = b1; plane[r1+2u64] = a0; plane[r1+3u64] = b0
+    plane[r2] = a2; plane[r2+1u64] = b2; plane[r2+2u64] = a1; plane[r2+3u64] = b1
+    plane[r3] = a3; plane[r3+1u64] = b3; plane[r3+2u64] = a2; plane[r3+3u64] = b2
+  } else if (mode == 7u32 && hasTop) {
+    // Vertical-Left
+    val a0 = ((t0 + t1 + 1i32) >> 1u32).truncU8()
+    val a1 = ((t1 + t2 + 1i32) >> 1u32).truncU8()
+    val a2 = ((t2 + t3 + 1i32) >> 1u32).truncU8()
+    val a3 = ((t3 + t4 + 1i32) >> 1u32).truncU8()
+    val a4 = ((t4 + t5 + 1i32) >> 1u32).truncU8()
+    val b0 = ((t0 + 2i32 * t1 + t2 + 2i32) >> 2u32).truncU8()
+    val b1 = ((t1 + 2i32 * t2 + t3 + 2i32) >> 2u32).truncU8()
+    val b2 = ((t2 + 2i32 * t3 + t4 + 2i32) >> 2u32).truncU8()
+    val b3 = ((t3 + 2i32 * t4 + t5 + 2i32) >> 2u32).truncU8()
+    val b4 = ((t4 + 2i32 * t5 + t6 + 2i32) >> 2u32).truncU8()
+    plane[r0] = a0; plane[r0+1u64] = a1; plane[r0+2u64] = a2; plane[r0+3u64] = a3
+    plane[r1] = b0; plane[r1+1u64] = b1; plane[r1+2u64] = b2; plane[r1+3u64] = b3
+    plane[r2] = a1; plane[r2+1u64] = a2; plane[r2+2u64] = a3; plane[r2+3u64] = a4
+    plane[r3] = b1; plane[r3+1u64] = b2; plane[r3+2u64] = b3; plane[r3+3u64] = b4
+  } else if (mode == 8u32 && hasLeft) {
+    // Horizontal-Up
+    val a0 = ((l0 + l1 + 1i32) >> 1u32).truncU8()
+    val b0 = ((l0 + 2i32 * l1 + l2 + 2i32) >> 2u32).truncU8()
+    val a1 = ((l1 + l2 + 1i32) >> 1u32).truncU8()
+    val b1 = ((l1 + 2i32 * l2 + l3 + 2i32) >> 2u32).truncU8()
+    val a2 = ((l2 + l3 + 1i32) >> 1u32).truncU8()
+    val b2 = ((l2 + 3i32 * l3 + 2i32) >> 2u32).truncU8()
+    val c3 = l3.truncU8()
+    plane[r0] = a0; plane[r0+1u64] = b0; plane[r0+2u64] = a1; plane[r0+3u64] = b1
+    plane[r1] = a1; plane[r1+1u64] = b1; plane[r1+2u64] = a2; plane[r1+3u64] = b2
+    plane[r2] = a2; plane[r2+1u64] = b2; plane[r2+2u64] = c3; plane[r2+3u64] = c3
+    plane[r3] = c3; plane[r3+1u64] = c3; plane[r3+2u64] = c3; plane[r3+3u64] = c3
+  } else {
+    // DC
+    val dc = if (hasTop && hasLeft) {
+      (t0 + t1 + t2 + t3 + l0 + l1 + l2 + l3 + 4i32) >> 3u32
+    } else if (hasTop) {
+      (t0 + t1 + t2 + t3 + 2i32) >> 2u32
+    } else if (hasLeft) {
+      (l0 + l1 + l2 + l3 + 2i32) >> 2u32
+    } else {
+      128i32
+    }
+    val dc8 = clampU8I32(dc)
+    for (r in 0u64 until 4u64) {
+      val dst = (y0 + r) * stride + x0
+      for (c in 0u64 until 4u64) { plane[dst + c] = dc8 }
+    }
+  }
+}
+
+private fun avcPredChroma8x8(
+  plane: &mut Buf<U8>, stride: U64, x0: U64, y0: U64, mode: U32, hasLeft: Bool, hasTop: Bool
+) {
+  if (mode == 1u32 && hasLeft) {
+    // Horizontal
+    for (r in 0u64 until 8u64) {
+      val dst = (y0 + r) * stride + x0
+      val lv = plane[dst - 1u64]
+      for (c in 0u64 until 8u64) { plane[dst + c] = lv }
+    }
+  } else if (mode == 2u32 && hasTop) {
+    // Vertical
+    val topRow = (y0 - 1u64) * stride + x0
+    for (r in 0u64 until 8u64) {
+      val dst = (y0 + r) * stride + x0
+      for (c in 0u64 until 8u64) { plane[dst + c] = plane[topRow + c] }
+    }
+  } else if (mode == 3u32 && hasLeft && hasTop) {
+    // Plane
+    val topRow = (y0 - 1u64) * stride + x0
+    var hSum = 0i32
+    var vSum = 0i32
+    for (iU in 0u32 until 4u32) {
+      val i = iU.truncI32()
+      val iu = iU.toU64()
+      val tr = plane[topRow + 4u64 + iu].toI32()
+      val tl = if (i < 3i32) { plane[topRow + 2u64 - iu].toI32() } else { plane[topRow - 1u64].toI32() }
+      hSum = hSum + (i + 1i32) * (tr - tl)
+      val lb = plane[(y0 + 4u64 + iu) * stride + x0 - 1u64].toI32()
+      val lt = if (i < 3i32) { plane[(y0 + 2u64 - iu) * stride + x0 - 1u64].toI32() } else { plane[topRow - 1u64].toI32() }
+      vSum = vSum + (i + 1i32) * (lb - lt)
+    }
+    val a = 16i32 * (plane[(y0 + 7u64) * stride + x0 - 1u64].toI32() + plane[topRow + 7u64].toI32())
+    val b = (17i32 * hSum + 16i32) >> 5u32
+    val c = (17i32 * vSum + 16i32) >> 5u32
+    for (rU in 0u32 until 8u32) {
+      val r = rU.truncI32()
+      val dst = (y0 + rU.toU64()) * stride + x0
+      for (colU in 0u32 until 8u32) {
+        val col = colU.truncI32()
+        val v = (a + b * (col - 3i32) + c * (r - 3i32) + 16i32) >> 5u32
+        plane[dst + colU.toU64()] = clampU8I32(v)
+      }
+    }
+  } else {
+    // DC (4 independent 4x4 chroma subblocks per H.264 Table 8-5)
+    val topRow = if (hasTop) { (y0 - 1u64) * stride + x0 } else { 0u64 }
+    var sT0 = 0i32; var sT1 = 0i32; var sL0 = 0i32; var sL1 = 0i32
+    if (hasTop) {
+      for (i in 0u64 until 4u64) {
+        sT0 = sT0 + plane[topRow + i].toI32()
+        sT1 = sT1 + plane[topRow + 4u64 + i].toI32()
+      }
+    }
+    if (hasLeft) {
+      for (i in 0u64 until 4u64) {
+        sL0 = sL0 + plane[(y0 + i) * stride + x0 - 1u64].toI32()
+        sL1 = sL1 + plane[(y0 + 4u64 + i) * stride + x0 - 1u64].toI32()
+      }
+    }
+    val dc0 = if (hasTop && hasLeft) { (sT0 + sL0 + 4i32) >> 3u32 }
+              else if (hasTop) { (sT0 + 2i32) >> 2u32 }
+              else if (hasLeft) { (sL0 + 2i32) >> 2u32 } else { 128i32 }
+    val dc1 = if (hasTop) { (sT1 + 2i32) >> 2u32 }
+              else if (hasLeft) { (sL0 + 2i32) >> 2u32 } else { 128i32 }
+    val dc2 = if (hasLeft) { (sL1 + 2i32) >> 2u32 }
+              else if (hasTop) { (sT0 + 2i32) >> 2u32 } else { 128i32 }
+    val dc3 = if (hasTop && hasLeft) { (sT1 + sL1 + 4i32) >> 3u32 }
+              else if (hasTop) { (sT1 + 2i32) >> 2u32 }
+              else if (hasLeft) { (sL1 + 2i32) >> 2u32 } else { 128i32 }
+    for (r in 0u64 until 8u64) {
+      val dst = (y0 + r) * stride + x0
+      val lDc = if (r < 4u64) { clampU8I32(dc0) } else { clampU8I32(dc2) }
+      val rDc = if (r < 4u64) { clampU8I32(dc1) } else { clampU8I32(dc3) }
+      for (c in 0u64 until 4u64) { plane[dst + c] = lDc }
+      for (c in 4u64 until 8u64) { plane[dst + c] = rDc }
+    }
+  }
+}
+
+private fun avcMcRect(
+  dst: &mut Buf<U8>,
+  refPlane: &Buf<U8>,
+  stride: I32,
+  planeW: I32,
+  planeH: I32,
+  x0: I32,
+  y0: I32,
+  w: I32,
+  h: I32,
+  mvX: I32,
+  mvY: I32,
+  shiftFrac: U32 // 2 for luma (1/4-pel), 3 for chroma (1/8-pel)
+) {
+  val denom = 1i32 << shiftFrac
+  val mask = denom - 1i32
+  val dx = mvX >> shiftFrac
+  val dy = mvY >> shiftFrac
+  val fx = mvX & mask
+  val fy = mvY & mask
+  val ax = denom - fx
+  val ay = denom - fy
+  val maxX = planeW - 1i32
+  val maxY = planeH - 1i32
+  val rnd = 1i32 << (shiftFrac * 2u32 - 1u32)
+  val totalSh = shiftFrac * 2u32
+
+  for (rU in 0u32 until h.truncU32()) {
+    val r = rU.truncI32()
+    val sy0 = y0 + r + dy
+    val cy0 = if (sy0 < 0i32) { 0i32 } else if (sy0 > maxY) { maxY } else { sy0 }
+    val cy1 = if (sy0 + 1i32 < 0i32) { 0i32 } else if (sy0 + 1i32 > maxY) { maxY } else { sy0 + 1i32 }
+    val dRow = (y0 + r) * stride + x0
+    for (cU in 0u32 until w.truncU32()) {
+      val c = cU.truncI32()
+      val sx0 = x0 + c + dx
+      val cx0 = if (sx0 < 0i32) { 0i32 } else if (sx0 > maxX) { maxX } else { sx0 }
+      val cx1 = if (sx0 + 1i32 < 0i32) { 0i32 } else if (sx0 + 1i32 > maxX) { maxX } else { sx0 + 1i32 }
+      val p00 = refPlane[(cy0 * stride + cx0).truncU32().toU64()].toI32()
+      val p10 = refPlane[(cy0 * stride + cx1).truncU32().toU64()].toI32()
+      val p01 = refPlane[(cy1 * stride + cx0).truncU32().toU64()].toI32()
+      val p11 = refPlane[(cy1 * stride + cx1).truncU32().toU64()].toI32()
+      val v = (ax * ay * p00 + fx * ay * p10 + ax * fy * p01 + fx * fy * p11 + rnd) >> totalSh
+      dst[(dRow + c).truncU32().toU64()] = clampU8I32(v)
+    }
+  }
+}
+
+private fun avcMedian3(a: I32, b: I32, c: I32): I32 {
+  if (a > b) {
+    if (b > c) { b } else if (a > c) { c } else { a }
+  } else {
+    if (a > c) { a } else if (b > c) { c } else { b }
+  }
+}
+
+private fun avcCalcNc(nzc: &Buf<I32>, w4: U64, bx: U64, by: U64, hasL: Bool, hasT: Bool): I32 {
+  if (hasL && hasT) {
+    (nzc[by * w4 + bx - 1u64] + nzc[(by - 1u64) * w4 + bx] + 1i32) >> 1u32
+  } else if (hasL) {
+    nzc[by * w4 + bx - 1u64]
+  } else if (hasT) {
+    nzc[(by - 1u64) * w4 + bx]
+  } else {
+    0i32
+  }
+}
+
+// Decodes one H.264 Baseline I-slice or P-slice NAL unit into `st.curY/U/V`.
+private fun avcDecodeSlice(rbsp: &Bytes, nalType: U8, nalRefIdc: U8, st: &mut AvcDecoderState): Bool {
+  if (!st.spsValid || !st.ppsValid || st.ppsCabac || rbsp.len < 3u64) { return false }
+  var bs = AvcBits(8u64, rbsp.len * 8u64)
+
+  // Slice Header
+  val firstMb = avcReadUe(rbsp, bs)
+  val rawSliceType = avcReadUe(rbsp, bs)
+  val sliceType = rawSliceType % 5u32 // 0=P, 1=B, 2=I
+  val _ppsId = avcReadUe(rbsp, bs)
+  val _frameNum = avcReadU(rbsp, bs, st.log2MaxFrameNum)
+  if (nalType == 5u8) {
+    val _idrPicId = avcReadUe(rbsp, bs)
+  }
+  if (st.picOrderCntType == 0u32) {
+    val _pocLsb = avcReadU(rbsp, bs, st.log2MaxPicOrderCntLsb)
+  }
+  if (st.ppsRedundantPicCntPresent) {
+    val _rpc = avcReadUe(rbsp, bs)
+  }
+  if (sliceType == 0u32) {
+    // num_ref_idx_active_override_flag
+    if (avcReadU(rbsp, bs, 1u32) != 0u32) {
+      val _nL0 = avcReadUe(rbsp, bs)
+    }
+    // ref_pic_list_modification
+    if (avcReadU(rbsp, bs, 1u32) != 0u32) {
+      var modGuard = 32u32
+      while (modGuard > 0u32 && bs.bitPos < bs.bitEnd) decreases (modGuard) {
+        modGuard = modGuard - 1u32
+        val op = avcReadUe(rbsp, bs)
+        if (op == 3u32) { break }
+        val _arg = avcReadUe(rbsp, bs)
+      }
+    }
+  }
+  if (nalRefIdc != 0u8) {
+    if (nalType == 5u8) {
+      val _noOut = avcReadU(rbsp, bs, 1u32)
+      val _ltRef = avcReadU(rbsp, bs, 1u32)
+    } else {
+      if (avcReadU(rbsp, bs, 1u32) != 0u32) {
+        var mmGuard = 32u32
+        while (mmGuard > 0u32 && bs.bitPos < bs.bitEnd) decreases (mmGuard) {
+          mmGuard = mmGuard - 1u32
+          val op = avcReadUe(rbsp, bs)
+          if (op == 0u32) { break }
+          if (op == 1u32 || op == 3u32) { val _a = avcReadUe(rbsp, bs) }
+          if (op == 2u32) { val _a = avcReadUe(rbsp, bs) }
+          if (op == 3u32 || op == 6u32) { val _a = avcReadUe(rbsp, bs) }
+          if (op == 4u32) { val _a = avcReadUe(rbsp, bs) }
+        }
+      }
+    }
+  }
+
+  val sliceQpDelta = avcReadSe(rbsp, bs)
+  var curQp = st.ppsInitQp + sliceQpDelta
+  if (curQp < 0i32) { curQp = 0i32 }
+  if (curQp > 51i32) { curQp = 51i32 }
+
+  if (st.ppsDeblockCtrlPresent) {
+    val disableDeblock = avcReadUe(rbsp, bs)
+    if (disableDeblock != 1u32) {
+      val _aOff = avcReadSe(rbsp, bs)
+      val _bOff = avcReadSe(rbsp, bs)
+    }
+  }
+
+  if (sliceType != 0u32 && sliceType != 2u32) { return false }
+
+  val mbW = st.mbW.toU64()
+  val mbH = st.mbH.toU64()
+  val totalMbs = mbW * mbH
+  val yStride = st.codedW.toU64()
+  val uvStride = (st.codedW / 2u32).toU64()
+  val w4 = mbW * 4u64
+  val h4 = mbH * 4u64
+  val w2 = mbW * 2u64
+  val h2 = mbH * 2u64
+
+  var nzcY = Buf<I32>.withCapacity(w4 * h4)
+  var predMode4x4 = Buf<U8>.withCapacity(w4 * h4)
+  var mvX4 = Buf<I32>.withCapacity(w4 * h4)
+  var mvY4 = Buf<I32>.withCapacity(w4 * h4)
+  for (i in 0u64 until w4 * h4) {
+    nzcY.push(0i32); predMode4x4.push(2u8); mvX4.push(0i32); mvY4.push(0i32)
+  }
+  var nzcU = Buf<I32>.withCapacity(w2 * h2)
+  var nzcV = Buf<I32>.withCapacity(w2 * h2)
+  for (i in 0u64 until w2 * h2) { nzcU.push(0i32); nzcV.push(0i32) }
+
+  var zig = Buf<I32>.withCapacity(16u64)
+  var dcBlk = Buf<I32>.withCapacity(16u64)
+  var tmp4x4 = Buf<I32>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) { zig.push(0i32); dcBlk.push(0i32); tmp4x4.push(0i32) }
+
+  val refY = st.prevY.share()
+  val refU = st.prevU.share()
+  val refV = st.prevV.share()
+  val cWI = st.codedW.truncI32()
+  val cHI = st.codedH.truncI32()
+  val uvWI = (st.codedW / 2u32).truncI32()
+  val uvHI = (st.codedH / 2u32).truncI32()
+
+  var mbIdx = firstMb.toU64()
+  var skipRun = 0u32
+  var ok = true
+
+  while (mbIdx < totalMbs && ok) decreases (totalMbs - mbIdx) {
+    val mbX = mbIdx % mbW
+    val mbY = mbIdx / mbW
+    val px = mbX * 16u64
+    val py = mbY * 16u64
+    val cx = mbX * 8u64
+    val cy = mbY * 8u64
+    val bx0 = mbX * 4u64
+    val by0 = mbY * 4u64
+    val hasLeftMb = mbX > 0u64
+    val hasTopMb = mbY > 0u64
+
+    if (sliceType == 0u32 && skipRun == 0u32) {
+      if (bs.bitPos >= bs.bitEnd) { break }
+      skipRun = avcReadUe(rbsp, bs)
+    }
+
+    if (sliceType == 0u32 && skipRun > 0u32) {
+      skipRun = skipRun - 1u32
+      // P_Skip: predict MV from left/top/top-right (0 if left or top is zero)
+      var pmvX = 0i32
+      var pmvY = 0i32
+      val lX = if (hasLeftMb) { mvX4[by0 * w4 + bx0 - 1u64] } else { 0i32 }
+      val lY = if (hasLeftMb) { mvY4[by0 * w4 + bx0 - 1u64] } else { 0i32 }
+      val tX = if (hasTopMb) { mvX4[(by0 - 1u64) * w4 + bx0] } else { 0i32 }
+      val tY = if (hasTopMb) { mvY4[(by0 - 1u64) * w4 + bx0] } else { 0i32 }
+      if (hasLeftMb && hasTopMb && !(lX == 0i32 && lY == 0i32) && !(tX == 0i32 && tY == 0i32)) {
+        val trX = if (mbX + 1u64 < mbW) { mvX4[(by0 - 1u64) * w4 + bx0 + 4u64] }
+                  else { mvX4[(by0 - 1u64) * w4 + bx0 - 1u64] }
+        val trY = if (mbX + 1u64 < mbW) { mvY4[(by0 - 1u64) * w4 + bx0 + 4u64] }
+                  else { mvY4[(by0 - 1u64) * w4 + bx0 - 1u64] }
+        pmvX = avcMedian3(lX, tX, trX)
+        pmvY = avcMedian3(lY, tY, trY)
+      }
+      for (ry in 0u64 until 4u64) {
+        for (rx in 0u64 until 4u64) {
+          val qi = (by0 + ry) * w4 + bx0 + rx
+          mvX4[qi] = pmvX; mvY4[qi] = pmvY; nzcY[qi] = 0i32; predMode4x4[qi] = 2u8
+        }
+      }
+      for (ry in 0u64 until 2u64) {
+        for (rx in 0u64 until 2u64) {
+          nzcU[(mbY * 2u64 + ry) * w2 + mbX * 2u64 + rx] = 0i32
+          nzcV[(mbY * 2u64 + ry) * w2 + mbX * 2u64 + rx] = 0i32
+        }
+      }
+      avcMcRect(st.curY, refY, yStride.truncU32().truncI32(), cWI, cHI,
+                px.truncU32().truncI32(), py.truncU32().truncI32(), 16i32, 16i32, pmvX, pmvY, 2u32)
+      avcMcRect(st.curU, refU, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                cx.truncU32().truncI32(), cy.truncU32().truncI32(), 8i32, 8i32, pmvX, pmvY, 3u32)
+      avcMcRect(st.curV, refV, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                cx.truncU32().truncI32(), cy.truncU32().truncI32(), 8i32, 8i32, pmvX, pmvY, 3u32)
+      mbIdx = mbIdx + 1u64
+    } else {
+      if (bs.bitPos >= bs.bitEnd) { break }
+      val rawMbType = avcReadUe(rbsp, bs)
+      val isIntra = (sliceType == 2u32) || (rawMbType >= 5u32)
+      val intraType = if (sliceType == 2u32) { rawMbType } else if (rawMbType >= 5u32) { rawMbType - 5u32 } else { 0u32 }
+
+      if (isIntra && intraType == 25u32) {
+        // I_PCM: byte-align then copy 256 Y + 64 U + 64 V verbatim
+        val rem = (bs.bitPos & 7u64).truncU32()
+        if (rem != 0u32) { avcSkipBits(bs, 8u32 - rem) }
+        for (r in 0u64 until 16u64) {
+          val dst = (py + r) * yStride + px
+          for (c in 0u64 until 16u64) { st.curY[dst + c] = avcReadU(rbsp, bs, 8u32).truncU8() }
+        }
+        for (r in 0u64 until 8u64) {
+          val dst = (cy + r) * uvStride + cx
+          for (c in 0u64 until 8u64) { st.curU[dst + c] = avcReadU(rbsp, bs, 8u32).truncU8() }
+        }
+        for (r in 0u64 until 8u64) {
+          val dst = (cy + r) * uvStride + cx
+          for (c in 0u64 until 8u64) { st.curV[dst + c] = avcReadU(rbsp, bs, 8u32).truncU8() }
+        }
+        for (ry in 0u64 until 4u64) {
+          for (rx in 0u64 until 4u64) {
+            val qi = (by0 + ry) * w4 + bx0 + rx
+            nzcY[qi] = 16i32; predMode4x4[qi] = 2u8; mvX4[qi] = 0i32; mvY4[qi] = 0i32
+          }
+        }
+        mbIdx = mbIdx + 1u64
+      } else if (isIntra) {
+        // Intra I_4x4 (intraType == 0) or I_16x16 (intraType in 1..24)
+        for (ry in 0u64 until 4u64) {
+          for (rx in 0u64 until 4u64) {
+            val qi = (by0 + ry) * w4 + bx0 + rx
+            mvX4[qi] = 0i32; mvY4[qi] = 0i32
+          }
+        }
+
+        var cbpLuma = 0u32
+        var cbpChroma = 0u32
+        var i16Mode = 0u32
+        val isI16 = intraType >= 1u32 && intraType <= 24u32
+
+        if (!isI16) {
+          // I_4x4: decode 16 4x4 prediction modes
+          for (bi in 0u64 until 16u64) {
+            val sx = AVC_BLK_X[bi].toU64()
+            val sy = AVC_BLK_Y[bi].toU64()
+            val gx = bx0 + sx
+            val gy = by0 + sy
+            val hasL = gx > 0u64
+            val hasT = gy > 0u64
+            val mL = if (hasL) { predMode4x4[gy * w4 + gx - 1u64].toU32() } else { 2u32 }
+            val mT = if (hasT) { predMode4x4[(gy - 1u64) * w4 + gx].toU32() } else { 2u32 }
+            val mpm = if (!hasL || !hasT) { 2u32 } else if (mL < mT) { mL } else { mT }
+            val usePrev = avcReadU(rbsp, bs, 1u32)
+            val mode = if (usePrev != 0u32) {
+              mpm
+            } else {
+              val rem = avcReadU(rbsp, bs, 3u32)
+              if (rem < mpm) { rem } else { rem + 1u32 }
+            }
+            predMode4x4[gy * w4 + gx] = mode.truncU8()
+          }
+          val chromaPredMode = avcReadUe(rbsp, bs)
+          val cbpIdx = avcReadUe(rbsp, bs)
+          val cbp = if (cbpIdx < 48u32) { AVC_CBP_INTRA[cbpIdx.toU64()].toU32() } else { 0u32 }
+          cbpLuma = cbp & 15u32
+          cbpChroma = (cbp >> 4u32) & 3u32
+          if (cbpLuma != 0u32 || cbpChroma != 0u32) {
+            curQp = (curQp + avcReadSe(rbsp, bs) + 52i32) % 52i32
+          }
+          // Predict + decode residual for each 4x4 luma block in raster/block order
+          for (bi in 0u64 until 16u64) {
+            val sx = AVC_BLK_X[bi].toU64()
+            val sy = AVC_BLK_Y[bi].toU64()
+            val gx = bx0 + sx
+            val gy = by0 + sy
+            val hasL = gx > 0u64
+            val hasT = gy > 0u64
+            val hasTR = hasT && (gx + 1u64 < w4) && !(sx == 1u64 && sy == 1u64) && !(sx == 3u64 && sy >= 1u64) && !(sx == 1u64 && sy == 3u64)
+            avcPredIntra4x4(st.curY, yStride, px + sx * 4u64, py + sy * 4u64,
+                            predMode4x4[gy * w4 + gx].toU32(), hasL, hasT, hasTR)
+            val mask8 = 1u32 << (bi >> 2u64).truncU32()
+            if ((cbpLuma & mask8) != 0u32) {
+              val nC = avcCalcNc(nzcY, w4, gx, gy, hasL, hasT)
+              val tc = avcCavlcDecodeBlock(rbsp, bs, nC, 16i32, 0i32, zig)
+              if (tc < 0i32) { ok = false; break }
+              nzcY[gy * w4 + gx] = tc
+              if (tc > 0i32) {
+                for (k in 0u64 until 16u64) { tmp4x4[k] = 0i32 }
+                avcDequant4x4(zig, tmp4x4, curQp, false)
+                avcIdct4x4Add(st.curY, yStride, px + sx * 4u64, py + sy * 4u64, tmp4x4)
+              }
+            } else {
+              nzcY[gy * w4 + gx] = 0i32
+            }
+          }
+          // Chroma intra prediction
+          avcPredChroma8x8(st.curU, uvStride, cx, cy, chromaPredMode, hasLeftMb, hasTopMb)
+          avcPredChroma8x8(st.curV, uvStride, cx, cy, chromaPredMode, hasLeftMb, hasTopMb)
+        } else {
+          // I_16x16
+          val t16 = intraType - 1u32
+          i16Mode = t16 & 3u32
+          cbpChroma = (t16 >> 2u32) % 3u32
+          cbpLuma = if (t16 >= 12u32) { 15u32 } else { 0u32 }
+          for (ry in 0u64 until 4u64) {
+            for (rx in 0u64 until 4u64) { predMode4x4[(by0 + ry) * w4 + bx0 + rx] = 2u8 }
+          }
+          val chromaPredMode = avcReadUe(rbsp, bs)
+          curQp = (curQp + avcReadSe(rbsp, bs) + 52i32) % 52i32
+
+          avcPredIntra16x16(st.curY, yStride, px, py, i16Mode, hasLeftMb, hasTopMb)
+          avcPredChroma8x8(st.curU, uvStride, cx, cy, chromaPredMode, hasLeftMb, hasTopMb)
+          avcPredChroma8x8(st.curV, uvStride, cx, cy, chromaPredMode, hasLeftMb, hasTopMb)
+
+          // Decode 4x4 Luma DC Hadamard
+          val dcNc = avcCalcNc(nzcY, w4, bx0, by0, hasLeftMb, hasTopMb)
+          val dcTc = avcCavlcDecodeBlock(rbsp, bs, dcNc, 16i32, 0i32, zig)
+          if (dcTc < 0i32) { ok = false; break }
+          for (k in 0u64 until 16u64) { dcBlk[k] = 0i32 }
+          if (dcTc > 0i32) { avcHadamard4x4Dequant(zig, dcBlk, curQp) }
+
+          // Decode 16 4x4 Luma AC blocks
+          for (bi in 0u64 until 16u64) {
+            val sx = AVC_BLK_X[bi].toU64()
+            val sy = AVC_BLK_Y[bi].toU64()
+            val gx = bx0 + sx
+            val gy = by0 + sy
+            for (k in 0u64 until 16u64) { tmp4x4[k] = 0i32 }
+            val dcVal = dcBlk[sy * 4u64 + sx]
+            tmp4x4[0u64] = dcVal
+            var acTc = 0i32
+            if (cbpLuma != 0u32) {
+              val nC = avcCalcNc(nzcY, w4, gx, gy, gx > 0u64, gy > 0u64)
+              acTc = avcCavlcDecodeBlock(rbsp, bs, nC, 15i32, 1i32, zig)
+              if (acTc < 0i32) { ok = false; break }
+              if (acTc > 0i32) { avcDequant4x4(zig, tmp4x4, curQp, true) }
+            }
+            nzcY[gy * w4 + gx] = acTc
+            if (acTc > 0i32 || dcVal != 0i32) {
+              avcIdct4x4Add(st.curY, yStride, px + sx * 4u64, py + sy * 4u64, tmp4x4)
+            }
+          }
+        }
+
+        // Decode Chroma DC + AC residuals (for both I_4x4 and I_16x16)
+        if (ok) {
+          val qpCIdx = curQp + st.ppsChromaQpOffset
+          val qpCClamped = if (qpCIdx < 0i32) { 0i32 } else if (qpCIdx > 51i32) { 51i32 } else { qpCIdx }
+          val chromaQp = AVC_CHROMA_QP[qpCClamped.truncU32().toU64()]
+          var uDc = Buf<I32>.withCapacity(4u64); var vDc = Buf<I32>.withCapacity(4u64)
+          for (k in 0u64 until 4u64) { uDc.push(0i32); vDc.push(0i32) }
+          if (cbpChroma >= 1u32) {
+            val utc = avcCavlcDecodeBlock(rbsp, bs, -1i32, 4i32, 0i32, zig)
+            if (utc < 0i32) { ok = false } else if (utc > 0i32) { avcHadamard2x2Dequant(zig, uDc, chromaQp) }
+            if (ok) {
+              val vtc = avcCavlcDecodeBlock(rbsp, bs, -1i32, 4i32, 0i32, zig)
+              if (vtc < 0i32) { ok = false } else if (vtc > 0i32) { avcHadamard2x2Dequant(zig, vDc, chromaQp) }
+            }
+          }
+          if (ok) {
+            for (ci in 0u64 until 4u64) {
+              val sx = ci & 1u64; val sy = ci >> 1u64
+              val gx = mbX * 2u64 + sx; val gy = mbY * 2u64 + sy
+              for (k in 0u64 until 16u64) { tmp4x4[k] = 0i32 }
+              tmp4x4[0u64] = uDc[ci]
+              var tc = 0i32
+              if (cbpChroma >= 2u32) {
+                val nC = avcCalcNc(nzcU, w2, gx, gy, gx > 0u64, gy > 0u64)
+                tc = avcCavlcDecodeBlock(rbsp, bs, nC, 15i32, 1i32, zig)
+                if (tc < 0i32) { ok = false; break }
+                if (tc > 0i32) { avcDequant4x4(zig, tmp4x4, chromaQp, true) }
+              }
+              nzcU[gy * w2 + gx] = tc
+              if (tc > 0i32 || uDc[ci] != 0i32) {
+                avcIdct4x4Add(st.curU, uvStride, cx + sx * 4u64, cy + sy * 4u64, tmp4x4)
+              }
+            }
+          }
+          if (ok) {
+            for (ci in 0u64 until 4u64) {
+              val sx = ci & 1u64; val sy = ci >> 1u64
+              val gx = mbX * 2u64 + sx; val gy = mbY * 2u64 + sy
+              for (k in 0u64 until 16u64) { tmp4x4[k] = 0i32 }
+              tmp4x4[0u64] = vDc[ci]
+              var tc = 0i32
+              if (cbpChroma >= 2u32) {
+                val nC = avcCalcNc(nzcV, w2, gx, gy, gx > 0u64, gy > 0u64)
+                tc = avcCavlcDecodeBlock(rbsp, bs, nC, 15i32, 1i32, zig)
+                if (tc < 0i32) { ok = false; break }
+                if (tc > 0i32) { avcDequant4x4(zig, tmp4x4, chromaQp, true) }
+              }
+              nzcV[gy * w2 + gx] = tc
+              if (tc > 0i32 || vDc[ci] != 0i32) {
+                avcIdct4x4Add(st.curV, uvStride, cx + sx * 4u64, cy + sy * 4u64, tmp4x4)
+              }
+            }
+          }
+        }
+        mbIdx = mbIdx + 1u64
+      } else {
+        // Inter P-macroblock (`rawMbType` in 0..4: 0=16x16, 1=16x8, 2=8x16, 3=8x8, 4=8x8ref0)
+        val lX = if (hasLeftMb) { mvX4[by0 * w4 + bx0 - 1u64] } else { 0i32 }
+        val lY = if (hasLeftMb) { mvY4[by0 * w4 + bx0 - 1u64] } else { 0i32 }
+        val tX = if (hasTopMb) { mvX4[(by0 - 1u64) * w4 + bx0] } else { lX }
+        val tY = if (hasTopMb) { mvY4[(by0 - 1u64) * w4 + bx0] } else { lY }
+        val trX = if (hasTopMb && mbX + 1u64 < mbW) { mvX4[(by0 - 1u64) * w4 + bx0 + 4u64] } else { tX }
+        val trY = if (hasTopMb && mbX + 1u64 < mbW) { mvY4[(by0 - 1u64) * w4 + bx0 + 4u64] } else { tY }
+        val predX = avcMedian3(lX, tX, trX)
+        val predY = avcMedian3(lY, tY, trY)
+
+        if (rawMbType == 0u32) {
+          val mx = predX + avcReadSe(rbsp, bs)
+          val my = predY + avcReadSe(rbsp, bs)
+          for (ry in 0u64 until 4u64) {
+            for (rx in 0u64 until 4u64) {
+              val qi = (by0 + ry) * w4 + bx0 + rx
+              mvX4[qi] = mx; mvY4[qi] = my; predMode4x4[qi] = 2u8
+            }
+          }
+          avcMcRect(st.curY, refY, yStride.truncU32().truncI32(), cWI, cHI,
+                    px.truncU32().truncI32(), py.truncU32().truncI32(), 16i32, 16i32, mx, my, 2u32)
+          avcMcRect(st.curU, refU, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    cx.truncU32().truncI32(), cy.truncU32().truncI32(), 8i32, 8i32, mx, my, 3u32)
+          avcMcRect(st.curV, refV, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    cx.truncU32().truncI32(), cy.truncU32().truncI32(), 8i32, 8i32, mx, my, 3u32)
+        } else if (rawMbType == 1u32) {
+          val m0x = tX + avcReadSe(rbsp, bs); val m0y = tY + avcReadSe(rbsp, bs)
+          val m1x = lX + avcReadSe(rbsp, bs); val m1y = lY + avcReadSe(rbsp, bs)
+          for (ry in 0u64 until 4u64) {
+            val mx = if (ry < 2u64) { m0x } else { m1x }
+            val my = if (ry < 2u64) { m0y } else { m1y }
+            for (rx in 0u64 until 4u64) {
+              val qi = (by0 + ry) * w4 + bx0 + rx
+              mvX4[qi] = mx; mvY4[qi] = my; predMode4x4[qi] = 2u8
+            }
+          }
+          avcMcRect(st.curY, refY, yStride.truncU32().truncI32(), cWI, cHI,
+                    px.truncU32().truncI32(), py.truncU32().truncI32(), 16i32, 8i32, m0x, m0y, 2u32)
+          avcMcRect(st.curY, refY, yStride.truncU32().truncI32(), cWI, cHI,
+                    px.truncU32().truncI32(), (py + 8u64).truncU32().truncI32(), 16i32, 8i32, m1x, m1y, 2u32)
+          avcMcRect(st.curU, refU, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    cx.truncU32().truncI32(), cy.truncU32().truncI32(), 8i32, 4i32, m0x, m0y, 3u32)
+          avcMcRect(st.curU, refU, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    cx.truncU32().truncI32(), (cy + 4u64).truncU32().truncI32(), 8i32, 4i32, m1x, m1y, 3u32)
+          avcMcRect(st.curV, refV, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    cx.truncU32().truncI32(), cy.truncU32().truncI32(), 8i32, 4i32, m0x, m0y, 3u32)
+          avcMcRect(st.curV, refV, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    cx.truncU32().truncI32(), (cy + 4u64).truncU32().truncI32(), 8i32, 4i32, m1x, m1y, 3u32)
+        } else if (rawMbType == 2u32) {
+          val m0x = lX + avcReadSe(rbsp, bs); val m0y = lY + avcReadSe(rbsp, bs)
+          val m1x = trX + avcReadSe(rbsp, bs); val m1y = trY + avcReadSe(rbsp, bs)
+          for (ry in 0u64 until 4u64) {
+            for (rx in 0u64 until 4u64) {
+              val qi = (by0 + ry) * w4 + bx0 + rx
+              mvX4[qi] = if (rx < 2u64) { m0x } else { m1x }
+              mvY4[qi] = if (rx < 2u64) { m0y } else { m1y }
+              predMode4x4[qi] = 2u8
+            }
+          }
+          avcMcRect(st.curY, refY, yStride.truncU32().truncI32(), cWI, cHI,
+                    px.truncU32().truncI32(), py.truncU32().truncI32(), 8i32, 16i32, m0x, m0y, 2u32)
+          avcMcRect(st.curY, refY, yStride.truncU32().truncI32(), cWI, cHI,
+                    (px + 8u64).truncU32().truncI32(), py.truncU32().truncI32(), 8i32, 16i32, m1x, m1y, 2u32)
+          avcMcRect(st.curU, refU, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    cx.truncU32().truncI32(), cy.truncU32().truncI32(), 4i32, 8i32, m0x, m0y, 3u32)
+          avcMcRect(st.curU, refU, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    (cx + 4u64).truncU32().truncI32(), cy.truncU32().truncI32(), 4i32, 8i32, m1x, m1y, 3u32)
+          avcMcRect(st.curV, refV, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    cx.truncU32().truncI32(), cy.truncU32().truncI32(), 4i32, 8i32, m0x, m0y, 3u32)
+          avcMcRect(st.curV, refV, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                    (cx + 4u64).truncU32().truncI32(), cy.truncU32().truncI32(), 4i32, 8i32, m1x, m1y, 3u32)
+        } else {
+          // P_8x8 / P_8x8ref0 sub-macroblock prediction
+          var subTypes = Buf<U32>.withCapacity(4u64)
+          for (s in 0u64 until 4u64) { subTypes.push(avcReadUe(rbsp, bs)) }
+          for (s in 0u64 until 4u64) {
+            val subX = (s & 1u64) * 2u64
+            val subY = (s >> 1u64) * 2u64
+            val stype = subTypes[s]
+            val nParts = if (stype == 0u32) { 1u32 } else if (stype == 1u32 || stype == 2u32) { 2u32 } else { 4u32 }
+            var mx = predX; var my = predY
+            for (pt in 0u32 until nParts) {
+              mx = predX + avcReadSe(rbsp, bs)
+              my = predY + avcReadSe(rbsp, bs)
+            }
+            for (ry in 0u64 until 2u64) {
+              for (rx in 0u64 until 2u64) {
+                val qi = (by0 + subY + ry) * w4 + bx0 + subX + rx
+                mvX4[qi] = mx; mvY4[qi] = my; predMode4x4[qi] = 2u8
+              }
+            }
+            avcMcRect(st.curY, refY, yStride.truncU32().truncI32(), cWI, cHI,
+                      (px + subX * 4u64).truncU32().truncI32(), (py + subY * 4u64).truncU32().truncI32(), 8i32, 8i32, mx, my, 2u32)
+            avcMcRect(st.curU, refU, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                      (cx + subX * 2u64).truncU32().truncI32(), (cy + subY * 2u64).truncU32().truncI32(), 4i32, 4i32, mx, my, 3u32)
+            avcMcRect(st.curV, refV, uvStride.truncU32().truncI32(), uvWI, uvHI,
+                      (cx + subX * 2u64).truncU32().truncI32(), (cy + subY * 2u64).truncU32().truncI32(), 4i32, 4i32, mx, my, 3u32)
+          }
+        }
+
+        // Inter CBP + QP delta + CAVLC residuals
+        val cbpIdx = avcReadUe(rbsp, bs)
+        val cbp = if (cbpIdx < 48u32) { AVC_CBP_INTER[cbpIdx.toU64()].toU32() } else { 0u32 }
+        val cbpLuma = cbp & 15u32
+        val cbpChroma = (cbp >> 4u32) & 3u32
+        if (cbpLuma != 0u32 || cbpChroma != 0u32) {
+          curQp = (curQp + avcReadSe(rbsp, bs) + 52i32) % 52i32
+        }
+        for (bi in 0u64 until 16u64) {
+          val sx = AVC_BLK_X[bi].toU64(); val sy = AVC_BLK_Y[bi].toU64()
+          val gx = bx0 + sx; val gy = by0 + sy
+          val mask8 = 1u32 << (bi >> 2u64).truncU32()
+          if ((cbpLuma & mask8) != 0u32) {
+            val nC = avcCalcNc(nzcY, w4, gx, gy, gx > 0u64, gy > 0u64)
+            val tc = avcCavlcDecodeBlock(rbsp, bs, nC, 16i32, 0i32, zig)
+            if (tc < 0i32) { ok = false; break }
+            nzcY[gy * w4 + gx] = tc
+            if (tc > 0i32) {
+              for (k in 0u64 until 16u64) { tmp4x4[k] = 0i32 }
+              avcDequant4x4(zig, tmp4x4, curQp, false)
+              avcIdct4x4Add(st.curY, yStride, px + sx * 4u64, py + sy * 4u64, tmp4x4)
+            }
+          } else {
+            nzcY[gy * w4 + gx] = 0i32
+          }
+        }
+        if (ok) {
+          val qpCIdx = curQp + st.ppsChromaQpOffset
+          val qpCClamped = if (qpCIdx < 0i32) { 0i32 } else if (qpCIdx > 51i32) { 51i32 } else { qpCIdx }
+          val chromaQp = AVC_CHROMA_QP[qpCClamped.truncU32().toU64()]
+          var uDc = Buf<I32>.withCapacity(4u64); var vDc = Buf<I32>.withCapacity(4u64)
+          for (k in 0u64 until 4u64) { uDc.push(0i32); vDc.push(0i32) }
+          if (cbpChroma >= 1u32) {
+            val utc = avcCavlcDecodeBlock(rbsp, bs, -1i32, 4i32, 0i32, zig)
+            if (utc >= 0i32 && utc > 0i32) { avcHadamard2x2Dequant(zig, uDc, chromaQp) }
+            val vtc = avcCavlcDecodeBlock(rbsp, bs, -1i32, 4i32, 0i32, zig)
+            if (vtc >= 0i32 && vtc > 0i32) { avcHadamard2x2Dequant(zig, vDc, chromaQp) }
+          }
+          for (ci in 0u64 until 4u64) {
+            val sx = ci & 1u64; val sy = ci >> 1u64
+            val gx = mbX * 2u64 + sx; val gy = mbY * 2u64 + sy
+            for (k in 0u64 until 16u64) { tmp4x4[k] = 0i32 }
+            tmp4x4[0u64] = uDc[ci]
+            var tc = 0i32
+            if (cbpChroma >= 2u32) {
+              val nC = avcCalcNc(nzcU, w2, gx, gy, gx > 0u64, gy > 0u64)
+              tc = avcCavlcDecodeBlock(rbsp, bs, nC, 15i32, 1i32, zig)
+              if (tc > 0i32) { avcDequant4x4(zig, tmp4x4, chromaQp, true) }
+            }
+            nzcU[gy * w2 + gx] = if (tc > 0i32) { tc } else { 0i32 }
+            if (tc > 0i32 || uDc[ci] != 0i32) {
+              avcIdct4x4Add(st.curU, uvStride, cx + sx * 4u64, cy + sy * 4u64, tmp4x4)
+            }
+          }
+          for (ci in 0u64 until 4u64) {
+            val sx = ci & 1u64; val sy = ci >> 1u64
+            val gx = mbX * 2u64 + sx; val gy = mbY * 2u64 + sy
+            for (k in 0u64 until 16u64) { tmp4x4[k] = 0i32 }
+            tmp4x4[0u64] = vDc[ci]
+            var tc = 0i32
+            if (cbpChroma >= 2u32) {
+              val nC = avcCalcNc(nzcV, w2, gx, gy, gx > 0u64, gy > 0u64)
+              tc = avcCavlcDecodeBlock(rbsp, bs, nC, 15i32, 1i32, zig)
+              if (tc > 0i32) { avcDequant4x4(zig, tmp4x4, chromaQp, true) }
+            }
+            nzcV[gy * w2 + gx] = if (tc > 0i32) { tc } else { 0i32 }
+            if (tc > 0i32 || vDc[ci] != 0i32) {
+              avcIdct4x4Add(st.curV, uvStride, cx + sx * 4u64, cy + sy * 4u64, tmp4x4)
+            }
+          }
+        }
+        mbIdx = mbIdx + 1u64
+      }
+    }
+  }
+
+  // Commit reference planes
+  if (nalRefIdc != 0u8) {
+    for (i in 0u64 until st.curY.len) { st.prevY[i] = st.curY[i] }
+    for (i in 0u64 until st.curU.len) { st.prevU[i] = st.curU[i] }
+    for (i in 0u64 until st.curV.len) { st.prevV[i] = st.curV[i] }
+  }
+  true
+}
+
+private fun avcProcessNalu(src: &Bytes, start: U64, len: U64, st: &mut AvcDecoderState): Bool {
+  if (len == 0u64 || start >= src.len) { return false }
+  val nalHdr = src[start]
+  val nalRefIdc = (nalHdr >> 5u8) & 3u8
+  val nalType = nalHdr & 0x1Fu8
+  val rbsp = avcEbspToRbsp(src, start, len)
+  if (nalType == 7u8) {
+    return avcParseSps(rbsp, st)
+  } else if (nalType == 8u8) {
+    return avcParsePps(rbsp, st)
+  } else if (nalType == 5u8 || nalType == 1u8) {
+    return avcDecodeSlice(rbsp, nalType, nalRefIdc, st)
+  }
+  false
+}
+
+// Parses ISO 14496-15 `AVCDecoderConfigurationRecord` (SPS/PPS + `nalLenSize`).
+fun parseAvcDecoderConfigRecord(src: &Bytes, start: U64, len: U64, st: &mut AvcDecoderState): Bool {
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  if (start + 7u64 > end) { return false }
+  val nalLenSize = ((src[start + 4u64] & 0x03u8) + 1u8).toU32()
+  st = st.copy(nalLenSize = nalLenSize)
+  var p = start + 5u64
+  val numSps = (src[p] & 0x1Fu8).toU64()
+  p = p + 1u64
+  for (i in 0u64 until numSps) {
+    if (p + 2u64 > end) { return false }
+    val sLen = (src[p].toU64() << 8u64) | src[p + 1u64].toU64()
+    p = p + 2u64
+    if (p + sLen > end) { return false }
+    val _ok = avcProcessNalu(src, p, sLen, st)
+    p = p + sLen
+  }
+  if (p >= end) { return st.spsValid }
+  val numPps = src[p].toU64()
+  p = p + 1u64
+  for (i in 0u64 until numPps) {
+    if (p + 2u64 > end) { return false }
+    val pLen = (src[p].toU64() << 8u64) | src[p + 1u64].toU64()
+    p = p + 2u64
+    if (p + pLen > end) { return false }
+    val _ok = avcProcessNalu(src, p, pLen, st)
+    p = p + pLen
+  }
+  st.spsValid
+}
+
+private fun avcIsAnnexB(src: &Bytes, start: U64, end: U64): Bool =
+  (start + 3u64 <= end && src[start] == 0u8 && src[start + 1u64] == 0u8 && src[start + 2u64] == 1u8) ||
+  (start + 4u64 <= end && src[start] == 0u8 && src[start + 1u64] == 0u8 && src[start + 2u64] == 0u8 && src[start + 3u64] == 1u8)
+
+// Decodes one H.264/AVC (`codecId == 7`) packet in FLV/SWF `AVCVIDEOPACKET`
+// format (`AVCPacketType` 0=AVCC config, 1=NALU(s), 2=EOS) OR raw Annex-B NALUs!
+fun decodeAvcSwfPacket(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  st: &mut AvcDecoderState,
+  frameRgba: &mut Buf<U8>
+): ScreenVideoDecodeResult {
+  val fail = ScreenVideoDecodeResult(false, st.width, st.height, 16u32, 16u32, 0u32, 0u32, 0u32)
+  if (len == 0u64 || start >= src.len) { return fail }
+  val end = if (start + len <= src.len) { start + len } else { src.len }
+  if (start >= end) { return fail }
+
+  // Support raw Annex-B streams directly if `00 00 01` or `00 00 00 01` start code appears
+  if (avcIsAnnexB(src, start, end)) {
+    var pos = start
+    var gotSlice = false
+    while (pos + 3u64 <= end) decreases (end - pos) {
+      var scLen = 0u64
+      if (pos + 4u64 <= end && src[pos] == 0u8 && src[pos + 1u64] == 0u8 && src[pos + 2u64] == 0u8 && src[pos + 3u64] == 1u8) {
+        scLen = 4u64
+      } else if (src[pos] == 0u8 && src[pos + 1u64] == 0u8 && src[pos + 2u64] == 1u8) {
+        scLen = 3u64
+      } else {
+        pos = pos + 1u64
+      }
+      if (scLen > 0u64) {
+        val nalStart = pos + scLen
+        var scan = nalStart
+        while (scan + 3u64 <= end) decreases (end - scan) {
+          if (avcIsAnnexB(src, scan, end)) { break }
+          scan = scan + 1u64
+        }
+        val nalEnd = if (scan + 3u64 <= end && avcIsAnnexB(src, scan, end)) { scan } else { end }
+        if (nalEnd > nalStart) {
+          val nType = src[nalStart] & 0x1Fu8
+          val decOk = avcProcessNalu(src, nalStart, nalEnd - nalStart, st)
+          if ((nType == 1u8 || nType == 5u8) && decOk) { gotSlice = true }
+        }
+        pos = nalEnd
+      }
+    }
+    if (gotSlice && st.width > 0u32 && st.height > 0u32) {
+      yuv420pToRgba8(st.curY, st.curU, st.curV, st.codedW, st.codedW / 2u32, st.width, st.height, frameRgba)
+      st = st.copy(framesDecoded = st.framesDecoded + 1u32)
+      val mbs = st.mbW * st.mbH
+      return ScreenVideoDecodeResult(true, st.width, st.height, 16u32, 16u32, mbs, mbs, 0u32)
+    }
+    return ScreenVideoDecodeResult(st.spsValid, st.width, st.height, 16u32, 16u32, st.mbW * st.mbH, 0u32, 0u32)
+  }
+
+  // Standard FLV/SWF AVCVIDEOPACKET: AVCPacketType(1) + CompositionTime(3) + Data
+  if (start + 4u64 > end) { return fail }
+  val pktType = src[start]
+  val dataPos = start + 4u64
+  val dataLen = end - dataPos
+
+  if (pktType == 0u8) {
+    // Sequence header (`AVCDecoderConfigurationRecord`)
+    val ok = parseAvcDecoderConfigRecord(src, dataPos, dataLen, st)
+    if (ok && st.width > 0u32 && st.height > 0u32) {
+      ensureRgbaFrameBuf(frameRgba, st.width, st.height)
+    }
+    return ScreenVideoDecodeResult(ok, st.width, st.height, 16u32, 16u32, st.mbW * st.mbH, 0u32, 0u32)
+  }
+  if (pktType == 2u8) {
+    // End of sequence
+    return ScreenVideoDecodeResult(true, st.width, st.height, 16u32, 16u32, st.mbW * st.mbH, 0u32, 0u32)
+  }
+  if (pktType != 1u8) { return fail }
+
+  // Length-prefixed NALU stream (`nalLenSize` in 1..4)
+  val lenSz = if (st.nalLenSize >= 1u32 && st.nalLenSize <= 4u32) { st.nalLenSize.toU64() } else { 4u64 }
+  var pos = dataPos
+  var gotSlice = false
+  while (pos + lenSz <= end) decreases (end - pos) {
+    var nalLen = 0u64
+    for (k in 0u64 until lenSz) {
+      nalLen = (nalLen << 8u64) | src[pos + k].toU64()
+    }
+    pos = pos + lenSz
+    if (nalLen == 0u64 || pos + nalLen > end) { break }
+    val nType = src[pos] & 0x1Fu8
+    val decOk = avcProcessNalu(src, pos, nalLen, st)
+    if ((nType == 1u8 || nType == 5u8) && decOk) { gotSlice = true }
+    pos = pos + nalLen
+  }
+
+  if (gotSlice && st.width > 0u32 && st.height > 0u32) {
+    yuv420pToRgba8(st.curY, st.curU, st.curV, st.codedW, st.codedW / 2u32, st.width, st.height, frameRgba)
+    st = st.copy(framesDecoded = st.framesDecoded + 1u32)
+    val mbs = st.mbW * st.mbH
+    return ScreenVideoDecodeResult(true, st.width, st.height, 16u32, 16u32, mbs, mbs, 0u32)
+  }
+  ScreenVideoDecodeResult(false, st.width, st.height, 16u32, 16u32, st.mbW * st.mbH, 0u32, 0u32)
+}
+
+// ---- Unified Multi-Codec SWF/FLV Video Decoder State & Dispatcher ----------
+
+data VideoDecoderState(
+  val width: U32,
+  val height: U32,
+  val frameRgba: Buf<U8>,
+  val h263: H263DecoderState,
+  val vp6: Vp6DecoderState,
+  val screen2: ScreenVideo2State,
+  val avc: AvcDecoderState
+)
+
+fun createVideoDecoderState(width: U32, height: U32): VideoDecoderState {
+  var rgba = Buf<U8>()
+  if (width > 0u32 && height > 0u32 && width <= 4096u32 && height <= 4096u32) {
+    val need = width.toU64() * height.toU64() * 4u64
+    rgba = Buf<U8>.withCapacity(need)
+    for (i in 0u64 until need) { rgba.push(0u8) }
+  }
+  VideoDecoderState(
+    width, height, rgba,
+    createH263DecoderState(),
+    createVp6DecoderState(),
+    createScreenVideo2State(),
+    createAvcDecoderState()
+  )
+}
+
+// Unified SWF `VideoFrame` packet decoder dispatching all 6 Flash video codecs:
+//   2 = Sorenson Spark H.263
+//   3 = Screen Video v1
+//   4 = On2 VP6
+//   5 = On2 VP6-Alpha
+//   6 = Screen Video v2
+//   7 = H.264 / AVC
+fun decodeSwfVideoPacket(
+  codecId: U8,
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  state: &mut VideoDecoderState
+): ScreenVideoDecodeResult {
+  val fail = ScreenVideoDecodeResult(false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+  var rgba = state.frameRgba.share()
+
+  if (codecId == VIDEO_CODEC_SCREEN) {
+    val res = decodeScreenVideoFrame(src, start, len, rgba)
+    val nw = if (res.width > 0u32) { res.width } else { state.width }
+    val nh = if (res.height > 0u32) { res.height } else { state.height }
+    state = VideoDecoderState(
+      nw, nh, rgba,
+      state.h263.share(), state.vp6.share(), state.screen2.share(), state.avc.share()
+    )
+    return res
+  }
+  if (codecId == VIDEO_CODEC_H263) {
+    var h = state.h263.share()
+    val res = decodeH263Frame(src, start, len, h, rgba)
+    val nw = if (res.width > 0u32) { res.width } else { state.width }
+    val nh = if (res.height > 0u32) { res.height } else { state.height }
+    state = VideoDecoderState(
+      nw, nh, rgba,
+      h, state.vp6.share(), state.screen2.share(), state.avc.share()
+    )
+    return res
+  }
+  if (codecId == VIDEO_CODEC_VP6 || codecId == VIDEO_CODEC_VP6A) {
+    var v = state.vp6.share()
+    val hasAlpha = codecId == VIDEO_CODEC_VP6A
+    val res = decodeVp6SwfFrame(src, start, len, hasAlpha, state.width, state.height, v, rgba)
+    val nw = if (res.width > 0u32) { res.width } else { state.width }
+    val nh = if (res.height > 0u32) { res.height } else { state.height }
+    state = VideoDecoderState(
+      nw, nh, rgba,
+      state.h263.share(), v, state.screen2.share(), state.avc.share()
+    )
+    return res
+  }
+  if (codecId == VIDEO_CODEC_SCREEN2) {
+    var s2 = state.screen2.share()
+    val res = decodeScreenVideo2Frame(src, start, len, s2, rgba)
+    val nw = if (res.width > 0u32) { res.width } else { state.width }
+    val nh = if (res.height > 0u32) { res.height } else { state.height }
+    state = VideoDecoderState(
+      nw, nh, rgba,
+      state.h263.share(), state.vp6.share(), s2, state.avc.share()
+    )
+    return res
+  }
+  if (codecId == VIDEO_CODEC_AVC) {
+    var a = state.avc.share()
+    val res = decodeAvcSwfPacket(src, start, len, a, rgba)
+    val nw = if (res.width > 0u32) { res.width } else { state.width }
+    val nh = if (res.height > 0u32) { res.height } else { state.height }
+    state = VideoDecoderState(
+      nw, nh, rgba,
+      state.h263.share(), state.vp6.share(), state.screen2.share(), a
+    )
+    return res
+  }
+  fail
+}
+
+// Alias for seamless `player.clvr` multi-codec integration.
+fun decodeSwfVideoFrameAny(
+  codecId: U8,
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  state: &mut VideoDecoderState
+): ScreenVideoDecodeResult =
+  decodeSwfVideoPacket(codecId, src, start, len, state)
+
+// ---- Pure-CleverLang FLV Container Demuxer (`"FLV\x01"`, for `NetStream`) --
+
+data FlvHeader(
+  val valid: Bool,
+  val version: U8,
+  val hasAudio: Bool,
+  val hasVideo: Bool,
+  val dataOffset: U32
+)
+
+data FlvTag(
+  val tagType: U8,          // 8=Audio, 9=Video, 18=ScriptData
+  val timestampMs: U32,
+  val streamId: U32,
+  val rawStart: U64,        // start of tag body (incl. 1-byte FLV audio/video header)
+  val rawLen: U64,
+  val payloadStart: U64,    // start of codec payload (after FLV audio/video tag header)
+  val payloadLen: U64,
+  val frameType: U8,        // Video: 1=key, 2=inter, 3=disposable, 4=genKey, 5=info
+  val codecId: U8,          // Video codecId (2..7) OR Audio soundFormat (0..11)
+  val audioRate: U8,        // Audio: 0=5.5k, 1=11k, 2=22k, 3=44k
+  val audio16Bit: Bool,
+  val audioStereo: Bool,
+  val vp6HorizAdj: U8,      // FLV VP6/VP6A horizontal crop adjustment (0..15)
+  val vp6VertAdj: U8,       // FLV VP6/VP6A vertical crop adjustment (0..15)
+  val avcPacketType: U8,    // AVC: 0=seq header, 1=NALU, 2=EOS
+  val compTimeMs: I32       // AVC composition time offset (signed 24-bit)
+)
+
+data FlvDemuxResult(
+  val header: FlvHeader,
+  val tags: Buf<FlvTag>,
+  val audioTagCount: U32,
+  val videoTagCount: U32,
+  val scriptTagCount: U32
+)
+
+// Parses a 9-byte FLV container header (`"FLV\x01"`).
+fun parseFlvHeader(src: &Bytes): FlvHeader {
+  if (src.len < 9u64) { return FlvHeader(false, 0u8, false, false, 0u32) }
+  if (src[0u64] != 0x46u8 || src[1u64] != 0x4Cu8 || src[2u64] != 0x56u8) {
+    return FlvHeader(false, 0u8, false, false, 0u32)
+  }
+  val ver = src[3u64]
+  val flags = src[4u64]
+  val hasAudio = (flags & 0x04u8) != 0u8
+  val hasVideo = (flags & 0x01u8) != 0u8
+  val dataOff = (src[5u64].toU32() << 24u32) |
+                (src[6u64].toU32() << 16u32) |
+                (src[7u64].toU32() << 8u32) |
+                src[8u64].toU32()
+  if (dataOff < 9u32 || dataOff.toU64() > src.len) {
+    return FlvHeader(false, ver, hasAudio, hasVideo, dataOff)
+  }
+  FlvHeader(true, ver, hasAudio, hasVideo, dataOff)
+}
+
+// Demuxes an entire FLV container buffer into zero-copy Audio (8), Video (9),
+// and ScriptData (18) tag spans for `NetStream` playback.
+fun demuxFlvContainer(src: &Bytes): FlvDemuxResult {
+  val hdr = parseFlvHeader(src)
+  var tags = Buf<FlvTag>()
+  if (!hdr.valid) {
+    return FlvDemuxResult(hdr, tags, 0u32, 0u32, 0u32)
+  }
+  var pos = hdr.dataOffset.toU64() + 4u64 // skip PreviousTagSize0
+  var audioCnt = 0u32
+  var videoCnt = 0u32
+  var scriptCnt = 0u32
+
+  while (pos + 11u64 <= src.len) decreases (src.len - pos) {
+    val tagType = src[pos] & 0x1Fu8
+    val dataSize = (src[pos + 1u64].toU64() << 16u64) |
+                   (src[pos + 2u64].toU64() << 8u64) |
+                   src[pos + 3u64].toU64()
+    val tsLow = (src[pos + 4u64].toU32() << 16u32) |
+                (src[pos + 5u64].toU32() << 8u32) |
+                src[pos + 6u64].toU32()
+    val tsExt = src[pos + 7u64].toU32()
+    val timestamp = (tsExt << 24u32) | tsLow
+    val streamId = (src[pos + 8u64].toU32() << 16u32) |
+                   (src[pos + 9u64].toU32() << 8u32) |
+                   src[pos + 10u64].toU32()
+
+    val bodyStart = pos + 11u64
+    if (bodyStart + dataSize > src.len) { break }
+    val bodyEnd = bodyStart + dataSize
+
+    if (tagType == FLV_TAG_AUDIO) {
+      var fmt = 0u8; var rate = 0u8; var is16 = false; var stereo = false
+      var pStart = bodyStart; var pLen = dataSize
+      if (dataSize >= 1u64) {
+        val ab = src[bodyStart]
+        fmt = (ab >> 4u8) & 0x0Fu8
+        rate = (ab >> 2u8) & 0x03u8
+        is16 = (ab & 0x02u8) != 0u8
+        stereo = (ab & 0x01u8) != 0u8
+        pStart = bodyStart + 1u64
+        pLen = dataSize - 1u64
+      }
+      tags.push(FlvTag(
+        FLV_TAG_AUDIO, timestamp, streamId, bodyStart, dataSize, pStart, pLen,
+        0u8, fmt, rate, is16, stereo, 0u8, 0u8, 0u8, 0i32
+      ))
+      audioCnt = audioCnt + 1u32
+    } else if (tagType == FLV_TAG_VIDEO) {
+      var fType = 0u8; var codec = 0u8
+      var hAdj = 0u8; var vAdj = 0u8
+      var avcPkt = 0u8; var cts = 0i32
+      var pStart = bodyStart; var pLen = dataSize
+      if (dataSize >= 1u64) {
+        val vb = src[bodyStart]
+        fType = (vb >> 4u8) & 0x0Fu8
+        codec = vb & 0x0Fu8
+        pStart = bodyStart + 1u64
+        pLen = dataSize - 1u64
+        if ((codec == VIDEO_CODEC_VP6 || codec == VIDEO_CODEC_VP6A) && pLen >= 1u64) {
+          val adj = src[pStart]
+          hAdj = (adj >> 4u8) & 0x0Fu8
+          vAdj = adj & 0x0Fu8
+          pStart = pStart + 1u64
+          pLen = pLen - 1u64
+        } else if (codec == VIDEO_CODEC_AVC && pLen >= 4u64) {
+          avcPkt = src[pStart]
+          val rawCts = (src[pStart + 1u64].toU32() << 16u32) |
+                       (src[pStart + 2u64].toU32() << 8u32) |
+                       src[pStart + 3u64].toU32()
+          cts = signExtendU32(rawCts, 24u32)
+        }
+      }
+      tags.push(FlvTag(
+        FLV_TAG_VIDEO, timestamp, streamId, bodyStart, dataSize, pStart, pLen,
+        fType, codec, 0u8, false, false, hAdj, vAdj, avcPkt, cts
+      ))
+      videoCnt = videoCnt + 1u32
+    } else if (tagType == FLV_TAG_SCRIPT) {
+      tags.push(FlvTag(
+        FLV_TAG_SCRIPT, timestamp, streamId, bodyStart, dataSize, bodyStart, dataSize,
+        0u8, 0u8, 0u8, false, false, 0u8, 0u8, 0u8, 0i32
+      ))
+      scriptCnt = scriptCnt + 1u32
+    }
+
+    pos = if (bodyEnd + 4u64 <= src.len) { bodyEnd + 4u64 } else { src.len }
+  }
+
+  FlvDemuxResult(hdr, tags, audioCnt, videoCnt, scriptCnt)
+}
+
+// Decodes one demuxed FLV Tag 9 Video packet (respecting FLV VP6/VP6A crop adjustments).
+fun decodeFlvVideoTag(
+  src: &Bytes,
+  tag: &FlvTag,
+  state: &mut VideoDecoderState
+): ScreenVideoDecodeResult {
+  if (tag.tagType != FLV_TAG_VIDEO || tag.payloadLen == 0u64) {
+    return ScreenVideoDecodeResult(false, state.width, state.height, 0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+  if (tag.codecId == VIDEO_CODEC_VP6 || tag.codecId == VIDEO_CODEC_VP6A) {
+    val vPrev = state.vp6.share()
+    var v = Vp6DecoderState(
+      vPrev.width, vPrev.height, tag.vp6HorizAdj.toU32(), tag.vp6VertAdj.toU32(), false,
+      vPrev.color.share(), vPrev.alpha.share(), vPrev.framesDecoded
+    )
+    var rgba = state.frameRgba.share()
+    val hasAlpha = tag.codecId == VIDEO_CODEC_VP6A
+    val res = decodeVp6SwfFrame(src, tag.payloadStart, tag.payloadLen, hasAlpha, 0u32, 0u32, v, rgba)
+    val nw = if (res.width > 0u32) { res.width } else { state.width }
+    val nh = if (res.height > 0u32) { res.height } else { state.height }
+    state = VideoDecoderState(
+      nw, nh, rgba,
+      state.h263.share(), v, state.screen2.share(), state.avc.share()
+    )
+    return res
+  }
+  decodeSwfVideoPacket(tag.codecId, src, tag.payloadStart, tag.payloadLen, state)
 }
 
 // ---- Screen Video v1 Encoder Helper (for Delta Tests & Demo SWFs) ----------

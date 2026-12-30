@@ -19,6 +19,223 @@ import self.core.*
 const OP_PLACE: U8  = 1u8
 const OP_REMOVE: U8 = 2u8
 
+// Complete Phase 7 SWF Tag Constants (finishing 70 / 70 SWF TagCodes!)
+const TAG_PROTECT: U16          = 24u16
+const TAG_NAME_CHARACTER: U16   = 40u16
+const TAG_PRODUCT_INFO: U16     = 41u16
+const TAG_ENABLE_DEBUGGER: U16  = 58u16
+const TAG_DEBUG_ID: U16         = 63u16
+const TAG_ENABLE_DEBUGGER2: U16 = 64u16
+const TAG_DEFINE_FONT4: U16     = 91u16
+const TAG_ENABLE_TELEMETRY: U16 = 93u16
+
+// High-word presence flags packed into `SwfMovie.fileAttrs` (bits 16..23; SWF spec uses bits 0..7)
+const SWF_AUX_FLAG_PROTECT: U32          = 0x00010000u32
+const SWF_AUX_FLAG_NAME_CHARACTER: U32   = 0x00020000u32
+const SWF_AUX_FLAG_PRODUCT_INFO: U32     = 0x00040000u32
+const SWF_AUX_FLAG_ENABLE_DEBUGGER: U32  = 0x00080000u32
+const SWF_AUX_FLAG_DEBUG_ID: U32         = 0x00100000u32
+const SWF_AUX_FLAG_ENABLE_DEBUGGER2: U32 = 0x00200000u32
+const SWF_AUX_FLAG_DEFINE_FONT4: U32     = 0x00400000u32
+const SWF_AUX_FLAG_ENABLE_TELEMETRY: U32 = 0x00800000u32
+
+data SwfProtectTag(
+  val present: Bool,
+  val hasPassword: Bool,
+  val passwordHash: String
+)
+
+data SwfNameCharacterTag(
+  val charId: U16,
+  val name: String
+)
+
+data SwfProductInfoTag(
+  val valid: Bool,
+  val productId: U32,
+  val edition: U32,
+  val majorVer: U8,
+  val minorVer: U8,
+  val buildLow: U32,
+  val buildHigh: U32,
+  val compileDateLow: U32,
+  val compileDateHigh: U32
+)
+
+data SwfEnableDebuggerTag(
+  val present: Bool,
+  val isV2: Bool,
+  val reserved: U16,
+  val passwordHash: String
+)
+
+data SwfDebugIdTag(
+  val valid: Bool,
+  val uuid: Bytes // 16-byte remote debugger UUID
+)
+
+// Parsed `DefineFont4` (tag 91) CFF/OpenType embedded font descriptor for FTE (`flash.text.engine`).
+data SwfDefineFont4Tag(
+  val valid: Bool,
+  val fontId: U16,
+  val flags: U8,
+  val hasFontData: Bool,
+  val isItalic: Bool,
+  val isBold: Bool,
+  val fontName: String,
+  val fontDataStart: U64,
+  val fontDataLen: U64
+)
+
+data SwfEnableTelemetryTag(
+  val present: Bool,
+  val reserved: U16,
+  val passwordHash: Bytes // optional 32-byte SHA-256 hash
+)
+
+data SwfAuxTagSummary(
+  val protect: SwfProtectTag,
+  val nameCharacters: Buf<SwfNameCharacterTag>,
+  val productInfo: SwfProductInfoTag,
+  val enableDebugger: SwfEnableDebuggerTag,
+  val debugId: SwfDebugIdTag,
+  val font4s: Buf<SwfDefineFont4Tag>,
+  val telemetry: SwfEnableTelemetryTag
+)
+
+fun parseProtectTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfProtectTag {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart >= end) { return SwfProtectTag(true, false, "") }
+  var br = bitReaderAt(tagStart)
+  val pw = brReadCStr(src, br, end)
+  SwfProtectTag(true, pw.utf8.len > 0u64, pw)
+}
+
+fun parseNameCharacterTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfNameCharacterTag {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart + 2u64 > end) { return SwfNameCharacterTag(0u16, "") }
+  var br = bitReaderAt(tagStart)
+  val cid = brReadU16Le(src, br)
+  val nm = brReadCStr(src, br, end)
+  SwfNameCharacterTag(cid, nm)
+}
+
+fun parseProductInfoTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfProductInfoTag {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart + 26u64 > end) {
+    return SwfProductInfoTag(false, 0u32, 0u32, 0u8, 0u8, 0u32, 0u32, 0u32, 0u32)
+  }
+  val productId = u32LeAt(src, tagStart)
+  val edition = u32LeAt(src, tagStart + 4u64)
+  val majorVer = src[tagStart + 8u64]
+  val minorVer = src[tagStart + 9u64]
+  val buildLow = u32LeAt(src, tagStart + 10u64)
+  val buildHigh = u32LeAt(src, tagStart + 14u64)
+  val compLow = u32LeAt(src, tagStart + 18u64)
+  val compHigh = u32LeAt(src, tagStart + 22u64)
+  SwfProductInfoTag(true, productId, edition, majorVer, minorVer, buildLow, buildHigh, compLow, compHigh)
+}
+
+fun parseEnableDebuggerTag(src: &Bytes, tagStart: U64, tagLen: U64, isV2: Bool): SwfEnableDebuggerTag {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart >= end) { return SwfEnableDebuggerTag(true, isV2, 0u16, "") }
+  var br = bitReaderAt(tagStart)
+  var reserved = 0u16
+  if (isV2 && br.bytePos + 2u64 <= end) {
+    reserved = brReadU16Le(src, br)
+  }
+  val pw = if (br.bytePos < end) { brReadCStr(src, br, end) } else { "" }
+  SwfEnableDebuggerTag(true, isV2, reserved, pw)
+}
+
+fun parseDebugIdTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfDebugIdTag {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart + 16u64 > end) { return SwfDebugIdTag(false, Bytes()) }
+  var uuid = Bytes.withCapacity(16u64)
+  uuid.append(src.sub(tagStart, 16u64))
+  SwfDebugIdTag(true, uuid)
+}
+
+// Parses `DefineFont4` (tag 91): FontID(UI16), FontFlags(UI8), FontName(STRING), FontData(CFF OpenType bytes).
+fun parseDefineFont4Tag(src: &Bytes, tagStart: U64, tagLen: U64): SwfDefineFont4Tag {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart + 3u64 > end) {
+    return SwfDefineFont4Tag(false, 0u16, 0u8, false, false, false, "", 0u64, 0u64)
+  }
+  var br = bitReaderAt(tagStart)
+  val fontId = brReadU16Le(src, br)
+  val flags = brReadU8(src, br)
+  val hasFontData = (flags & 0x04u8) != 0u8
+  val isItalic = (flags & 0x02u8) != 0u8
+  val isBold = (flags & 0x01u8) != 0u8
+  val fontName = brReadCStr(src, br, end)
+  val dataStart = br.bytePos
+  val dataLen = if (hasFontData && dataStart < end) { end - dataStart } else { 0u64 }
+  SwfDefineFont4Tag(true, fontId, flags, hasFontData, isItalic, isBold, fontName, dataStart, dataLen)
+}
+
+fun parseEnableTelemetryTag(src: &Bytes, tagStart: U64, tagLen: U64): SwfEnableTelemetryTag {
+  val end = if (tagStart + tagLen <= src.len) { tagStart + tagLen } else { src.len }
+  if (tagStart + 2u64 > end) { return SwfEnableTelemetryTag(true, 0u16, Bytes()) }
+  val reserved = u16LeAt(src, tagStart)
+  var pwHash = Bytes()
+  if (tagStart + 34u64 <= end) {
+    pwHash = Bytes.withCapacity(32u64)
+    pwHash.append(src.sub(tagStart + 2u64, 32u64))
+  }
+  SwfEnableTelemetryTag(true, reserved, pwHash)
+}
+
+// Scans all 8 auxiliary/authoring/FTE tags on demand directly from `swfBody`.
+fun scanSwfAuxTags(swfBody: &Bytes, tagsStart: U64): SwfAuxTagSummary {
+  var protect = SwfProtectTag(false, false, "")
+  var nameChars = Buf<SwfNameCharacterTag>()
+  var prodInfo = SwfProductInfoTag(false, 0u32, 0u32, 0u8, 0u8, 0u32, 0u32, 0u32, 0u32)
+  var dbg = SwfEnableDebuggerTag(false, false, 0u16, "")
+  var dbgId = SwfDebugIdTag(false, Bytes())
+  var font4s = Buf<SwfDefineFont4Tag>()
+  var telem = SwfEnableTelemetryTag(false, 0u16, Bytes())
+
+  val endPos = swfBody.len
+  var pos = tagsStart
+  while (pos + 2u64 <= endPos) decreases (endPos - pos) {
+    val hdr = u16LeAt(swfBody, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > endPos) { break }
+      tagLen = u32LeAt(swfBody, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= endPos) { pos + tagLen } else { endPos }
+    val actualLen = tagEnd - pos
+
+    if (tagType == TAG_PROTECT) {
+      protect = parseProtectTag(swfBody, pos, actualLen)
+    } else if (tagType == TAG_NAME_CHARACTER) {
+      nameChars.push(parseNameCharacterTag(swfBody, pos, actualLen))
+    } else if (tagType == TAG_PRODUCT_INFO) {
+      prodInfo = parseProductInfoTag(swfBody, pos, actualLen)
+    } else if (tagType == TAG_ENABLE_DEBUGGER) {
+      dbg = parseEnableDebuggerTag(swfBody, pos, actualLen, false)
+    } else if (tagType == TAG_DEBUG_ID) {
+      dbgId = parseDebugIdTag(swfBody, pos, actualLen)
+    } else if (tagType == TAG_ENABLE_DEBUGGER2) {
+      dbg = parseEnableDebuggerTag(swfBody, pos, actualLen, true)
+    } else if (tagType == TAG_DEFINE_FONT4) {
+      val f4 = parseDefineFont4Tag(swfBody, pos, actualLen)
+      if (f4.valid) { font4s.push(f4) }
+    } else if (tagType == TAG_ENABLE_TELEMETRY) {
+      telem = parseEnableTelemetryTag(swfBody, pos, actualLen)
+    }
+    pos = tagEnd
+  }
+
+  SwfAuxTagSummary(protect, nameChars, prodInfo, dbg, dbgId, font4s, telem)
+}
+
 const BTN_STATE_UP: U8   = 0x01u8
 const BTN_STATE_OVER: U8 = 0x02u8
 const BTN_STATE_DOWN: U8 = 0x04u8
@@ -791,13 +1008,15 @@ fun parseDefineButton(src: &Bytes, tagStart: U64, tagLen: U64, isBtn2: Bool): Sw
   SwfButtonDef(charId, isBtn2, trackAsMenu, actionStart, actionLen, records)
 }
 
-// Fast load-time scan of a `DefineSprite` tag ONLY to index AVM1 `DoAction` (tag 12) spans.
-private fun scanSpriteAvm1Spans(
+// Fast load-time scan of a `DefineSprite` tag to index AVM1 `DoAction` (tag 12)
+// AND sprite-nested `VideoFrame` (tag 61) spans (used by real Flash H.263/VP6 SWFs!).
+private fun scanSpriteAvm1AndVideoSpans(
   src: &Bytes,
   startPos: U64,
   endPos: U64,
   charId: U16,
-  avm1Spans: &mut Buf<SwfAvm1Span>
+  avm1Spans: &mut Buf<SwfAvm1Span>,
+  videoFrames: &mut Buf<SwfVideoFrameSpan>
 ) {
   var curFrame = 0u32
   var pos = startPos
@@ -813,10 +1032,15 @@ private fun scanSpriteAvm1Spans(
     }
     if (tagType == 0u16) { break }
     val tagEnd = if (pos + tagLen <= endPos) { pos + tagLen } else { endPos }
+    val actualLen = tagEnd - pos
     if (tagType == 1u16) {
       curFrame = curFrame + 1u32
     } else if (tagType == 12u16) {
-      avm1Spans.push(SwfAvm1Span(12u8, charId, curFrame, pos, tagEnd - pos))
+      avm1Spans.push(SwfAvm1Span(12u8, charId, curFrame, pos, actualLen))
+    } else if (tagType == 61u16 && actualLen >= 4u64) {
+      val sid = u16LeAt(src, pos)
+      val fnum = u16LeAt(src, pos + 2u64)
+      videoFrames.push(SwfVideoFrameSpan(sid, fnum, curFrame, pos, actualLen))
     }
     pos = tagEnd
   }
@@ -1142,6 +1366,20 @@ private fun sortFontInfos(arr: &mut Buf<SwfFontInfoTag>) {
   }
 }
 
+private fun sortVideoFrameSpans(arr: &mut Buf<SwfVideoFrameSpan>) {
+  for (i in 1u64 until arr.len) {
+    val key = arr[i]
+    var j = i
+    while (j > 0u64 &&
+           (arr[j - 1u64].streamId > key.streamId ||
+            (arr[j - 1u64].streamId == key.streamId && arr[j - 1u64].frameNum > key.frameNum))) decreases (j) {
+      arr[j] = arr[j - 1u64]
+      j = j - 1u64
+    }
+    arr[j] = key
+  }
+}
+
 // ---- Main SWF Movie Tag Scanner --------------------------------------------
 
 fun parseSwfMovie(raw: &Bytes): Result<ParsedSwfBundle, String> {
@@ -1215,7 +1453,7 @@ fun parseSwfMovie(raw: &Bytes): Result<ParsedSwfBundle, String> {
     } else if (tagType == 9u16 && actualLen >= 3u64) {
       bgColor = SwfRgba(src[pos], src[pos + 1u64], src[pos + 2u64], 255u8)
     } else if (tagType == 69u16 && actualLen >= 4u64) {
-      fileAttrs = u32LeAt(src, pos)
+      fileAttrs = (fileAttrs & 0xFFFF0000u32) | (u32LeAt(src, pos) & 0x0000FFFFu32)
     } else if (tagType == 8u16) {
       // JPEGTables (used by DefineBits tag 6)
       jpegTablesStart = pos
@@ -1264,7 +1502,7 @@ fun parseSwfMovie(raw: &Bytes): Result<ParsedSwfBundle, String> {
       val innerStart = pos + 4u64
       val innerLen = tagEnd - innerStart
       sprites.push(SwfSpriteIndexEntry(sid, innerStart.truncU32(), innerLen.truncU32(), if (sfc == 0u16) { 1u16 } else { sfc }))
-      scanSpriteAvm1Spans(src, innerStart, tagEnd, sid, avm1Spans)
+      scanSpriteAvm1AndVideoSpans(src, innerStart, tagEnd, sid, avm1Spans, videoFrames)
     } else if (tagType == 7u16 || tagType == 34u16) {
       if (actualLen >= 2u64) {
         val isB2 = tagType == 34u16
@@ -1409,6 +1647,36 @@ fun parseSwfMovie(raw: &Bytes): Result<ParsedSwfBundle, String> {
       val abcOff = br.bytePos
       val abcLen = if (tagEnd > abcOff) { tagEnd - abcOff } else { 0u64 }
       avm2Spans.push(SwfAvm2Span(abcFlags, abcName, abcOff, abcLen))
+    } else if (tagType == TAG_PROTECT) {
+      val _p = parseProtectTag(src, pos, actualLen)
+      fileAttrs = fileAttrs | SWF_AUX_FLAG_PROTECT
+    } else if (tagType == TAG_NAME_CHARACTER) {
+      val _nc = parseNameCharacterTag(src, pos, actualLen)
+      fileAttrs = fileAttrs | SWF_AUX_FLAG_NAME_CHARACTER
+    } else if (tagType == TAG_PRODUCT_INFO) {
+      val _pi = parseProductInfoTag(src, pos, actualLen)
+      fileAttrs = fileAttrs | SWF_AUX_FLAG_PRODUCT_INFO
+    } else if (tagType == TAG_ENABLE_DEBUGGER) {
+      val _ed = parseEnableDebuggerTag(src, pos, actualLen, false)
+      fileAttrs = fileAttrs | SWF_AUX_FLAG_ENABLE_DEBUGGER
+    } else if (tagType == TAG_DEBUG_ID) {
+      val _di = parseDebugIdTag(src, pos, actualLen)
+      fileAttrs = fileAttrs | SWF_AUX_FLAG_DEBUG_ID
+    } else if (tagType == TAG_ENABLE_DEBUGGER2) {
+      val _ed2 = parseEnableDebuggerTag(src, pos, actualLen, true)
+      fileAttrs = fileAttrs | SWF_AUX_FLAG_ENABLE_DEBUGGER2
+    } else if (tagType == TAG_DEFINE_FONT4 && actualLen >= 3u64) {
+      val f4 = parseDefineFont4Tag(src, pos, actualLen)
+      if (f4.valid) {
+        fontInfos.push(SwfFontInfoTag(f4.fontId, 91u8, pos, actualLen))
+        if (f4.fontName.utf8.len > 0u64) {
+          fontNames.push(SwfFontNameTag(f4.fontId, f4.fontName.share(), "CFF"))
+        }
+      }
+      fileAttrs = fileAttrs | SWF_AUX_FLAG_DEFINE_FONT4
+    } else if (tagType == TAG_ENABLE_TELEMETRY) {
+      val _et = parseEnableTelemetryTag(src, pos, actualLen)
+      fileAttrs = fileAttrs | SWF_AUX_FLAG_ENABLE_TELEMETRY
     }
 
     pos = tagEnd
@@ -1425,6 +1693,7 @@ fun parseSwfMovie(raw: &Bytes): Result<ParsedSwfBundle, String> {
   sortSpriteEntries(sprites)
   sortSoundSpans(sounds)
   sortVideoStreamSpans(videoStreams)
+  sortVideoFrameSpans(videoFrames)
   sortScalingGrids(scalingGrids)
   sortFontInfos(fontInfos)
 

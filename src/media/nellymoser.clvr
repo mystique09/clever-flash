@@ -1,0 +1,643 @@
+package clever_flash
+
+import std.math.*
+import self.core.*
+import self.swf.*
+
+// ============================================================================
+// Pure-CleverLang Flash Nellymoser Asao Audio Decoder + Shared Fast FFT/IMDCT
+// Zero unsafe, zero extern, caps = [].
+//
+// Implements the full Adobe Flash Nellymoser Asao speech/audio codec
+// (`SOUND_FMT_NELLYMOSER_16K (4)`, `SOUND_FMT_NELLYMOSER_8K (5)`,
+// `SOUND_FMT_NELLYMOSER (6)`):
+// - 64-byte packet -> 256 mono samples (2 sub-blocks of 128 spectral bins
+//   across 23 bands; 124 active bins + 4 zero-padded bins)
+// - LSB-first packed bit reader (`nellyReadBitsLe`)
+// - Exact 23-band widths, 6-bit initial band-0 table (`64` entries),
+//   5-bit differential exponent delta table (`32` entries)
+// - Exact fixed-point dynamic bit allocation (`NELLY_DETAIL_BITS = 198`,
+//   per-bin cap `NELLY_BIT_CAP = 6`)
+// - Exact 127-entry non-uniform dequantizer (`1..6` bits) + deterministic
+//   pseudo-random noise fill (`1/sqrt(2) * ±1`) for `0`-bit bins
+// - Reusable O(N log N) radix-2 Cooley-Tukey FFT (`mediaFftRadix2`) and
+//   exact FFT-based IMDCT (`mediaImdctFast`) shared with AAC-LC & `computeSpectrum`
+// - 256-sample sine window overlap-add across consecutive sub-blocks
+// - Full-stream & O(1) pre-rolled windowed slice decoders -> interleaved stereo I16
+// ============================================================================
+
+const NELLY_BANDS: U64        = 23u64
+const NELLY_BLOCK_LEN: U64    = 64u64
+const NELLY_HEADER_BITS: U32  = 116u32
+const NELLY_DETAIL_BITS: U32  = 198u32
+const NELLY_BUF_LEN: U64      = 128u64
+const NELLY_FILL_LEN: U64     = 124u64
+const NELLY_BIT_CAP: I32      = 6i32
+const NELLY_BASE_OFF: I32     = 4228i32
+const NELLY_BASE_SHIFT: I32   = 19i32
+const NELLY_SAMPLES: U64      = 256u64
+
+private const MEDIA_PI: F64   = 3.14159265358979323846f64
+private const MEDIA_LN2: F64  = 0.69314718055994530942f64
+private const NELLY_SQRT1_2: F64 = 0.70710678118654752440f64
+
+// ---- 1. Shared Pure-CleverLang O(N log N) Radix-2 FFT & Fast IMDCT ---------
+
+// In-place iterative radix-2 Cooley-Tukey complex FFT over `re[0..n)`, `im[0..n)`.
+// `n` must be a power of 2 >= 2 (`n <= re.len` and `n <= im.len`).
+// When `inverse == false`: forward DFT `sum_k x[k] * exp(-2*pi*i*k*r/n)`.
+// When `inverse == true`: unscaled inverse DFT `sum_k X[k] * exp(+2*pi*i*k*r/n)`.
+fun mediaFftRadix2(re: &mut Buf<F64>, im: &mut Buf<F64>, n: U64, inverse: Bool) {
+  if (n < 2u64 || n > re.len || n > im.len) { return }
+  // Verify power-of-two
+  if ((n & (n - 1u64)) != 0u64) { return }
+
+  // Bit-reversal permutation
+  var j = 0u64
+  for (i in 1u64 until n) {
+    var bit = n >> 1u64
+    while (bit > 0u64 && (j & bit) != 0u64) decreases (bit) {
+      j = j ^ bit
+      bit = bit >> 1u64
+    }
+    j = j ^ bit
+    if (i < j) {
+      val tr = re[i]
+      re[i] = re[j]
+      re[j] = tr
+      val ti = im[i]
+      im[i] = im[j]
+      im[j] = ti
+    }
+  }
+
+  // Iterative butterfly stages (len = 2, 4, 8, ..., n)
+  val sign = if (inverse) { 1.0f64 } else { -1.0f64 }
+  var step = 2u64
+  var stageGuard = 24u32
+  while (step <= n && stageGuard > 0u32) decreases (stageGuard) {
+    stageGuard = stageGuard - 1u32
+    val half = step >> 1u64
+    val angStep = sign * 2.0f64 * MEDIA_PI / step.toF64()
+    val wStepRe = angStep.cos()
+    val wStepIm = angStep.sin()
+
+    var base = 0u64
+    while (base < n) decreases (n - base) {
+      var wRe = 1.0f64
+      var wIm = 0.0f64
+      for (k in 0u64 until half) {
+        val uIdx = base + k
+        val vIdx = uIdx + half
+        val vRe = re[vIdx]
+        val vIm = im[vIdx]
+        val tRe = wRe * vRe - wIm * vIm
+        val tIm = wRe * vIm + wIm * vRe
+        val uRe = re[uIdx]
+        val uIm = im[uIdx]
+        re[uIdx] = uRe + tRe
+        im[uIdx] = uIm + tIm
+        re[vIdx] = uRe - tRe
+        im[vIdx] = uIm - tIm
+        val nextWRe = wRe * wStepRe - wIm * wStepIm
+        val nextWIm = wRe * wStepIm + wIm * wStepRe
+        wRe = nextWRe
+        wIm = nextWIm
+      }
+      base = base + step
+    }
+    step = step << 1u64
+  }
+}
+
+// Computes exact `N = 2 * m`-sample IMDCT from `m` spectral lines `spec[0..m)`:
+//   `y[n] = sum_{k=0}^{m-1} spec[k] * cos((pi/m) * (n + 0.5 + m/2) * (k + 0.5))`
+// Runs in O(N log N) via a `K = m / 2`-point complex FFT (requires `m >= 8`, power of 2).
+// Used by Nellymoser (`m = 128` -> `256`), AAC short (`m = 128` -> `256`), and
+// AAC long (`m = 1024` -> `2048`).
+fun mediaImdctFast(spec: &Buf<F64>, m: U64): Buf<F64> {
+  val n = m * 2u64
+  var out = Buf<F64>.withCapacity(n)
+  for (i in 0u64 until n) { out.push(0.0f64) }
+  if (m < 8u64 || (m & (m - 1u64)) != 0u64 || spec.len < m) { return out }
+
+  val kLen = m >> 1u64
+  val twoPiOverN = 2.0f64 * MEDIA_PI / n.toF64()
+  val prePhaseScale = twoPiOverN * (kLen.toF64() + 0.5f64)
+
+  var zRe = Buf<F64>.withCapacity(kLen)
+  var zIm = Buf<F64>.withCapacity(kLen)
+  for (k in 0u64 until kLen) {
+    val a = spec[k * 2u64]
+    val b = 0.0f64 - spec[m - 1u64 - k * 2u64]
+    val phi = prePhaseScale * ((k * 2u64).toF64() + 0.5f64)
+    val c = phi.cos()
+    val s = phi.sin()
+    zRe.push(a * c - b * s)
+    zIm.push(a * s + b * c)
+  }
+
+  mediaFftRadix2(zRe, zIm, kLen, true)
+
+  val twoK = kLen * 2u64
+  val fourK = kLen * 4u64
+  for (r in 0u64 until kLen) {
+    val psi = twoPiOverN * r.toF64()
+    val c = psi.cos()
+    val s = psi.sin()
+    val wRe = zRe[r] * c - zIm[r] * s
+    val wIm = zRe[r] * s + zIm[r] * c
+    val twoR = r * 2u64
+    out[twoR] = wRe
+    out[twoK - 1u64 - twoR] = 0.0f64 - wRe
+    out[twoK + twoR] = 0.0f64 - wIm
+    out[fourK - 1u64 - twoR] = 0.0f64 - wIm
+  }
+  out
+}
+
+// ---- 2. Exact Nellymoser Asao Specification Tables -------------------------
+
+private const NELLY_BAND_SIZES: Array<U8, 23> = [
+  2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 4u8,
+  4u8, 5u8, 6u8, 6u8, 7u8, 8u8, 9u8, 10u8, 12u8, 14u8, 15u8
+]
+
+private const NELLY_INIT_TABLE: Array<U16, 64> = [
+  3134u16, 5342u16, 6870u16, 7792u16, 8569u16, 9185u16, 9744u16, 10191u16,
+  10631u16, 11061u16, 11434u16, 11770u16, 12116u16, 12513u16, 12925u16, 13300u16,
+  13674u16, 14027u16, 14352u16, 14716u16, 15117u16, 15477u16, 15824u16, 16157u16,
+  16513u16, 16804u16, 17090u16, 17401u16, 17679u16, 17948u16, 18238u16, 18520u16,
+  18764u16, 19078u16, 19381u16, 19640u16, 19921u16, 20205u16, 20500u16, 20813u16,
+  21162u16, 21465u16, 21794u16, 22137u16, 22453u16, 22756u16, 23067u16, 23350u16,
+  23636u16, 23926u16, 24227u16, 24521u16, 24819u16, 25107u16, 25414u16, 25730u16,
+  26120u16, 26497u16, 26895u16, 27344u16, 27877u16, 28463u16, 29426u16, 31355u16
+]
+
+private const NELLY_DELTA_TABLE: Array<I16, 32> = [
+  -11725i16, -9420i16, -7910i16, -6801i16, -5948i16, -5233i16, -4599i16, -4039i16,
+  -3507i16, -3030i16, -2596i16, -2170i16, -1774i16, -1383i16, -1016i16, -660i16,
+  -329i16, -1i16, 337i16, 696i16, 1085i16, 1512i16, 1962i16, 2433i16,
+  2968i16, 3569i16, 4314i16, 5279i16, 6622i16, 8154i16, 10076i16, 12975i16
+]
+
+private const NELLY_DEQUANT_TABLE: Array<F32, 127> = [
+  0.0000000000f32,
+  -0.8472560048f32, 0.7224709988f32,
+  -1.5247479677f32, -0.4531480074f32, 0.3753609955f32, 1.4717899561f32,
+  -1.9822579622f32, -1.1929379702f32, -0.5829370022f32, -0.0693780035f32,
+  0.3909569979f32, 0.9069200158f32, 1.4862740040f32, 2.2215409279f32,
+  -2.3887870312f32, -1.8067539930f32, -1.4105420113f32, -1.0773609877f32,
+  -0.7995010018f32, -0.5558109879f32, -0.3334020078f32, -0.1324490011f32,
+  0.0568020009f32, 0.2548770010f32, 0.4773550034f32, 0.7386850119f32,
+  1.0443060398f32, 1.3954459429f32, 1.8098750114f32, 2.3918759823f32,
+  -2.3893830776f32, -1.9884680510f32, -1.7514040470f32, -1.5643119812f32,
+  -1.3922129869f32, -1.2164649963f32, -1.0469499826f32, -0.8905100226f32,
+  -0.7645580173f32, -0.6454579830f32, -0.5259280205f32, -0.4059549868f32,
+  -0.3029719889f32, -0.2096900046f32, -0.1239869967f32, -0.0479229987f32,
+  0.0257730000f32, 0.1001340002f32, 0.1737180054f32, 0.2585540116f32,
+  0.3522900045f32, 0.4569880068f32, 0.5767750144f32, 0.7003160119f32,
+  0.8425520062f32, 1.0093879700f32, 1.1821349859f32, 1.3534560204f32,
+  1.5320819616f32, 1.7332619429f32, 1.9722349644f32, 2.3978140354f32,
+  -2.5756309032f32, -2.0573320389f32, -1.8984919786f32, -1.7727810144f32,
+  -1.6662600040f32, -1.5742180347f32, -1.4993319511f32, -1.4316639900f32,
+  -1.3652280569f32, -1.3000990152f32, -1.2280930281f32, -1.1588579416f32,
+  -1.0921250582f32, -1.0135740042f32, -0.9202849865f32, -0.8287050128f32,
+  -0.7374889851f32, -0.6447759867f32, -0.5590940118f32, -0.4857139885f32,
+  -0.4110319912f32, -0.3459700048f32, -0.2851159871f32, -0.2341620028f32,
+  -0.1870580018f32, -0.1442500055f32, -0.1107169986f32, -0.0739680007f32,
+  -0.0365610011f32, -0.0073290002f32, 0.0203610007f32, 0.0479039997f32,
+  0.0751969963f32, 0.0980999991f32, 0.1220389977f32, 0.1458999962f32,
+  0.1694349945f32, 0.1970459968f32, 0.2252430022f32, 0.2556869984f32,
+  0.2870100141f32, 0.3197099864f32, 0.3525829911f32, 0.3889069855f32,
+  0.4334920049f32, 0.4769459963f32, 0.5204820037f32, 0.5644530058f32,
+  0.6122040153f32, 0.6685929894f32, 0.7341650128f32, 0.8032159805f32,
+  0.8784040213f32, 0.9566209912f32, 1.0397069454f32, 1.1293770075f32,
+  1.2211159468f32, 1.3080279827f32, 1.4024800062f32, 1.5056819916f32,
+  1.6227730513f32, 1.7724959850f32, 1.9430880547f32, 2.2903931141f32
+]
+
+// ---- 3. Packed LSB-First Bit Reader & Fixed-Point Bit Allocation -----------
+
+private fun nellyReadBitsLe(src: &Bytes, blkStart: U64, bitPos: U32, nBits: U32): U32 {
+  if (nBits == 0u32 || nBits > 24u32) { return 0u32 }
+  var acc = 0u32
+  for (k in 0u32 until nBits) {
+    val bp = bitPos + k
+    val byteIdx = blkStart + (bp >> 3u32).toU64()
+    if (byteIdx < src.len) {
+      val bitOff = (bp & 7u32).truncU8()
+      val b = ((src[byteIdx] >> bitOff) & 1u8).toU32()
+      acc = acc | (b << k)
+    }
+  }
+  acc
+}
+
+private fun nellyAbsI32(v: I32): I32 {
+  if (v == -2147483648i32) { return 2147483647i32 }
+  if (v < 0i32) { 0i32 - v } else { v }
+}
+
+private fun nellyClipI32(v: I32, lo: I32, hi: I32): I32 =
+  if (v < lo) { lo } else if (v > hi) { hi } else { v }
+
+// Exact two's-complement signed shift: left for `s > 0`, arithmetic right for `s < 0`.
+private fun nellySignedShift(v: I32, s: I32): I32 {
+  if (s == 0i32) { return v }
+  if (s > 0i32) {
+    if (s >= 32i32) { return 0i32 }
+    return (v.truncU32() << s.truncU32()).truncI32()
+  }
+  if (s <= -31i32) {
+    return if (v < 0i32) { -1i32 } else { 0i32 }
+  }
+  val rsu = (0i32 - s).truncU32()
+  val u = v.truncU32() >> rsu
+  if (v < 0i32) {
+    val fill = 0xFFFFFFFFu32 << (32u32 - rsu)
+    return (u | fill).truncI32()
+  }
+  u.truncI32()
+}
+
+private fun nellyLog2U32(x: U32): I32 {
+  if (x <= 1u32) { return 0i32 }
+  var v = x
+  var lg = 0i32
+  var g = 32u32
+  while (v > 1u32 && g > 0u32) decreases (g) {
+    g = g - 1u32
+    v = v >> 1u32
+    lg = lg + 1i32
+  }
+  lg
+}
+
+private fun nellyHeadroom(la: &mut I32): I32 {
+  if (la == 0i32) { return 31i32 }
+  val mag = nellyAbsI32(la).truncU32()
+  val lg = nellyLog2U32(mag)
+  val l = if (lg < 30i32) { 30i32 - lg } else { 0i32 }
+  la = (la.truncU32() << l.truncU32()).truncI32()
+  l
+}
+
+private fun nellySumBits(sbuf: &Buf<I32>, shift: I32, off: I32): I32 {
+  var ret = 0i32
+  for (i in 0u64 until NELLY_FILL_LEN) {
+    val d = sbuf[i] -% off
+    val b = nellySignedShift(nellySignedShift(d, 1i32 - shift) +% 1i32, -1i32)
+    ret = ret + nellyClipI32(b, 0i32, NELLY_BIT_CAP)
+  }
+  ret
+}
+
+// Exact Nellymoser dynamic bit allocation across the 124 active bins (budget = 198 bits).
+fun nellyGetSampleBits(buf: &Buf<I32>): Buf<I32> {
+  var bits = Buf<I32>.withCapacity(NELLY_BUF_LEN)
+  for (i in 0u64 until NELLY_BUF_LEN) { bits.push(0i32) }
+  if (buf.len < NELLY_FILL_LEN) { return bits }
+
+  var maxVal = 0i32
+  for (i in 0u64 until NELLY_FILL_LEN) {
+    if (buf[i] > maxVal) { maxVal = buf[i] }
+  }
+  var shift = -16i32 + nellyHeadroom(maxVal)
+
+  var sbuf = Buf<I32>.withCapacity(NELLY_FILL_LEN)
+  var sum = 0i32
+  for (i in 0u64 until NELLY_FILL_LEN) {
+    val sv = nellySignedShift(buf[i], shift).truncI16().toI32()
+    val scaled = nellySignedShift(sv *% 3i32, -2i32)
+    sbuf.push(scaled)
+    sum = sum +% scaled
+  }
+
+  shift = shift + 11i32
+  val shiftSaved = shift
+  sum = sum -% nellySignedShift(NELLY_DETAIL_BITS.truncI32(), shift)
+  shift = shift + nellyHeadroom(sum)
+  var smallOff = nellySignedShift(NELLY_BASE_OFF *% nellySignedShift(sum, -16i32), -15i32)
+  shift = shiftSaved - (NELLY_BASE_SHIFT + shift - 31i32)
+  smallOff = nellySignedShift(smallOff, shift)
+
+  var bitsum = nellySumBits(sbuf, shiftSaved, smallOff)
+
+  if (bitsum != NELLY_DETAIL_BITS.truncI32()) {
+    var off = bitsum -% NELLY_DETAIL_BITS.truncI32()
+    var sCnt = 0i32
+    var sGuard = 32u32
+    while (nellyAbsI32(off) <= 16383i32 && off != 0i32 && sGuard > 0u32) decreases (sGuard) {
+      sGuard = sGuard - 1u32
+      off = off *% 2i32
+      sCnt = sCnt + 1i32
+    }
+    off = nellySignedShift(off *% NELLY_BASE_OFF, -15i32)
+    val stepShift = shiftSaved - (NELLY_BASE_SHIFT + sCnt - 15i32)
+    off = nellySignedShift(off, stepShift)
+
+    var lastOff = smallOff
+    var lastBitsum = bitsum
+    var j = 1u32
+    while (j < 20u32) decreases (20u32 - j) {
+      lastOff = smallOff
+      smallOff = smallOff +% off
+      lastBitsum = bitsum
+      bitsum = nellySumBits(sbuf, shiftSaved, smallOff)
+      val d0 = (bitsum -% NELLY_DETAIL_BITS.truncI32()).toI64()
+      val d1 = (lastBitsum -% NELLY_DETAIL_BITS.truncI32()).toI64()
+      if (d0 * d1 <= 0i64) { break }
+      j = j + 1u32
+    }
+
+    var bigOff = 0i32
+    var bigBitsum = 0i32
+    var smallBitsum = 0i32
+    if (bitsum > NELLY_DETAIL_BITS.truncI32()) {
+      bigOff = smallOff
+      smallOff = lastOff
+      bigBitsum = bitsum
+      smallBitsum = lastBitsum
+    } else {
+      bigOff = lastOff
+      bigBitsum = lastBitsum
+      smallBitsum = bitsum
+    }
+
+    while (bitsum != NELLY_DETAIL_BITS.truncI32() && j <= 19u32) decreases (20u32 - j) {
+      val mid = nellySignedShift(bigOff +% smallOff, -1i32)
+      bitsum = nellySumBits(sbuf, shiftSaved, mid)
+      if (bitsum > NELLY_DETAIL_BITS.truncI32()) {
+        bigOff = mid
+        bigBitsum = bitsum
+      } else {
+        smallOff = mid
+        smallBitsum = bitsum
+      }
+      j = j + 1u32
+    }
+
+    if (nellyAbsI32(bigBitsum -% NELLY_DETAIL_BITS.truncI32()) >=
+        nellyAbsI32(smallBitsum -% NELLY_DETAIL_BITS.truncI32())) {
+      bitsum = smallBitsum
+    } else {
+      smallOff = bigOff
+      bitsum = bigBitsum
+    }
+  }
+
+  for (i in 0u64 until NELLY_FILL_LEN) {
+    val d = sbuf[i] -% smallOff
+    val tmp = nellySignedShift(nellySignedShift(d, 1i32 - shiftSaved) +% 1i32, -1i32)
+    bits[i] = nellyClipI32(tmp, 0i32, NELLY_BIT_CAP)
+  }
+
+  if (bitsum > NELLY_DETAIL_BITS.truncI32()) {
+    var acc = 0i32
+    var idx = 0u64
+    while (acc < NELLY_DETAIL_BITS.truncI32() && idx < NELLY_FILL_LEN) decreases (NELLY_FILL_LEN - idx) {
+      acc = acc + bits[idx]
+      idx = idx + 1u64
+    }
+    if (idx > 0u64) {
+      bits[idx - 1u64] = bits[idx - 1u64] - (acc - NELLY_DETAIL_BITS.truncI32())
+      if (bits[idx - 1u64] < 0i32) { bits[idx - 1u64] = 0i32 }
+    }
+    for (k in idx until NELLY_FILL_LEN) {
+      bits[k] = 0i32
+    }
+  }
+  bits
+}
+
+// ---- 4. Persistent Nellymoser Asao Decoder State & Core Decode -------------
+
+data NellyDecoderState(
+  val overlap: Buf<F64>,   // 128-sample IMDCT overlap-add buffer
+  val sineWin: Buf<F64>,   // precomputed 256-sample sine window
+  val rngState: U32,       // xorshift32 PRNG for 0-bit noise fill
+  val framesDecoded: U32
+)
+
+private fun nellyMakeSineWin(): Buf<F64> {
+  var w = Buf<F64>.withCapacity(NELLY_SAMPLES)
+  val step = MEDIA_PI / NELLY_SAMPLES.toF64()
+  for (n in 0u64 until NELLY_SAMPLES) {
+    w.push(((n.toF64() + 0.5f64) * step).sin())
+  }
+  w
+}
+
+fun nellyDecoderNew(): NellyDecoderState {
+  var ov = Buf<F64>.withCapacity(NELLY_BUF_LEN)
+  for (i in 0u64 until NELLY_BUF_LEN) { ov.push(0.0f64) }
+  NellyDecoderState(ov, nellyMakeSineWin(), 0x12345678u32, 0u32)
+}
+
+fun nellyDecoderReset(st: &mut NellyDecoderState) {
+  var ov = Buf<F64>.withCapacity(NELLY_BUF_LEN)
+  for (i in 0u64 until NELLY_BUF_LEN) { ov.push(0.0f64) }
+  st = NellyDecoderState(ov, st.sineWin.share(), 0x12345678u32, 0u32)
+}
+
+private fun nellyNextRandBit(rng: &mut U32): U32 {
+  var x = if (rng == 0u32) { 0x12345678u32 } else { rng }
+  x = x ^ (x << 13u32)
+  x = x ^ (x >> 17u32)
+  x = x ^ (x << 5u32)
+  rng = x
+  x & 1u32
+}
+
+private fun nellyClampI16F64(v: F64): I16 {
+  if (!(v == v)) { return 0i16 }
+  if (v >= 32767.0f64) { return 32767i16 }
+  if (v <= -32768.0f64) { return -32768i16 }
+  val rounded = if (v >= 0.0f64) { (v + 0.5f64).floor() } else { (v - 0.5f64).ceil() }
+  pcmClampI16(rounded.truncI32())
+}
+
+// Decodes one 64-byte Nellymoser Asao frame at `src[blkStart .. blkStart + 64)` into
+// 256 mono `I16` samples appended to `outMono` (or `outStereo` when `emitStereo == true`).
+private fun nellyDecodeBlockCore(
+  st: &mut NellyDecoderState,
+  src: &Bytes,
+  blkStart: U64,
+  out: &mut Buf<I16>,
+  emitStereo: Bool,
+  emitOutput: Bool
+) {
+  if (blkStart + NELLY_BLOCK_LEN > src.len) { return }
+
+  var buf = Buf<I32>.withCapacity(NELLY_FILL_LEN)
+  var pows = Buf<F64>.withCapacity(NELLY_FILL_LEN)
+
+  var bp = 0u32
+  val initIdx = nellyReadBitsLe(src, blkStart, bp, 6u32).toU64()
+  bp = bp + 6u32
+  var bandVal = NELLY_INIT_TABLE[initIdx].toI32()
+
+  // Direct I16 scale: `32768 / (32768 * 8) = 0.125`. Sign matches standard IMDCT orientation.
+  val scaleI16 = 0.125f64
+  for (b in 0u64 until NELLY_BANDS) {
+    if (b > 0u64) {
+      val dIdx = nellyReadBitsLe(src, blkStart, bp, 5u32).toU64()
+      bp = bp + 5u32
+      bandVal = bandVal + NELLY_DELTA_TABLE[dIdx].toI32()
+    }
+    // `2^(bandVal / 2048)` clamped to avoid overflow on corrupt bitstreams
+    val expArg = (bandVal.toF64() / 2048.0f64) * MEDIA_LN2
+    val safeExp = if (expArg > 22.0f64) { 22.0f64 } else if (expArg < -40.0f64) { -40.0f64 } else { expArg }
+    val pval = safeExp.exp() * scaleI16
+    val bSize = NELLY_BAND_SIZES[b].toU64()
+    for (j in 0u64 until bSize) {
+      buf.push(bandVal)
+      pows.push(pval)
+    }
+  }
+
+  val bits = nellyGetSampleBits(buf)
+  var ov = st.overlap.share()
+  val win = st.sineWin.share()
+  var rng = st.rngState
+
+  var spec = Buf<F64>.withCapacity(NELLY_BUF_LEN)
+  for (j in 0u64 until NELLY_BUF_LEN) { spec.push(0.0f64) }
+
+  for (sb in 0u32 until 2u32) {
+    var sbp = NELLY_HEADER_BITS + sb * NELLY_DETAIL_BITS
+    for (j in 0u64 until NELLY_FILL_LEN) {
+      val nb = bits[j]
+      if (nb <= 0i32) {
+        var nv = NELLY_SQRT1_2 * pows[j]
+        if (nellyNextRandBit(rng) != 0u32) {
+          nv = 0.0f64 - nv
+        }
+        spec[j] = nv
+      } else {
+        val nbu = nb.truncU32()
+        val v = nellyReadBitsLe(src, blkStart, sbp, nbu)
+        sbp = sbp + nbu
+        val qIdx = (((1u32 << nbu) - 1u32) + v).toU64()
+        val qVal = if (qIdx < 127u64) { NELLY_DEQUANT_TABLE[qIdx].toF64() } else { 0.0f64 }
+        spec[j] = qVal * pows[j]
+      }
+    }
+    for (j in NELLY_FILL_LEN until NELLY_BUF_LEN) {
+      spec[j] = 0.0f64
+    }
+
+    val td = mediaImdctFast(spec, NELLY_BUF_LEN)
+    for (n in 0u64 until NELLY_BUF_LEN) {
+      val samp = ov[n] + td[n] * win[n]
+      ov[n] = td[NELLY_BUF_LEN + n] * win[NELLY_BUF_LEN + n]
+      if (emitOutput) {
+        val s16 = nellyClampI16F64(samp)
+        out.push(s16)
+        if (emitStereo) {
+          out.push(s16)
+        }
+      }
+    }
+  }
+
+  st = NellyDecoderState(ov, win, rng, st.framesDecoded + 1u32)
+}
+
+// Decodes one 64-byte Nellymoser Asao frame -> 256 mono I16 samples.
+fun nellyDecodeBlockMono(st: &mut NellyDecoderState, src: &Bytes, blkStart: U64, outMono: &mut Buf<I16>) {
+  nellyDecodeBlockCore(st, src, blkStart, outMono, false, true)
+}
+
+// Decodes one 64-byte Nellymoser Asao frame -> 256 interleaved stereo I16 frames (512 I16 values).
+fun nellyDecodeBlockStereo(st: &mut NellyDecoderState, src: &Bytes, blkStart: U64, outStereo: &mut Buf<I16>) {
+  nellyDecodeBlockCore(st, src, blkStart, outStereo, true, true)
+}
+
+// Decodes an entire Nellymoser payload (`DefineSound` or `SoundStreamBlock`) into interleaved stereo I16.
+fun nellyDecodeAllStereo(src: &Bytes, start: U64, len: U64, maxSampleFrames: U64): Buf<I16> {
+  if (len < NELLY_BLOCK_LEN || start >= src.len) { return Buf<I16>() }
+  val rem = src.len - start
+  val effLen = if (len <= rem) { len } else { rem }
+  val numBlocks = effLen / NELLY_BLOCK_LEN
+  if (numBlocks == 0u64) { return Buf<I16>() }
+
+  var st = nellyDecoderNew()
+  val totalCap = numBlocks * NELLY_SAMPLES * 2u64
+  val cap = if (maxSampleFrames > 0u64 && maxSampleFrames * 2u64 < totalCap) {
+    maxSampleFrames * 2u64
+  } else {
+    totalCap
+  }
+  var out = Buf<I16>.withCapacity(cap)
+
+  for (bi in 0u64 until numBlocks) {
+    if (maxSampleFrames > 0u64 && out.len / 2u64 >= maxSampleFrames) { break }
+    nellyDecodeBlockCore(st, src, start + bi * NELLY_BLOCK_LEN, out, true, true)
+  }
+
+  if (maxSampleFrames > 0u64 && out.len > maxSampleFrames * 2u64) {
+    var trimmed = Buf<I16>.withCapacity(maxSampleFrames * 2u64)
+    for (i in 0u64 until maxSampleFrames * 2u64) {
+      trimmed.push(out[i])
+    }
+    return trimmed
+  }
+  out
+}
+
+// O(1) windowed slice decoder for Nellymoser `DefineSound`:
+// Uses 1-block pre-roll before `targetFrame / 256` to warm the 128-sample IMDCT sine overlap
+// window seamlessly, then decodes ONLY the blocks covering `[targetFrame .. targetFrame + neededFrames)`.
+fun nellyDecodeSliceStereo(
+  src: &Bytes,
+  start: U64,
+  len: U64,
+  targetFrame: U64,
+  neededFrames: U64,
+  totalFrames: U64
+): Buf<I16> {
+  if (neededFrames == 0u64 || len < NELLY_BLOCK_LEN || start >= src.len) { return Buf<I16>() }
+  val rem = src.len - start
+  val effLen = if (len <= rem) { len } else { rem }
+  val numBlocks = effLen / NELLY_BLOCK_LEN
+  if (numBlocks == 0u64) { return Buf<I16>() }
+
+  val availTotal = numBlocks * NELLY_SAMPLES
+  val limTotal = if (totalFrames > 0u64 && totalFrames < availTotal) { totalFrames } else { availTotal }
+  if (targetFrame >= limTotal) { return Buf<I16>() }
+  val endFrame = if (targetFrame + neededFrames <= limTotal) { targetFrame + neededFrames } else { limTotal }
+
+  val firstBlock = targetFrame / NELLY_SAMPLES
+  val lastBlock = (endFrame - 1u64) / NELLY_SAMPLES
+  val preBlock = if (firstBlock > 0u64) { firstBlock - 1u64 } else { 0u64 }
+
+  var st = nellyDecoderNew()
+  var blkOut = Buf<I16>.withCapacity(NELLY_SAMPLES * 2u64)
+  var out = Buf<I16>.withCapacity((endFrame - targetFrame) * 2u64)
+
+  for (bi in preBlock until lastBlock + 1u64) {
+    if (bi >= numBlocks) { break }
+    val blkPos = start + bi * NELLY_BLOCK_LEN
+    if (bi < firstBlock) {
+      // Pre-roll warm-up block: update IMDCT overlap state, discard output
+      nellyDecodeBlockCore(st, src, blkPos, blkOut, true, false)
+    } else {
+      blkOut = Buf<I16>.withCapacity(NELLY_SAMPLES * 2u64)
+      nellyDecodeBlockCore(st, src, blkPos, blkOut, true, true)
+      val blkStartF = bi * NELLY_SAMPLES
+      val blkEndF = blkStartF + NELLY_SAMPLES
+      val lo = if (targetFrame > blkStartF) { targetFrame - blkStartF } else { 0u64 }
+      val hi = if (endFrame < blkEndF) { endFrame - blkStartF } else { NELLY_SAMPLES }
+      for (k in lo until hi) {
+        val idx = k * 2u64
+        if (idx + 1u64 < blkOut.len) {
+          out.push(blkOut[idx])
+          out.push(blkOut[idx + 1u64])
+        }
+      }
+    }
+  }
+  out
+}

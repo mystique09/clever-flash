@@ -1103,3 +1103,32 @@ fun decodeSwfBinaryData(raw: &Bytes): Buf<SwfBinaryDataTag> {
   }
   out
 }
+
+// Returns the high-word SWF auxiliary tag presence flags (`SWF_AUX_FLAG_*`, bits 16..23)
+// covering Protect(24), NameCharacter(40), ProductInfo(41), EnableDebugger(58),
+// DebugId(63), EnableDebugger2(64), DefineFont4(91), and EnableTelemetry(93).
+fun decodeSwfAuxFlags(raw: &Bytes): U32 {
+  if (!validateCfswV2(raw)) { return 0u32 }
+  u32LeAt(raw, 36u64) & 0xFFFF0000u32
+}
+
+// Lazily extracts all `DefineFont4` (tag 91) CFF/OpenType descriptors indexed in `CFSW` v4.
+fun decodeSwfDefineFont4Tags(raw: &Bytes, swfBody: &Bytes): Buf<SwfDefineFont4Tag> {
+  var out = Buf<SwfDefineFont4Tag>()
+  if (!validateCfswV2(raw)) { return out }
+  val off = u32LeAt(raw, CFSW_DIR_OFFSET + 184u64).toU64()
+  val cnt = u32LeAt(raw, CFSW_DIR_OFFSET + 188u64).toU64()
+  var p = off
+  for (i in 0u64 until cnt) {
+    if (p + 19u64 > raw.len) { break }
+    val tagType = raw[p + 2u64]
+    if (tagType == 91u8) {
+      val tagStart = u64LeAt(raw, p + 3u64)
+      val tagLen = u64LeAt(raw, p + 11u64)
+      val f4 = parseDefineFont4Tag(swfBody, tagStart, tagLen)
+      if (f4.valid) { out.push(f4) }
+    }
+    p = p + 19u64
+  }
+  out
+}
