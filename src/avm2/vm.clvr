@@ -190,6 +190,13 @@ data Avm2SwfBtnSpan(
   val tagLen: U64
 )
 
+data Avm2SwfEditTextSpan(
+  val slotIdx: I32,
+  val charId: U16,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
 data Avm2HitResult(
   val hit: Bool,
   val targetObj: U32,
@@ -267,6 +274,7 @@ data Avm2Vm(
   val swfBoundsHead: Buf<I32>,
   val swfBoundsNext: Buf<I32>,
   val swfBtns: Buf<Avm2SwfBtnSpan>,
+  val swfEditTexts: Buf<Avm2SwfEditTextSpan>,
   // Transient per-frame acceleration caches (never serialized; rebuilt lazily on demand)
   val decodedAbcOff: Buf<U32>,
   val decodedBodyMap: Buf<I32>,
@@ -394,6 +402,7 @@ fun avm2VmNew(): Avm2Vm {
     Buf<I32>(),
     Buf<I32>(),
     Buf<Avm2SwfBtnSpan>(),
+    Buf<Avm2SwfEditTextSpan>(),
     Buf<U32>(),
     Buf<I32>(),
     Buf<Avm2DecodedBody>(),
@@ -917,7 +926,7 @@ fun avm2IsSealedAbcInstance(vm: &Avm2Vm, clsIdx: I32): Bool {
   (vm.abcs[au].instances[aci].flags & ABC_CLASS_SEALED) != 0u8
 }
 
-private fun avm2ThrowReferenceError(vm: &mut Avm2Vm, msg: &String) {
+fun avm2ThrowReferenceError(vm: &mut Avm2Vm, msg: &String) {
   val reCls = avm2FindClassByNativeId(vm, NCLS_REFERENCE_ERROR)
   val errCls = if (reCls >= 0i32) { reCls.truncU32() } else { avm2FindClassByNativeId(vm, NCLS_ERROR).truncU32() }
   val errObj = avm2AllocInstanceRaw(vm, errCls)
@@ -7132,6 +7141,15 @@ private fun avm2FindSwfBtnSpan(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
   -1i32
 }
 
+private fun avm2FindSwfEditTextSpan(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
+  for (i in 0u64 until vm.swfEditTexts.len) {
+    if (vm.swfEditTexts[i].slotIdx == slotIdx && vm.swfEditTexts[i].charId == charId) {
+      return i.truncI32()
+    }
+  }
+  -1i32
+}
+
 // Populates transient DefineSprite/Button/TextField/Bounds lookup tables directly from a parsed `SwfMovie`!
 private fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &SwfMovie, slotIdx: I32) {
   val sk = avm2SwfSlotKey(slotIdx)
@@ -7162,6 +7180,7 @@ private fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &
   for (i in 0u64 until movie.editTexts.len) {
     val et = movie.editTexts[i]
     vm.swfTfChars.push(avm2PackSlotChar(slotIdx, et.charId))
+    vm.swfEditTexts.push(Avm2SwfEditTextSpan(slotIdx, et.charId, et.tagStart, et.tagLen))
     avm2RecordRectBounds(vm, body, slotIdx, et.charId, et.tagStart, et.tagLen)
   }
   for (i in 0u64 until movie.texts.len) {
@@ -7220,6 +7239,9 @@ private fun avm2EnsureSwfDictIndexed(vm: &mut Avm2Vm, body: &Bytes, slotIdx: I32
     } else if ((tagType == 11u16 || tagType == 33u16 || tagType == 37u16) && actualLen >= 2u64) {
       val cid = u16LeAt(body, pos)
       vm.swfTfChars.push(avm2PackSlotChar(slotIdx, cid))
+      if (tagType == 37u16) {
+        vm.swfEditTexts.push(Avm2SwfEditTextSpan(slotIdx, cid, pos, actualLen))
+      }
       avm2RecordRectBounds(vm, body, slotIdx, cid, pos, actualLen)
     } else if ((tagType == 2u16 || tagType == 22u16 || tagType == 32u16 || tagType == 83u16 || tagType == 46u16 || tagType == 84u16) && actualLen >= 4u64) {
       val cid = u16LeAt(body, pos)
@@ -7442,6 +7464,112 @@ private fun avm2ApplyCharBoundsFromCache(
   avm2ApplyCharBoundsToDisplay(vm, empty, objId, slotIdx, charId)
 }
 
+// Hydrates an AVM2 timeline `TextField` from its SWF `DefineEditText` (tag 37) definition
+// (covering both root SWF `slotIdx == -1` and child SWFs `slotIdx >= 0`) without marking
+// untouched static labels dirty.
+private fun avm2HydrateTimelineEditTextWithBody(
+  vm: &mut Avm2Vm,
+  body: &Bytes,
+  childObj: U32,
+  slotIdx: I32,
+  charId: U16
+) {
+  if (childObj == NO_OBJ || charId == 0u16 || body.len < 8u64) { return }
+  val di = avm2GetObjDisplayIdx(vm, childObj)
+  if (di < 0i32 || di.truncU32().toU64() >= vm.displays.len) { return }
+  val du = di.truncU32().toU64()
+  val tfId = vm.displays[du].tfId
+  if (!vmTextFieldValid(vm.heap, tfId)) { return }
+  val tfu = tfId.toU64()
+
+  avm2EnsureSwfDictIndexed(vm, body, slotIdx)
+  val etIdx = avm2FindSwfEditTextSpan(vm, slotIdx, charId)
+  if (etIdx < 0i32 || etIdx.truncU32().toU64() >= vm.swfEditTexts.len) {
+    // Static DefineText (tags 11/33): leave untouched without spurious dirty override
+    val prevTf = vm.heap.textFields[tfu].share()
+    if (prevTf.dirty && !prevTf.focused && prevTf.text.utf8.len == 0u64 && !prevTf.hasBg && !prevTf.hasBorder) {
+      vm.heap.textFields[tfu] = prevTf.copy(dirty = false)
+    }
+    return
+  }
+
+  val span = vm.swfEditTexts[etIdx.truncU32().toU64()]
+  val meta = parseEditTextMeta(body, SwfEditTextTag(span.charId, span.tagStart, span.tagLen))
+  val x0 = meta.bounds.xMin.toF32() / 20.0f32
+  val y0 = meta.bounds.yMin.toF32() / 20.0f32
+  val x1 = meta.bounds.xMax.toF32() / 20.0f32
+  val y1 = meta.bounds.yMax.toF32() / 20.0f32
+  val bw = x1 - x0
+  val bh = y1 - y0
+  if (bw > 0.0f32 && bh > 0.0f32) {
+    avm2ApplyBoundsRectToDisplay(vm, childObj, x0, y0, x1, y1)
+  }
+
+  val initTxt = meta.initialText.share()
+  val initLen = tfTextCharLen(initTxt)
+  val prevTf = vm.heap.textFields[tfu].share()
+  val effW = if (bw > 0.0f32) { bw } else { prevTf.widthPx }
+  val effH = if (bh > 0.0f32) { bh } else { prevTf.heightPx }
+  val effFontSz = if (meta.fontHeightPx >= 4.0f32) { meta.fontHeightPx } else { prevTf.fontSizePx }
+  vm.heap.textFields[tfu] = prevTf.copy(
+    text = initTxt.share(),
+    htmlText = initTxt.share(),
+    isHtml = meta.isHtml,
+    isInput = !meta.hasReadOnly,
+    displayAsPassword = meta.isPassword,
+    multiline = meta.multiline,
+    wordWrap = meta.wordWrap,
+    selectable = !meta.noSelect,
+    maxChars = meta.maxLength.toU32(),
+    caretIdx = initLen,
+    selAnchor = initLen,
+    widthPx = effW,
+    heightPx = effH,
+    fontSizePx = effFontSz,
+    textColor = meta.color,
+    hasBorder = meta.hasBorder,
+    align = meta.align,
+    dirty = false
+  )
+
+  val rgb = (meta.color.r.toU32() << 16u32) | (meta.color.g.toU32() << 8u32) | meta.color.b.toU32()
+  val dCur = vm.displays[du].share()
+  vm.displays[du] = dCur.copy(
+    text = initTxt.share(),
+    textColor = rgb,
+    width = if (dCur.width <= 0.0f32 && bw > 0.0f32) { bw } else { dCur.width },
+    height = if (dCur.height <= 0.0f32 && bh > 0.0f32) { bh } else { dCur.height }
+  )
+}
+
+private fun avm2HydrateTimelineEditText(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  childObj: U32,
+  slotIdx: I32,
+  charId: U16
+) {
+  if (childObj == NO_OBJ || charId == 0u16) { return }
+  if (slotIdx >= 0i32 && slotIdx.truncU32().toU64() < vm.childBodies.len &&
+      vm.childBodies[slotIdx.truncU32().toU64()].len >= 8u64) {
+    val cb = vm.childBodies[slotIdx.truncU32().toU64()].share()
+    avm2HydrateTimelineEditTextWithBody(vm, cb, childObj, slotIdx, charId)
+    return
+  }
+  if (slotIdx < 0i32 && swfBody.len >= 8u64) {
+    avm2HydrateTimelineEditTextWithBody(vm, swfBody, childObj, slotIdx, charId)
+    return
+  }
+  if (slotIdx < 0i32 && vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len >= 8u64) {
+    val pb = vm.parentBodyBuf[0u64].share()
+    avm2HydrateTimelineEditTextWithBody(vm, pb, childObj, slotIdx, charId)
+    return
+  }
+  if (swfBody.len >= 8u64) {
+    avm2HydrateTimelineEditTextWithBody(vm, swfBody, childObj, slotIdx, charId)
+  }
+}
+
 private fun avm2FindSwfSprite(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
   for (i in 0u64 until vm.swfSprites.len) {
     if (vm.swfSprites[i].slotIdx == slotIdx && vm.swfSprites[i].charId == charId) {
@@ -7651,6 +7779,7 @@ private fun avm2PrebindTimelineOpsFrame0(
               vmSetPropForce(vm.heap, childObj, kTlCid, valInt32(op.charId.toI32()), PROP_DONT_ENUM, false)
               if (op.charId > 0u16) {
                 avm2ApplyCharBoundsToDisplay(vm, swfBody, childObj, slotIdx, op.charId)
+                avm2HydrateTimelineEditText(vm, swfBody, childObj, slotIdx, op.charId)
               }
 
               val pdi = avm2GetObjDisplayIdx(vm, parentObj)
@@ -8166,6 +8295,7 @@ private fun avm2SyncMovieClipFrameWithBody(
           vmSetPropForce(vm.heap, childObj, kTlCid, valInt32(e.charId.toI32()), PROP_DONT_ENUM, false)
           if (e.charId > 0u16) {
             avm2ApplyCharBoundsToDisplay(vm, effBody, childObj, slotIdx, e.charId)
+            avm2HydrateTimelineEditText(vm, effBody, childObj, slotIdx, e.charId)
           }
 
           val pdiNow = avm2GetObjDisplayIdx(vm, mcObjId)
@@ -9250,6 +9380,7 @@ fun avm2FireKeyEvent(vm: &mut Avm2Vm, swfBody: &Bytes, keyCode: U16, charCode: U
 // so `play_btn.addEventListener(...)` / `mc.gotoAndStop(...)` resolve to live AVM2 DisplayObjects!
 fun avm2BindTimelineChild(
   vm: &mut Avm2Vm,
+  swfBody: &Bytes,
   parentObj: U32,
   childName: &String,
   charId: U16,
@@ -9360,7 +9491,8 @@ fun avm2BindTimelineChild(
   )
   vm.displays[cu] = updC
   if (charId > 0u16) {
-    avm2ApplyCharBoundsFromCache(vm, childObj, parentSlot, charId)
+    avm2ApplyCharBoundsToDisplay(vm, swfBody, childObj, parentSlot, charId)
+    avm2HydrateTimelineEditText(vm, swfBody, childObj, parentSlot, charId)
   }
 
   val pdi = avm2GetObjDisplayIdx(vm, parentObj)

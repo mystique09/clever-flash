@@ -9374,7 +9374,7 @@ private fun avm2SyncTimelineChildrenRec(
       val rawAlpha = nd.cxform.aMul.toF32() / 256.0f32
       val alpha01 = if (!(rawAlpha > 0.0f32)) { 0.0f32 } else if (rawAlpha > 1.0f32) { 1.0f32 } else { rawAlpha }
       childObj = avm2BindTimelineChild(
-        vm, parentObj, nd.name, nd.charId, isBtn, isTf, tf,
+        vm, swfBody, parentObj, nd.name, nd.charId, isBtn, isTf, tf,
         nd.matrix.tx, nd.matrix.ty, dm.sx * 0.01f32, dm.sy * 0.01f32, dm.rot,
         alpha01, nd.visible
       )
@@ -9738,6 +9738,22 @@ private fun avm2DisplayWorldMat(vm: &Avm2Vm, objId: U32): Affine2D {
   acc
 }
 
+private fun avm2DisplayChainVisible(vm: &Avm2Vm, objId: U32): Bool {
+  var cur = objId
+  var guard = 32u32
+  while (cur != NO_OBJ && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    if (!vmObjValid(vm.heap, cur)) { return false }
+    val di = avm2GetObjDisplayIdx(vm, cur)
+    if (di < 0i32 || di.truncU32().toU64() >= vm.displays.len) { return false }
+    val d = vm.displays[di.truncU32().toU64()].share()
+    if (!d.alive || !d.visible) { return false }
+    if (cur == vm.stageObj || cur == vm.rootObj) { return true }
+    cur = d.parentObj
+  }
+  false
+}
+
 private fun avm2RouteTextFieldInput(
   vm: &mut Avm2Vm,
   swfBody: &Bytes,
@@ -9751,13 +9767,30 @@ private fun avm2RouteTextFieldInput(
   if (vm.heap.textFields.len == 0u64) { return }
   if (mousePressed) {
     var hitObj = NO_OBJ
-    for (ti in 0u64 until vm.heap.textFields.len) {
-      if (vm.heap.textFields[ti].alive) {
+    // Two-pass reverse scan (top-most first): prefer `tf.isInput` hits over non-input selectable fields,
+    // skipping any TextField whose display mirror or ancestor chain is dead/hidden/detached!
+    for (pass in 0u32 until 2u32) {
+      if (hitObj != NO_OBJ) { break }
+      var ti = vm.heap.textFields.len
+      while (ti > 0u64) decreases (ti) {
+        ti = ti - 1u64
+        if (!vm.heap.textFields[ti].alive) { continue }
+        val isInp = vm.heap.textFields[ti].isInput
+        if ((pass == 0u32 && !isInp) || (pass == 1u32 && isInp)) { continue }
         val oid = vm.heap.textFields[ti].objId
+        if (!avm2DisplayChainVisible(vm, oid)) { continue }
         val mat = avm2DisplayWorldMat(vm, oid)
+        val det = mat.a * mat.d - mat.b * mat.c
+        if (det > -0.0000001f32 && det < 0.0000001f32) { continue }
         val inv = affineInvert(mat)
-        val lx = inv.a * mouseX + inv.c * mouseY + inv.tx
-        val ly = inv.b * mouseX + inv.d * mouseY + inv.ty
+        val rawLx = inv.a * mouseX + inv.c * mouseY + inv.tx
+        val rawLy = inv.b * mouseX + inv.d * mouseY + inv.ty
+        val bminxV = vmGetPropByName(vm.heap, oid, "__cf_bminx", false)
+        val bminyV = vmGetPropByName(vm.heap, oid, "__cf_bminy", false)
+        val bx = if (vmValIsNumeric(bminxV)) { vmToF64(vm.heap, bminxV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+        val by = if (vmValIsNumeric(bminyV)) { vmToF64(vm.heap, bminyV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+        val lx = rawLx - bx
+        val ly = rawLy - by
         var tf = vm.heap.textFields[ti].share()
         if (tfHandleMouseClick(tf, lx, ly)) {
           vm.heap.textFields[ti] = tf
@@ -9774,6 +9807,20 @@ private fun avm2RouteTextFieldInput(
       for (ti in 0u64 until vm.heap.textFields.len) {
         if (vm.heap.textFields[ti].alive && vm.heap.textFields[ti].objId != hitObj && vm.heap.textFields[ti].focused) {
           { val _u = vm.heap.textFields[ti].share().copy(focused = false, dirty = true); vm.heap.textFields[ti] = _u }
+        }
+      }
+    } else {
+      var blurredFocus = false
+      for (ti in 0u64 until vm.heap.textFields.len) {
+        if (vm.heap.textFields[ti].alive && vm.heap.textFields[ti].focused) {
+          if (vm.heap.textFields[ti].objId == vm.focusObj) { blurredFocus = true }
+          { val _u = vm.heap.textFields[ti].share().copy(focused = false, dirty = true); vm.heap.textFields[ti] = _u }
+        }
+      }
+      if (blurredFocus) {
+        vm = vm.copy(heap = vm.heap.share(), focusObj = NO_OBJ)
+        if (vm.stageObj != NO_OBJ) {
+          vmSetPropStr(vm.heap, vm.stageObj, "focus", valNull(), false)
         }
       }
     }
@@ -9883,11 +9930,12 @@ private fun avm2HasRemovedNames(vm: &Avm2Vm, objId: U32): Bool {
 
 private fun avm2TextFieldHasLiveOverride(vm: &Avm2Vm, d: &Avm2DisplayMirror): Bool {
   if (d.tfId == NO_HANDLE) { return false }
-  if (d.dirty || d.text.utf8.len > 0u64) { return true }
+  if (d.dirty) { return true }
   val tu = d.tfId.toU64()
   if (tu < vm.heap.textFields.len && vm.heap.textFields[tu].alive) {
     val tf = vm.heap.textFields[tu].share()
-    if (tf.text.utf8.len > 0u64 || tf.hasBg || tf.hasBorder) { return true }
+    if (tf.dirty || tf.focused) { return true }
+    if (d.symbolCharId == 0u16 && (tf.text.utf8.len > 0u64 || tf.hasBg || tf.hasBorder)) { return true }
   }
   false
 }
@@ -10169,11 +10217,20 @@ private fun avm2CollectDisplayRec(
 
   // 2. Live Interactive `TextField` (HTML/CSS/Password/Caret/Selection)
   val tfLiveOverride = avm2TextFieldHasLiveOverride(vm, d)
-  if (d.tfId != NO_HANDLE) {
+  if (d.tfId != NO_HANDLE && tfLiveOverride) {
     val tfRes = ensureVmTextFieldUploaded(vm.heap, d.tfId, frameTick, lruBudget, resources, cmd)
     if (tfRes != null && tfRes.tris > 0u32) {
+      val bminxV = vmGetPropByName(vm.heap, d.objId, "__cf_bminx", false)
+      val bminyV = vmGetPropByName(vm.heap, d.objId, "__cf_bminy", false)
+      val bx = if (vmValIsNumeric(bminxV)) { vmToF64(vm.heap, bminxV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+      val by = if (vmValIsNumeric(bminyV)) { vmToF64(vm.heap, bminyV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+      val tfMat = if (bx != 0.0f32 || by != 0.0f32) {
+        affineMul(worldMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, bx, by))
+      } else {
+        worldMat
+      }
       draws.push(VmDynDrawCmd(
-        DYN_DRAW_SHAPE, tfRes.charId, -1i32, 0u32, Buf<String>(), worldMat, wCx, blendCode, filts.share(),
+        DYN_DRAW_SHAPE, tfRes.charId, -1i32, 0u32, Buf<String>(), tfMat, wCx, blendCode, filts.share(),
         false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, tfRes.tris, tfRes.curves
       ))
     }
