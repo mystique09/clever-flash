@@ -186,6 +186,126 @@ private fun bmpOpsBlendSrcOver(
   dstPx[off + 3u64] = if (dstTransparent) { bmpOpsRoundU8F64(outA * 255.0f64) } else { 255u8 }
 }
 
+private fun bmpOpsOverlayChan(d: F64, s: F64): F64 =
+  if (d < 0.5f64) { 2.0f64 * d * s } else { 1.0f64 - 2.0f64 * (1.0f64 - d) * (1.0f64 - s) }
+
+// Flash blend-mode pixel compositor (`blendMode`: 0/1/2=normal, 3=multiply, 4=screen,
+// 5=lighten, 6=darken, 7=difference, 8=add, 9=subtract, 10=invert, 13=overlay, 14=hardlight).
+private fun bmpOpsBlendPixel(
+  dstPx: &mut Buf<U8>,
+  off: U64,
+  src: SwfRgba,
+  dstTransparent: Bool,
+  blendMode: U8
+) {
+  if (blendMode <= 2u8 || blendMode == 11u8 || blendMode == 12u8 || blendMode > 14u8) {
+    bmpOpsBlendSrcOver(dstPx, off, src, dstTransparent)
+    return
+  }
+  if (src.a == 0u8 || off + 3u64 >= dstPx.len) { return }
+  val dr = dstPx[off].toF64() / 255.0f64
+  val dg = dstPx[off + 1u64].toF64() / 255.0f64
+  val db = dstPx[off + 2u64].toF64() / 255.0f64
+  val da = if (dstTransparent) { dstPx[off + 3u64].toF64() / 255.0f64 } else { 1.0f64 }
+
+  val sr = src.r.toF64() / 255.0f64
+  val sg = src.g.toF64() / 255.0f64
+  val sb = src.b.toF64() / 255.0f64
+  val sa = src.a.toF64() / 255.0f64
+
+  if (blendMode == 8u8) { // ADD: additive light; black (0,0,0) adds zero darkness!
+    val pr = sr * sa; val pg = sg * sa; val pb = sb * sa
+    val maxL = if (pr >= pg && pr >= pb) { pr } else if (pg >= pb) { pg } else { pb }
+    if (maxL <= 0.0001f64) { return }
+    val outR = dr * da + pr
+    val outG = dg * da + pg
+    val outB = db * da + pb
+    val outA = if (!dstTransparent) { 1.0f64 } else if (da + maxL > 1.0f64) { 1.0f64 } else { da + maxL }
+    if (outA <= 0.000001f64) { return }
+    val invA = if (dstTransparent) { 1.0f64 / outA } else { 1.0f64 }
+    dstPx[off] = bmpOpsRoundU8F64(outR * invA * 255.0f64)
+    dstPx[off + 1u64] = bmpOpsRoundU8F64(outG * invA * 255.0f64)
+    dstPx[off + 2u64] = bmpOpsRoundU8F64(outB * invA * 255.0f64)
+    dstPx[off + 3u64] = if (dstTransparent) { bmpOpsRoundU8F64(outA * 255.0f64) } else { 255u8 }
+    return
+  }
+  if (blendMode == 4u8) { // SCREEN: 1 - (1-dst)*(1-src); black (0,0,0) is identity!
+    val pr = sr * sa; val pg = sg * sa; val pb = sb * sa
+    val maxL = if (pr >= pg && pr >= pb) { pr } else if (pg >= pb) { pg } else { pb }
+    if (maxL <= 0.0001f64) { return }
+    val pdr = dr * da; val pdg = dg * da; val pdb = db * da
+    val outR = pdr + pr - pdr * pr
+    val outG = pdg + pg - pdg * pg
+    val outB = pdb + pb - pdb * pb
+    val outA = if (!dstTransparent) { 1.0f64 } else { da + maxL * (1.0f64 - da) }
+    if (outA <= 0.000001f64) { return }
+    val invA = if (dstTransparent) { 1.0f64 / outA } else { 1.0f64 }
+    dstPx[off] = bmpOpsRoundU8F64(outR * invA * 255.0f64)
+    dstPx[off + 1u64] = bmpOpsRoundU8F64(outG * invA * 255.0f64)
+    dstPx[off + 2u64] = bmpOpsRoundU8F64(outB * invA * 255.0f64)
+    dstPx[off + 3u64] = if (dstTransparent) { bmpOpsRoundU8F64(outA * 255.0f64) } else { 255u8 }
+    return
+  }
+  if (blendMode == 9u8) { // SUBTRACT
+    if (da <= 0.0001f64) { return }
+    val outR = dr - sr * sa
+    val outG = dg - sg * sa
+    val outB = db - sb * sa
+    dstPx[off] = bmpOpsRoundU8F64(outR * 255.0f64)
+    dstPx[off + 1u64] = bmpOpsRoundU8F64(outG * 255.0f64)
+    dstPx[off + 2u64] = bmpOpsRoundU8F64(outB * 255.0f64)
+    dstPx[off + 3u64] = if (dstTransparent) { bmpOpsRoundU8F64(da * 255.0f64) } else { 255u8 }
+    return
+  }
+  if (blendMode == 10u8) { // INVERT
+    if (da <= 0.0001f64) { return }
+    val outR = dr * (1.0f64 - sa) + (1.0f64 - dr) * sa
+    val outG = dg * (1.0f64 - sa) + (1.0f64 - dg) * sa
+    val outB = db * (1.0f64 - sa) + (1.0f64 - db) * sa
+    dstPx[off] = bmpOpsRoundU8F64(outR * 255.0f64)
+    dstPx[off + 1u64] = bmpOpsRoundU8F64(outG * 255.0f64)
+    dstPx[off + 2u64] = bmpOpsRoundU8F64(outB * 255.0f64)
+    dstPx[off + 3u64] = if (dstTransparent) { bmpOpsRoundU8F64(da * 255.0f64) } else { 255u8 }
+    return
+  }
+
+  // Separable modes: MULTIPLY(3), LIGHTEN(5), DARKEN(6), DIFFERENCE(7), OVERLAY(13), HARDLIGHT(14)
+  if (da <= 0.0001f64) {
+    // On empty transparent backdrop, non-light overlay/multiply/darken shouldn't stamp opaque black boxes
+    if (blendMode == 3u8 || blendMode == 6u8 || blendMode == 13u8 || blendMode == 14u8) { return }
+    bmpOpsBlendSrcOver(dstPx, off, src, dstTransparent)
+    return
+  }
+  var br = sr; var bg = sg; var bb = sb
+  if (blendMode == 3u8) { // MULTIPLY
+    br = dr * sr; bg = dg * sg; bb = db * sb
+  } else if (blendMode == 5u8) { // LIGHTEN
+    br = if (dr > sr) { dr } else { sr }
+    bg = if (dg > sg) { dg } else { sg }
+    bb = if (db > sb) { db } else { sb }
+  } else if (blendMode == 6u8) { // DARKEN
+    br = if (dr < sr) { dr } else { sr }
+    bg = if (dg < sg) { dg } else { sg }
+    bb = if (db < sb) { db } else { sb }
+  } else if (blendMode == 7u8) { // DIFFERENCE
+    br = (dr - sr).fabs(); bg = (dg - sg).fabs(); bb = (db - sb).fabs()
+  } else if (blendMode == 13u8) { // OVERLAY
+    br = bmpOpsOverlayChan(dr, sr); bg = bmpOpsOverlayChan(dg, sg); bb = bmpOpsOverlayChan(db, sb)
+  } else if (blendMode == 14u8) { // HARDLIGHT
+    br = bmpOpsOverlayChan(sr, dr); bg = bmpOpsOverlayChan(sg, dg); bb = bmpOpsOverlayChan(sb, db)
+  }
+  val outA = if (!dstTransparent) { 1.0f64 } else { sa + da * (1.0f64 - sa) }
+  if (outA <= 0.000001f64) { return }
+  val pr = (1.0f64 - sa) * dr * da + (1.0f64 - da) * sr * sa + sa * da * br
+  val pg = (1.0f64 - sa) * dg * da + (1.0f64 - da) * sg * sa + sa * da * bg
+  val pb = (1.0f64 - sa) * db * da + (1.0f64 - da) * sb * sa + sa * da * bb
+  val invA = if (dstTransparent) { 1.0f64 / outA } else { 1.0f64 }
+  dstPx[off] = bmpOpsRoundU8F64(pr * invA * 255.0f64)
+  dstPx[off + 1u64] = bmpOpsRoundU8F64(pg * invA * 255.0f64)
+  dstPx[off + 2u64] = bmpOpsRoundU8F64(pb * invA * 255.0f64)
+  dstPx[off + 3u64] = if (dstTransparent) { bmpOpsRoundU8F64(outA * 255.0f64) } else { 255u8 }
+}
+
 private fun bmpOpsStrEqBytes(s: &String, lit: &Bytes): Bool {
   val b = s.utf8
   if (b.len != lit.len) { return false }
@@ -418,21 +538,65 @@ private fun bmpOpsRasterStrokeTri(
   }
 }
 
+private fun bmpOpsSampleSwfBitmap(
+  bmp: &DecodedSwfBitmap,
+  invFillMat: &Affine2D,
+  clipped: Bool,
+  lx: F32,
+  ly: F32
+): SwfRgba {
+  if (!bmp.valid || bmp.kind != BMP_KIND_RGBA8 || bmp.width == 0u32 || bmp.height == 0u32) {
+    return SwfRgba(0u8, 0u8, 0u8, 0u8)
+  }
+  val bw = bmp.width.truncI32()
+  val bh = bmp.height.truncI32()
+  if (bw <= 0i32 || bh <= 0i32) { return SwfRgba(0u8, 0u8, 0u8, 0u8) }
+  val bx = invFillMat.a * lx + invFillMat.c * ly + invFillMat.tx
+  val by = invFillMat.b * lx + invFillMat.d * ly + invFillMat.ty
+  var ix = bmpOpsFloorI32F32(bx)
+  var iy = bmpOpsFloorI32F32(by)
+  if (clipped) {
+    ix = bmpOpsMaxI32(0i32, bmpOpsMinI32(bw - 1i32, ix))
+    iy = bmpOpsMaxI32(0i32, bmpOpsMinI32(bh - 1i32, iy))
+  } else {
+    ix = ix % bw
+    if (ix < 0i32) { ix = ix + bw }
+    iy = iy % bh
+    if (iy < 0i32) { iy = iy + bh }
+  }
+  val off = (bmpOpsI32ToU64(iy) * bmp.width.toU64() + bmpOpsI32ToU64(ix)) * 4u64
+  if (off + 3u64 >= bmp.pixels.len) { return SwfRgba(0u8, 0u8, 0u8, 0u8) }
+  SwfRgba(bmp.pixels[off], bmp.pixels[off + 1u64], bmp.pixels[off + 2u64], bmp.pixels[off + 3u64])
+}
+
 // Draws a Loop-Blinn `CompiledShape` directly into `dstBmpId`'s RGBA8 buffer
-// with full solid/linear/radial/focal fill shading, strokes, CXFORM, and
-// Porter-Duff SrcOver alpha compositing.
-fun vmBmpDrawShape(
+// with full solid/linear/radial/focal/bitmap fill shading, strokes, CXFORM,
+// optional clipRect, and Porter-Duff SrcOver alpha compositing.
+fun vmBmpDrawShapeEx(
   heap: &mut VmHeap,
   dstBmpId: U32,
   shape: &CompiledShape,
   mat: &Affine2D,
-  cx: &SwfCxform
+  cx: &SwfCxform,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  swfBmpIds: &Buf<U16>,
+  swfBmps: &Buf<DecodedSwfBitmap>,
+  blendMode: U8
 ) {
   if (!bmpOpsValid(heap, dstBmpId)) { return }
   val du = dstBmpId.toU64()
   val dstW = heap.bitmapDatas[du].width.truncI32()
   val dstH = heap.bitmapDatas[du].height.truncI32()
   if (dstW <= 0i32 || dstH <= 0i32) { return }
+  val clipX0 = if (hasClip) { bmpOpsMaxI32(0i32, clipX) } else { 0i32 }
+  val clipY0 = if (hasClip) { bmpOpsMaxI32(0i32, clipY) } else { 0i32 }
+  val clipX1 = if (hasClip) { bmpOpsMinI32(dstW, clipX + clipW) } else { dstW }
+  val clipY1 = if (hasClip) { bmpOpsMinI32(dstH, clipY + clipH) } else { dstH }
+  if (clipX0 >= clipX1 || clipY0 >= clipY1) { return }
   val dstW64 = bmpOpsI32ToU64(dstW)
   val dstTrans = heap.bitmapDatas[du].transparent
   val invDrawMat = affineInvert(mat)
@@ -465,10 +629,10 @@ fun vmBmpDrawShape(
         val dMinY = bmpOpsMinF32(bmpOpsMinF32(c0y, c1y), bmpOpsMinF32(c2y, c3y))
         val dMaxY = bmpOpsMaxF32(bmpOpsMaxF32(c0y, c1y), bmpOpsMaxF32(c2y, c3y))
 
-        val bx0 = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(dMinX))
-        val by0 = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(dMinY))
-        val bx1 = bmpOpsMinI32(dstW, bmpOpsCeilI32F32(dMaxX) + 1i32)
-        val by1 = bmpOpsMinI32(dstH, bmpOpsCeilI32F32(dMaxY) + 1i32)
+        val bx0 = bmpOpsMaxI32(clipX0, bmpOpsFloorI32F32(dMinX))
+        val by0 = bmpOpsMaxI32(clipY0, bmpOpsFloorI32F32(dMinY))
+        val bx1 = bmpOpsMinI32(clipX1, bmpOpsCeilI32F32(dMaxX) + 1i32)
+        val by1 = bmpOpsMinI32(clipY1, bmpOpsCeilI32F32(dMaxY) + 1i32)
 
         if (bx0 < bx1 && by0 < by1) {
           val bw = bx1 - bx0
@@ -504,6 +668,16 @@ fun vmBmpDrawShape(
 
           // Pass 2: Cover & shade every active stencil pixel
           val isSolid = fb.fill.kind == FILL_SOLID
+          val isBmpFill = fb.fill.kind == FILL_BITMAP
+          var bmpFillIdx = swfBmps.len
+          if (isBmpFill && fb.fill.bitmapId > 0u16) {
+            for (bi in 0u64 until swfBmpIds.len) {
+              if (swfBmpIds[bi] == fb.fill.bitmapId && bi < swfBmps.len) {
+                bmpFillIdx = bi
+                break
+              }
+            }
+          }
           val solidCol = cxformApplyRgba(fb.fill.solid, cx)
           for (ry in 0u64 until bh64) {
             val py = by0 + ry.truncI32()
@@ -517,14 +691,18 @@ fun vmBmpDrawShape(
                 val px = bx0 + rx.truncI32()
                 val off = dstRow + bmpOpsI32ToU64(px) * 4u64
                 if (isSolid) {
-                  bmpOpsBlendSrcOver(dstPx, off, solidCol, dstTrans)
+                  bmpOpsBlendPixel(dstPx, off, solidCol, dstTrans, blendMode)
                 } else {
                   val sx = px.toF32() + 0.5f32
                   val lx = invDrawMat.a * sx + invDrawMat.c * sy + invDrawMat.tx
                   val ly = invDrawMat.b * sx + invDrawMat.d * sy + invDrawMat.ty
-                  val rawCol = bmpOpsSampleFill(fb.fill, fb.invFillMat, lx, ly)
+                  val rawCol = if (isBmpFill && bmpFillIdx < swfBmps.len) {
+                    bmpOpsSampleSwfBitmap(swfBmps[bmpFillIdx], fb.invFillMat, fb.fill.bitmapClipped, lx, ly)
+                  } else {
+                    bmpOpsSampleFill(fb.fill, fb.invFillMat, lx, ly)
+                  }
                   val col = cxformApplyRgba(rawCol, cx)
-                  bmpOpsBlendSrcOver(dstPx, off, col, dstTrans)
+                  bmpOpsBlendPixel(dstPx, off, col, dstTrans, blendMode)
                 }
               }
             }
@@ -549,10 +727,10 @@ fun vmBmpDrawShape(
           sMinX = bmpOpsMinF32(sMinX, tx); sMaxX = bmpOpsMaxF32(sMaxX, tx)
           sMinY = bmpOpsMinF32(sMinY, ty); sMaxY = bmpOpsMaxF32(sMaxY, ty)
         }
-        val bx0 = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(sMinX))
-        val by0 = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(sMinY))
-        val bx1 = bmpOpsMinI32(dstW, bmpOpsCeilI32F32(sMaxX) + 1i32)
-        val by1 = bmpOpsMinI32(dstH, bmpOpsCeilI32F32(sMaxY) + 1i32)
+        val bx0 = bmpOpsMaxI32(clipX0, bmpOpsFloorI32F32(sMinX))
+        val by0 = bmpOpsMaxI32(clipY0, bmpOpsFloorI32F32(sMinY))
+        val bx1 = bmpOpsMinI32(clipX1, bmpOpsCeilI32F32(sMaxX) + 1i32)
+        val by1 = bmpOpsMinI32(clipY1, bmpOpsCeilI32F32(sMaxY) + 1i32)
         if (bx0 < bx1 && by0 < by1) {
           val bw = bx1 - bx0
           val bh = by1 - by0
@@ -583,7 +761,7 @@ fun vmBmpDrawShape(
               if (mask[mRow + rx] != 0u8) {
                 val px = bx0 + rx.truncI32()
                 val off = dstRow + bmpOpsI32ToU64(px) * 4u64
-                bmpOpsBlendSrcOver(dstPx, off, sCol, dstTrans)
+                bmpOpsBlendPixel(dstPx, off, sCol, dstTrans, blendMode)
               }
             }
           }
@@ -596,34 +774,58 @@ fun vmBmpDrawShape(
   heap.bitmapDatas[du] = restored
 }
 
-// ============================================================================
-// 2. Inverse-Mapped Affine Bitmap Blit (`vmBmpDrawBitmap`)
-// ============================================================================
-
-fun vmBmpDrawBitmap(
+fun vmBmpDrawShape(
   heap: &mut VmHeap,
   dstBmpId: U32,
-  srcBmpId: U32,
+  shape: &CompiledShape,
   mat: &Affine2D,
   cx: &SwfCxform
 ) {
-  if (!bmpOpsValid(heap, dstBmpId) || !bmpOpsValid(heap, srcBmpId)) { return }
+  vmBmpDrawShapeEx(
+    heap, dstBmpId, shape, mat, cx, false, 0i32, 0i32, 0i32, 0i32,
+    Buf<U16>(), Buf<DecodedSwfBitmap>(), 0u8
+  )
+}
+
+// ============================================================================
+// 2. Inverse-Mapped Affine Bitmap Blit (`vmBmpDrawBitmap` / `vmBmpDrawRgbaClipped`)
+// ============================================================================
+
+fun vmBmpDrawRgbaClipped(
+  heap: &mut VmHeap,
+  dstBmpId: U32,
+  srcW: I32,
+  srcH: I32,
+  srcSnap: &Bytes,
+  mat: &Affine2D,
+  cx: &SwfCxform,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  blendMode: U8
+) {
+  if (!bmpOpsValid(heap, dstBmpId)) { return }
   val det = mat.a * mat.d - mat.b * mat.c
   if (bmpOpsAbsF32(det) < 1.0e-7f32) { return }
 
-  val su = srcBmpId.toU64()
   val du = dstBmpId.toU64()
-  val srcW = heap.bitmapDatas[su].width.truncI32()
-  val srcH = heap.bitmapDatas[su].height.truncI32()
   val dstW = heap.bitmapDatas[du].width.truncI32()
   val dstH = heap.bitmapDatas[du].height.truncI32()
   if (srcW <= 0i32 || srcH <= 0i32 || dstW <= 0i32 || dstH <= 0i32) { return }
+  val srcW64 = bmpOpsI32ToU64(srcW)
+  val srcH64 = bmpOpsI32ToU64(srcH)
+  if (srcSnap.len < srcW64 * srcH64 * 4u64) { return }
 
-  // Snapshot source so self-draw (`dstBmpId == srcBmpId`) is always safe
-  val srcSnap = bmpOpsSnapshotFull(heap, su)
+  val clipX0 = if (hasClip) { bmpOpsMaxI32(0i32, clipX) } else { 0i32 }
+  val clipY0 = if (hasClip) { bmpOpsMaxI32(0i32, clipY) } else { 0i32 }
+  val clipX1 = if (hasClip) { bmpOpsMinI32(dstW, clipX + clipW) } else { dstW }
+  val clipY1 = if (hasClip) { bmpOpsMinI32(dstH, clipY + clipH) } else { dstH }
+  if (clipX0 >= clipX1 || clipY0 >= clipY1) { return }
+
   val srcWF = srcW.toF32()
   val srcHF = srcH.toF32()
-  val srcW64 = bmpOpsI32ToU64(srcW)
   val dstW64 = bmpOpsI32ToU64(dstW)
   val dstTrans = heap.bitmapDatas[du].transparent
 
@@ -632,10 +834,10 @@ fun vmBmpDrawBitmap(
   val c2x = mat.a * srcWF + mat.c * srcHF + mat.tx; val c2y = mat.b * srcWF + mat.d * srcHF + mat.ty
   val c3x = mat.c * srcHF + mat.tx; val c3y = mat.d * srcHF + mat.ty
 
-  val minX = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(bmpOpsMinF32(bmpOpsMinF32(c0x, c1x), bmpOpsMinF32(c2x, c3x))))
-  val maxX = bmpOpsMinI32(dstW, bmpOpsCeilI32F32(bmpOpsMaxF32(bmpOpsMaxF32(c0x, c1x), bmpOpsMaxF32(c2x, c3x))) + 1i32)
-  val minY = bmpOpsMaxI32(0i32, bmpOpsFloorI32F32(bmpOpsMinF32(bmpOpsMinF32(c0y, c1y), bmpOpsMinF32(c2y, c3y))))
-  val maxY = bmpOpsMinI32(dstH, bmpOpsCeilI32F32(bmpOpsMaxF32(bmpOpsMaxF32(c0y, c1y), bmpOpsMaxF32(c2y, c3y))) + 1i32)
+  val minX = bmpOpsMaxI32(clipX0, bmpOpsFloorI32F32(bmpOpsMinF32(bmpOpsMinF32(c0x, c1x), bmpOpsMinF32(c2x, c3x))))
+  val maxX = bmpOpsMinI32(clipX1, bmpOpsCeilI32F32(bmpOpsMaxF32(bmpOpsMaxF32(c0x, c1x), bmpOpsMaxF32(c2x, c3x))) + 1i32)
+  val minY = bmpOpsMaxI32(clipY0, bmpOpsFloorI32F32(bmpOpsMinF32(bmpOpsMinF32(c0y, c1y), bmpOpsMinF32(c2y, c3y))))
+  val maxY = bmpOpsMinI32(clipY1, bmpOpsCeilI32F32(bmpOpsMaxF32(bmpOpsMaxF32(c0y, c1y), bmpOpsMaxF32(c2y, c3y))) + 1i32)
   if (minX >= maxX || minY >= maxY) { return }
 
   val inv = affineInvert(mat)
@@ -660,7 +862,7 @@ fun vmBmpDrawBitmap(
           val sOff = (bmpOpsI32ToU64(iy) * srcW64 + bmpOpsI32ToU64(ix)) * 4u64
           val raw = SwfRgba(srcSnap[sOff], srcSnap[sOff + 1u64], srcSnap[sOff + 2u64], srcSnap[sOff + 3u64])
           val col = cxformApplyRgba(raw, cx)
-          bmpOpsBlendSrcOver(dstPx, dstRow + bmpOpsI32ToU64(dx) * 4u64, col, dstTrans)
+          bmpOpsBlendPixel(dstPx, dstRow + bmpOpsI32ToU64(dx) * 4u64, col, dstTrans, blendMode)
         }
       }
       dx = dx + 1i32
@@ -670,6 +872,41 @@ fun vmBmpDrawBitmap(
 
   val restored = heap.bitmapDatas[du].share().copy(pixels = dstPx, dirty = true)
   heap.bitmapDatas[du] = restored
+}
+
+fun vmBmpDrawBitmapClipped(
+  heap: &mut VmHeap,
+  dstBmpId: U32,
+  srcBmpId: U32,
+  mat: &Affine2D,
+  cx: &SwfCxform,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  blendMode: U8
+) {
+  if (!bmpOpsValid(heap, dstBmpId) || !bmpOpsValid(heap, srcBmpId)) { return }
+  val su = srcBmpId.toU64()
+  val srcW = heap.bitmapDatas[su].width.truncI32()
+  val srcH = heap.bitmapDatas[su].height.truncI32()
+  if (srcW <= 0i32 || srcH <= 0i32) { return }
+  // Snapshot source so self-draw (`dstBmpId == srcBmpId`) is always safe
+  val srcSnap = bmpOpsSnapshotFull(heap, su)
+  var srcBytes = Bytes.withCapacity(srcSnap.len)
+  for (i in 0u64 until srcSnap.len) { srcBytes.push(srcSnap[i]) }
+  vmBmpDrawRgbaClipped(heap, dstBmpId, srcW, srcH, srcBytes, mat, cx, hasClip, clipX, clipY, clipW, clipH, blendMode)
+}
+
+fun vmBmpDrawBitmap(
+  heap: &mut VmHeap,
+  dstBmpId: U32,
+  srcBmpId: U32,
+  mat: &Affine2D,
+  cx: &SwfCxform
+) {
+  vmBmpDrawBitmapClipped(heap, dstBmpId, srcBmpId, mat, cx, false, 0i32, 0i32, 0i32, 0i32, 0u8)
 }
 
 // ============================================================================

@@ -364,3 +364,611 @@ fun decodeSwfBitmapTagWithTables(src: &Bytes, tag: &SwfBitmapTag, jpegTables: &B
 
 fun decodeSwfBitmapTag(src: &Bytes, tag: &SwfBitmapTag): DecodedSwfBitmap =
   decodeSwfBitmapTagWithTables(src, tag, Bytes())
+
+// ---- Pure-CleverLang PNG & Baseline JPEG -> RGBA8 Decoders (for BitmapData.draw) ----
+
+private fun bmpU32BeAt(src: &Bytes, pos: U64): U32 =
+  (src[pos].toU32() << 24u32) |
+  (src[pos + 1u64].toU32() << 16u32) |
+  (src[pos + 2u64].toU32() << 8u32) |
+  src[pos + 3u64].toU32()
+
+private fun bmpAbsI32(v: I32): I32 = if (v < 0i32) { 0i32 - v } else { v }
+
+private fun bmpClampU8I32(v: I32): U8 =
+  if (v <= 0i32) { 0u8 } else if (v >= 255i32) { 255u8 } else { v.truncU8() }
+
+private fun pngPaeth(a: I32, b: I32, c: I32): I32 {
+  val p = a + b - c
+  val pa = bmpAbsI32(p - a)
+  val pb = bmpAbsI32(p - b)
+  val pc = bmpAbsI32(p - c)
+  if (pa <= pb && pa <= pc) { a } else if (pb <= pc) { b } else { c }
+}
+
+private fun decodePngToRgba(charId: U16, png: &Bytes): DecodedSwfBitmap {
+  if (!isPngBytes(png, 0u64, png.len) || png.len < 33u64) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  var w = 0u32
+  var h = 0u32
+  var bitDepth = 0u8
+  var colorType = 0u8
+  var interlace = 0u8
+  var plte = Bytes()
+  var trns = Bytes()
+  var idat = Bytes()
+  var pos = 8u64
+  while (pos + 12u64 <= png.len) decreases (png.len - pos) {
+    val cLen = bmpU32BeAt(png, pos).toU64()
+    val cType = bmpU32BeAt(png, pos + 4u64)
+    val dataStart = pos + 8u64
+    if (cLen > png.len - dataStart || dataStart + cLen + 4u64 > png.len) { break }
+    if (cType == 0x49484452u32 && cLen >= 13u64) { // IHDR
+      w = bmpU32BeAt(png, dataStart)
+      h = bmpU32BeAt(png, dataStart + 4u64)
+      bitDepth = png[dataStart + 8u64]
+      colorType = png[dataStart + 9u64]
+      interlace = png[dataStart + 12u64]
+    } else if (cType == 0x504C5445u32) { // PLTE
+      plte.append(png.sub(dataStart, cLen))
+    } else if (cType == 0x74524E53u32) { // tRNS
+      trns.append(png.sub(dataStart, cLen))
+    } else if (cType == 0x49444154u32) { // IDAT
+      idat.append(png.sub(dataStart, cLen))
+    } else if (cType == 0x49454E44u32) { // IEND
+      break
+    }
+    pos = dataStart + cLen + 4u64
+  }
+  if (w == 0u32 || h == 0u32 || bitDepth != 8u8 || interlace != 0u8 || idat.len == 0u64) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  val pixCnt = w.toU64() * h.toU64()
+  if (pixCnt > 16777216u64) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  val bpp = if (colorType == 6u8) { 4u64 }
+            else if (colorType == 2u8) { 3u64 }
+            else if (colorType == 4u8) { 2u64 }
+            else if (colorType == 0u8 || colorType == 3u8) { 1u64 }
+            else { 0u64 }
+  if (bpp == 0u64) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  val stride = w.toU64() * bpp
+  val expected = h.toU64() * (1u64 + stride)
+  val rawOpt = inflateZlibRange(idat, 0u64, idat.len, expected)
+  if (rawOpt == null) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  val raw = rawOpt.share()
+  if (raw.len < expected) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  var prevRow = Buf<U8>.withCapacity(stride)
+  var curRow = Buf<U8>.withCapacity(stride)
+  for (i in 0u64 until stride) { prevRow.push(0u8); curRow.push(0u8) }
+  var rgba = Bytes.withCapacity(pixCnt * 4u64)
+  for (y in 0u64 until h.toU64()) {
+    val rowOff = y * (1u64 + stride)
+    val fType = raw[rowOff]
+    for (x in 0u64 until stride) {
+      val s = raw[rowOff + 1u64 + x].toI32()
+      val a = if (x >= bpp) { curRow[x - bpp].toI32() } else { 0i32 }
+      val b = prevRow[x].toI32()
+      val c = if (x >= bpp) { prevRow[x - bpp].toI32() } else { 0i32 }
+      val recon = if (fType == 1u8) { s + a }
+                  else if (fType == 2u8) { s + b }
+                  else if (fType == 3u8) { s + ((a + b) / 2i32) }
+                  else if (fType == 4u8) { s + pngPaeth(a, b, c) }
+                  else { s }
+      curRow[x] = (recon & 0xFFi32).truncU8()
+    }
+    if (colorType == 6u8) {
+      for (x in 0u64 until w.toU64()) {
+        val o = x * 4u64
+        rgba.push(curRow[o]); rgba.push(curRow[o + 1u64]); rgba.push(curRow[o + 2u64]); rgba.push(curRow[o + 3u64])
+      }
+    } else if (colorType == 2u8) {
+      for (x in 0u64 until w.toU64()) {
+        val o = x * 3u64
+        rgba.push(curRow[o]); rgba.push(curRow[o + 1u64]); rgba.push(curRow[o + 2u64]); rgba.push(255u8)
+      }
+    } else if (colorType == 4u8) {
+      for (x in 0u64 until w.toU64()) {
+        val o = x * 2u64
+        val g = curRow[o]
+        rgba.push(g); rgba.push(g); rgba.push(g); rgba.push(curRow[o + 1u64])
+      }
+    } else if (colorType == 0u8) {
+      for (x in 0u64 until w.toU64()) {
+        val g = curRow[x]
+        rgba.push(g); rgba.push(g); rgba.push(g); rgba.push(255u8)
+      }
+    } else {
+      for (x in 0u64 until w.toU64()) {
+        val idx = curRow[x].toU64()
+        val po = idx * 3u64
+        val r = if (po + 2u64 < plte.len) { plte[po] } else { 0u8 }
+        val g = if (po + 2u64 < plte.len) { plte[po + 1u64] } else { 0u8 }
+        val b = if (po + 2u64 < plte.len) { plte[po + 2u64] } else { 0u8 }
+        val a = if (idx < trns.len) { trns[idx] } else { 255u8 }
+        rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(a)
+      }
+    }
+    for (i in 0u64 until stride) { prevRow[i] = curRow[i] }
+  }
+  DecodedSwfBitmap(charId, true, BMP_KIND_RGBA8, w, h, rgba, Bytes())
+}
+
+// Zigzag index -> natural 8x8 index (`row*8 + col`)
+private fun jpgZigzagNat(k: U64): U64 {
+  if (k == 0u64) { return 0u64 } else if (k == 1u64) { return 1u64 } else if (k == 2u64) { return 8u64 } else if (k == 3u64) { return 16u64 }
+  else if (k == 4u64) { return 9u64 } else if (k == 5u64) { return 2u64 } else if (k == 6u64) { return 3u64 } else if (k == 7u64) { return 10u64 }
+  else if (k == 8u64) { return 17u64 } else if (k == 9u64) { return 24u64 } else if (k == 10u64) { return 32u64 } else if (k == 11u64) { return 25u64 }
+  else if (k == 12u64) { return 18u64 } else if (k == 13u64) { return 11u64 } else if (k == 14u64) { return 4u64 } else if (k == 15u64) { return 5u64 }
+  else if (k == 16u64) { return 12u64 } else if (k == 17u64) { return 19u64 } else if (k == 18u64) { return 26u64 } else if (k == 19u64) { return 33u64 }
+  else if (k == 20u64) { return 40u64 } else if (k == 21u64) { return 48u64 } else if (k == 22u64) { return 41u64 } else if (k == 23u64) { return 34u64 }
+  else if (k == 24u64) { return 27u64 } else if (k == 25u64) { return 20u64 } else if (k == 26u64) { return 13u64 } else if (k == 27u64) { return 6u64 }
+  else if (k == 28u64) { return 7u64 } else if (k == 29u64) { return 14u64 } else if (k == 30u64) { return 21u64 } else if (k == 31u64) { return 28u64 }
+  else if (k == 32u64) { return 35u64 } else if (k == 33u64) { return 42u64 } else if (k == 34u64) { return 49u64 } else if (k == 35u64) { return 56u64 }
+  else if (k == 36u64) { return 57u64 } else if (k == 37u64) { return 50u64 } else if (k == 38u64) { return 43u64 } else if (k == 39u64) { return 36u64 }
+  else if (k == 40u64) { return 29u64 } else if (k == 41u64) { return 22u64 } else if (k == 42u64) { return 15u64 } else if (k == 43u64) { return 23u64 }
+  else if (k == 44u64) { return 30u64 } else if (k == 45u64) { return 37u64 } else if (k == 46u64) { return 44u64 } else if (k == 47u64) { return 51u64 }
+  else if (k == 48u64) { return 58u64 } else if (k == 49u64) { return 59u64 } else if (k == 50u64) { return 52u64 } else if (k == 51u64) { return 45u64 }
+  else if (k == 52u64) { return 38u64 } else if (k == 53u64) { return 31u64 } else if (k == 54u64) { return 39u64 } else if (k == 55u64) { return 46u64 }
+  else if (k == 56u64) { return 53u64 } else if (k == 57u64) { return 60u64 } else if (k == 58u64) { return 61u64 } else if (k == 59u64) { return 54u64 }
+  else if (k == 60u64) { return 47u64 } else if (k == 61u64) { return 55u64 } else if (k == 62u64) { return 62u64 }
+  63u64
+}
+
+// `round(1024 * C(u) * cos((2*x + 1) * u * pi / 16))` where `C(0) = 1/sqrt(2)`, `C(u>0) = 1`
+private fun jpgCosTable(): Buf<I32> {
+  // Exact 16-angle base values: round(1024 * cos(k * pi / 16)) for k=0..7:
+  // c0=1024, c1=1004, c2=946, c3=851, c4=724, c5=569, c6=392, c7=200
+  var t = Buf<I32>.withCapacity(64u64)
+  // Row x=0: u=0..7 -> 724, 1004, 946, 851, 724, 569, 392, 200
+  t.push(724i32); t.push(1004i32); t.push(946i32); t.push(851i32); t.push(724i32); t.push(569i32); t.push(392i32); t.push(200i32)
+  // Row x=1: u=0..7 -> 724, 851, 392, -200, -724, -1004, -946, -569
+  t.push(724i32); t.push(851i32); t.push(392i32); t.push(-200i32); t.push(-724i32); t.push(-1004i32); t.push(-946i32); t.push(-569i32)
+  // Row x=2: u=0..7 -> 724, 569, -392, -1004, -724, 200, 946, 851
+  t.push(724i32); t.push(569i32); t.push(-392i32); t.push(-1004i32); t.push(-724i32); t.push(200i32); t.push(946i32); t.push(851i32)
+  // Row x=3: u=0..7 -> 724, 200, -946, -569, 724, 851, -392, -1004
+  t.push(724i32); t.push(200i32); t.push(-946i32); t.push(-569i32); t.push(724i32); t.push(851i32); t.push(-392i32); t.push(-1004i32)
+  // Row x=4: u=0..7 -> 724, -200, -946, 569, 724, -851, -392, 1004
+  t.push(724i32); t.push(-200i32); t.push(-946i32); t.push(569i32); t.push(724i32); t.push(-851i32); t.push(-392i32); t.push(1004i32)
+  // Row x=5: u=0..7 -> 724, -569, -392, 1004, -724, -200, 946, -851
+  t.push(724i32); t.push(-569i32); t.push(-392i32); t.push(1004i32); t.push(-724i32); t.push(-200i32); t.push(946i32); t.push(-851i32)
+  // Row x=6: u=0..7 -> 724, -851, 392, 200, -724, 1004, -946, 569
+  t.push(724i32); t.push(-851i32); t.push(392i32); t.push(200i32); t.push(-724i32); t.push(1004i32); t.push(-946i32); t.push(569i32)
+  // Row x=7: u=0..7 -> 724, -1004, 946, -851, 724, -569, 392, -200
+  t.push(724i32); t.push(-1004i32); t.push(946i32); t.push(-851i32); t.push(724i32); t.push(-569i32); t.push(392i32); t.push(-200i32)
+  t
+}
+
+private data JpgBitState(
+  val pos: U64,
+  val bitBuf: U32,
+  val bitCnt: U32,
+  val marker: U8
+)
+
+private fun jpgNextBit(src: &Bytes, st: &mut JpgBitState): U32 {
+  if (st.bitCnt == 0u32) {
+    var p = st.pos
+    var b = 0u32
+    var mk = st.marker
+    if (mk == 0u8 && p < src.len) {
+      val v = src[p]
+      p = p + 1u64
+      if (v == 0xFFu8) {
+        while (p < src.len && src[p] == 0xFFu8) decreases (src.len - p) { p = p + 1u64 }
+        if (p < src.len) {
+          val nxt = src[p]
+          if (nxt == 0x00u8) {
+            p = p + 1u64
+            b = 0xFFu32
+          } else {
+            mk = nxt
+            p = p + 1u64
+            b = 0u32
+          }
+        }
+      } else {
+        b = v.toU32()
+      }
+    }
+    st = JpgBitState(p, b, 8u32, mk)
+  }
+  val cnt = st.bitCnt - 1u32
+  val bit = (st.bitBuf >> cnt) & 1u32
+  st = JpgBitState(st.pos, st.bitBuf, cnt, st.marker)
+  bit
+}
+
+private fun jpgReadBits(src: &Bytes, st: &mut JpgBitState, n: U32): U32 {
+  var acc = 0u32
+  for (i in 0u32 until n) {
+    acc = (acc << 1u32) | jpgNextBit(src, st)
+  }
+  acc
+}
+
+private fun jpgExtend(v: U32, s: U32): I32 {
+  if (s == 0u32) { return 0i32 }
+  val thresh = 1u32 << (s - 1u32)
+  if (v < thresh) {
+    v.truncI32() - ((1u32 << s) - 1u32).truncI32()
+  } else {
+    v.truncI32()
+  }
+}
+
+private fun jpgDecodeHuff(
+  src: &Bytes,
+  st: &mut JpgBitState,
+  minCode: &Buf<I32>,
+  maxCode: &Buf<I32>,
+  valPtr: &Buf<I32>,
+  syms: &Buf<U8>,
+  tabIdx: U64
+): I32 {
+  val base16 = tabIdx * 16u64
+  val baseSym = tabIdx * 256u64
+  var code = 0i32
+  for (len in 0u64 until 16u64) {
+    code = (code << 1u32) | jpgNextBit(src, st).truncI32()
+    val mc = maxCode[base16 + len]
+    if (mc >= 0i32 && code <= mc) {
+      val off = valPtr[base16 + len] + (code - minCode[base16 + len])
+      if (off >= 0i32 && off.truncU32().toU64() < 256u64) {
+        return syms[baseSym + off.truncU32().toU64()].toI32()
+      }
+      return -1i32
+    }
+  }
+  -1i32
+}
+
+private fun jpgIdct8x8(
+  coeff: &Buf<I32>,
+  cosTbl: &Buf<I32>,
+  tmp: &mut Buf<I32>,
+  outPx: &mut Buf<U8>
+) {
+  for (r in 0u64 until 8u64) {
+    val rOff = r * 8u64
+    for (x in 0u64 until 8u64) {
+      val cOff = x * 8u64
+      var sum = 0i32
+      for (u in 0u64 until 8u64) {
+        val f = coeff[rOff + u]
+        if (f != 0i32) { sum = sum + f * cosTbl[cOff + u] }
+      }
+      tmp[rOff + x] = (sum + 32i32) >> 6u32
+    }
+  }
+  for (y in 0u64 until 8u64) {
+    val cOff = y * 8u64
+    val yOff = y * 8u64
+    for (x in 0u64 until 8u64) {
+      var sum = 0i32
+      for (v in 0u64 until 8u64) {
+        sum = sum + tmp[v * 8u64 + x] * cosTbl[cOff + v]
+      }
+      val pv = ((sum + 32768i32) >> 16u32) + 128i32
+      outPx[yOff + x] = bmpClampU8I32(pv)
+    }
+  }
+}
+
+private fun decodeBaselineJpegToRgba(charId: U16, jpeg: &Bytes, alphaPlane: &Bytes): DecodedSwfBitmap {
+  val n = jpeg.len
+  if (n < 16u64 || jpeg[0u64] != 0xFFu8 || jpeg[1u64] != 0xD8u8) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  var qTables = Buf<I32>.withCapacity(256u64)
+  for (i in 0u64 until 256u64) { qTables.push(1i32) }
+
+  // 8 Huffman tables: 0..3 = DC, 4..7 = AC
+  var minCode = Buf<I32>.withCapacity(128u64)
+  var maxCode = Buf<I32>.withCapacity(128u64)
+  var valPtr = Buf<I32>.withCapacity(128u64)
+  for (i in 0u64 until 128u64) { minCode.push(0i32); maxCode.push(-1i32); valPtr.push(0i32) }
+  var huffSyms = Buf<U8>.withCapacity(2048u64)
+  for (i in 0u64 until 2048u64) { huffSyms.push(0u8) }
+
+  var w = 0u32
+  var h = 0u32
+  var nComp = 0u32
+  var compIds = Buf<U8>()
+  var compH = Buf<U32>()
+  var compV = Buf<U32>()
+  var compQt = Buf<U32>()
+  var compDc = Buf<U32>()
+  var compAc = Buf<U32>()
+  for (i in 0u32 until 4u32) {
+    compIds.push(0u8); compH.push(1u32); compV.push(1u32); compQt.push(0u32); compDc.push(0u32); compAc.push(0u32)
+  }
+  var restartInterval = 0u32
+  var sosDataStart = n
+
+  var pos = 2u64
+  while (pos + 2u64 <= n) decreases (n - pos) {
+    if (jpeg[pos] != 0xFFu8) { pos = pos + 1u64; continue }
+    while (pos < n && jpeg[pos] == 0xFFu8) decreases (n - pos) { pos = pos + 1u64 }
+    if (pos >= n) { break }
+    val mk = jpeg[pos]
+    pos = pos + 1u64
+    if (mk == 0xD9u8) { break } // EOI
+    if (mk == 0xD8u8 || mk == 0x01u8 || (mk >= 0xD0u8 && mk <= 0xD7u8)) { continue }
+    if (pos + 2u64 > n) { break }
+    val segLen = ((jpeg[pos].toU64() << 8u64) | jpeg[pos + 1u64].toU64())
+    if (segLen < 2u64 || pos + segLen > n) { break }
+    val segStart = pos + 2u64
+    val segEnd = pos + segLen
+
+    if (mk == 0xDBu8) { // DQT
+      var qp = segStart
+      while (qp < segEnd) decreases (segEnd - qp) {
+        val info = jpeg[qp]
+        qp = qp + 1u64
+        val prec = (info >> 4u8) & 0x0Fu8
+        val tq = (info & 0x0Fu8).toU64()
+        val need = if (prec == 0u8) { 64u64 } else { 128u64 }
+        if (qp + need > segEnd) { break }
+        if (tq < 4u64) {
+          val base = tq * 64u64
+          for (k in 0u64 until 64u64) {
+            val qv = if (prec == 0u8) {
+              jpeg[qp + k].toI32()
+            } else {
+              ((jpeg[qp + k * 2u64].toU32() << 8u32) | jpeg[qp + k * 2u64 + 1u64].toU32()).truncI32()
+            }
+            qTables[base + jpgZigzagNat(k)] = qv
+          }
+        }
+        qp = qp + need
+      }
+    } else if (mk == 0xC4u8) { // DHT
+      var hp = segStart
+      while (hp + 17u64 <= segEnd) decreases (segEnd - hp) {
+        val info = jpeg[hp]
+        hp = hp + 1u64
+        val tc = ((info >> 4u8) & 0x0Fu8).toU64()
+        val th = (info & 0x0Fu8).toU64()
+        var total = 0u64
+        var counts = Buf<U32>.withCapacity(16u64)
+        for (i in 0u64 until 16u64) {
+          val c = jpeg[hp + i].toU32()
+          counts.push(c)
+          total = total + c.toU64()
+        }
+        hp = hp + 16u64
+        if (hp + total > segEnd) { break }
+        if (tc <= 1u64 && th < 4u64 && total <= 256u64) {
+          val tabIdx = tc * 4u64 + th
+          val base16 = tabIdx * 16u64
+          val baseSym = tabIdx * 256u64
+          for (i in 0u64 until total) { huffSyms[baseSym + i] = jpeg[hp + i] }
+          var code = 0i32
+          var symPos = 0i32
+          for (i in 0u64 until 16u64) {
+            val cnt = counts[i].truncI32()
+            if (cnt == 0i32) {
+              minCode[base16 + i] = 0i32
+              maxCode[base16 + i] = -1i32
+              valPtr[base16 + i] = 0i32
+            } else {
+              minCode[base16 + i] = code
+              maxCode[base16 + i] = code + cnt - 1i32
+              valPtr[base16 + i] = symPos
+              symPos = symPos + cnt
+              code = code + cnt
+            }
+            code = code << 1u32
+          }
+        }
+        hp = hp + total
+      }
+    } else if (mk == 0xDDu8 && segLen >= 4u64) { // DRI
+      restartInterval = ((jpeg[segStart].toU32() << 8u32) | jpeg[segStart + 1u64].toU32())
+    } else if ((mk == 0xC0u8 || mk == 0xC1u8) && segLen >= 8u64) { // SOF0 / SOF1 baseline
+      val prec = jpeg[segStart]
+      h = (jpeg[segStart + 1u64].toU32() << 8u32) | jpeg[segStart + 2u64].toU32()
+      w = (jpeg[segStart + 3u64].toU32() << 8u32) | jpeg[segStart + 4u64].toU32()
+      nComp = jpeg[segStart + 5u64].toU32()
+      if (prec != 8u8 || (nComp != 1u32 && nComp != 3u32) || segStart + 6u64 + nComp.toU64() * 3u64 > segEnd) {
+        return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+      }
+      for (ci in 0u64 until nComp.toU64()) {
+        val o = segStart + 6u64 + ci * 3u64
+        compIds[ci] = jpeg[o]
+        val hv = jpeg[o + 1u64]
+        val hs = ((hv >> 4u8) & 0x0Fu8).toU32()
+        val vs = (hv & 0x0Fu8).toU32()
+        compH[ci] = if (hs == 0u32 || hs > 4u32) { 1u32 } else { hs }
+        compV[ci] = if (vs == 0u32 || vs > 4u32) { 1u32 } else { vs }
+        compQt[ci] = (jpeg[o + 2u64] & 0x03u8).toU32()
+      }
+    } else if (mk == 0xDAu8 && segLen >= 6u64) { // SOS
+      val ns = jpeg[segStart].toU32()
+      if (segStart + 1u64 + ns.toU64() * 2u64 <= segEnd) {
+        for (si in 0u64 until ns.toU64()) {
+          val cid = jpeg[segStart + 1u64 + si * 2u64]
+          val tdta = jpeg[segStart + 2u64 + si * 2u64]
+          for (ci in 0u64 until nComp.toU64()) {
+            if (compIds[ci] == cid) {
+              compDc[ci] = ((tdta >> 4u8) & 0x03u8).toU32()
+              compAc[ci] = (tdta & 0x03u8).toU32()
+            }
+          }
+        }
+      }
+      sosDataStart = segEnd
+      break
+    }
+    pos = segEnd
+  }
+
+  if (w == 0u32 || h == 0u32 || (nComp != 1u32 && nComp != 3u32) || sosDataStart >= n) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+  val pixCnt = w.toU64() * h.toU64()
+  if (pixCnt > 16777216u64) {
+    return DecodedSwfBitmap(charId, false, BMP_KIND_RGBA8, 0u32, 0u32, Bytes(), Bytes())
+  }
+
+  var maxH = 1u32
+  var maxV = 1u32
+  for (ci in 0u64 until nComp.toU64()) {
+    if (compH[ci] > maxH) { maxH = compH[ci] }
+    if (compV[ci] > maxV) { maxV = compV[ci] }
+  }
+  val mcuW = maxH * 8u32
+  val mcuH = maxV * 8u32
+  val mcuCols = (w + mcuW - 1u32) / mcuW
+  val mcuRows = (h + mcuH - 1u32) / mcuH
+
+  val cosTbl = jpgCosTable()
+  var coeff = Buf<I32>.withCapacity(64u64)
+  var idctTmp = Buf<I32>.withCapacity(64u64)
+  var blkPx = Buf<U8>.withCapacity(64u64)
+  for (i in 0u64 until 64u64) { coeff.push(0i32); idctTmp.push(0i32); blkPx.push(0u8) }
+
+  // Per-MCU component sample planes (max 4x4 blocks = 32x32 = 1024 bytes per component)
+  val mcuMaxPx = mcuW.toU64() * mcuH.toU64()
+  var mcuC0 = Buf<U8>.withCapacity(mcuMaxPx)
+  var mcuC1 = Buf<U8>.withCapacity(mcuMaxPx)
+  var mcuC2 = Buf<U8>.withCapacity(mcuMaxPx)
+  for (i in 0u64 until mcuMaxPx) { mcuC0.push(128u8); mcuC1.push(128u8); mcuC2.push(128u8) }
+
+  var rgba = Bytes.withCapacity(pixCnt * 4u64)
+  for (i in 0u64 until pixCnt * 4u64) { rgba.push(0u8) }
+
+  var dcPred = Buf<I32>.withCapacity(4u64)
+  for (i in 0u64 until 4u64) { dcPred.push(0i32) }
+  var bst = JpgBitState(sosDataStart, 0u32, 0u32, 0u8)
+  var mcuDone = 0u32
+  val hasAlpha = alphaPlane.len >= pixCnt
+
+  for (my in 0u32 until mcuRows) {
+    for (mx in 0u32 until mcuCols) {
+      if (restartInterval > 0u32 && mcuDone > 0u32 && (mcuDone % restartInterval) == 0u32) {
+        for (i in 0u64 until 4u64) { dcPred[i] = 0i32 }
+        var rp = bst.pos
+        if (bst.marker == 0u8) {
+          while (rp + 1u64 < n && !(jpeg[rp] == 0xFFu8 && jpeg[rp + 1u64] >= 0xD0u8 && jpeg[rp + 1u64] <= 0xD7u8)) decreases (n - rp) {
+            rp = rp + 1u64
+          }
+          if (rp + 1u64 < n) { rp = rp + 2u64 }
+        }
+        bst = JpgBitState(rp, 0u32, 0u32, 0u8)
+      }
+      mcuDone = mcuDone + 1u32
+
+      for (ci in 0u64 until nComp.toU64()) {
+        val hs = compH[ci]
+        val vs = compV[ci]
+        val qtBase = compQt[ci].toU64() * 64u64
+        val dcTab = compDc[ci].toU64()
+        val acTab = 4u64 + compAc[ci].toU64()
+        val blkStrideW = (hs * 8u32).toU64()
+        for (bv in 0u32 until vs) {
+          for (bh in 0u32 until hs) {
+            for (k in 0u64 until 64u64) { coeff[k] = 0i32 }
+            val dcCat = jpgDecodeHuff(jpeg, bst, minCode, maxCode, valPtr, huffSyms, dcTab)
+            if (dcCat >= 0i32 && dcCat <= 11i32) {
+              val dcDiff = jpgExtend(jpgReadBits(jpeg, bst, dcCat.truncU32()), dcCat.truncU32())
+              val dcVal = dcPred[ci] + dcDiff
+              dcPred[ci] = dcVal
+              coeff[0u64] = dcVal * qTables[qtBase]
+            }
+            var k = 1u64
+            while (k < 64u64) decreases (64u64 - k) {
+              val rs = jpgDecodeHuff(jpeg, bst, minCode, maxCode, valPtr, huffSyms, acTab)
+              if (rs <= 0i32) { break } // EOB or error
+              val run = ((rs >> 4u32) & 0x0Fi32).truncU32().toU64()
+              val sz = (rs & 0x0Fi32).truncU32()
+              if (sz == 0u32) {
+                if (run == 15u64) { k = k + 16u64 } else { break }
+              } else {
+                k = k + run
+                if (k >= 64u64) { break }
+                val acVal = jpgExtend(jpgReadBits(jpeg, bst, sz), sz)
+                val nat = jpgZigzagNat(k)
+                coeff[nat] = acVal * qTables[qtBase + nat]
+                k = k + 1u64
+              }
+            }
+            jpgIdct8x8(coeff, cosTbl, idctTmp, blkPx)
+            val baseX = (bh * 8u32).toU64()
+            val baseY = (bv * 8u32).toU64()
+            for (py in 0u64 until 8u64) {
+              val dstOff = (baseY + py) * blkStrideW + baseX
+              val srcOff = py * 8u64
+              for (px in 0u64 until 8u64) {
+                val sample = blkPx[srcOff + px]
+                if (ci == 0u64) { mcuC0[dstOff + px] = sample }
+                else if (ci == 1u64) { mcuC1[dstOff + px] = sample }
+                else { mcuC2[dstOff + px] = sample }
+              }
+            }
+          }
+        }
+      }
+
+      // Write MCU pixels into output RGBA8 (upsampling chroma as needed)
+      val x0 = mx * mcuW
+      val y0 = my * mcuH
+      val c0W = (compH[0u64] * 8u32).toU64()
+      val c1W = (compH[1u64] * 8u32).toU64()
+      val c2W = (compH[2u64] * 8u32).toU64()
+      for (ly in 0u32 until mcuH) {
+        val py = y0 + ly
+        if (py >= h) { break }
+        val sy0 = (ly * compV[0u64] / maxV).toU64()
+        val sy1 = if (nComp == 3u32) { (ly * compV[1u64] / maxV).toU64() } else { 0u64 }
+        val sy2 = if (nComp == 3u32) { (ly * compV[2u64] / maxV).toU64() } else { 0u64 }
+        val rowBase = py.toU64() * w.toU64()
+        for (lx in 0u32 until mcuW) {
+          val px = x0 + lx
+          if (px >= w) { break }
+          val sx0 = (lx * compH[0u64] / maxH).toU64()
+          val yv = mcuC0[sy0 * c0W + sx0].toI32()
+          val pIdx = rowBase + px.toU64()
+          val o = pIdx * 4u64
+          val a = if (hasAlpha) { alphaPlane[pIdx] } else { 255u8 }
+          if (nComp == 1u32) {
+            val g = bmpClampU8I32(yv)
+            rgba[o] = g; rgba[o + 1u64] = g; rgba[o + 2u64] = g; rgba[o + 3u64] = a
+          } else {
+            val sx1 = (lx * compH[1u64] / maxH).toU64()
+            val sx2 = (lx * compH[2u64] / maxH).toU64()
+            val cb = mcuC1[sy1 * c1W + sx1].toI32() - 128i32
+            val cr = mcuC2[sy2 * c2W + sx2].toI32() - 128i32
+            val rr = yv + ((1436i32 * cr + 512i32) >> 10u32)
+            val gg = yv - ((352i32 * cb + 731i32 * cr + 512i32) >> 10u32)
+            val bb = yv + ((1815i32 * cb + 512i32) >> 10u32)
+            rgba[o] = bmpClampU8I32(rr)
+            rgba[o + 1u64] = bmpClampU8I32(gg)
+            rgba[o + 2u64] = bmpClampU8I32(bb)
+            rgba[o + 3u64] = a
+          }
+        }
+      }
+    }
+  }
+  DecodedSwfBitmap(charId, true, BMP_KIND_RGBA8, w, h, rgba, Bytes())
+}
+
+// Converts any `DecodedSwfBitmap` (Lossless RGBA8, PNG-in-JPEG2/3, or Baseline JPEG + optional JPEG3 alpha)
+// into a pure-CleverLang straight RGBA8 `DecodedSwfBitmap` for software `BitmapData.draw`.
+fun decodeSwfBitmapToRgba(dec: &DecodedSwfBitmap): DecodedSwfBitmap {
+  if (!dec.valid || dec.kind == BMP_KIND_RGBA8) { return dec.share() }
+  if (isPngBytes(dec.pixels, 0u64, dec.pixels.len)) {
+    return decodePngToRgba(dec.charId, dec.pixels)
+  }
+  decodeBaselineJpegToRgba(dec.charId, dec.pixels, dec.alpha)
+}
