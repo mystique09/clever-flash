@@ -2,6 +2,7 @@ package clever_flash
 
 import self.core.*
 import self.swf.*
+import self.media.*
 import self.render.*
 import self.vm.*
 import self.stage3d.*
@@ -5258,6 +5259,7 @@ private fun swfSoundFmtName(fmt: U8): String {
   if (fmt == 4u8) { return "Nellymoser 16kHz" }
   if (fmt == 5u8) { return "Nellymoser 8kHz" }
   if (fmt == 6u8) { return "Nellymoser" }
+  if (fmt == 10u8) { return "AAC" }
   if (fmt == 11u8) { return "Speex" }
   "Unknown"
 }
@@ -5268,7 +5270,7 @@ private fun diagInspectSwfCodecs(heap: &mut VmHeap, movie: &SwfMovie, swfBody: &
     val vs = movie.videoStreams[i]
     if (vs.tagLen >= 10u64 && vs.tagStart + 10u64 <= swfBody.len) {
       val codecId = swfBody[vs.tagStart + 9u64]
-      if (codecId != 0u8 && codecId != 3u8) {
+      if (codecId != 0u8 && !isSupportedSwfVideoCodec(codecId)) {
         var sb = stringBuilder()
         sb.add("Unsupported video codec: ")
         sb.add(swfVideoCodecName(codecId))
@@ -5284,28 +5286,15 @@ private fun diagInspectSwfCodecs(heap: &mut VmHeap, movie: &SwfMovie, swfBody: &
     val ss = movie.sounds[i]
     if (ss.tagLen >= 7u64 && ss.tagStart + 7u64 <= swfBody.len) {
       val fmt = (swfBody[ss.tagStart + 2u64] >> 4u8) & 0x0Fu8
-      if (fmt > 3u8) {
-        if (fmt == 4u8 || fmt == 5u8 || fmt == 6u8 || fmt == 11u8) {
-          if (vmDiagVerbose(heap)) {
-            var sb = stringBuilder()
-            sb.add("Silence-framed DefineSound audio codec: ")
-            sb.add(swfSoundFmtName(fmt))
-            sb.add(" (format=")
-            sb.addU64(fmt.toU64())
-            sb.add(")")
-            val msg = sb.build()
-            vmDiagInfo(heap, "SWF", msg)
-          }
-        } else {
-          var sb = stringBuilder()
-          sb.add("Unsupported DefineSound audio codec: ")
-          sb.add(swfSoundFmtName(fmt))
-          sb.add(" (format=")
-          sb.addU64(fmt.toU64())
-          sb.add(")")
-          val msg = sb.build()
-          vmDiagWarn(heap, "SWF", msg)
-        }
+      if (fmt > 3u8 && fmt != 4u8 && fmt != 5u8 && fmt != 6u8 && fmt != 10u8 && fmt != 11u8) {
+        var sb = stringBuilder()
+        sb.add("Unsupported DefineSound audio codec: ")
+        sb.add(swfSoundFmtName(fmt))
+        sb.add(" (format=")
+        sb.addU64(fmt.toU64())
+        sb.add(")")
+        val msg = sb.build()
+        vmDiagWarn(heap, "SWF", msg)
       }
     }
   }
@@ -5313,28 +5302,15 @@ private fun diagInspectSwfCodecs(heap: &mut VmHeap, movie: &SwfMovie, swfBody: &
     val sh = movie.streamHeads[i]
     if (sh.tagLen >= 4u64 && sh.tagStart + 4u64 <= swfBody.len) {
       val fmt = (swfBody[sh.tagStart + 1u64] >> 4u8) & 0x0Fu8
-      if (fmt > 3u8) {
-        if (fmt == 4u8 || fmt == 5u8 || fmt == 6u8 || fmt == 11u8) {
-          if (vmDiagVerbose(heap)) {
-            var sb = stringBuilder()
-            sb.add("Silence-framed SoundStream audio codec: ")
-            sb.add(swfSoundFmtName(fmt))
-            sb.add(" (format=")
-            sb.addU64(fmt.toU64())
-            sb.add(")")
-            val msg = sb.build()
-            vmDiagInfo(heap, "SWF", msg)
-          }
-        } else {
-          var sb = stringBuilder()
-          sb.add("Unsupported SoundStream audio codec: ")
-          sb.add(swfSoundFmtName(fmt))
-          sb.add(" (format=")
-          sb.addU64(fmt.toU64())
-          sb.add(")")
-          val msg = sb.build()
-          vmDiagWarn(heap, "SWF", msg)
-        }
+      if (fmt > 3u8 && fmt != 4u8 && fmt != 5u8 && fmt != 6u8 && fmt != 10u8 && fmt != 11u8) {
+        var sb = stringBuilder()
+        sb.add("Unsupported SoundStream audio codec: ")
+        sb.add(swfSoundFmtName(fmt))
+        sb.add(" (format=")
+        sb.addU64(fmt.toU64())
+        sb.add(")")
+        val msg = sb.build()
+        vmDiagWarn(heap, "SWF", msg)
       }
     }
   }
@@ -8804,6 +8780,7 @@ private fun encodeAvm2VmDelta(
     binPushU32(out, vm.rootLabels[li].frameIdx)
     binPushStr(out, vm.rootLabels[li].name)
   }
+  binPushStr(out, vm.swfUrl)
 
   val bodyComp = vmZstdLiteCompress(out, 0u32, false)
   val totalBmp2 = if (dirBmpLen > 0u64) { dirBmpLen } else { bmpSection.len }
@@ -9198,6 +9175,11 @@ private fun decodeAvm2VmDeltaFromBody(
       }
     }
   }
+  var persistedSwfUrl = vm.swfUrl.share()
+  if (cur.pos + 4u64 <= src.len) {
+    val u = curReadStr(src, cur)
+    if (u.utf8.len > 0u64) { persistedSwfUrl = u }
+  }
 
   vm = vm.copy(
     heap = hp,
@@ -9218,7 +9200,8 @@ private fun decodeAvm2VmDeltaFromBody(
     nextChildSlotIdx = nextChildSlot,
     focusObj = focusObj,
     scenes = scenes,
-    rootLabels = rootLabels
+    rootLabels = rootLabels,
+    swfUrl = persistedSwfUrl
   )
 }
 
@@ -9367,7 +9350,8 @@ private fun avm2BlendStrToCode(s: &String): U8 {
 private fun avm2SyncTimelineChildrenRec(
   vm: &mut Avm2Vm,
   movie: &SwfMovie,
-  sprites: &Buf<SpriteInstance>,
+  swfBody: &Bytes,
+  sprites: &mut Buf<SpriteInstance>,
   spIdx: U32,
   parentObj: U32,
   depthLimit: U32
@@ -9378,32 +9362,94 @@ private fun avm2SyncTimelineChildrenRec(
   val nodes = sprites[spIdx.toU64()].nodes.share()
   for (ni in 0u64 until nodes.len) {
     val nd = nodes[ni].share()
-    if (nd.name.utf8.len > 0u64) {
-      val kind = classifyCharId(movie, nd.charId)
-      val isBtn = kind == CHAR_BUTTON
-      val isTf = kind == CHAR_EDIT_TEXT || kind == CHAR_TEXT
-      val hasSp = nd.childSpriteIdx != NO_SPRITE && nd.childSpriteIdx.toU64() < sprites.len && sprites[nd.childSpriteIdx.toU64()].alive
-      val tf = if (hasSp) { sprites[nd.childSpriteIdx.toU64()].totalFrames } else { 1u32 }
+    val hasName = nd.name.utf8.len > 0u64
+    val kind = classifyCharId(movie, nd.charId)
+    val isBtn = kind == CHAR_BUTTON
+    val isTf = kind == CHAR_EDIT_TEXT || kind == CHAR_TEXT
+    val hasSp = nd.childSpriteIdx != NO_SPRITE && nd.childSpriteIdx.toU64() < sprites.len && sprites[nd.childSpriteIdx.toU64()].alive
+    val tf = if (hasSp) { sprites[nd.childSpriteIdx.toU64()].totalFrames } else { 1u32 }
+    var childObj = NO_OBJ
+    if (hasName) {
       val dm = avm1DecomposeAffine(nd.matrix)
       val rawAlpha = nd.cxform.aMul.toF32() / 256.0f32
       val alpha01 = if (!(rawAlpha > 0.0f32)) { 0.0f32 } else if (rawAlpha > 1.0f32) { 1.0f32 } else { rawAlpha }
-      val childObj = avm2BindTimelineChild(
+      childObj = avm2BindTimelineChild(
         vm, parentObj, nd.name, nd.charId, isBtn, isTf, tf,
         nd.matrix.tx, nd.matrix.ty, dm.sx * 0.01f32, dm.sy * 0.01f32, dm.rot,
         alpha01, nd.visible
       )
-      if (childObj != NO_OBJ) {
-        val cdi = avm2GetObjDisplayIdx(vm, childObj)
-        if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
-          val cdu = cdi.truncU32().toU64()
-          val boundSp = if (hasSp) { nd.childSpriteIdx } else { TIMELINE_LEAF_SPRITE }
-          if (vm.displays[cdu].spriteIdx != boundSp) {
-            { val _u = vm.displays[cdu].share().copy(spriteIdx = boundSp); vm.displays[cdu] = _u }
+    } else if (hasSp && nd.charId > 0u16) {
+      // Match unnamed `SymbolClass` timeline children (e.g. cape/avatar clips) by `(depth, charId)` on `parentObj.children`!
+      val pdiU = avm2GetObjDisplayIdx(vm, parentObj)
+      if (pdiU >= 0i32 && pdiU.truncU32().toU64() < vm.displays.len) {
+        val kTlDepth = vmIntern(vm.heap, "__cf_tl_depth")
+        val kTlCid = vmIntern(vm.heap, "__cf_tl_cid")
+        val pch = vm.displays[pdiU.truncU32().toU64()].children.share()
+        for (pci in 0u64 until pch.len) {
+          val cand = pch[pci]
+          if (vmObjValid(vm.heap, cand)) {
+            val dv = vmGetPropOwn(vm.heap, cand, kTlDepth, false)
+            val cv = vmGetPropOwn(vm.heap, cand, kTlCid, false)
+            if (valTag(dv) == VAL_TAG_INT32 && valTag(cv) == VAL_TAG_INT32 &&
+                valPayloadI32(dv) == nd.depth.toI32() && valPayloadI32(cv) == nd.charId.toI32()) {
+              childObj = cand
+              break
+            }
           }
         }
-        if (hasSp) {
-          avm2SyncTimelineChildrenRec(vm, movie, sprites, nd.childSpriteIdx, childObj, depthLimit - 1u32)
+        if (childObj == NO_OBJ) {
+          var alreadyUsed = false
+          for (pci in 0u64 until pch.len) {
+            val cand = pch[pci]
+            val cdiU = avm2GetObjDisplayIdx(vm, cand)
+            if (cdiU >= 0i32 && cdiU.truncU32().toU64() < vm.displays.len &&
+                vm.displays[cdiU.truncU32().toU64()].symbolCharId == nd.charId) {
+              val existSp = vm.displays[cdiU.truncU32().toU64()].spriteIdx
+              if (existSp == NO_SPRITE || existSp == TIMELINE_LEAF_SPRITE || existSp == nd.childSpriteIdx) {
+                childObj = cand
+                break
+              } else {
+                alreadyUsed = true
+              }
+            }
+          }
+          if (childObj == NO_OBJ && (!alreadyUsed || pch.len < 64u64)) {
+            val dmU = avm1DecomposeAffine(nd.matrix)
+            val rawAlphaU = nd.cxform.aMul.toF32() / 256.0f32
+            val alphaU = if (!(rawAlphaU > 0.0f32)) { 0.0f32 } else if (rawAlphaU > 1.0f32) { 1.0f32 } else { rawAlphaU }
+            childObj = avm2BindUnnamedTimelineSymbol(
+              vm, swfBody, parentObj, nd.depth, nd.charId, tf,
+              nd.matrix.tx, nd.matrix.ty, dmU.sx * 0.01f32, dmU.sy * 0.01f32, dmU.rot,
+              alphaU, nd.visible
+            )
+          }
         }
+      }
+    }
+    if (childObj != NO_OBJ) {
+      val cdi = avm2GetObjDisplayIdx(vm, childObj)
+      if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
+        val cdu = cdi.truncU32().toU64()
+        val boundSp = if (hasSp) { nd.childSpriteIdx } else { TIMELINE_LEAF_SPRITE }
+        if (vm.displays[cdu].spriteIdx != boundSp) {
+          { val _u = vm.displays[cdu].share().copy(spriteIdx = boundSp); vm.displays[cdu] = _u }
+        }
+        // Propagate VM MovieClip `playing` & `curFrame` state (`stop()` / `gotoAndStop()` called inside
+        // frame-0 `addFrameScript`) onto the bound host `SpriteInstance` so `advanceAllTimelines` honors child `stop()`!
+        if (hasSp) {
+          val csu = nd.childSpriteIdx.toU64()
+          val wantPlay = vm.displays[cdu].playing
+          val wantFrame0 = if (vm.displays[cdu].curFrame > 0u32) { vm.displays[cdu].curFrame - 1u32 } else { 0u32 }
+          if (sprites[csu].curFrame != wantFrame0) {
+            seekSpriteFrame(movie, swfBody, sprites, nd.childSpriteIdx, wantFrame0)
+          }
+          if (csu < sprites.len && sprites[csu].alive && sprites[csu].playing != wantPlay) {
+            { val _u = sprites[csu].share().copy(playing = wantPlay); sprites[csu] = _u }
+          }
+        }
+      }
+      if (hasSp) {
+        avm2SyncTimelineChildrenRec(vm, movie, swfBody, sprites, nd.childSpriteIdx, childObj, depthLimit - 1u32)
       }
     }
   }
@@ -9412,10 +9458,11 @@ private fun avm2SyncTimelineChildrenRec(
 private fun avm2SyncTimelineChildren(
   vm: &mut Avm2Vm,
   movie: &SwfMovie,
-  sprites: &Buf<SpriteInstance>
+  swfBody: &Bytes,
+  sprites: &mut Buf<SpriteInstance>
 ) {
   if (vm.rootObj == NO_OBJ || sprites.len == 0u64 || !sprites[0u64].alive) { return }
-  avm2SyncTimelineChildrenRec(vm, movie, sprites, 0u32, vm.rootObj, 12u32)
+  avm2SyncTimelineChildrenRec(vm, movie, swfBody, sprites, 0u32, vm.rootObj, 12u32)
 }
 
 private fun avm2ApplyHostCmds(
@@ -9480,14 +9527,20 @@ private fun avm2ApplyHostCmds(
           { val _u = sprites[su].share().copy(playing = false); sprites[su] = _u }
         } else if (c.kind == AVM2_CMD_GOTO_FRAME) {
           val f0 = if (c.argU32 > 0u32) { c.argU32 - 1u32 } else { 0u32 }
+          val playAfter = c.argF32A > 0.5f32
           if (targetSp == 0u32 && vmDiagVerbose(vm.heap)) {
             var sb = stringBuilder()
             sb.add("root GotoFrame -> frame ")
             sb.addU64(f0.toU64() + 1u64)
+            sb.add(if (playAfter) { " (play)" } else { " (stop)" })
             val msg = sb.build()
             vmDiagInfo(vm.heap, "TIMELINE", msg)
           }
           seekSpriteFrame(movie, swfBody, sprites, targetSp, f0)
+          if (su < sprites.len && sprites[su].alive) {
+            val _u = sprites[su].share().copy(playing = playAfter)
+            sprites[su] = _u
+          }
           frameChanged = true
         }
       }
@@ -9641,7 +9694,22 @@ private fun avm2DeliverIoResps(
         }
       }
     } else if (resp.kind == IO_RESP_EXT_RESULT) {
-      avm2SetPropStrVal(vm, vm.globalObj, "__lastExtResult", resp.text)
+      if (resp.reqId == 0xFFFFFFFFu32) {
+        // Host environment init packet (`playerType`, `sandboxType`, `url`, FlashVars `parameters`)
+        avm2ApplyHostEnvInit(vm, resp.text)
+      } else if (resp.reqId == 0xFFFFFFFEu32) {
+        // JS -> AS3 `ExternalInterface.addCallback` invocation (`text = "fnName\n[arg0,arg1,...]"`)
+        val nl = strIndexOf(resp.text, "\n", 0i32)
+        if (nl > 0i32) {
+          val cbName = strSubstring(resp.text, 0i32, nl, true)
+          val cbArgsJson = strSubstring(resp.text, nl + 1i32, 0i32, false)
+          avm2InvokeExtCallback(vm, swfBody, cbName, cbArgsJson)
+        } else if (resp.text.utf8.len > 0u64) {
+          avm2InvokeExtCallback(vm, swfBody, resp.text, "[]")
+        }
+      } else {
+        avm2SetPropStrVal(vm, vm.globalObj, "__lastExtResult", resp.text)
+      }
     }
     if (vm.hasException) {
       vm = vm.copy(heap = vm.heap.share(), hasException = false)
@@ -10267,16 +10335,26 @@ private fun stepAvm2PreRender(
       movie.symbolCount, movie.avm1Count, movie.avm2Count,
       movie.rootTimeline.share()
     )
+    // Apply any host environment initialization (`playerType`, `sandboxType`, `url`, FlashVars) BEFORE document class boot!
+    var remainingIoResps = Buf<HostIoResp>()
+    for (ri in 0u64 until ioResps.len) {
+      val ir = ioResps[ri].share()
+      if (ir.kind == IO_RESP_EXT_RESULT && ir.reqId == 0xFFFFFFFFu32) {
+        avm2ApplyHostEnvInit(vm, ir.text)
+      } else {
+        remainingIoResps.push(ir)
+      }
+    }
     avm2SetMouse(vm, mouseX, mouseY, mouseDown)
     val _bootRes = avm2BootSwf(vm, swfBody, fullMovie)
-    avm2SyncTimelineChildren(vm, movie, sprites)
-    if (ioResps.len > 0u64) {
-      avm2DeliverIoResps(vm, swfBody, ioResps)
+    avm2SyncTimelineChildren(vm, movie, swfBody, sprites)
+    if (remainingIoResps.len > 0u64) {
+      avm2DeliverIoResps(vm, swfBody, remainingIoResps)
     }
     avm2RouteTextFieldInput(vm, swfBody, mouseX, mouseY, mouseDown && !prevMouseDown, keysMask, lastKeyCode, lastCharCode)
     val bootSeeked = avm2ApplyHostCmds(vm, movie, swfBody, sprites, audioCmds)
     if (bootSeeked) {
-      avm2SyncTimelineChildren(vm, movie, sprites)
+      avm2SyncTimelineChildren(vm, movie, swfBody, sprites)
     }
     lastRootFrame = if (sprites.len > 0u64) { sprites[0u64].curFrame } else { 0u32 }
     totalOps = vm.stepsExecuted.truncU32()
@@ -10308,7 +10386,7 @@ private fun stepAvm2PreRender(
         swfVersion = movie.version
       )
       avm2ReattachAbcsAndSymbols(vm, metaBytes, movie, swfBody, childSwfs)
-      avm2SyncTimelineChildren(vm, movie, sprites)
+      avm2SyncTimelineChildren(vm, movie, swfBody, sprites)
 
       // Deliver Host I/O responses BEFORE input & frame tick!
       if (ioResps.len > 0u64) {
@@ -10394,12 +10472,12 @@ private fun stepAvm2PreRender(
             }
           }
         }
-        avm2SyncTimelineChildren(vm, movie, sprites)
+        avm2SyncTimelineChildren(vm, movie, swfBody, sprites)
       }
 
       val didSeek = avm2ApplyHostCmds(vm, movie, swfBody, sprites, audioCmds)
       if (didSeek) {
-        avm2SyncTimelineChildren(vm, movie, sprites)
+        avm2SyncTimelineChildren(vm, movie, swfBody, sprites)
       }
       lastRootFrame = if (sprites.len > 0u64) { sprites[0u64].curFrame } else { 0u32 }
       totalOps = totalOps +% vm.stepsExecuted.truncU32()

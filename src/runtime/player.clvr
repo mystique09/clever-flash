@@ -1063,8 +1063,9 @@ private fun ensureDrawableUploaded(
   null
 }
 
-// Lazily decodes SWF Screen Video v1 (`DefineVideoStream` tag 60 + `VideoFrame` tag 61,
-// `codecId == 3`) into an RGBA8 GPU texture + textured quad `CompiledShape`!
+// Lazily decodes SWF Video (`DefineVideoStream` tag 60 + `VideoFrame` tag 61:
+// Sorenson Spark H.263, Screen Video v1/v2, On2 VP6/VP6A, and H.264/AVC Baseline)
+// into an RGBA8 GPU texture + textured quad `CompiledShape`!
 private fun ensureVideoUploaded(
   movie: &SwfMovie,
   swfBody: &Bytes,
@@ -1079,7 +1080,7 @@ private fun ensureVideoUploaded(
   if (vIdx >= movie.videoStreams.len) { return null }
   val vSpan = movie.videoStreams[vIdx]
   val vDef = parseDefineVideoStreamTag(swfBody, vSpan.tagStart, vSpan.tagLen)
-  if (vDef.width == 0u16 || vDef.height == 0u16 || vDef.codecId != VIDEO_CODEC_SCREEN) {
+  if (vDef.width == 0u16 || vDef.height == 0u16 || !isSupportedSwfVideoCodec(vDef.codecId)) {
     return null
   }
   val nF = if (vDef.numFrames == 0u16) { 1u32 } else { vDef.numFrames.toU32() }
@@ -1091,20 +1092,22 @@ private fun ensureVideoUploaded(
   val texIdx = findResourceIdx(resources, RES_KIND_TEXTURE, charId)
   val needDecode = texIdx >= resources.len || resources[texIdx].ratio != targetVf
   if (needDecode) {
-    var frameRgba = Buf<U8>()
+    var vState = createVideoDecoderState(vDef.width.toU32(), vDef.height.toU32())
     var decodedOk = false
     for (fi in 0u64 until movie.videoFrames.len) {
       val vfs = movie.videoFrames[fi]
       if (vfs.streamId == charId && vfs.frameNum <= targetVf) {
         val vfTag = parseVideoFrameTag(swfBody, vfs.tagStart, vfs.tagLen)
-        val dec = decodeScreenVideoFrame(swfBody, vfTag.dataStart, vfTag.dataLen, frameRgba)
+        val dec = decodeSwfVideoFrameAny(vDef.codecId, swfBody, vfTag.dataStart, vfTag.dataLen, vState)
         if (dec.ok) { decodedOk = true }
       }
     }
-    if (decodedOk && frameRgba.len >= vDef.width.toU64() * vDef.height.toU64() * 4u64) {
-      var rgbaBytes = Bytes.withCapacity(frameRgba.len)
-      for (pi in 0u64 until frameRgba.len) { rgbaBytes.push(frameRgba[pi]) }
-      cmdUploadTexRgba(cmd, charId, vDef.width, vDef.height, rgbaBytes)
+    val texW = if (vState.width > 0u32) { vState.width.truncU16() } else { vDef.width }
+    val texH = if (vState.height > 0u32) { vState.height.truncU16() } else { vDef.height }
+    if (decodedOk && vState.frameRgba.len >= texW.toU64() * texH.toU64() * 4u64) {
+      var rgbaBytes = Bytes.withCapacity(vState.frameRgba.len)
+      for (pi in 0u64 until vState.frameRgba.len) { rgbaBytes.push(vState.frameRgba[pi]) }
+      cmdUploadTexRgba(cmd, charId, texW, texH, rgbaBytes)
       val gpuBytes = rgbaBytes.len.truncU32()
       val tRec = CachedResource(
         RES_KIND_TEXTURE, charId, targetVf, gpuBytes, frameTick,

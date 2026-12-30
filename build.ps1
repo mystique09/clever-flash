@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Builds and verifies CleverFlash v0.4.0 (Desktop D3D11 + WebAssembly + Formal BV Proofs):
+  Builds and verifies CleverFlash v1.0.0 (Desktop D3D11 + WebAssembly + Formal BV Proofs):
     1. clever check + 142 machine-checked BV proofs (`--verify` + property tests)
     2. dist/clever_flash.exe   (Native Windows zero-DLL Direct3D 11 + Filters + Stage3D AGAL + WinHTTP/WinSock2/LSO + winmm audio)
     3. dist/clever_flash.wasm  (Pure-CleverLang wasm32-freestanding module via zig cc)

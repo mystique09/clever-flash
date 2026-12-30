@@ -257,12 +257,73 @@ export function encodeCfioResponses(resps) {
 
 // ---- Live Browser `CFIO` v1 Host Engine ------------------------------------
 
+function resolveExternalCallable(path) {
+  if (typeof window === "undefined" || !path) return null;
+  if (typeof window[path] === "function") {
+    return { fn: window[path], thisArg: window };
+  }
+  const parts = String(path).split(".");
+  let parent = window;
+  let cur = window;
+  for (const seg of parts) {
+    if (cur == null || !seg) return null;
+    parent = cur;
+    cur = cur[seg];
+  }
+  return typeof cur === "function" ? { fn: cur, thisArg: parent } : null;
+}
+
+function tryPredecodeEmbeddedRfasInSwfBody(swfBodyBytes) {
+  const bridge = typeof window !== "undefined" ? window.RFASCodecBridge : null;
+  if (!bridge || typeof bridge.isAvailable !== "function" || !bridge.isAvailable() ||
+      typeof bridge.isLikelyRfasPayload !== "function" || typeof bridge.decodeRfasBytes !== "function") {
+    return "";
+  }
+  if (!swfBodyBytes || swfBodyBytes.byteLength < 32) return "";
+  const dv = new DataView(swfBodyBytes.buffer, swfBodyBytes.byteOffset, swfBodyBytes.byteLength);
+  const hasSwfHdr =
+    (swfBodyBytes[0] === 0x46 || swfBodyBytes[0] === 0x43 || swfBodyBytes[0] === 0x5A) &&
+    swfBodyBytes[1] === 0x57 &&
+    swfBodyBytes[2] === 0x53;
+  const rectOff = hasSwfHdr ? 8 : 0;
+  const nbits = swfBodyBytes[rectOff] >>> 3;
+  const rectBytes = Math.ceil((5 + 4 * nbits) / 8);
+  let pos = rectOff + rectBytes + 4;
+  while (pos + 2 <= swfBodyBytes.byteLength) {
+    const tagCodeAndLen = dv.getUint16(pos, true);
+    pos += 2;
+    const tagCode = tagCodeAndLen >>> 6;
+    let tagLen = tagCodeAndLen & 0x3F;
+    if (tagLen === 0x3F) {
+      if (pos + 4 > swfBodyBytes.byteLength) break;
+      tagLen = dv.getUint32(pos, true);
+      pos += 4;
+    }
+    if (tagCode === 0 || pos + tagLen > swfBodyBytes.byteLength) break;
+    if (tagCode === 87 && tagLen > 16) {
+      const binSlice = swfBodyBytes.subarray(pos + 6, pos + tagLen);
+      if (bridge.isLikelyRfasPayload(binSlice)) {
+        try {
+          const res = bridge.decodeRfasBytes(binSlice);
+          if (res && res.output && res.output.byteLength > 0) {
+            return bytesToBase64(res.output);
+          }
+        } catch {}
+      }
+    }
+    pos += tagLen;
+  }
+  return "";
+}
+
 export class BrowserCfioEngine {
-  constructor(logFn) {
+  constructor(logFn, targetEl) {
     this.log = logFn || (() => {});
+    this.targetEl = targetEl || null;
     this.pendingIoResps = [];
     this.sockets = new Map();
     this.httpAborts = new Set();
+    this.extCallbacks = new Set();
     this.sessionGen = 0;
     this.inFlightHttp = 0;
     this.totalHandled = 0;
@@ -291,6 +352,46 @@ export class BrowserCfioEngine {
       } catch {}
     }
     this.sockets.clear();
+    for (const cbName of this.extCallbacks) {
+      if (this.targetEl) {
+        try { delete this.targetEl[cbName]; } catch {}
+      }
+    }
+    this.extCallbacks.clear();
+  }
+
+  queueHostEnvInit(envObj) {
+    this.pendingIoResps.push({
+      kind: IO_RESP_EXT_RESULT,
+      reqId: 0xFFFFFFFF,
+      ok: 1,
+      resultStr: JSON.stringify(envObj || {}),
+    });
+  }
+
+  invokeExtCallback(fnName, argsArray) {
+    if (!fnName) return false;
+    const jsonArgs = JSON.stringify(Array.isArray(argsArray) ? argsArray : []);
+    this.pendingIoResps.push({
+      kind: IO_RESP_EXT_RESULT,
+      reqId: 0xFFFFFFFE,
+      ok: 1,
+      resultStr: `${fnName}\n${jsonArgs}`,
+    });
+    return true;
+  }
+
+  registerExtCallback(fnName) {
+    if (!fnName) return;
+    this.extCallbacks.add(fnName);
+    const self = this;
+    const wrapper = function () {
+      const args = Array.prototype.slice.call(arguments);
+      return self.invokeExtCallback(fnName, args);
+    };
+    if (this.targetEl) {
+      this.targetEl[fnName] = wrapper;
+    }
   }
 
   drainEncodedResponses() {
@@ -558,6 +659,10 @@ export class BrowserCfioEngine {
 
   handleExtCall(req) {
     const fnName = req.fnName || "";
+    if (req.reqId === 0xFFFFFFFE && fnName === "__cfRegisterCallback") {
+      this.registerExtCallback(req.argsJson || "");
+      return;
+    }
     let args = [];
     if (req.argsJson && req.argsJson.length > 0) {
       try {
@@ -568,10 +673,10 @@ export class BrowserCfioEngine {
       }
     }
 
-    const fn = typeof window !== "undefined" ? window[fnName] : undefined;
-    if (typeof fn === "function") {
+    const resolved = resolveExternalCallable(fnName);
+    if (resolved) {
       try {
-        const res = fn.apply(window, args);
+        const res = resolved.fn.apply(resolved.thisArg, args);
         let resultStr = "";
         if (res !== undefined && res !== null) {
           resultStr = typeof res === "string" ? res : JSON.stringify(res);
@@ -1168,7 +1273,7 @@ async function boot() {
     }
   }
 
-  const ioEngine = new BrowserCfioEngine(appendTraceText);
+  const ioEngine = new BrowserCfioEngine(appendTraceText, canvas);
 
   const resp = await fetch("../dist/clever_flash.wasm");
   if (!resp.ok) throw new Error(`Failed to load dist/clever_flash.wasm (${resp.status})`);
@@ -1288,6 +1393,23 @@ async function boot() {
     stateH = allocBytes(ex, stateCopy);
     currentLabel = label;
     currentSymbols = inspectLoadedSymbols();
+    const pageParams = {};
+    if (typeof window !== "undefined" && window.location && window.location.search) {
+      const usp = new URLSearchParams(window.location.search);
+      for (const [k, v] of usp.entries()) pageParams[k] = v;
+    }
+    const bootCoreBase64 = tryPredecodeEmbeddedRfasInSwfBody(bodyCopy);
+    const swfUrl = (typeof window !== "undefined" && window.location)
+      ? new URL(encodeURIComponent(label || "movie.swf"), window.location.href).href
+      : "http://localhost/movie.swf";
+    ioEngine.queueHostEnvInit({
+      playerType: "PlugIn",
+      sandboxType: "remote",
+      url: swfUrl,
+      aqwCodecReady: Boolean(bootCoreBase64) || Boolean(typeof window !== "undefined" && window.AQWCodecBridge && typeof window.AQWCodecBridge.isAvailable === "function" && window.AQWCodecBridge.isAvailable()),
+      bootCoreBase64,
+      parameters: pageParams,
+    });
     const dt = (performance.now() - t0).toFixed(2);
     const symSuffix = hasInspectSymbols ? ` · ${currentSymbols.length} symbols` : "";
     statusEl.textContent =
