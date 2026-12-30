@@ -2942,6 +2942,28 @@ fun avm2InitNativeInstance(
     avm2SetPropStrVal(vm, objId, "dataFormat", "text")
     vmSetPropStr(vm.heap, objId, "bytesLoaded", valInt32(0i32), false)
     vmSetPropStr(vm.heap, objId, "bytesTotal", valInt32(0i32), false)
+    if (args.len >= 1u64 && valTag(a0) != VAL_TAG_UNDEF && valTag(a0) != VAL_TAG_NULL) {
+      val req = avm2ExtractUrlReq(vm, a0)
+      if (req.url.utf8.len > 0u64) {
+        val rid = avm2NextIoReqId(vm)
+        avm2PushIoReq(vm, hostIoReqHttp(rid, req.method, IO_OWNER_URL_LOADER, objId, req.url, req.contentType, req.body))
+      }
+    }
+    return
+  }
+  if (nativeId == NCLS_SOUND) {
+    vmSetPropStr(vm.heap, objId, "bytesLoaded", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "bytesTotal", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "length", valFromF64(0.0f64), false)
+    vmSetPropStr(vm.heap, objId, "isBuffering", valBool(false), false)
+    if (args.len >= 1u64 && valTag(a0) != VAL_TAG_UNDEF && valTag(a0) != VAL_TAG_NULL) {
+      val req = avm2ExtractUrlReq(vm, a0)
+      if (req.url.utf8.len > 0u64) {
+        avm2SetPropStrVal(vm, objId, "url", req.url)
+        val rid = avm2NextIoReqId(vm)
+        avm2PushIoReq(vm, hostIoReqHttp(rid, req.method, IO_OWNER_URL_LOADER, objId, req.url, req.contentType, req.body))
+      }
+    }
     return
   }
   if (nativeId == NCLS_URL_VARIABLES) {
@@ -5803,31 +5825,40 @@ data Avm2UrlReqInfo(
   val body: Bytes
 )
 
-fun avm2ExtractUrlReq(heap: &VmHeap, reqVal: U64): Avm2UrlReqInfo {
+fun avm2ExtractUrlReq(vm: &Avm2Vm, reqVal: U64): Avm2UrlReqInfo {
   if (valTag(reqVal) == VAL_TAG_STR) {
-    return Avm2UrlReqInfo(vmGetStr(heap, valPayloadU32(reqVal)), IO_HTTP_GET, "", Bytes())
+    return Avm2UrlReqInfo(vmGetStr(vm.heap, valPayloadU32(reqVal)), IO_HTTP_GET, "", Bytes())
   }
   if (valTag(reqVal) != VAL_TAG_OBJ) {
     return Avm2UrlReqInfo("", IO_HTTP_GET, "", Bytes())
   }
   val ro = valPayloadU32(reqVal)
-  val url = vmToString(heap, vmGetPropByName(heap, ro, "url", false), VM_MODE_AS3)
-  val methS = vmToString(heap, vmGetPropByName(heap, ro, "method", false), VM_MODE_AS3)
+  var url = vmToString(vm.heap, vmGetPropByName(vm.heap, ro, "url", false), VM_MODE_AS3)
+  val methS = vmToString(vm.heap, vmGetPropByName(vm.heap, ro, "method", false), VM_MODE_AS3)
   val meth = if (avm2StrEqLit(methS, b"POST") || avm2StrEqLit(methS, b"post")) { IO_HTTP_POST } else { IO_HTTP_GET }
-  val ctype = vmToString(heap, vmGetPropByName(heap, ro, "contentType", false), VM_MODE_AS3)
-  val dv = vmGetPropByName(heap, ro, "data", false)
+  val ctype = vmToString(vm.heap, vmGetPropByName(vm.heap, ro, "contentType", false), VM_MODE_AS3)
+  val dv = vmGetPropByName(vm.heap, ro, "data", false)
   var body = Bytes()
   if (valTag(dv) == VAL_TAG_OBJ) {
     val dobj = valPayloadU32(dv)
-    if (vmObjKind(heap, dobj) == OBJ_BYTEARRAY) {
-      body = vmBaToBytes(heap, vmObjNativeHandle(heap, dobj))
+    if (vmObjKind(vm.heap, dobj) == OBJ_BYTEARRAY) {
+      body = vmBaToBytes(vm.heap, vmObjNativeHandle(vm.heap, dobj))
     } else {
-      val s = vmValToStrEx(heap, dv, VM_MODE_AS3)
+      val s = avm2ValToStrAvm2(vm, dv)
       body.append(s.utf8)
     }
   } else if (valTag(dv) != VAL_TAG_NULL && valTag(dv) != VAL_TAG_UNDEF) {
-    val s = vmToString(heap, dv, VM_MODE_AS3)
+    val s = vmToString(vm.heap, dv, VM_MODE_AS3)
     body.append(s.utf8)
+  }
+  if (meth == IO_HTTP_GET && body.len > 0u64) {
+    val qs = fromUtf8Lossy(body)
+    var sb = stringBuilder()
+    sb.add(url)
+    if (strIndexOf(url, "?", 0i32) >= 0i32) { sb.add("&") } else { sb.add("?") }
+    sb.add(qs)
+    url = sb.build()
+    body = Bytes()
   }
   Avm2UrlReqInfo(url, meth, ctype, body)
 }
@@ -8131,7 +8162,7 @@ fun avm2CallNativeMethod(
     // Loader methods (`load` -> CFIO HTTP, `loadBytes` -> live synchronous ChildSwfSlot!)
     if (avm2ClassInheritsNative(vm, clsIdx, NCLS_LOADER)) {
       if (avm2StrEqLit(methodName, b"load") && args.len >= 1u64) {
-        val req = avm2ExtractUrlReq(vm.heap, args[0u64])
+        val req = avm2ExtractUrlReq(vm, args[0u64])
         val rid = avm2NextIoReqId(vm)
         avm2PushIoReq(vm, hostIoReqHttp(rid, req.method, IO_OWNER_LOADER, oid, req.url, req.contentType, req.body))
         return Avm2PropResult(true, valUndefined())
@@ -8966,7 +8997,7 @@ fun avm2CallNativeMethod(
   }
   if (avm2ClassInheritsNative(vm, clsIdx, NCLS_URL_LOADER)) {
     if (avm2StrEqLit(methodName, b"load") && args.len >= 1u64) {
-      val req = avm2ExtractUrlReq(vm.heap, args[0u64])
+      val req = avm2ExtractUrlReq(vm, args[0u64])
       val rid = avm2NextIoReqId(vm)
       avm2PushIoReq(vm, hostIoReqHttp(rid, req.method, IO_OWNER_URL_LOADER, oid, req.url, req.contentType, req.body))
       return Avm2PropResult(true, valUndefined())
@@ -8975,7 +9006,7 @@ fun avm2CallNativeMethod(
   }
   if (avm2ClassInheritsNative(vm, clsIdx, NCLS_URL_STREAM)) {
     if (avm2StrEqLit(methodName, b"load") && args.len >= 1u64) {
-      val req = avm2ExtractUrlReq(vm.heap, args[0u64])
+      val req = avm2ExtractUrlReq(vm, args[0u64])
       val rid = avm2NextIoReqId(vm)
       avm2PushIoReq(vm, hostIoReqHttp(rid, req.method, IO_OWNER_URL_STREAM, oid, req.url, req.contentType, req.body))
       return Avm2PropResult(true, valUndefined())
