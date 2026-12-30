@@ -4381,6 +4381,11 @@ private fun avm2MnKindIsRuntime(k: U8): Bool =
   k == ABC_CONST_RTQNAME_L || k == ABC_CONST_RTQNAME_LA ||
   k == ABC_CONST_MULTINAME_L || k == ABC_CONST_MULTINAME_LA
 
+private fun avm2MnKindIsAttr(k: U8): Bool =
+  k == ABC_CONST_QNAME_A || k == ABC_CONST_RTQNAME_A ||
+  k == ABC_CONST_RTQNAME_LA || k == ABC_CONST_MULTINAME_A ||
+  k == ABC_CONST_MULTINAME_LA
+
 private fun avm2ClassifyCoerceMn(abc: &AbcFile, typeMnIdx: U32): U8 {
   if (typeMnIdx == 0u32) { return COERCE_NONE }
   val nm = abcMultinameName(abc, typeMnIdx)
@@ -4612,7 +4617,7 @@ private fun avm2EnsureBodyDecoded(vm: &mut Avm2Vm, swfBody: &Bytes, abcIdx: U32,
       imm1 = mnIdx
       val mk = if (mnIdx > 0u32 && mnIdx.toU64() < mnLen) { vm.abcs[au].cpool.multinames[mnIdx.toU64()].kind } else { 0u8 }
       fl = tryBit | (mk & 0x1Fu8)
-      if (!avm2MnKindIsRuntime(mk) &&
+      if (!avm2MnKindIsRuntime(mk) && !avm2MnKindIsAttr(mk) &&
           (op == 0x5Du8 || op == 0x5Eu8 || op == 0x60u8 || op == 0x61u8 || op == 0x66u8 || op == 0x68u8)) {
         icSlot = vm.icTable.len.truncI32()
         vm.icTable.push(avm2EmptyIc())
@@ -4624,7 +4629,7 @@ private fun avm2EnsureBodyDecoded(vm: &mut Avm2Vm, swfBody: &Bytes, abcIdx: U32,
       imm2 = argCnt
       val mk = if (mnIdx > 0u32 && mnIdx.toU64() < mnLen) { vm.abcs[au].cpool.multinames[mnIdx.toU64()].kind } else { 0u8 }
       fl = tryBit | (mk & 0x1Fu8)
-      if (!avm2MnKindIsRuntime(mk) && (op == 0x46u8 || op == 0x4Fu8 || op == 0x4Cu8 || op == 0x4Au8)) {
+      if (!avm2MnKindIsRuntime(mk) && !avm2MnKindIsAttr(mk) && (op == 0x46u8 || op == 0x4Fu8 || op == 0x4Cu8 || op == 0x4Au8)) {
         icSlot = vm.icTable.len.truncI32()
         vm.icTable.push(avm2EmptyIc())
       }
@@ -4750,8 +4755,7 @@ private fun avm2PopMultinameSlab(vm: &mut Avm2Vm, abcIdx: U32, mnIdx: U32, stkBa
     return Avm2ResolvedMn("", "", false, valUndefined(), mnIdx, false)
   }
   val k = vm.abcs[au].cpool.multinames[mnIdx.toU64()].kind
-  val isAttr = k == ABC_CONST_QNAME_A || k == ABC_CONST_RTQNAME_A || k == ABC_CONST_RTQNAME_LA ||
-               k == ABC_CONST_MULTINAME_A || k == ABC_CONST_MULTINAME_LA
+  val isAttr = avm2MnKindIsAttr(k)
   if (k == ABC_CONST_RTQNAME || k == ABC_CONST_RTQNAME_A) {
     val nsVal = avm2SlabPop(vm.stkSlab, stkBase)
     val nsStr = avm2ValToStrAvm2(vm, nsVal)
@@ -5215,7 +5219,10 @@ private fun avm2IcGetPropMiss(
   val au = abcIdx.toU64()
   val ns = abcMultinameNs(vm.abcs[au], mnIdx)
   val nm = abcMultinameName(vm.abcs[au], mnIdx)
-  val rmn = Avm2ResolvedMn(ns, nm, false, valUndefined(), mnIdx, false)
+  val isAttr = mnIdx > 0u32 && mnIdx.toU64() < vm.abcs[au].cpool.multinames.len &&
+               avm2MnKindIsAttr(vm.abcs[au].cpool.multinames[mnIdx.toU64()].kind)
+  val rmn = Avm2ResolvedMn(ns, nm, false, valUndefined(), mnIdx, isAttr)
+  if (isAttr) { return avm2GetProp(vm, swfBody, obj, abcIdx, rmn, depth - 1u32) }
   if (icSlot >= 0i32 && valTag(obj) == VAL_TAG_STR) {
     if (avm2StrEqLit(rmn.name, b"length") && avm2CanMatchPublicOrBuiltin(vm, abcIdx, rmn)) {
       vm.icTable[icSlot.truncU32().toU64()] = Avm2IcEntry(IC_PROP_STR_LEN, false, -1i32, NO_STR, 0u32, 0u32, -1i32, 0u32)
@@ -5281,7 +5288,10 @@ private fun avm2IcSetPropMiss(
   val au = abcIdx.toU64()
   val ns = abcMultinameNs(vm.abcs[au], mnIdx)
   val nm = abcMultinameName(vm.abcs[au], mnIdx)
-  val rmn = Avm2ResolvedMn(ns, nm, false, valUndefined(), mnIdx, false)
+  val isAttr = mnIdx > 0u32 && mnIdx.toU64() < vm.abcs[au].cpool.multinames.len &&
+               avm2MnKindIsAttr(vm.abcs[au].cpool.multinames[mnIdx.toU64()].kind)
+  val rmn = Avm2ResolvedMn(ns, nm, false, valUndefined(), mnIdx, isAttr)
+  if (isAttr) { avm2SetProp(vm, swfBody, obj, abcIdx, rmn, val64, isInit, depth - 1u32); return }
   if (icSlot >= 0i32 && valTag(obj) == VAL_TAG_OBJ) {
     val oid = valPayloadU32(obj)
     if (vmObjValid(vm.heap, oid) && oid != vm.globalObj && !avm2IsScriptGlobalObj(vm, oid)) {
