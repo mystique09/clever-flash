@@ -1286,13 +1286,14 @@ async function boot() {
   const isV4 = ver >= 0x00000400;
   const isV3 = ver >= 0x00000300;
   const hasStepEx = typeof ex.cfStepFrameEx === "function";
+  const hasStepBank = typeof ex.cfStepFrameBank === "function" && typeof ex.cfMergeChildBank === "function";
   const hasInspectSymbols = typeof ex.cfInspectSwfSymbols === "function";
   if (badgeVerEl) badgeVerEl.textContent = `Core ${verStr}`;
 
-  // Reusable empty Bytes handle for zero-alloc idle `ioInBytes`
+  // Reusable empty Bytes handle for zero-alloc idle `ioInBytes` / empty `childBankBytes`
   const emptyBytesH = allocBytes(ex, new Uint8Array(0));
 
-  let metaH = 0, bodyH = 0, stateH = 0;
+  let metaH = 0, bodyH = 0, stateH = 0, childBankH = 0;
   let pendingCtrl = 0;
   let mouseX = -1000, mouseY = -1000, mouseBtns = 0;
   let keysMask = 0;
@@ -1352,6 +1353,7 @@ async function boot() {
     if (metaH) { ex.clv_drop(metaH); metaH = 0; }
     if (bodyH) { ex.clv_drop(bodyH); bodyH = 0; }
     if (stateH) { ex.clv_drop(stateH); stateH = 0; }
+    if (childBankH) { ex.clv_drop(childBankH); childBankH = 0; }
     renderer.clearResources();
     audio.reset();
     ioEngine.reset();
@@ -1839,7 +1841,30 @@ async function boot() {
       }
 
       let envH;
-      if (hasStepEx) {
+      let usedBank = false;
+      if (hasStepBank) {
+        usedBank = true;
+        const ioIn = ioEngine.drainEncodedResponses();
+        let ioInH = emptyBytesH;
+        let tempIoH = 0;
+        if (ioIn.byteLength > 0) {
+          tempIoH = allocBytes(ex, ioIn);
+          ioInH = tempIoH;
+        }
+        const cbH = childBankH || emptyBytesH;
+        const cbp = ex.clv_bytes_data(cbH) >>> 0;
+        const cbl = ex.clv_bytes_len(cbH);
+        const ip = ex.clv_bytes_data(ioInH) >>> 0;
+        const il = ex.clv_bytes_len(ioInH);
+        envH = ex.cfStepFrameBank(
+          mp, ml, bp, bl, sp, sl, cbp, cbl,
+          f32Bits(dtMs), f32Bits(mouseX), f32Bits(mouseY),
+          mouseBtns, ctrl, stepKeysMask,
+          stepKeyCode, stepCharCode,
+          ip, il, getEffectivePreviewFlags()
+        );
+        if (tempIoH) ex.clv_drop(tempIoH);
+      } else if (hasStepEx) {
         const ioIn = ioEngine.drainEncodedResponses();
         let ioInH = emptyBytesH;
         let tempIoH = 0;
@@ -1868,7 +1893,7 @@ async function boot() {
       const ep = ex.clv_bytes_data(envH) >>> 0;
       const el = Number(ex.clv_bytes_len(envH));
       const dv = new DataView(ex.memory.buffer, ep, el);
-      const hdrSize = isV4 ? 28 : (isV3 ? 24 : 20);
+      const hdrSize = usedBank ? 32 : (isV4 ? 28 : (isV3 ? 24 : 20));
 
       if (el >= hdrSize && dv.getUint32(0, true) === 0x52464643) {
         const nsl = dv.getUint32(4, true);
@@ -1877,6 +1902,7 @@ async function boot() {
         const trl = dv.getUint32(16, true);
         const al = isV3 ? dv.getUint32(20, true) : 0;
         const iol = isV4 ? dv.getUint32(24, true) : 0;
+        const ncbl = usedBank ? dv.getUint32(28, true) : 0;
 
         const raw = new Uint8Array(ex.memory.buffer, ep, el);
         const offState = hdrSize;
@@ -1885,9 +1911,11 @@ async function boot() {
         const offTrace = offTel + tl;
         const offAudio = offTrace + trl;
         const offIoOut = offAudio + al;
+        const offChildBank = offIoOut + iol;
 
-        if (offIoOut + iol <= el) {
+        if (offChildBank + ncbl <= el) {
           const nextState = new Uint8Array(raw.subarray(offState, offCmd));
+          const bankDelta = ncbl > 0 ? new Uint8Array(raw.subarray(offChildBank, offChildBank + ncbl)) : null;
           const cmd = raw.subarray(offCmd, offTel);
           const tel = decodeTel(raw.subarray(offTel, offTrace));
           if (trl > 0) {
@@ -1898,13 +1926,30 @@ async function boot() {
             audio.pushStereoI16(raw.subarray(offAudio, offIoOut));
           }
           if (iol >= 10) {
-            ioEngine.handleRequestBytes(raw.subarray(offIoOut, offIoOut + iol));
+            ioEngine.handleRequestBytes(raw.subarray(offIoOut, offChildBank));
           }
 
           renderer.execute(cmd);
           ex.clv_drop(envH);
           ex.clv_drop(stateH);
           stateH = allocBytes(ex, nextState);
+          if (bankDelta) {
+            const deltaH = allocBytes(ex, bankDelta);
+            const curBankH = childBankH || emptyBytesH;
+            const cbp2 = ex.clv_bytes_data(curBankH) >>> 0;
+            const cbl2 = ex.clv_bytes_len(curBankH);
+            const dp2 = ex.clv_bytes_data(deltaH) >>> 0;
+            const dl2 = ex.clv_bytes_len(deltaH);
+            const mergedH = ex.cfMergeChildBank(cbp2, cbl2, dp2, dl2);
+            ex.clv_drop(deltaH);
+            if (childBankH) ex.clv_drop(childBankH);
+            if (ex.clv_bytes_len(mergedH) === 0n) {
+              ex.clv_drop(mergedH);
+              childBankH = 0;
+            } else {
+              childBankH = mergedH;
+            }
+          }
 
           frames++;
           if (ts - hudTs >= 250) {

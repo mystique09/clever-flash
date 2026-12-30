@@ -134,6 +134,48 @@ export fun cfStepFrameEx(
   )
 }
 
+// High-throughput stateless fast-path with host-pinned immutable `CFCB` child-SWF bank.
+// Eliminates per-frame serialization/copying of loaded child SWFs (`stateBytes` holds 0 child SWFs!).
+// Returns a `CFFR` v4 envelope (32-byte header, with `newChildBankLen` at bytes 28..31):
+//   "CFFR" | stateLen | cmdLen | telLen | traceLen | audioLen | ioOutLen | newChildBankLen | ...
+// Whenever `newChildBankLen > 0`, merge the trailing delta into the host-pinned bank via `cfMergeChildBank`.
+export fun cfStepFrameBank(
+  metaBytes: &Bytes,
+  swfBody: &Bytes,
+  stateBytes: &Bytes,
+  childBankBytes: &Bytes,
+  dtMs: F32,
+  mouseX: F32,
+  mouseY: F32,
+  mouseButtons: U8,
+  ctrlFlags: U8,
+  keysMask: U32,
+  lastKeyCode: U16,
+  lastCharCode: U16,
+  ioInBytes: &Bytes,
+  previewFlags: U8
+): Bytes {
+  val movieOpt = decodeSwfMovieMeta(metaBytes)
+  if (movieOpt == null) {
+    val eb = "invalid CFSW metadata".utf8
+    var out = Bytes.withCapacity(8u64 + eb.len)
+    binPushU32(out, CFERR_MAGIC)
+    binPushU32(out, eb.len.truncU32())
+    out.append(eb)
+    return out
+  }
+  stepPlayerFrameBank(
+    metaBytes, movieOpt, swfBody, stateBytes, childBankBytes, dtMs,
+    mouseX, mouseY, mouseButtons, ctrlFlags, keysMask, lastKeyCode,
+    lastCharCode, ioInBytes, previewFlags
+  )
+}
+
+// Merges a `CFCB` v1 child-SWF bank delta (returned at the tail of `cfStepFrameBank`) into the
+// host-pinned bank handle. Handles append, slot override, and atomic `CFCB_FLAG_REPLACE` reset.
+export fun cfMergeChildBank(existingBank: &Bytes, deltaBytes: &Bytes): Bytes =
+  mergeChildBank(existingBank, deltaBytes)
+
 // Inspects exported `SymbolClass` entries from `CFSW` metadata as UTF-8 lines `charId:SymbolName\n`.
 export fun cfInspectSwfSymbols(metaBytes: &Bytes): Bytes {
   val syms = decodeSwfSymbols(metaBytes)
@@ -295,3 +337,15 @@ export fun cfJitScanSwf(metaBytes: &Bytes, swfBody: &Bytes): Bytes {
 
 fun cfTestPkgQualifiedGetTimer(elapsedMs: U16): Bool =
   avm2TestPkgQualifiedGetTimer(elapsedMs)
+
+fun cfTestXmlNumericCoercion(): Bool =
+  avm2TestXmlNumericCoercion()
+
+fun cfTestBitmapDataDrawRecursive(): Bool =
+  testBitmapDataDrawRecursive()
+
+fun cfTestRedRealmSixFixes(): U32 =
+  testRedRealmSixFixesCode()
+
+fun cfTestChildBankAndLazyAbc(): U32 =
+  testChildBankAndLazyAbcCode()

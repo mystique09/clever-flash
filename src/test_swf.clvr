@@ -3,10 +3,12 @@ package clever_flash
 import std.math.*
 import self.core.*
 import self.swf.*
+import self.vm.*
 import self.avm1.*
 import self.avm2.*
 import self.media.*
 import self.stage3d.*
+import self.runtime.*
 
 // ============================================================================
 // Pure-CleverLang Real SWF v10 Binary Generator (Self-Contained Showcase SWFs)
@@ -2408,3 +2410,624 @@ fun generateShowcaseSwf(sceneId: U32): Bytes {
   writeSwfTag(tags, 0u16, Bytes()) // End
   finalizeFwsSwf(10u8, 800i32, 500i32, 60u16, totalFrames.truncU16(), tags)
 }
+
+private fun buildPlace2Named(
+  depth: U16,
+  charId: U16,
+  tx: F32,
+  ty: F32,
+  name: &String
+): Bytes {
+  var bw = bwNew()
+  var flags = 0x06u8 // hasChar | hasMat
+  if (name.utf8.len > 0u64) { flags = flags | 0x20u8 } // PlaceObject2 PlaceFlagHasName = 0x20
+  bwPushU8(bw, flags)
+  bwPushU16(bw, depth)
+  bwPushU16(bw, charId)
+  bwWriteMatrix(bw, 1.0f32, 0.0f32, 0.0f32, 1.0f32, tx, ty)
+  if (name.utf8.len > 0u64) {
+    bwAppendBytes(bw, name.utf8)
+    bwPushU8(bw, 0u8)
+  }
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+// Unit test for recursive `BitmapData.draw(DisplayObject, matrix, cx, null, clipRect)`:
+// verifies SWF timeline solid DefineShape3, FILL_BITMAP DefineBitsLossless2 panel,
+// nested DefineSprite, hidden mirrored child (`visible = false`), dynamic child
+// Graphics + child Bitmap, root `visible = false`, and `clipRect` clipping!
+fun testBitmapDataDrawRecursiveCode(): U32 {
+  // 1. Build a mini child SWF with:
+  //    char 1: DefineBitsLossless2 (16x16 checker)
+  //    char 2: DefineShape3 solid red pill (20x20 centered at 0,0)
+  //    char 3: DefineShape3 textured panel (20x20 at 0..20, filled with char 1)
+  //    char 4: DefineSprite placing char 2 at (15,15), char 3 at (52,5), and char 2 at (45,15) named "hiddenChild"
+  var tags = Buf<U8>()
+  writeSwfTag(tags, 36u16, buildLossless2CheckerTag(1u16, 16u32))
+  writeSwfTag(tags, 32u16, buildPillShape(2u16, 20.0f32, 20.0f32, 2.0f32, SwfRgba(255u8, 0u8, 0u8, 255u8), SwfRgba(255u8, 0u8, 0u8, 255u8)))
+  writeSwfTag(tags, 32u16, buildBitmapPanelShape(3u16, 1u16, 20.0f32, 20.0f32))
+
+  var spTags = Buf<U8>()
+  binPushU16(spTags, 4u16) // sprite charId = 4
+  binPushU16(spTags, 1u16) // frameCount = 1
+  writeSwfTag(spTags, 26u16, buildPlace2Named(1u16, 2u16, 15.0f32, 15.0f32, ""))
+  writeSwfTag(spTags, 26u16, buildPlace2Named(2u16, 3u16, 52.0f32, 5.0f32, ""))
+  writeSwfTag(spTags, 26u16, buildPlace2Named(3u16, 2u16, 45.0f32, 15.0f32, "hiddenChild"))
+  writeSwfTag(spTags, 1u16, Bytes()) // ShowFrame
+  writeSwfTag(spTags, 0u16, Bytes()) // End
+  writeSwfTag(tags, 39u16, spTags)
+
+  writeSwfTag(tags, 1u16, Bytes()) // ShowFrame
+  writeSwfTag(tags, 0u16, Bytes()) // End
+  val rawSwf = finalizeFwsSwf(10u8, 120i32, 60i32, 30u16, 1u16, tags)
+  val parsed = parseSwfMovie(rawSwf)
+  val swfBody = when (parsed) {
+    is Ok -> parsed.value.body.share()
+    is Err -> { return 1u32 }
+  }
+
+  // 2. Build AVM2 VM with child SWF in slot 0 and MovieClip `mc` bound to sprite char 4
+  var vm = avm2VmNew()
+  vm.childBodies.push(swfBody.share())
+
+  val mcCls = avm2FindClassByNativeId(vm, NCLS_MOVIECLIP).truncU32()
+  val spCls = avm2FindClassByNativeId(vm, NCLS_SPRITE).truncU32()
+  val bmpCls = avm2FindClassByNativeId(vm, NCLS_BITMAP).truncU32()
+  val bmdCls = avm2FindClassByNativeId(vm, NCLS_BITMAP_DATA).truncU32()
+  val matCls = avm2FindClassByNativeId(vm, NCLS_MATRIX).truncU32()
+  val rectCls = avm2FindClassByNativeId(vm, NCLS_RECTANGLE).truncU32()
+
+  val mcObj = avm2AllocInstanceRaw(vm, mcCls)
+  val mcDi = avm2GetObjDisplayIdx(vm, mcObj).truncU32().toU64()
+  // Set `visible = false` on root source to verify Adobe Flash spec (root still draws!)
+  val uMc0 = vm.displays[mcDi].share().copy(
+    visible = false, curFrame = 1u32, totalFrames = 1u32,
+    childSlotIdx = 0i32, symbolCharId = 4u16
+  )
+  vm.displays[mcDi] = uMc0
+
+  // Mirror `"hiddenChild"` with `visible = false` so the timeline node at (45,15) must NOT draw
+  val hidObj = avm2AllocInstanceRaw(vm, mcCls)
+  val hidDi = avm2GetObjDisplayIdx(vm, hidObj).truncU32().toU64()
+  val uHid = vm.displays[hidDi].share().copy(
+    parentObj = mcObj, name = "hiddenChild", x = 45.0f32, y = 15.0f32,
+    visible = false, childSlotIdx = 0i32, symbolCharId = 2u16
+  )
+  vm.displays[hidDi] = uHid
+
+  // Add a dynamic green `Graphics` child Sprite at (2, 26) drawing a 12x10 rect at (2, 2)
+  val gfxChild = avm2AllocInstanceRaw(vm, spCls)
+  val gDi = avm2GetObjDisplayIdx(vm, gfxChild).truncU32().toU64()
+  val gId = vmAllocGraphics(vm.heap)
+  vmGfxBeginFill(vm.heap, gId, 0x00FF00u32, 1.0f32)
+  vmGfxDrawRect(vm.heap, gId, 2.0f32, 2.0f32, 12.0f32, 10.0f32)
+  vmGfxEndFill(vm.heap, gId)
+  val uGfx = vm.displays[gDi].share().copy(
+    parentObj = mcObj, x = 2.0f32, y = 26.0f32, visible = true, gfxId = gId
+  )
+  vm.displays[gDi] = uGfx
+
+  // Add a dynamic blue `Bitmap` child at (26, 26) backed by an 8x8 blue BitmapData
+  val srcBmpId = vmAllocBitmapData(vm.heap, 8u32, 8u32, true, 0xFF0000FFu32)
+  val bmpChild = avm2AllocInstanceRaw(vm, bmpCls)
+  val bDi = avm2GetObjDisplayIdx(vm, bmpChild).truncU32().toU64()
+  val uBmp = vm.displays[bDi].share().copy(
+    parentObj = mcObj, x = 26.0f32, y = 26.0f32, visible = true, bitmapDataId = srcBmpId
+  )
+  vm.displays[bDi] = uBmp
+
+  var mcKids = Buf<U32>()
+  mcKids.push(hidObj)
+  mcKids.push(gfxChild)
+  mcKids.push(bmpChild)
+  val uMc1 = vm.displays[mcDi].share().copy(children = mcKids)
+  vm.displays[mcDi] = uMc1
+
+  // 3. Allocate destination BitmapData (90x50, transparent 0x00000000) and call `bmd.draw(mc, translate(1,2), null, null, clipRect(0,0,66,42))`
+  val dstBmdObj = avm2AllocInstanceRaw(vm, bmdCls)
+  val dstBmpId = vmAllocBitmapData(vm.heap, 90u32, 50u32, true, 0x00000000u32)
+  vmObjSetNativeHandle(vm.heap, dstBmdObj, dstBmpId)
+
+  val matObj = avm2AllocInstanceRaw(vm, matCls)
+  vmMatrixWrite(vm.heap, matObj, VmMatrix(1.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 2.0f64))
+  val clipObj = avm2AllocInstanceRaw(vm, rectCls)
+  vmRectWrite(vm.heap, clipObj, VmRect(0.0f64, 0.0f64, 66.0f64, 42.0f64))
+
+  var drawArgs = Buf<U64>()
+  drawArgs.push(valObj(mcObj))
+  drawArgs.push(valObj(matObj))
+  drawArgs.push(valNull())
+  drawArgs.push(valNull())
+  drawArgs.push(valObj(clipObj))
+  val dr = avm2CallNativeMethod(vm, Bytes(), valObj(dstBmdObj), "draw", drawArgs, AVM2_MAX_CALL_DEPTH)
+  if (!dr.found || vm.hasException) { return 2u32 }
+
+  // 4. Verify pixels:
+  //    (a) Red SWF timeline shape at (1 + 15, 2 + 15) = (16, 17) -> 0xFFFF0000
+  val pxRed = vmBmpGetPixel32(vm.heap, dstBmpId, 16i32, 17i32)
+  if (pxRed != 0xFFFF0000u32) { return 10u32 }
+  //    (b) Textured FILL_BITMAP SWF panel at (1 + 52 + 4, 2 + 5 + 4) = (57, 11) -> opaque non-zero!
+  val pxTex = vmBmpGetPixel32(vm.heap, dstBmpId, 57i32, 11i32)
+  if (((pxTex >> 24u32) & 0xFFu32) < 250u32) { return 20u32 }
+  //    (c) Out-of-clipRect part of textured panel at (1 + 52 + 16, 2 + 5 + 4) = (69, 11) -> 0x00000000 (clipped at x=66!)
+  val pxClipped = vmBmpGetPixel32(vm.heap, dstBmpId, 69i32, 11i32)
+  if (pxClipped != 0x00000000u32) { return 30u32 }
+  //    (d) Hidden mirrored child at (1 + 45, 2 + 15) = (46, 17) -> 0x00000000
+  val pxHidden = vmBmpGetPixel32(vm.heap, dstBmpId, 46i32, 17i32)
+  if (pxHidden != 0x00000000u32) { return 40u32 }
+  //    (e) Dynamic green Graphics child at (1 + 2 + 2 + 4, 2 + 26 + 2 + 4) = (9, 34) -> 0xFF00FF00
+  val pxGreen = vmBmpGetPixel32(vm.heap, dstBmpId, 9i32, 34i32)
+  if (pxGreen != 0xFF00FF00u32) { return 50u32 }
+  //    (f) Dynamic blue Bitmap child at (1 + 26 + 3, 2 + 26 + 3) = (30, 31) -> 0xFF0000FF
+  val pxBlue = vmBmpGetPixel32(vm.heap, dstBmpId, 30i32, 31i32)
+  if (pxBlue != 0xFF0000FFu32) { return 60u32 }
+  0u32
+}
+
+fun testBitmapDataDrawRecursive(): Bool =
+  testBitmapDataDrawRecursiveCode() == 0u32
+
+// Focused regression test covering all 6 RedRealm live-test fixes:
+//   - Fix 2a: BitmapData.draw blend modes (ADD/SCREEN black preserves backdrop & transparency)
+//   - Fix 2c: DisplayObject.width/height sets scaleX/scaleY on Bitmap
+//   - Fix 3a/3b/3c: Transform.colorTransform setter + alpha sync, per-MovieClip labels & gotoAndStop
+//   - Fix 4: describeType(Keyboard) emits native static constants
+//   - Fix 5: Deferred frame-0 script flush on stage attachment
+//   - Fix 6: Date.setDate/setHours/setMinutes/setSeconds/setMilliseconds
+fun testRedRealmSixFixesCode(): U32 {
+  var vm = avm2VmNew()
+  val bmdCls = avm2FindClassByNativeId(vm, NCLS_BITMAP_DATA).truncU32()
+  val bmpCls = avm2FindClassByNativeId(vm, NCLS_BITMAP).truncU32()
+  val spCls = avm2FindClassByNativeId(vm, NCLS_SPRITE).truncU32()
+  val mcCls = avm2FindClassByNativeId(vm, NCLS_MOVIECLIP).truncU32()
+  val cxCls = avm2FindClassByNativeId(vm, NCLS_COLOR_TRANSFORM).truncU32()
+  val dateCls = avm2FindClassByNativeId(vm, NCLS_DATE).truncU32()
+
+  // --- Fix 2a: BitmapData.draw ADD/SCREEN blend modes ---
+  val dstOpaque = avm2AllocInstanceRaw(vm, bmdCls)
+  val dstOpId = vmAllocBitmapData(vm.heap, 16u32, 16u32, true, 0xFF102080u32)
+  vmObjSetNativeHandle(vm.heap, dstOpaque, dstOpId)
+
+  val dstTrans = avm2AllocInstanceRaw(vm, bmdCls)
+  val dstTrId = vmAllocBitmapData(vm.heap, 16u32, 16u32, true, 0x00000000u32)
+  vmObjSetNativeHandle(vm.heap, dstTrans, dstTrId)
+
+  val blkSp = avm2AllocInstanceRaw(vm, spCls)
+  val blkDi = avm2GetObjDisplayIdx(vm, blkSp).truncU32().toU64()
+  val blkGfx = vmAllocGraphics(vm.heap)
+  vmGfxBeginFill(vm.heap, blkGfx, 0x000000u32, 1.0f32)
+  vmGfxDrawRect(vm.heap, blkGfx, 0.0f32, 0.0f32, 16.0f32, 16.0f32)
+  vmGfxEndFill(vm.heap, blkGfx)
+  { val _u = vm.displays[blkDi].share().copy(gfxId = blkGfx); vm.displays[blkDi] = _u }
+
+  var addArgs = Buf<U64>()
+  addArgs.push(valObj(blkSp))
+  addArgs.push(valNull())
+  addArgs.push(valNull())
+  addArgs.push(avm2InternVal(vm, "add"))
+  val _d1 = avm2CallNativeMethod(vm, Bytes(), valObj(dstOpaque), "draw", addArgs, AVM2_MAX_CALL_DEPTH)
+  val _d2 = avm2CallNativeMethod(vm, Bytes(), valObj(dstTrans), "draw", addArgs, AVM2_MAX_CALL_DEPTH)
+  if (vmBmpGetPixel32(vm.heap, dstOpId, 8i32, 8i32) != 0xFF102080u32) { return 11u32 }
+  if (vmBmpGetPixel32(vm.heap, dstTrId, 8i32, 8i32) != 0x00000000u32) { return 12u32 }
+
+  // Additive non-black color adds cleanly onto opaque backdrop
+  val redSp = avm2AllocInstanceRaw(vm, spCls)
+  val redDi = avm2GetObjDisplayIdx(vm, redSp).truncU32().toU64()
+  val redGfx = vmAllocGraphics(vm.heap)
+  vmGfxBeginFill(vm.heap, redGfx, 0x400000u32, 1.0f32)
+  vmGfxDrawRect(vm.heap, redGfx, 0.0f32, 0.0f32, 16.0f32, 16.0f32)
+  vmGfxEndFill(vm.heap, redGfx)
+  { val _u = vm.displays[redDi].share().copy(gfxId = redGfx); vm.displays[redDi] = _u }
+  var addRedArgs = Buf<U64>()
+  addRedArgs.push(valObj(redSp)); addRedArgs.push(valNull()); addRedArgs.push(valNull()); addRedArgs.push(avm2InternVal(vm, "add"))
+  val _d3 = avm2CallNativeMethod(vm, Bytes(), valObj(dstOpaque), "draw", addRedArgs, AVM2_MAX_CALL_DEPTH)
+  if (vmBmpGetPixel32(vm.heap, dstOpId, 8i32, 8i32) != 0xFF502080u32) { return 13u32 }
+
+  // --- Fix 2c: DisplayObject.width / .height scales Bitmap ---
+  val bmObj = avm2AllocInstanceRaw(vm, bmpCls)
+  val bmDi = avm2GetObjDisplayIdx(vm, bmObj).truncU32().toU64()
+  val bmDataId = vmAllocBitmapData(vm.heap, 8u32, 4u32, true, 0xFFFFFFFFu32)
+  { val _u = vm.displays[bmDi].share().copy(bitmapDataId = bmDataId, width = 8.0f32, height = 4.0f32); vm.displays[bmDi] = _u }
+  val _sw = avm2SetNativeProp(vm, valObj(bmObj), "width", valInt32(32i32))
+  val _sh = avm2SetNativeProp(vm, valObj(bmObj), "height", valInt32(16i32))
+  if (vm.displays[bmDi].scaleX < 3.99f32 || vm.displays[bmDi].scaleX > 4.01f32) { return 21u32 }
+  if (vm.displays[bmDi].scaleY < 3.99f32 || vm.displays[bmDi].scaleY > 4.01f32) { return 22u32 }
+
+  // --- Fix 3b: Transform.colorTransform setter updates owner alpha & stores tint ---
+  val avObj = avm2AllocInstanceRaw(vm, mcCls)
+  val avDi = avm2GetObjDisplayIdx(vm, avObj).truncU32().toU64()
+  { val _u = vm.displays[avDi].share().copy(alpha = 0.0f32, dirty = false); vm.displays[avDi] = _u }
+  val xfRes = avm2GetNativeProp(vm, Bytes(), valObj(avObj), "transform")
+  if (!xfRes.found || valTag(xfRes.value) != VAL_TAG_OBJ) { return 31u32 }
+  val ctObj = avm2AllocInstanceRaw(vm, cxCls)
+  vmCxWrite(vm.heap, ctObj, VmColorTransform(1.0f64, 0.5f64, 0.25f64, 1.0f64, 10.0f64, 0.0f64, 0.0f64, 0.0f64))
+  val _sct = avm2SetNativeProp(vm, xfRes.value, "colorTransform", valObj(ctObj))
+  if (vm.displays[avDi].alpha < 0.99f32 || !vm.displays[avDi].dirty) { return 32u32 }
+  val _sal = avm2SetNativeProp(vm, valObj(avObj), "alpha", valFromF64(0.5f64))
+  val readCtV = vmGetPropByName(vm.heap, valPayloadU32(xfRes.value), "colorTransform", false)
+  if (valTag(readCtV) != VAL_TAG_OBJ) { return 33u32 }
+  val readCt = vmCxRead(vm.heap, valPayloadU32(readCtV))
+  if (readCt.alphaMultiplier < 0.49f64 || readCt.alphaMultiplier > 0.51f64 || readCt.redOffset < 9.5f64) { return 34u32 }
+
+  // --- Fix 3a/3c: Per-MovieClip frame labels (`currentLabel`, `currentFrameLabel`, `currentLabels`, `gotoAndStop`) ---
+  var lblTags = Buf<U8>()
+  var spL = Buf<U8>()
+  binPushU16(spL, 7u16) // sprite charId = 7
+  binPushU16(spL, 3u16) // frameCount = 3
+  var fl1 = Bytes(); fl1.append(b"in1"); fl1.push(0u8)
+  writeSwfTag(spL, 43u16, fl1) // FrameLabel "in1" on frame 1
+  writeSwfTag(spL, 1u16, Bytes()) // ShowFrame 1
+  writeSwfTag(spL, 1u16, Bytes()) // ShowFrame 2 (unlabeled)
+  var fl2 = Bytes(); fl2.append(b"in2"); fl2.push(0u8)
+  writeSwfTag(spL, 43u16, fl2) // FrameLabel "in2" on frame 3
+  writeSwfTag(spL, 1u16, Bytes()) // ShowFrame 3
+  writeSwfTag(spL, 0u16, Bytes()) // End
+  writeSwfTag(lblTags, 39u16, spL)
+  writeSwfTag(lblTags, 1u16, Bytes())
+  writeSwfTag(lblTags, 0u16, Bytes())
+  val lblSwf = finalizeFwsSwf(10u8, 100i32, 100i32, 30u16, 1u16, lblTags)
+  val lblParsed = parseSwfMovie(lblSwf)
+  val lblBody = when (lblParsed) {
+    is Ok -> lblParsed.value.body.share()
+    is Err -> { return 35u32 }
+  }
+  vm.childBodies.push(lblBody.share())
+  { val _u = vm.displays[avDi].share().copy(childSlotIdx = 0i32, symbolCharId = 7u16, curFrame = 2u32, totalFrames = 3u32); vm.displays[avDi] = _u }
+  val cl2 = avm2GetNativeProp(vm, Bytes(), valObj(avObj), "currentLabel")
+  val cfl2 = avm2GetNativeProp(vm, Bytes(), valObj(avObj), "currentFrameLabel")
+  if (!cl2.found || valTag(cl2.value) != VAL_TAG_STR || !avm2StrEqLit(vmGetStr(vm.heap, valPayloadU32(cl2.value)), b"in1")) { return 36u32 }
+  if (!cfl2.found || valTag(cfl2.value) != VAL_TAG_NULL) { return 37u32 }
+  var gArgs = Buf<U64>(); gArgs.push(avm2InternVal(vm, "in2"))
+  val _gr = avm2CallNativeMethod(vm, Bytes(), valObj(avObj), "gotoAndStop", gArgs, AVM2_MAX_CALL_DEPTH)
+  if (vm.displays[avDi].curFrame != 3u32) { return 38u32 }
+  val cfl3 = avm2GetNativeProp(vm, Bytes(), valObj(avObj), "currentFrameLabel")
+  if (!cfl3.found || valTag(cfl3.value) != VAL_TAG_STR || !avm2StrEqLit(vmGetStr(vm.heap, valPayloadU32(cfl3.value)), b"in2")) { return 39u32 }
+
+  // --- Fix 4: describeType(Keyboard) emits native static constants ---
+  val kbClsIdx = avm2FindClassByNativeId(vm, NCLS_KEYBOARD)
+  if (kbClsIdx < 0i32) { return 41u32 }
+  val kbClsObj = vm.classes[kbClsIdx.truncU32().toU64()].classObjId
+  var dtArgs = Buf<U64>(); dtArgs.push(valObj(kbClsObj))
+  val dtXml = avm2ExecGlobalNativeFn(vm, Bytes(), NFN_DESCRIBE_TYPE, dtArgs, AVM2_MAX_CALL_DEPTH)
+  if (valTag(dtXml) != VAL_TAG_OBJ) { return 42u32 }
+  val dtStrRes = avm2CallNativeMethod(vm, Bytes(), dtXml, "toXMLString", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (!dtStrRes.found || valTag(dtStrRes.value) != VAL_TAG_STR) { return 43u32 }
+  val dtStr = vmGetStr(vm.heap, valPayloadU32(dtStrRes.value))
+  if (strIndexOf(dtStr, "name=\"SPACE\" type=\"uint\"", 0i32) < 0i32) { return 44u32 }
+  if (strIndexOf(dtStr, "name=\"A\" type=\"uint\"", 0i32) < 0i32) { return 45u32 }
+
+  // --- Fix 6: Date setters (`setDate(getDate() - 3)`, `setHours`, ...) ---
+  val dObj = avm2AllocInstanceRaw(vm, dateCls)
+  // 2026-03-01T12:30:45.123Z -> 20513 * 86400000 + 12*3600000 + 30*60000 + 45*1000 + 123 = 1772368245123 ms
+  val tk = vmIntern(vm.heap, "__time")
+  vmSetPropForce(vm.heap, dObj, tk, valFromF64(1772368245123.0f64), PROP_DONT_ENUM, false)
+  val gd0 = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "getDate", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (vmToInt32(vm.heap, gd0.value) != 1i32) { return 61u32 }
+  var sdArgs = Buf<U64>(); sdArgs.push(valInt32(-2i32)) // 1 - 3 = -2 -> 2026-02-26
+  val _sd = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "setDate", sdArgs, AVM2_MAX_CALL_DEPTH)
+  val gd1 = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "getDate", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  val gm1 = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "getMonth", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  val gy1 = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "getFullYear", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (vmToInt32(vm.heap, gy1.value) != 2026i32 || vmToInt32(vm.heap, gm1.value) != 1i32 || vmToInt32(vm.heap, gd1.value) != 26i32) {
+    return 62u32
+  }
+  var shArgs = Buf<U64>()
+  shArgs.push(valInt32(8i32)); shArgs.push(valInt32(15i32)); shArgs.push(valInt32(20i32)); shArgs.push(valInt32(500i32))
+  val _shd = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "setHours", shArgs, AVM2_MAX_CALL_DEPTH)
+  val ghr = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "getHours", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  val gmin = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "getMinutes", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  val gsec = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "getSeconds", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  val gms = avm2CallNativeMethod(vm, Bytes(), valObj(dObj), "getMilliseconds", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (vmToInt32(vm.heap, ghr.value) != 8i32 || vmToInt32(vm.heap, gmin.value) != 15i32 ||
+      vmToInt32(vm.heap, gsec.value) != 20i32 || vmToInt32(vm.heap, gms.value) != 500i32) {
+    return 63u32
+  }
+
+  // --- Cross-SWF Avm2SymbolLink slot isolation + detached frame-0 tick guard ---
+  vm.symbols.push(Avm2SymbolLink(0i32, 5u16, "Slot0OnlySym", 0u64, 0u64))
+  vm.symbols.push(Avm2SymbolLink(1i32, 5u16, "Slot1OnlySym", 0u64, 0u64))
+  val s0Cls = avm2RegisterNativeClass(vm, "", "Slot0OnlySym", mcCls.truncI32(), NCLS_MOVIECLIP, OBJ_DISPLAY)
+  { val _u = vm.classes[s0Cls.toU64()].share().copy(symbolCharId = 5u16, childSlotIdx = 0i32); vm.classes[s0Cls.toU64()] = _u }
+  // Slot 2 has no charId=5 symbol -> avm2BindUnnamedTimelineSymbol must return NO_OBJ, never bind Slot0/Slot1!
+  val slot2Parent = avm2AllocInstanceRaw(vm, mcCls)
+  val s2pDi = avm2GetObjDisplayIdx(vm, slot2Parent).truncU32().toU64()
+  { val _u = vm.displays[s2pDi].share().copy(childSlotIdx = 2i32); vm.displays[s2pDi] = _u }
+  val crossBind = avm2BindUnnamedTimelineSymbol(vm, Bytes(), slot2Parent, 1u16, 5u16, 1u32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, true)
+  if (crossBind != NO_OBJ) { return 71u32 }
+
+  // Detached MovieClip with __cf_pending_f0=true must NOT flush during avm2TickFrame while off-stage
+  val detMc = avm2AllocInstanceRaw(vm, mcCls)
+  val pfK = vmIntern(vm.heap, "__cf_pending_f0")
+  vmSetPropForce(vm.heap, detMc, pfK, valBool(true), PROP_DONT_ENUM, false)
+  avm2TickFrame(vm, Bytes(), 16.0f32)
+  val stillPend = vmGetPropOwn(vm.heap, detMc, pfK, false)
+  if (valTag(stillPend) != VAL_TAG_BOOL || valPayloadU32(stillPend) == 0u32) { return 72u32 }
+  // Attaching detMc to stage via addChild flushes __cf_pending_f0
+  var acArgs = Buf<U64>(); acArgs.push(valObj(detMc))
+  val _ac = avm2CallNativeMethod(vm, Bytes(), valObj(vm.stageObj), "addChild", acArgs, AVM2_MAX_CALL_DEPTH)
+  val afterAdd = vmGetPropOwn(vm.heap, detMc, pfK, false)
+  if (valTag(afterAdd) == VAL_TAG_BOOL && valPayloadU32(afterAdd) != 0u32) { return 73u32 }
+
+  0u32
+}
+
+fun testRedRealmSixFixes(): Bool =
+  testRedRealmSixFixesCode() == 0u32
+
+private fun buildBankTestParentSwf(): Bytes {
+  var strs = Buf<String>()
+  val sEmpty        = d4AddStr(strs, "")
+  val sFlashDisplay = d4AddStr(strs, "flash.display")
+  val sFlashUtils   = d4AddStr(strs, "flash.utils")
+  val sMovieClip    = d4AddStr(strs, "MovieClip")
+  val sByteArray    = d4AddStr(strs, "ByteArray")
+  val sLoader       = d4AddStr(strs, "Loader")
+  val sChildSwfBin  = d4AddStr(strs, "ChildSwfBin")
+  val sMain         = d4AddStr(strs, "BankTestMain")
+  val sAddChild     = d4AddStr(strs, "addChild")
+  val sLoadBytes    = d4AddStr(strs, "loadBytes")
+
+  val nsRoot        = 1u32
+  val nsFlashDisp   = 2u32
+  val nsFlashUtils  = 3u32
+
+  var mnBuf = Buf<U8>(); var mnCnt = 0u32
+  val mnMovieClip   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsFlashDisp, sMovieClip)
+  val mnByteArray   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsFlashUtils, sByteArray)
+  val mnLoader      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsFlashDisp, sLoader)
+  val mnChildSwfBin = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sChildSwfBin)
+  val mnMain        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sMain)
+  val mnAddChild    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAddChild)
+  val mnLoadBytes   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sLoadBytes)
+
+  var abc = Bytes.withCapacity(512u64)
+  binPushU16(abc, 16u16); binPushU16(abc, 46u16)
+  d4EmitU30(abc, 0u32) // ints
+  d4EmitU30(abc, 0u32) // uints
+  d4EmitU30(abc, 0u32) // doubles
+  d4EmitU30(abc, strs.len.truncU32() + 1u32)
+  for (si in 0u64 until strs.len) {
+    val sb = strs[si].share().utf8
+    d4EmitU30(abc, sb.len.truncU32())
+    abc.append(sb)
+  }
+  d4EmitU30(abc, 4u32)
+  abc.push(0x16u8); d4EmitU30(abc, sEmpty)
+  abc.push(0x16u8); d4EmitU30(abc, sFlashDisplay)
+  abc.push(0x16u8); d4EmitU30(abc, sFlashUtils)
+  d4EmitU30(abc, 0u32) // ns_sets
+  d4EmitU30(abc, mnCnt + 1u32); for (i in 0u64 until mnBuf.len) { abc.push(mnBuf[i]) }
+
+  // Methods (5): 0=sinit, 1=ChildSwfBin.cinit, 2=ChildSwfBin.iinit, 3=Main.cinit, 4=Main.iinit
+  d4EmitU30(abc, 5u32)
+  for (mi in 0u32 until 5u32) {
+    d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); abc.push(0u8)
+  }
+  d4EmitU30(abc, 0u32) // metadata
+
+  // Instances (2)
+  d4EmitU30(abc, 2u32)
+  d4EmitU30(abc, mnChildSwfBin); d4EmitU30(abc, mnByteArray); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, mnMain);        d4EmitU30(abc, mnMovieClip); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 0u32)
+
+  // Classes (2)
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 3u32); d4EmitU30(abc, 0u32)
+
+  // Scripts (1)
+  d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 2u32)
+  d4EmitU30(abc, mnChildSwfBin); abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, mnMain);        abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32)
+
+  // Method Bodies (5)
+  d4EmitU30(abc, 5u32)
+  // Body 0: sinit
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnByteArray); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnByteArray); b0.push(0x58u8); d4EmitU30(b0, 0u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnChildSwfBin)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x58u8); d4EmitU30(b0, 1u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnMain)
+  b0.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b0.len.truncU32()); for (i in 0u64 until b0.len) { abc.push(b0[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 1: ChildSwfBin.cinit
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 2: ChildSwfBin.iinit
+  d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 6u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0xD0u8); abc.push(0x49u8); abc.push(0u8); abc.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 3: Main.cinit
+  d4EmitU30(abc, 3u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 4: Main.iinit — var l = new Loader(); this.addChild(l); l.loadBytes(new ChildSwfBin());
+  var b4 = Buf<U8>()
+  b4.push(0xD0u8); b4.push(0x30u8); b4.push(0xD0u8); b4.push(0x49u8); d4EmitU30(b4, 0u32)
+  b4.push(0x5Du8); d4EmitU30(b4, mnLoader); b4.push(0x4Au8); d4EmitU30(b4, mnLoader); d4EmitU30(b4, 0u32); b4.push(0xD5u8)
+  b4.push(0xD0u8); b4.push(0xD1u8); b4.push(0x4Fu8); d4EmitU30(b4, mnAddChild); d4EmitU30(b4, 1u32)
+  b4.push(0xD1u8); b4.push(0x5Du8); d4EmitU30(b4, mnChildSwfBin); b4.push(0x4Au8); d4EmitU30(b4, mnChildSwfBin); d4EmitU30(b4, 0u32)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnLoadBytes); d4EmitU30(b4, 1u32)
+  b4.push(0x47u8)
+  d4EmitU30(abc, 4u32); d4EmitU30(abc, 6u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 4u32)
+  d4EmitU30(abc, b4.len.truncU32()); for (i in 0u64 until b4.len) { abc.push(b4[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  var tags = Bytes.withCapacity(1024u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  var bg = Bytes.withCapacity(3u64); bg.push(16u8); bg.push(24u8); bg.push(36u8)
+  writeSwfTag(tags, 9u16, bg)
+  writeSwfTag(tags, 87u16, buildDefineBinaryDataTag(20u16, buildDemo5ChildSwf()))
+  var abcTag = Bytes.withCapacity(24u64 + abc.len)
+  binPushU32(abcTag, 1u32); abcTag.append("BankTestMain".utf8); abcTag.push(0u8); abcTag.append(abc)
+  writeSwfTag(tags, 82u16, abcTag)
+  var symTag = Bytes.withCapacity(40u64)
+  binPushU16(symTag, 2u16)
+  binPushU16(symTag, 0u16);  symTag.append("BankTestMain".utf8); symTag.push(0u8)
+  binPushU16(symTag, 20u16); symTag.append("ChildSwfBin".utf8);  symTag.push(0u8)
+  writeSwfTag(tags, 76u16, symTag)
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 200i32, 200i32, 30u16, 1u16, tags)
+}
+
+// End-to-end test for Path #2 stateless fast-path:
+//   1. `CFCB` v1 encode / index / merge / replace-reset + zero-copy `decodeSwfMovieMetaAt` rebasing
+//   2. `stepPlayerFrameBank` (`CFFR` v4 32B header) on a real `Loader.loadBytes` SWF:
+//      - `stateBytes` carries 0 child SWFs (strictly smaller than legacy `stepPlayerFrameEx`)
+//      - Host-pinned `CFCB` bank carries the loaded child SWF across frames with `newChildBankLen == 0` on steady frames
+//      - Telemetry `childSwfCount >= 1` and `drawCalls > 0` across steady frames
+//      - Reset (`ctrlFlags = 0x08`) emits `CFCB_FLAG_REPLACE` and clears/resets the bank
+//   3. Lazy on-demand ABC parsing (`vm.abcState == 0` for untouched ABCs) + out-of-order `decodedAbcOff` + flat `strBlob`
+fun testChildBankAndLazyAbcCode(): U32 {
+  // --- Part 1: CFCB v1 codec + zero-copy rebased CFSW meta ---
+  val rawSwfA = buildDemo5ChildSwf()
+  val rawSwfB = generateShowcaseSwf(3u32)
+  val pA = parseSwfMovie(rawSwfA)
+  val bA = when (pA) { is Ok -> pA.value.share(); is Err -> { return 1u32 } }
+  val pB = parseSwfMovie(rawSwfB)
+  val bB = when (pB) { is Ok -> pB.value.share(); is Err -> { return 2u32 } }
+  val metaA = encodeSwfMovieMeta(bA.movie)
+  val metaB = encodeSwfMovieMeta(bB.movie)
+
+  var slotsA = Buf<ChildSwfSlot>()
+  slotsA.push(ChildSwfSlot(0u8, "a.swf", Bytes(), metaA.share(), bA.body.share()))
+  val deltaA = encodeChildBankSlice(slotsA, 0u64, false)
+  val bank1 = mergeChildBank(Bytes(), deltaA)
+  val idx1 = indexChildBank(bank1)
+  if (idx1.len != 1u64 || idx1[0u64].slotIdx != 0u8) { return 3u32 }
+
+  var slotsB = Buf<ChildSwfSlot>()
+  slotsB.push(ChildSwfSlot(1u8, "b.swf", Bytes(), metaB.share(), bB.body.share()))
+  val deltaB = encodeChildBankSlice(slotsB, 0u64, false)
+  val bank2 = mergeChildBank(bank1, deltaB)
+  val idx2 = indexChildBank(bank2)
+  if (idx2.len != 2u64 || idx2[0u64].slotIdx != 0u8 || idx2[1u64].slotIdx != 1u8) { return 4u32 }
+
+  // Verify zero-copy rebased `decodeSwfMovieMetaAt` offsets match `bodyStart + origOffset`
+  val origMovA = decodeSwfMovieMeta(metaA)
+  val bankMovA = decodeSwfMovieMetaAt(bank2, idx2[0u64].metaStart, idx2[0u64].metaLen, idx2[0u64].bodyStart)
+  if (origMovA == null || bankMovA == null) { return 5u32 }
+  if (origMovA.shapes.len != bankMovA.shapes.len || origMovA.shapes.len == 0u64) { return 6u32 }
+  if (bankMovA.shapes[0u64].tagStart != origMovA.shapes[0u64].tagStart + idx2[0u64].bodyStart) { return 7u32 }
+
+  // Verify atomic replace-reset clears bank completely
+  val emptyReplace = encodeChildBankSlice(Buf<ChildSwfSlot>(), 0u64, true)
+  val cleared = mergeChildBank(bank2, emptyReplace)
+  if (cleared.len != 0u64) { return 8u32 }
+
+  // --- Part 2: End-to-end `stepPlayerFrameBank` vs `stepPlayerFrameEx` on real `Loader.loadBytes` SWF ---
+  val raw5 = buildBankTestParentSwf()
+  val p5 = parseSwfMovie(raw5)
+  val b5 = when (p5) { is Ok -> p5.value.share(); is Err -> { return 11u32 } }
+  val meta5 = encodeSwfMovieMeta(b5.movie)
+  val mov5Opt = decodeSwfMovieMeta(meta5)
+  if (mov5Opt == null) { return 12u32 }
+  val mov5 = mov5Opt.share()
+  val initStBytes = encodePlayerState(createInitialPlayerState(mov5))
+
+  // Legacy `stepPlayerFrameEx` frame 0 (stores child SWF inside `stateBytes`)
+  val legEnv0 = stepPlayerFrameEx(meta5, mov5, b5.body, initStBytes, 16.0f32, -100.0f32, -100.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (legEnv0.len < 28u64 || u32LeAt(legEnv0, 0u64) != CFFR_MAGIC) { return 13u32 }
+  val legStateLen = u32LeAt(legEnv0, 4u64).toU64()
+
+  // Banked `stepPlayerFrameBank` across 3 frames + reset
+  var curState = initStBytes.share()
+  var curBank = Bytes()
+  var sawChildDelta = false
+  var steadyZeroDelta = false
+  var steadyDraws = 0u32
+  var steadyChildCnt = 0u32
+  var bankedStateLen = 0u64
+
+  for (fi in 0u32 until 3u32) {
+    val env = stepPlayerFrameBank(meta5, mov5, b5.body, curState, curBank, 34.0f32, -100.0f32, -100.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+    if (env.len < 32u64 || u32LeAt(env, 0u64) != CFFR_MAGIC) { return 14u32 + fi }
+    val nsl = u32LeAt(env, 4u64).toU64()
+    val cl = u32LeAt(env, 8u64).toU64()
+    val tl = u32LeAt(env, 12u64).toU64()
+    val trl = u32LeAt(env, 16u64).toU64()
+    val al = u32LeAt(env, 20u64).toU64()
+    val iol = u32LeAt(env, 24u64).toU64()
+    val ncbl = u32LeAt(env, 28u64).toU64()
+    val offState = 32u64
+    val offCmd = offState + nsl
+    val offTel = offCmd + cl
+    val offCb = offTel + tl + trl + al + iol
+    if (offCb + ncbl > env.len || tl < 121u64) { return 20u32 + fi }
+
+    var nextSt = Bytes.withCapacity(nsl)
+    nextSt.append(env.sub(offState, nsl))
+    val decSt = decodePlayerState(nextSt, mov5)
+    // Banked `PlayerState` must NEVER serialize child SWF slots!
+    if (decSt.childSwfs.len != 0u64) { return 25u32 + fi }
+
+    val draws = u32LeAt(env, offTel + 28u64)
+    val childCnt = u32LeAt(env, offTel + 113u64)
+    if (fi == 0u32) {
+      bankedStateLen = nsl
+      if (ncbl > 0u64) {
+        sawChildDelta = true
+        var dBytes = Bytes.withCapacity(ncbl)
+        dBytes.append(env.sub(offCb, ncbl))
+        curBank = mergeChildBank(curBank, dBytes)
+      }
+    } else if (fi == 2u32) {
+      if (ncbl == 0u64) { steadyZeroDelta = true }
+      steadyDraws = draws
+      steadyChildCnt = childCnt
+    }
+    curState = nextSt
+  }
+  if (!sawChildDelta || indexChildBank(curBank).len == 0u64) { return 31u32 }
+  if (!steadyZeroDelta) { return 32u32 }
+  if (steadyChildCnt == 0u32 || steadyDraws == 0u32) { return 33u32 }
+  if (!(bankedStateLen < legStateLen)) { return 34u32 }
+
+  // Reset frame emits `CFCB_FLAG_REPLACE` delta
+  val rstEnv = stepPlayerFrameBank(meta5, mov5, b5.body, curState, curBank, 0.0f32, -100.0f32, -100.0f32, 0u8, 0x08u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (rstEnv.len < 32u64) { return 35u32 }
+  val rNsl = u32LeAt(rstEnv, 4u64).toU64()
+  val rCl = u32LeAt(rstEnv, 8u64).toU64()
+  val rTl = u32LeAt(rstEnv, 12u64).toU64()
+  val rTrl = u32LeAt(rstEnv, 16u64).toU64()
+  val rAl = u32LeAt(rstEnv, 20u64).toU64()
+  val rIol = u32LeAt(rstEnv, 24u64).toU64()
+  val rNcbl = u32LeAt(rstEnv, 28u64).toU64()
+  val rOffCb = 32u64 + rNsl + rCl + rTl + rTrl + rAl + rIol
+  if (rNcbl < CFCB_HEADER_SIZE || rOffCb + rNcbl > rstEnv.len) { return 36u32 }
+  if ((rstEnv[rOffCb + 5u64] & CFCB_FLAG_REPLACE) == 0u8) { return 37u32 }
+
+  // --- Part 3: Lazy ABC parsing & flat `strBlob` verification ---
+  val abcSpansB = decodeSwfAvm2Spans(metaB)
+  if (abcSpansB.len == 0u64) { return 41u32 }
+  var lvm = avm2VmNew()
+  // Attach two lazy ABCs: slot 0 stays untouched, slot 1 is parsed & executed out-of-order!
+  avm2AttachLazyAbc(lvm, abcSpansB[0u64].share(), -1i32, false)
+  avm2AttachLazyAbc(lvm, abcSpansB[0u64].share(), -1i32, false)
+  if (lvm.abcState.len != 2u64 || lvm.abcState[0u64] != 0u8 || lvm.abcState[1u64] != 0u8) { return 42u32 }
+  val parsed1 = avm2EnsureAbcParsed(lvm, bB.body, 1u32)
+  if (!parsed1 || lvm.abcState[1u64] != 2u8) { return 43u32 }
+  // Untouched ABC #0 must remain completely unparsed!
+  if (lvm.abcState[0u64] != 0u8) { return 44u32 }
+  if (abcStringCount(lvm.abcs[1u64]) <= 1u64) { return 45u32 }
+  val s1 = abcString(lvm.abcs[1u64], 1u32)
+  if (s1.utf8.len != abcStringByteLen(lvm.abcs[1u64], 1u32)) { return 46u32 }
+  // Execute method 0 of ABC #1 (tests out-of-order `decodedAbcOff` sentinel when ABC #0 is still empty!)
+  val _r1 = avm2ExecMethod(lvm, bB.body, 1u32, 0u32, valUndefined(), Buf<U64>(), Buf<U64>(), -1i32, 16u32)
+  if (lvm.abcState[0u64] != 0u8) { return 47u32 }
+
+  0u32
+}
+
+fun testChildBankAndLazyAbc(): Bool =
+  testChildBankAndLazyAbcCode() == 0u32
