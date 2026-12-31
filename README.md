@@ -10,9 +10,30 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/status-WIP%20%7C%20experimental-orange.svg" alt="Status: WIP | Experimental" />
   <img src="https://img.shields.io/badge/purity-0%20unsafe%20%7C%200%20extern-brightgreen.svg" alt="0 unsafe | 0 extern" />
   <img src="https://img.shields.io/badge/BV%20proofs-142%2F142%20proven-38bdf8.svg" alt="142/142 BV proofs" />
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20WASM%20%7C%20Chrome-f59e0b.svg" alt="Platforms" />
+</p>
+
+> [!WARNING]
+> **Experimental / Work in Progress:** CleverFlash is under active development and should be considered **experimental**. While many real-world AVM1 and AVM2 SWFs already run interactively, you may encounter rendering quirks, missing ActionScript edge cases, audio glitches, or breaking CLI/host ABI changes between commits.
+
+> [!NOTE]
+> **Notice:** CleverFlash is an independent, clean-slate open-source Flash (SWF) runtime written in pure CleverLang. It is not affiliated with or endorsed by Adobe Inc. Use at your own risk and always back up local `.sol` save files before testing experimental builds.
+
+---
+
+## Demo
+
+<p align="center">
+  <a href="assets/demo.mp4">
+    <img src="assets/demo.webp" alt="CleverFlash live emulator demo" width="760" />
+  </a>
+</p>
+
+<p align="center">
+  <em>Running complex real-world multi-SWF ActionScript 3 content natively in CleverFlash Desktop (Direct3D 11 + 4x MSAA Loop-Blinn). <a href="assets/demo.mp4">Watch full 30 FPS MP4 recording</a>.</em>
 </p>
 
 ---
@@ -30,7 +51,7 @@ The entire emulator core is written in **100% pure CleverLang** (`0 unsafe`, `0 
 - **Zero CPU Triangulation — 4× MSAA Loop-Blinn + Stencil-Then-Cover + 9-Slice:** Flash's dual-fill quadratic Bézier edges, `DefineMorphShape1/2`, `DefineScalingGrid` (9-slice scaling preserving crisp 1:1 rounded corners), and `DefineFont1..3` vector glyphs compile straight into hardware Loop-Blinn curve triangles (`u² - v < 0`) evaluated per-sample, with a formally verified 8-bit hardware stencil protocol for cutout holes, `DisplayObject.mask`, `DisplayObject.scrollRect`, and 126-level nested `clipDepth` masks.
 - **Exact Vector Hit-Testing & Geometry:** Exact Loop-Blinn fill (even-odd / non-zero) and stroke triangle hit-testing for `Graphics`, `DefineShape*`, `DefineButton*`, and `DisplayObject.hitTestPoint(..., shapeFlag = true)`, paired with live `Transform.concatenatedMatrix` / `concatenatedColorTransform` and persistent `BitmapData.draw` SWF caches.
 - **Pure-CleverLang Audio & Embedded Video (`src/media/`):** MPEG-1/2/2.5 Layer III **MP3**, **Nellymoser Asao**, **Speex Wideband**, **AAC-LC**, 2/3/4/5-bit IMA-ADPCM, 8/16-bit PCM, 32-channel 44.1 kHz stereo mixing + 512-pt radix-2 FFT `SoundMixer.computeSpectrum`, plus **Sorenson Spark H.263**, **On2 VP6/VP6A**, **Screen Video v1/v2**, **H.264/AVC Baseline**, and **FLV** demuxing.
-- **Live Networking, AMF0/AMF3, `.sol` LSO & Multi-SWF `Loader` (`src/net/`, `src/runtime/`):** Pure-data bidirectional `CFIO` v1 protocol powering `URLLoader`, `URLStream`, `Socket`, `XMLSocket`, `NetConnection` AMF0/AMF3 RPC + `Responder`, persistent Adobe `"TCSO"` `.sol` `SharedObject`, `ExternalInterface`, `LoadVars`, and `MovieClipLoader`, paired with a 64-slot / 64 MiB multi-SWF `ChildSwfSlot` registry and collision-free GPU resource ID pools.
+- **Live Networking, AMF0/AMF3, `.sol` LSO & Multi-SWF `Loader` (`src/net/`, `src/runtime/`):** Pure-data bidirectional `CFIO` v1 protocol powering `URLLoader`, `URLStream`, `Socket`, `XMLSocket`, `NetConnection` AMF0/AMF3 RPC + `Responder`, persistent Adobe `"TCSO"` `.sol` `SharedObject`, `ExternalInterface`, `LoadVars`, and `MovieClipLoader`, paired with a 4,096-slot / 512 MiB multi-SWF `ChildSwfSlot` registry and collision-free GPU resource ID pools.
 - **Scissored GPU Pixel Filters (`CFGR` v3) & All 14 Flash BlendModes:** Lossless `PlaceObject3`/`PlaceObject4` `FILTERLIST` + AS2/AS3 container & leaf `filters` covering DropShadow, Blur, Glow, Bevel, 4×5 ColorMatrix, N×M Convolution, DisplacementMap, GradientGlow, and GradientBevel via scissored dirty-rect offscreen passes, plus all 14 Flash `BlendMode`s.
 - **Full AVM1 & AVM2 VMs + Monomorphic ICs + Stage3D AGAL + ABC → WASM 1.0 JIT:**
   - **SWF & AVM1:** All **70/70** SWF container tags, **100/100** Flash 3–8 opcodes, Top-Level built-ins, and **64/64** AS1/AS2 classes.
@@ -52,10 +73,10 @@ src/swf/ (Zero-copy parser + 30-slot O(1) CFSW v4 + DefineScalingGrid 9-Slice)
   │      ├──▶ src/stage3d/ (42-op AGAL v1/v2 → HLSL 5.0 + GLSL 3.30 / ES 3.00, CF3D v1)
   │      └──▶ src/jit/     (AVM2 ABC → WebAssembly 1.0 JIT, CFJT / CFJS)
   ▼
-src/runtime/ (Persistent Live Session + 48 MiB LRU + Multi-SWF ChildSwfSlots + CFFR v3/v4 + 121B telemetry)
+src/runtime/ (Persistent Live Session + 256 MiB LRU + 4,096-Slot Multi-SWF + CFFR v3/v4 + 121B telemetry)
   │
   ├──▶ Windows Desktop ──▶ host/src/cf_d3d11.c + cf_io.c + cf_main.c (Win32 + D3D11 + winmm + async WinHTTP + WinSock2)
-  ├──▶ Linux / macOS   ──▶ host/src/cf_gl.c + cf_posix_main.c + cf_io_posix.c (OpenGL 3.3 Core + X11/Cocoa + POSIX I/O)
+  ├──▶ Linux / macOS   ──▶ host/src/cf_gl.c + cf_main_linux.c / cf_main_macos.m + cf_io_posix.c (OpenGL 3.3 Core + X11/Cocoa + POSIX I/O)
   ├──▶ Web Player      ──▶ web/ (WASM + WebGL2 + Web Audio + fetch/WebSocket/localStorage)
   └──▶ Chrome Ext MV3  ──▶ extension/ (Auto-replaces <object>/<embed> Flash embeds + standalone SWF player tab)
 ```
@@ -66,8 +87,9 @@ src/runtime/ (Persistent Live Session + 48 MiB LRU + Multi-SWF ChildSwfSlots + C
 
 ```powershell
 .\build.ps1
-python tools\package_extension.py
 ```
+
+(`.\build.ps1` automatically packages the Chrome extension into `build/extension/` and `dist/CleverFlash-chrome-extension.zip`; you can also run `.\tools\package_extension.ps1` or `python3 tools/package_extension.py` standalone.)
 
 ### 2. Run Desktop Native Player
 
