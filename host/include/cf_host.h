@@ -65,6 +65,14 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present);
 bool cf_d3d11_save_bmp(const char *path);
 void cf_d3d11_shutdown(void);
 
+/* Cross-Platform OpenGL 3.3 Core Renderer (`CFGR` v1..3, Linux + macOS) */
+bool cf_gl_init(uint32_t width, uint32_t height);
+bool cf_gl_resize(uint32_t width, uint32_t height);
+void cf_gl_clear_resources(void);
+bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present);
+bool cf_gl_save_bmp(const char *path);
+void cf_gl_shutdown(void);
+
 /* Native Windows winmm Audio Ring (44100 Hz, 2ch, 16-bit PCM) */
 bool cf_audio_init(void);
 void cf_audio_submit_pcm(const uint8_t *pcm_i16_stereo, size_t byte_len);

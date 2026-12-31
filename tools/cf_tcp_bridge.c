@@ -38,6 +38,9 @@ typedef SOCKET cf_sock_t;
 #define cf_close_sock(s) closesocket(s)
 #define cf_sock_wouldblock() (WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAEINPROGRESS)
 #else
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
