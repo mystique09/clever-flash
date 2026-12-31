@@ -202,6 +202,7 @@ private fun cfSessionStepAvm1(
   editOverrides: &mut Buf<SwfEditTextOverride>,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
   sprites: &mut Buf<SpriteInstance>,
   cmd: &mut Buf<U8>,
   diagFlags: U8
@@ -310,7 +311,7 @@ private fun cfSessionStepAvm1(
 
   avm1SyncEditTextOverrides(vm, movie, swfBody, sprites, editOverrides)
   avm1SyncDirtyTransformsToDisplayList(vm, sprites)
-  val dynDraws = avm1CollectDynamicDraws(vm, frameTick, lruBudget, resources, cmd)
+  val dynDraws = avm1CollectDynamicDraws(vm, frameTick, lruBudget, resources, childMap, cmd)
   val ioReqs = avm1DrainIoReqs(vm)
   val newTraces = extractNewTracesUtf8(vm.heap, startTraceTotal)
   val traceTotal = vm.heap.traceTotal
@@ -364,6 +365,7 @@ private fun cfSessionStepAvm2(
   childMovies: &mut Buf<DecodedChildMovieCacheEntry>,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
   sprites: &mut Buf<SpriteInstance>,
   cmd: &mut Buf<U8>,
   diagFlags: U8
@@ -504,7 +506,7 @@ private fun cfSessionStepAvm2(
     val maskSet = avm2BuildMaskObjSet(vm)
     avm2CollectDisplayRec(
       vm, swfBody, vm.stageObj, -1i32, false, affineIdentity(), cxformIdentity(), maskSet, false, false,
-      emptyVmBytes, emptyCarry, frameTick, lruBudget, resources, cmd, dynDraws, 32u32
+      emptyVmBytes, emptyCarry, frameTick, lruBudget, resources, childMap, cmd, dynDraws, 32u32
     )
   }
 
@@ -836,7 +838,7 @@ fun cfSessionStepBuf(
       nextTick, vmFrameTicks, frameDurMs,
       mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
       keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, ioResps, pendingIoReqs,
-      childSwfs, childMovies, lruBudget, resources, sprites, cmd, diagFlags
+      childSwfs, childMovies, lruBudget, resources, childResMap, sprites, cmd, diagFlags
     )
   } else if (vmMode == VM_MODE_AVM1) {
     cfSessionStepAvm1(
@@ -848,7 +850,7 @@ fun cfSessionStepBuf(
       if (isKeyUp) { 0u16 } else { lastKeyCode },
       if (isKeyUp) { 0u16 } else { lastCharCode },
       ioResps, pendingIoReqs,
-      childSwfs, editOverrides, lruBudget, resources, sprites, cmd, diagFlags
+      childSwfs, editOverrides, lruBudget, resources, childResMap, sprites, cmd, diagFlags
     )
   } else {
     VmStepResult(
@@ -899,6 +901,7 @@ fun cfSessionStepBuf(
   val emptyBankSpans = Buf<ChildBankSpan>()
   var dynClipLevel = 0u8
   var dynMaskPush = false
+  var dynFiltBlendStack = Buf<U8>()
   for (di in 0u64 until vmOut.dynDraws.len) {
     val dd = vmOut.dynDraws[di].share()
     if (dd.kind == DYN_DRAW_CLIP_PUSH) {
@@ -914,6 +917,33 @@ fun cfSessionStepBuf(
       if (dynClipLevel > 0u8) {
         dynClipLevel = dynClipLevel - 1u8
         cmdClipPop(cmd, dynClipLevel)
+      }
+      continue
+    }
+    if (dd.kind == DYN_DRAW_FILTER_PUSH) {
+      val fCnt = if (dd.filters.len > 8u64) { 8u8 } else { dd.filters.len.truncU8() }
+      cmdFilterBegin(cmd, fCnt)
+      val ownB = normBlendMode(dd.blendMode)
+      if (ownB != 0u8 && ownB != curBlend) {
+        cmdSetBlend(cmd, ownB)
+      }
+      dynFiltBlendStack.push(curBlend)
+      curBlend = 0u8
+      continue
+    }
+    if (dd.kind == DYN_DRAW_FILTER_POP) {
+      if (curBlend != 0u8) {
+        cmdSetBlend(cmd, 0u8)
+        curBlend = 0u8
+      }
+      cmdFilterEnd(cmd, dd.filters)
+      filterPassCount = filterPassCount + countFilterPasses(dd.filters)
+      if (dynFiltBlendStack.len > 0u64) {
+        val topIdx = dynFiltBlendStack.len - 1u64
+        val prevB = dynFiltBlendStack[topIdx]
+        dynFiltBlendStack.truncate(topIdx)
+        if (prevB != 0u8) { cmdSetBlend(cmd, prevB) }
+        curBlend = prevB
       }
       continue
     }

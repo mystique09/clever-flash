@@ -1466,7 +1466,8 @@ private fun tfLayoutLines(
   wordWrap: Bool,
   defaultSizePx: F32,
   defaultAlign: U8,
-  padY: F32
+  padY: F32,
+  includeTrailingEmpty: Bool
 ): Buf<TfVisualLine> {
   var lines = Buf<TfVisualLine>()
   val n = chars.len
@@ -1530,8 +1531,8 @@ private fun tfLayoutLines(
     pos = nextPos
   }
 
-  // Trailing newline opens an empty caret line below
-  if (lines.len > 0u64 && lines[lines.len - 1u64].endsWithNewline) {
+  // Trailing newline opens an empty caret line below only for editable non-HTML input fields
+  if (includeTrailingEmpty && lines.len > 0u64 && lines[lines.len - 1u64].endsWithNewline) {
     lines.push(TfVisualLine(n, n, 0.0f32, defaultSizePx, defaultSizePx * 1.28f32, curY, defaultAlign, false))
   }
 
@@ -1552,7 +1553,7 @@ fun tfMeasureMetricsWithFonts(
   val innerW = if (w > padX * 2.0f32) { w - padX * 2.0f32 } else { w }
   val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
   val chars = tfBuildStyledCharsWithFonts(tf, ss, fonts, preferSlot)
-  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY)
+  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY, tf.isInput && tf.focused && !tf.isHtml)
   var maxW = 0.0f32
   var totalH = 0.0f32
   for (li in 0u64 until lines.len) {
@@ -1595,7 +1596,7 @@ fun tfHandleMouseClick(tf: &mut VmTextFieldState, localX: F32, localY: F32): Boo
   val padY = 2.0f32
   val innerW = if (w > padX * 2.0f32) { w - padX * 2.0f32 } else { w }
   val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
-  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY)
+  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY, tf.isInput && !tf.isHtml)
 
   // Pick line whose vertical span contains `localY` (clamped to first/last line)
   var chosenLine = 0u64
@@ -1974,7 +1975,7 @@ fun compileVmTextFieldToShapeWithFonts(
   val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
 
   val chars = tfBuildStyledCharsWithFonts(tf, ss, fonts, preferSlot)
-  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY)
+  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY, tf.isInput && !tf.isHtml)
 
   val textLen = chars.len.truncU32()
   val caretPos = tfClampCaret(tf.caretIdx, textLen)

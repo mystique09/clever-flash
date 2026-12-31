@@ -469,8 +469,21 @@ fun renderSpriteList(
 
 const CHILD_GPU_ID_BASE: U32   = 0x8000u32
 const CHILD_GPU_ID_COUNT: U32  = 0x6000u32 // 24,576 unique shapes + 24,576 unique textures
+const DYN_VM_GPU_ID_BASE: U32  = 0xE800u32
+const DYN_VM_GPU_ID_COUNT: U32 = 0x1400u32 // 5,120 unique dynamic VM shapes + 5,120 textures (0xE800..0xFBFF)
 const CHILD_RES_HASH_SIZE: U64 = 4096u64
 const CHILD_RES_HASH_MASK: U64 = 4095u64
+
+// Disjoint top-byte `sourceKey` namespaces for collision-free dynamic VM GPU resources
+// (child SWFs occupy `0x0001_0000..0x00FA_FFFF` with top byte 0x00).
+const DYN_SRC_GFX: U32       = 0x01000000u32
+const DYN_SRC_TF: U32        = 0x02000000u32
+const DYN_SRC_BMP_TEX: U32   = 0x03000000u32
+const DYN_SRC_BMP_QUAD: U32  = 0x04000000u32
+const DYN_SRC_UNIT_QUAD: U32 = 0x05000000u32
+
+fun dynSourceKey(tag: U32, handleId: U32): U32 =
+  tag | (handleId & 0x00FFFFFFu32)
 
 fun childSourceKey(slotIdx: U8, localCharId: U16): U32 =
   ((slotIdx.toU32() + 1u32) << 16u32) | localCharId.toU32()
@@ -488,7 +501,7 @@ data ChildResMap(
   val next: Buf<I32>,
   val keys: Buf<U64>,     // (kind << 32) | sourceKey
   val gpuIds: Buf<U16>,
-  val cursors: Buf<U32>   // [0] = nextShapeOff, [1] = nextTexOff
+  val cursors: Buf<U32>   // [0]=childShape, [1]=childTex, [2]=dynShape, [3]=dynTex
 )
 
 fun childResMapInsert(m: &mut ChildResMap, kind: U8, srcKey: U32, gpuId: U16) {
@@ -515,7 +528,9 @@ fun childResMapInsert(m: &mut ChildResMap, kind: U8, srcKey: U32, gpuId: U16) {
 fun childResMapBuild(resources: &Buf<CachedResource>): ChildResMap {
   var head = Buf<I32>.withCapacity(CHILD_RES_HASH_SIZE)
   for (i in 0u64 until CHILD_RES_HASH_SIZE) { head.push(-1i32) }
-  var cursors = Buf<U32>.withCapacity(2u64)
+  var cursors = Buf<U32>.withCapacity(4u64)
+  cursors.push(0u32)
+  cursors.push(0u32)
   cursors.push(0u32)
   cursors.push(0u32)
   var m = ChildResMap(head, Buf<I32>(), Buf<U64>(), Buf<U16>(), cursors)
@@ -528,14 +543,12 @@ fun childResMapBuild(resources: &Buf<CachedResource>): ChildResMap {
   m
 }
 
-fun findChildResourceIdx(
+fun findResourceIdxBySourceKey(
   resources: &Buf<CachedResource>,
   childMap: &ChildResMap,
   kind: U8,
-  slotIdx: U8,
-  localCharId: U16
+  srcKey: U32
 ): U64 {
-  val srcKey = childSourceKey(slotIdx, localCharId)
   val key = childResMapKey(kind, srcKey)
   val bucket = childResHash(key)
   var cur = childMap.head[bucket]
@@ -554,6 +567,68 @@ fun findChildResourceIdx(
     cur = childMap.next[cu]
   }
   resources.len
+}
+
+fun findChildResourceIdx(
+  resources: &Buf<CachedResource>,
+  childMap: &ChildResMap,
+  kind: U8,
+  slotIdx: U8,
+  localCharId: U16
+): U64 =
+  findResourceIdxBySourceKey(resources, childMap, kind, childSourceKey(slotIdx, localCharId))
+
+fun allocDynVmGpuId(
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
+  kind: U8,
+  cmd: &mut Buf<U8>
+): U16 {
+  val cIdx = if (kind == RES_KIND_SHAPE) { 2u64 } else { 3u64 }
+  var off = if (cIdx < childMap.cursors.len) { childMap.cursors[cIdx] % DYN_VM_GPU_ID_COUNT } else { 0u32 }
+  for (probe in 0u32 until DYN_VM_GPU_ID_COUNT) {
+    val cand = (DYN_VM_GPU_ID_BASE + off).truncU16()
+    off = (off + 1u32) % DYN_VM_GPU_ID_COUNT
+    if (findResourceIdx(resources, kind, cand) >= resources.len) {
+      if (cIdx < childMap.cursors.len) { childMap.cursors[cIdx] = off }
+      return cand
+    }
+  }
+  // All 5,120 dynamic slots occupied: evict oldest unused LRU dynamic entry of `kind` and reuse its ID!
+  var victimIdx = resources.len
+  var oldestFrame = 0xFFFFFFFFu32
+  for (i in 0u64 until resources.len) {
+    val r = resources[i]
+    if (r.kind == kind && r.sourceKey != 0u32 && r.charId >= 0xE800u16 && r.charId < 0xFC00u16) {
+      val prefer = r.lastFrame < frameTick
+      val curPref = victimIdx < resources.len && resources[victimIdx].lastFrame < frameTick
+      if (victimIdx >= resources.len ||
+          (prefer && !curPref) ||
+          (prefer == curPref && r.lastFrame < oldestFrame)) {
+        oldestFrame = r.lastFrame
+        victimIdx = i
+      }
+    }
+  }
+  if (victimIdx < resources.len) {
+    val victim = resources[victimIdx]
+    if (victim.kind == RES_KIND_SHAPE) { cmdEvictShape(cmd, victim.charId) } else { cmdEvictTex(cmd, victim.charId) }
+    lruBudget = LruBudget(
+      satSubU64(lruBudget.usedBytes, victim.byteSize.toU64()),
+      lruBudget.limitBytes,
+      lruBudget.peakBytes,
+      lruBudget.evictions + 1u32
+    )
+    var nextRes = Buf<CachedResource>.withCapacity(resources.len)
+    for (k in 0u64 until resources.len) {
+      if (k != victimIdx) { nextRes.push(resources[k]) }
+    }
+    resources = nextRes
+    return victim.charId
+  }
+  0xE800u16
 }
 
 fun allocChildGpuId(

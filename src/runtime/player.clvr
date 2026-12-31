@@ -539,13 +539,16 @@ fun stepPlayerFrameCore(
     Buf<ChildBankSpan>()
   }
 
+  // Build O(1) collision-free resource map shared across VM dynamic uploads & child SWFs
+  var childResMap = childResMapBuild(resources)
+
   // Step AVM1 / AVM2 VM (boot/tick/input/IO/TextField/BitmapData/ChildSWF/Stage3D)
   val vmOut = stepVmPreRenderBank(
     metaBytes, movie, swfBody, vmBytesIn, nextTick, vmFrameTicks, frameDurMs,
     mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
     keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, ioResps, pendingIoReqs,
     childSwfs, childBankBytes, childBankSpans, useChildBank,
-    editOverrides, lruBudget, resources, sprites, cmd, diagFlags
+    editOverrides, lruBudget, resources, childResMap, sprites, cmd, diagFlags
   )
   for (qi in 0u64 until vmOut.ioReqs.len) {
     val req = vmOut.ioReqs[qi].share()
@@ -582,12 +585,12 @@ fun stepPlayerFrameCore(
     cmd, curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
   )
 
-  // Composite dynamic AVM1/AVM2 visuals (Graphics, TextFields, BitmapData, Child SWFs, Parent Symbols, DisplayObject.mask)
+  // Composite dynamic AVM1/AVM2 visuals (Graphics, TextFields, BitmapData, Child SWFs, Parent Symbols, DisplayObject.mask/scrollRect/filters)
   var childMovieCache = Buf<DecodedChildMovieCacheEntry>()
-  var childResMap = childResMapBuild(resources)
   var spriteFrameCache = spriteFrameCacheNew()
   var dynClipLevel = 0u8
   var dynMaskPush = false
+  var dynFiltBlendStack = Buf<U8>()
   for (di in 0u64 until vmOut.dynDraws.len) {
     val dd = vmOut.dynDraws[di].share()
     if (dd.kind == DYN_DRAW_CLIP_PUSH) {
@@ -603,6 +606,33 @@ fun stepPlayerFrameCore(
       if (dynClipLevel > 0u8) {
         dynClipLevel = dynClipLevel - 1u8
         cmdClipPop(cmd, dynClipLevel)
+      }
+      continue
+    }
+    if (dd.kind == DYN_DRAW_FILTER_PUSH) {
+      val fCnt = if (dd.filters.len > 8u64) { 8u8 } else { dd.filters.len.truncU8() }
+      cmdFilterBegin(cmd, fCnt)
+      val ownB = normBlendMode(dd.blendMode)
+      if (ownB != 0u8 && ownB != curBlend) {
+        cmdSetBlend(cmd, ownB)
+      }
+      dynFiltBlendStack.push(curBlend)
+      curBlend = 0u8
+      continue
+    }
+    if (dd.kind == DYN_DRAW_FILTER_POP) {
+      if (curBlend != 0u8) {
+        cmdSetBlend(cmd, 0u8)
+        curBlend = 0u8
+      }
+      cmdFilterEnd(cmd, dd.filters)
+      filterPassCount = filterPassCount + countFilterPasses(dd.filters)
+      if (dynFiltBlendStack.len > 0u64) {
+        val topIdx = dynFiltBlendStack.len - 1u64
+        val prevB = dynFiltBlendStack[topIdx]
+        dynFiltBlendStack.truncate(topIdx)
+        if (prevB != 0u8) { cmdSetBlend(cmd, prevB) }
+        curBlend = prevB
       }
       continue
     }

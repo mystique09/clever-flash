@@ -448,12 +448,12 @@ fun avm1CollectDynamicDraws(
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
   cmd: &mut Buf<U8>
 ): Buf<VmDynDrawCmd> {
   // Collect clip indices with visible non-empty graphics, sorted ascending by Flash `depth`
   var order = Buf<U64>()
   for (i in 0u64 until vm.clips.len) {
-    if (i >= DYN_CHAR_MAX_SLOTS) { break }
     val oid = vm.clips[i].objId
     val gid = vm.clips[i].gfxId
     if (oid != NO_OBJ && gid != NO_HANDLE && gid.toU64() < vm.heap.graphics.len) {
@@ -479,13 +479,12 @@ fun avm1CollectDynamicDraws(
   for (oi in 0u64 until order.len) {
     val ci = order[oi]
     val c = vm.clips[ci].share()
-    val dynId = (DYN_CHAR_AVM1_BASE + ci.truncU32()).truncU16()
-    val shRes = ensureVmGfxUploaded(frameTick, lruBudget, resources, dynId, vm.heap, c.gfxId, cmd)
+    val shRes = ensureVmGfxUploaded(frameTick, lruBudget, resources, childMap, vm.heap, c.gfxId, cmd)
     if (shRes != null && shRes.tris > 0u32) {
       val wMat = avm1ClipWorldAffine(vm, c.objId)
       val wCx = avm1ClipWorldCxform(vm, c.objId)
       draws.push(VmDynDrawCmd(
-        DYN_DRAW_SHAPE, dynId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), wMat, wCx, 0u8, Buf<SwfFilter>(),
+        DYN_DRAW_SHAPE, shRes.charId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), wMat, wCx, 0u8, Buf<SwfFilter>(),
         false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, shRes.tris, shRes.curves
       ))
     }
@@ -498,7 +497,7 @@ fun avm1CollectDynamicDraws(
       val tci = avm1FindClipIdxByObj(vm, oid)
       val isDynamicTf = tci >= vm.clips.len || vm.clips[tci].charId == 0u16
       if (oid != NO_OBJ && isDynamicTf && avm1ClipIsWorldVisible(vm, oid)) {
-        val tfRes = ensureVmTextFieldUploaded(vm.heap, ti.truncU32(), frameTick, lruBudget, resources, cmd)
+        val tfRes = ensureVmTextFieldUploaded(vm.heap, ti.truncU32(), frameTick, lruBudget, resources, childMap, cmd)
         if (tfRes != null && tfRes.tris > 0u32) {
           val wMat = avm1ClipWorldAffine(vm, oid)
           val wCx = avm1ClipWorldCxform(vm, oid)
