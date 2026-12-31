@@ -8,6 +8,50 @@ import self.net.*
 import std.math.*
 import std.strings.*
 
+private fun avm2XmlIsSimpleContent(xst: &VmXmlStore, isList: Bool, handle: U32, listNodes: &Buf<U32>): Bool {
+  if (!isList) {
+    if (handle == NO_HANDLE || handle == XML_NO_NODE) { return true }
+    return xmlHasSimpleContent(xst, handle)
+  }
+  if (listNodes.len == 0u64) { return true }
+  if (listNodes.len == 1u64) { return xmlHasSimpleContent(xst, listNodes[0u64]) }
+  for (i in 0u64 until listNodes.len) {
+    val nid = listNodes[i]
+    if (xmlNodeValid(xst, nid) && xst.nodes[nid.toU64()].kind == XML_NODE_ELEMENT) {
+      return false
+    }
+  }
+  true
+}
+
+private fun avm2XmlIsComplexContent(xst: &VmXmlStore, isList: Bool, handle: U32, listNodes: &Buf<U32>): Bool {
+  if (!isList) {
+    if (handle == NO_HANDLE || handle == XML_NO_NODE) { return false }
+    return xmlHasComplexContent(xst, handle)
+  }
+  if (listNodes.len == 0u64) { return false }
+  if (listNodes.len == 1u64) { return xmlHasComplexContent(xst, listNodes[0u64]) }
+  for (i in 0u64 until listNodes.len) {
+    val nid = listNodes[i]
+    if (xmlNodeValid(xst, nid) && xst.nodes[nid.toU64()].kind == XML_NODE_ELEMENT) {
+      return true
+    }
+  }
+  false
+}
+
+private fun avm2IsXmlStringForwardMethod(methodName: &String): Bool =
+  avm2StrEqLit(methodName, b"indexOf") || avm2StrEqLit(methodName, b"lastIndexOf") ||
+  avm2StrEqLit(methodName, b"substr") || avm2StrEqLit(methodName, b"substring") ||
+  avm2StrEqLit(methodName, b"slice") || avm2StrEqLit(methodName, b"split") ||
+  avm2StrEqLit(methodName, b"toLowerCase") || avm2StrEqLit(methodName, b"toUpperCase") ||
+  avm2StrEqLit(methodName, b"toLocaleLowerCase") || avm2StrEqLit(methodName, b"toLocaleUpperCase") ||
+  avm2StrEqLit(methodName, b"charAt") || avm2StrEqLit(methodName, b"charCodeAt") ||
+  avm2StrEqLit(methodName, b"match") || avm2StrEqLit(methodName, b"replace") ||
+  avm2StrEqLit(methodName, b"search") || avm2StrEqLit(methodName, b"concat") ||
+  avm2StrEqLit(methodName, b"trim") || avm2StrEqLit(methodName, b"trimLeft") ||
+  avm2StrEqLit(methodName, b"trimRight") || avm2StrEqLit(methodName, b"localeCompare")
+
 fun avm2CallNativeMethodXmlObj(
   vm: &mut Avm2Vm,
   swfBody: &Bytes,
@@ -498,12 +542,10 @@ fun avm2CallNativeMethodXmlObj(
       return Avm2PropResult(true, valInt32(-1i32))
     }
     if (avm2StrEqLit(methodName, b"hasSimpleContent")) {
-      if (listNodes.len == 0u64) { return Avm2PropResult(true, valBool(true)) }
-      return Avm2PropResult(true, valBool(xmlHasSimpleContent(vmGetXmlStore(vm.heap), listNodes[0u64])))
+      return Avm2PropResult(true, valBool(avm2XmlIsSimpleContent(vmGetXmlStore(vm.heap), isList, handle, listNodes)))
     }
     if (avm2StrEqLit(methodName, b"hasComplexContent")) {
-      if (listNodes.len == 0u64) { return Avm2PropResult(true, valBool(false)) }
-      return Avm2PropResult(true, valBool(xmlHasComplexContent(vmGetXmlStore(vm.heap), listNodes[0u64])))
+      return Avm2PropResult(true, valBool(avm2XmlIsComplexContent(vmGetXmlStore(vm.heap), isList, handle, listNodes)))
     }
     if (avm2StrEqLit(methodName, b"contains") && args.len >= 1u64) {
       val targetStr = avm2ValToStrAvm2(vm, args[0u64])
@@ -595,6 +637,14 @@ fun avm2CallNativeMethodXmlObj(
       }
       val subs = xmlListChildren(xst, listNodes, pname)
       return Avm2PropResult(true, valBool(subs.len > 0u64))
+    }
+    // ECMA-357 §13.4.4 / §13.5.4: forward String.prototype methods when XML / XMLList has simple content!
+    if (avm2IsXmlStringForwardMethod(methodName) &&
+        avm2XmlIsSimpleContent(vmGetXmlStore(vm.heap), isList, handle, listNodes)) {
+      val xst = vmGetXmlStore(vm.heap)
+      val s = if (isList) { xmlListToString(xst, listNodes) } else { xmlToString(xst, handle) }
+      val strVal = avm2InternVal(vm, s)
+      return avm2CallNativeMethodCore(vm, swfBody, strVal, methodName, args, depth - 1u32)
     }
   }
   if (avm2ClassInheritsNative(vm, clsIdx, NCLS_XML_NODE)) {

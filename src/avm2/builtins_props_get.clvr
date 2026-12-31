@@ -985,6 +985,70 @@ fun avm2GetNativeProp(
     if (avm2StrEqLit(propName, b"contentType")) {
       return Avm2PropResult(true, avm2InternVal(vm, "application/x-shockwave-flash"))
     }
+    if (avm2StrEqLit(propName, b"uncaughtErrorEvents")) {
+      val v = vmGetPropByName(vm.heap, oid, "uncaughtErrorEvents", false)
+      if (valTag(v) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(v))) {
+        return Avm2PropResult(true, v)
+      }
+      val uncCls = avm2FindClassByNativeId(vm, NCLS_UNCAUGHT_ERROR_EVENTS)
+      val uncObj = if (uncCls >= 0i32) { avm2AllocInstanceRaw(vm, uncCls.truncU32()) } else { avm2AllocInstanceRaw(vm, 0u32) }
+      vmSetPropStr(vm.heap, oid, "uncaughtErrorEvents", valObj(uncObj), false)
+      return Avm2PropResult(true, valObj(uncObj))
+    }
+  }
+
+  // Loader & sealed Loader subclasses (e.g. `AirLoader extends Loader`) native getters
+  if (cIdx >= 0i32 && avm2ClassInheritsNative(vm, cIdx, NCLS_LOADER)) {
+    if (avm2StrEqLit(propName, b"uncaughtErrorEvents")) {
+      val ownV = vmGetPropByName(vm.heap, oid, "uncaughtErrorEvents", false)
+      if (valTag(ownV) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(ownV))) {
+        return Avm2PropResult(true, ownV)
+      }
+      val liV = vmGetPropByName(vm.heap, oid, "contentLoaderInfo", false)
+      if (valTag(liV) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(liV))) {
+        val liOid = valPayloadU32(liV)
+        val liUnc = vmGetPropByName(vm.heap, liOid, "uncaughtErrorEvents", false)
+        if (valTag(liUnc) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(liUnc))) {
+          vmSetPropStr(vm.heap, oid, "uncaughtErrorEvents", liUnc, false)
+          return Avm2PropResult(true, liUnc)
+        }
+        val uncCls = avm2FindClassByNativeId(vm, NCLS_UNCAUGHT_ERROR_EVENTS)
+        val uncObj = if (uncCls >= 0i32) { avm2AllocInstanceRaw(vm, uncCls.truncU32()) } else { avm2AllocInstanceRaw(vm, 0u32) }
+        vmSetPropStr(vm.heap, liOid, "uncaughtErrorEvents", valObj(uncObj), false)
+        vmSetPropStr(vm.heap, oid, "uncaughtErrorEvents", valObj(uncObj), false)
+        return Avm2PropResult(true, valObj(uncObj))
+      }
+      val uncCls2 = avm2FindClassByNativeId(vm, NCLS_UNCAUGHT_ERROR_EVENTS)
+      val uncObj2 = if (uncCls2 >= 0i32) { avm2AllocInstanceRaw(vm, uncCls2.truncU32()) } else { avm2AllocInstanceRaw(vm, 0u32) }
+      vmSetPropStr(vm.heap, oid, "uncaughtErrorEvents", valObj(uncObj2), false)
+      return Avm2PropResult(true, valObj(uncObj2))
+    }
+    if (avm2StrEqLit(propName, b"contentLoaderInfo")) {
+      val liV = vmGetPropByName(vm.heap, oid, "contentLoaderInfo", false)
+      if (valTag(liV) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(liV))) {
+        return Avm2PropResult(true, liV)
+      }
+      val liCls = avm2FindClassByNativeId(vm, NCLS_LOADER_INFO).truncU32()
+      val li = avm2AllocInstanceRaw(vm, liCls)
+      val paramsObj = avm2AllocInstanceRaw(vm, 0u32)
+      val defUrl = avm2EffectiveSwfUrl(vm)
+      val uncCls = avm2FindClassByNativeId(vm, NCLS_UNCAUGHT_ERROR_EVENTS)
+      val uncObj = if (uncCls >= 0i32) { avm2AllocInstanceRaw(vm, uncCls.truncU32()) } else { avm2AllocInstanceRaw(vm, 0u32) }
+      vmSetPropStr(vm.heap, li, "loader", valObj(oid), false)
+      vmSetPropStr(vm.heap, li, "parameters", valObj(paramsObj), false)
+      vmSetPropStr(vm.heap, li, "applicationDomain", valObj(vm.appDomainObj), false)
+      vmSetPropStr(vm.heap, li, "uncaughtErrorEvents", valObj(uncObj), false)
+      avm2SetPropStrVal(vm, li, "url", defUrl)
+      avm2SetPropStrVal(vm, li, "loaderURL", defUrl)
+      vmSetPropStr(vm.heap, li, "content", valNull(), false)
+      vmSetPropStr(vm.heap, oid, "contentLoaderInfo", valObj(li), false)
+      vmSetPropStr(vm.heap, oid, "uncaughtErrorEvents", valObj(uncObj), false)
+      return Avm2PropResult(true, valObj(li))
+    }
+    if (avm2StrEqLit(propName, b"content")) {
+      val cv = vmGetPropByName(vm.heap, oid, "content", false)
+      return Avm2PropResult(true, if (valTag(cv) == VAL_TAG_OBJ) { cv } else { valNull() })
+    }
   }
 
   // LocalConnection `.domain` (prevents `lastIndexOf`/`split` on null in sitelocks)
@@ -1016,14 +1080,43 @@ fun avm2GetNativeProp(
     }
   }
 
-  // Socket `.bytesAvailable`
-  if (cIdx >= 0i32 && vm.classes[cIdx.truncU32().toU64()].nativeId == NCLS_SOCKET && avm2StrEqLit(propName, b"bytesAvailable")) {
-    val inV = vmGetPropByName(vm.heap, oid, "__sockInBa", false)
-    if (valTag(inV) == VAL_TAG_OBJ) {
-      val baId = vmObjNativeHandle(vm.heap, valPayloadU32(inV))
-      return Avm2PropResult(true, avm2ValUint(vmBaBytesAvailable(vm.heap, baId)))
+  // Socket / SecureSocket / Socket subclass properties (`bytesAvailable`, `endian`, `objectEncoding`, metadata)
+  if (cIdx >= 0i32 && avm2ClassInheritsNative(vm, cIdx, NCLS_SOCKET)) {
+    if (avm2StrEqLit(propName, b"bytesAvailable")) {
+      val inV = vmGetPropByName(vm.heap, oid, "__sockInBa", false)
+      if (valTag(inV) == VAL_TAG_OBJ) {
+        val baId = vmObjNativeHandle(vm.heap, valPayloadU32(inV))
+        return Avm2PropResult(true, avm2ValUint(vmBaBytesAvailable(vm.heap, baId)))
+      }
+      return Avm2PropResult(true, avm2ValUint(0u32))
     }
-    return Avm2PropResult(true, avm2ValUint(0u32))
+    if (avm2StrEqLit(propName, b"endian")) {
+      val inV = vmGetPropByName(vm.heap, oid, "__sockInBa", false)
+      val isLe = if (valTag(inV) == VAL_TAG_OBJ) {
+        vmBaIsLittleEndian(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(inV)))
+      } else { false }
+      return Avm2PropResult(true, avm2InternVal(vm, if (isLe) { "littleEndian" } else { "bigEndian" }))
+    }
+    if (avm2StrEqLit(propName, b"objectEncoding")) {
+      val inV = vmGetPropByName(vm.heap, oid, "__sockInBa", false)
+      val ev = if (valTag(inV) == VAL_TAG_OBJ) {
+        vmGetPropByName(vm.heap, valPayloadU32(inV), "__objectEncoding", false)
+      } else { valUndefined() }
+      val enc = if (valTag(ev) == VAL_TAG_UNDEF) { 3u32 } else { vmToUint32(vm.heap, ev) }
+      return Avm2PropResult(true, avm2ValUint(enc))
+    }
+    if (avm2StrEqLit(propName, b"timeout")) {
+      val tv = vmGetPropByName(vm.heap, oid, "timeout", false)
+      return Avm2PropResult(true, if (valTag(tv) == VAL_TAG_UNDEF) { avm2ValUint(20000u32) } else { avm2ValUint(vmToUint32(vm.heap, tv)) })
+    }
+    if (avm2StrEqLit(propName, b"localAddress") || avm2StrEqLit(propName, b"remoteAddress")) {
+      val av = vmGetPropByName(vm.heap, oid, propName, false)
+      return Avm2PropResult(true, if (valTag(av) == VAL_TAG_STR) { av } else { avm2InternVal(vm, "") })
+    }
+    if (avm2StrEqLit(propName, b"localPort") || avm2StrEqLit(propName, b"remotePort")) {
+      val pv = vmGetPropByName(vm.heap, oid, propName, false)
+      return Avm2PropResult(true, if (valTag(pv) == VAL_TAG_UNDEF) { valInt32(0i32) } else { valInt32(vmToInt32(vm.heap, pv)) })
+    }
   }
 
   // Vector3D `.length` / `.lengthSquared`

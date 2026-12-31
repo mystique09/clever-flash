@@ -572,7 +572,11 @@ fun avm2CallNativeMethodDisplay(
     if (avm2StrEqLit(methodName, b"hasDefinition") && args.len >= 1u64) {
       val nm = vmToString(vm.heap, args[0u64], VM_MODE_AS3)
       if (avm2FindClass(vm, nm) >= 0i32) { return Avm2PropResult(true, valBool(true)) }
+      for (si in 0u64 until vm.symbols.len) {
+        if (avm2StrEq(vm.symbols[si].name, nm)) { return Avm2PropResult(true, valBool(true)) }
+      }
       for (ai in 0u64 until vm.abcs.len) {
+        val _ok = avm2EnsureAbcParsed(vm, swfBody, ai.truncU32())
         if (abcFindClassByName(vm.abcs[ai], nm) >= 0i32 || abcFindScriptForName(vm.abcs[ai], nm) >= 0i32) {
           return Avm2PropResult(true, valBool(true))
         }
@@ -585,7 +589,10 @@ fun avm2CallNativeMethodDisplay(
       if (slKey != NO_STR) {
         val slV = vmGetPropOwn(vm.heap, oid, slKey, false)
         if (valTag(slV) == VAL_TAG_INT32) {
-          return Avm2PropResult(true, avm2ResolveDefinitionInSlot(vm, swfBody, nm, valPayloadI32(slV), depth - 1u32))
+          val slotDef = avm2ResolveDefinitionInSlot(vm, swfBody, nm, valPayloadI32(slV), depth - 1u32)
+          if (valTag(slotDef) != VAL_TAG_UNDEF && valTag(slotDef) != VAL_TAG_NULL) {
+            return Avm2PropResult(true, slotDef)
+          }
         }
       }
       return Avm2PropResult(true, avm2ResolveDefinition(vm, swfBody, nm, depth - 1u32))

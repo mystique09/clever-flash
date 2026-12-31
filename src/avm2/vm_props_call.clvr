@@ -95,14 +95,18 @@ fun avm2GetProp(
   if (!vmObjValid(vm.heap, oid)) { return valUndefined() }
   val kind = vmObjKind(vm.heap, oid)
 
-  // 2. Dense Array / Vector numeric indexing
+  // 2. Dense Array / Vector numeric indexing (huge sparse Array indices >= VM_MAX_ARRAY_LEN fall through to own props!)
   if (kind == OBJ_ARRAY || kind == OBJ_VECTOR) {
     if (rmn.isRuntime && vmValIsNumeric(rmn.rawKey)) {
       val idx = vmToInt32(vm.heap, rmn.rawKey)
-      if (idx >= 0i32) { return vmGetElem(vm.heap, oid, idx.truncU32()) }
+      if (idx >= 0i32 && (kind == OBJ_VECTOR || idx.truncU32() < VM_MAX_ARRAY_LEN)) {
+        return vmGetElem(vm.heap, oid, idx.truncU32())
+      }
     }
     val parsedIdx = tryParseArrayIdx(rmn.name)
-    if (parsedIdx >= 0i32) { return vmGetElem(vm.heap, oid, parsedIdx.truncU32()) }
+    if (parsedIdx >= 0i32 && (kind == OBJ_VECTOR || parsedIdx.truncU32() < VM_MAX_ARRAY_LEN)) {
+      return vmGetElem(vm.heap, oid, parsedIdx.truncU32())
+    }
   }
 
   // 3. ByteArray numeric byte indexing (`ba[i]`)
@@ -281,7 +285,17 @@ fun avm2GetProp(
 
   // 9. Inside a `try` block, accessing a nonexistent property on a sealed ABC class throws `ReferenceError`!
   if (avm2InTryBlock(vm) && !isClsObj && avm2IsSealedAbcInstance(vm, clsIdx)) {
-    avm2ThrowReferenceError(vm, "Error #1069: Property not found on sealed object.")
+    val clsNm = if (clsIdx >= 0i32 && clsIdx.truncU32().toU64() < vm.classes.len) {
+      avm2FormatQualified(vm.classes[clsIdx.truncU32().toU64()].ns, vm.classes[clsIdx.truncU32().toU64()].name)
+    } else { "Object" }
+    var sb = stringBuilder()
+    sb.add("Error #1069: Property ")
+    sb.add(rmn.name)
+    sb.add(" not found on ")
+    sb.add(clsNm)
+    sb.add(" and there is no default value.")
+    val msg = sb.build()
+    avm2ThrowReferenceError(vm, msg)
   }
 
   valUndefined()
@@ -314,14 +328,20 @@ fun avm2SetProp(
   if (!vmObjValid(vm.heap, oid)) { return }
   val kind = vmObjKind(vm.heap, oid)
 
-  // 1. Dense Array / Vector numeric element write
+  // 1. Dense Array / Vector numeric element write (huge sparse Array indices >= VM_MAX_ARRAY_LEN fall through to own props!)
   if (kind == OBJ_ARRAY || kind == OBJ_VECTOR) {
     if (rmn.isRuntime && vmValIsNumeric(rmn.rawKey)) {
       val idx = vmToInt32(vm.heap, rmn.rawKey)
-      if (idx >= 0i32) { vmSetElem(vm.heap, oid, idx.truncU32(), val64); return }
+      if (idx >= 0i32 && (kind == OBJ_VECTOR || idx.truncU32() < VM_MAX_ARRAY_LEN)) {
+        vmSetElem(vm.heap, oid, idx.truncU32(), val64)
+        return
+      }
     }
     val parsedIdx = tryParseArrayIdx(rmn.name)
-    if (parsedIdx >= 0i32) { vmSetElem(vm.heap, oid, parsedIdx.truncU32(), val64); return }
+    if (parsedIdx >= 0i32 && (kind == OBJ_VECTOR || parsedIdx.truncU32() < VM_MAX_ARRAY_LEN)) {
+      vmSetElem(vm.heap, oid, parsedIdx.truncU32(), val64)
+      return
+    }
   }
 
   // 2. ByteArray numeric byte write
@@ -405,7 +425,17 @@ fun avm2SetProp(
   val keyId = vmIntern(vm.heap, propKey)
   if (avm2InTryBlock(vm) && !isClsObj && !slotHit.found && avm2IsSealedAbcInstance(vm, clsIdx) &&
       !vmHasPropOwn(vm.heap, oid, keyId, false)) {
-    avm2ThrowReferenceError(vm, "Error #1056: Cannot create property on sealed object.")
+    val clsNm = if (clsIdx >= 0i32 && clsIdx.truncU32().toU64() < vm.classes.len) {
+      avm2FormatQualified(vm.classes[clsIdx.truncU32().toU64()].ns, vm.classes[clsIdx.truncU32().toU64()].name)
+    } else { "Object" }
+    var sb = stringBuilder()
+    sb.add("Error #1056: Cannot create property ")
+    sb.add(rmn.name)
+    sb.add(" on ")
+    sb.add(clsNm)
+    sb.add(".")
+    val msg = sb.build()
+    avm2ThrowReferenceError(vm, msg)
     return
   }
 
