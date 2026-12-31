@@ -64,6 +64,13 @@ static uint32_t read_u32_le(const uint8_t *p) {
          ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static float read_f32_le(const uint8_t *p) {
+  uint32_t u = read_u32_le(p);
+  float f = 0.0f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
 static uint64_t read_u64_le(const uint8_t *p) {
   uint64_t lo = read_u32_le(p);
   uint64_t hi = read_u32_le(p + 4);
@@ -211,8 +218,11 @@ static void session_free(CfSession *s) {
   s->body_len = 0u;
 }
 
+static void gui_reset_stage_input(void);
+
 static bool session_load_bytes(CfSession *s, const uint8_t *raw, size_t raw_len, const char *label) {
   session_free(s);
+  gui_reset_stage_input();
   cf_d3d11_clear_resources();
   cf_audio_reset();
   cf_io_reset_sockets();
@@ -385,6 +395,8 @@ static void print_trace_lines(const uint8_t *buf, uint32_t len) {
   fflush(stdout);
 }
 
+static void gui_update_stage_rect(float min_x, float min_y, float w, float h);
+
 static bool session_step(
     CfSession *s, float dt_ms, float mx, float my, uint8_t mbtns, uint8_t ctrl,
     uint32_t keys_mask, uint16_t last_key_code, uint16_t last_char_code,
@@ -430,6 +442,16 @@ static bool session_step(
   const uint8_t *trace_ptr = tel_ptr + tlen;
   const uint8_t *audio_ptr = trace_ptr + trlen;
   const uint8_t *io_ptr    = audio_ptr + alen;
+
+  if (clen >= 24u && read_u32_le(cmd_ptr) == 0x52474643u) {
+    float s_min_x = read_f32_le(cmd_ptr + 8u);
+    float s_min_y = read_f32_le(cmd_ptr + 12u);
+    float s_w     = read_f32_le(cmd_ptr + 16u);
+    float s_h     = read_f32_le(cmd_ptr + 20u);
+    if (s_w >= 1.0f && s_h >= 1.0f) {
+      gui_update_stage_rect(s_min_x, s_min_y, s_w, s_h);
+    }
+  }
 
   if (tel_out) cf_decode_telemetry(tel_ptr, tlen, tel_out);
   if (audio_len_out) *audio_len_out = alen;
@@ -571,6 +593,7 @@ static bool run_jit_bench(const CfSession *sess_or_null) {
 /* ---- Interactive Win32 Desktop GUI, Toolbar, HUD & Input Queue ---- */
 
 #define CF_KEY_Q_CAP      32u
+#define CF_MOUSE_Q_CAP    32u
 #define CF_TOOLBAR_H      38
 #define CF_HUD_H          44
 #define CF_CONSOLE_H      128
@@ -596,6 +619,12 @@ typedef struct {
   uint16_t char_code;
   uint8_t  is_up;
 } CfKeyEv;
+
+typedef struct {
+  float   x;
+  float   y;
+  uint8_t btns;
+} CfMouseEv;
 
 static struct {
   bool     running;
@@ -632,6 +661,14 @@ static struct {
   float    mouse_x;
   float    mouse_y;
   uint8_t  mouse_btns;
+  CfMouseEv mouse_q[CF_MOUSE_Q_CAP];
+  uint32_t mouse_q_head;
+  uint32_t mouse_q_tail;
+  bool     has_stage_rect;
+  float    stage_min_x;
+  float    stage_min_y;
+  float    stage_w;
+  float    stage_h;
   uint8_t  pending_ctrl;
   uint32_t keys_mask;
   uint16_t last_down_vk;
@@ -900,6 +937,44 @@ static LRESULT CALLBACK cf_url_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
   return CallWindowProcA(g_win.orig_url_proc, hwnd, msg, wp, lp);
 }
 
+static void gui_reset_stage_input(void) {
+  g_win.mouse_q_head = 0u;
+  g_win.mouse_q_tail = 0u;
+  g_win.has_stage_rect = false;
+  g_win.stage_min_x = 0.0f;
+  g_win.stage_min_y = 0.0f;
+  g_win.stage_w = 800.0f;
+  g_win.stage_h = 500.0f;
+}
+
+static void gui_update_stage_rect(float min_x, float min_y, float w, float h) {
+  g_win.stage_min_x = min_x;
+  g_win.stage_min_y = min_y;
+  g_win.stage_w = w;
+  g_win.stage_h = h;
+  g_win.has_stage_rect = true;
+}
+
+static void mouse_q_push(float x, float y, uint8_t btns) {
+  uint32_t next = (g_win.mouse_q_tail + 1u) % CF_MOUSE_Q_CAP;
+  if (next == g_win.mouse_q_head) {
+    g_win.mouse_q_head = (g_win.mouse_q_head + 1u) % CF_MOUSE_Q_CAP;
+  }
+  g_win.mouse_q[g_win.mouse_q_tail].x = x;
+  g_win.mouse_q[g_win.mouse_q_tail].y = y;
+  g_win.mouse_q[g_win.mouse_q_tail].btns = btns;
+  g_win.mouse_q_tail = next;
+}
+
+static bool mouse_q_pop(float *x, float *y, uint8_t *btns) {
+  if (g_win.mouse_q_head == g_win.mouse_q_tail) return false;
+  *x    = g_win.mouse_q[g_win.mouse_q_head].x;
+  *y    = g_win.mouse_q[g_win.mouse_q_head].y;
+  *btns = g_win.mouse_q[g_win.mouse_q_head].btns;
+  g_win.mouse_q_head = (g_win.mouse_q_head + 1u) % CF_MOUSE_Q_CAP;
+  return true;
+}
+
 static void key_q_push(uint16_t key_code, uint16_t char_code, uint8_t is_up) {
   uint32_t next = (g_win.key_q_tail + 1u) % CF_KEY_Q_CAP;
   if (next == g_win.key_q_head) {
@@ -977,11 +1052,35 @@ static LRESULT CALLBACK cf_vp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
       g_win.mouse_x = (float)GET_X_LPARAM(lp);
       g_win.mouse_y = (float)GET_Y_LPARAM(lp);
       g_win.mouse_btns |= 1u;
+      mouse_q_push(g_win.mouse_x, g_win.mouse_y, g_win.mouse_btns);
       SetCapture(hwnd);
       return 0;
     case WM_LBUTTONUP:
+      g_win.mouse_x = (float)GET_X_LPARAM(lp);
+      g_win.mouse_y = (float)GET_Y_LPARAM(lp);
       g_win.mouse_btns &= (uint8_t)~1u;
+      mouse_q_push(g_win.mouse_x, g_win.mouse_y, g_win.mouse_btns);
       ReleaseCapture();
+      return 0;
+    case WM_RBUTTONDOWN:
+      SetFocus(hwnd);
+      g_win.mouse_x = (float)GET_X_LPARAM(lp);
+      g_win.mouse_y = (float)GET_Y_LPARAM(lp);
+      g_win.mouse_btns |= 2u;
+      mouse_q_push(g_win.mouse_x, g_win.mouse_y, g_win.mouse_btns);
+      return 0;
+    case WM_RBUTTONUP:
+      g_win.mouse_x = (float)GET_X_LPARAM(lp);
+      g_win.mouse_y = (float)GET_Y_LPARAM(lp);
+      g_win.mouse_btns &= (uint8_t)~2u;
+      mouse_q_push(g_win.mouse_x, g_win.mouse_y, g_win.mouse_btns);
+      return 0;
+    case WM_CANCELMODE:
+    case WM_CAPTURECHANGED:
+      if (g_win.mouse_btns != 0u) {
+        g_win.mouse_btns = 0u;
+        mouse_q_push(g_win.mouse_x, g_win.mouse_y, 0u);
+      }
       return 0;
     case WM_KEYDOWN: {
       uint32_t kb = vk_to_key_bit(wp);
@@ -1793,17 +1892,37 @@ int main(int argc, char **argv) {
       cf_audio_reset();
     }
 
-    /* Map viewport coordinates -> letterboxed stage coordinates */
+    /* Map viewport coordinates -> exact letterboxed stage coordinates (matching cf_d3d11.c) */
     CfTelemetry tel;
     memset(&tel, 0, sizeof(tel));
     static float last_sw = 800.0f, last_sh = 500.0f;
-    float sx = (float)g_win.vp_w / last_sw;
-    float sy = (float)g_win.vp_h / last_sh;
+    float cur_min_x = g_win.has_stage_rect ? g_win.stage_min_x : 0.0f;
+    float cur_min_y = g_win.has_stage_rect ? g_win.stage_min_y : 0.0f;
+    float cur_sw    = g_win.has_stage_rect ? g_win.stage_w : last_sw;
+    float cur_sh    = g_win.has_stage_rect ? g_win.stage_h : last_sh;
+    float vp_fw = (float)g_win.vp_w;
+    float vp_fh = (float)g_win.vp_h;
+    if (g_win.vp_hwnd) {
+      RECT vr;
+      if (GetClientRect(g_win.vp_hwnd, &vr)) {
+        int vw = vr.right - vr.left;
+        int vh = vr.bottom - vr.top;
+        if (vw > 0 && vh > 0) { vp_fw = (float)vw; vp_fh = (float)vh; }
+      }
+    }
+    float ev_mx = g_win.mouse_x;
+    float ev_my = g_win.mouse_y;
+    uint8_t ev_btns = g_win.mouse_btns;
+    mouse_q_pop(&ev_mx, &ev_my, &ev_btns);
+
+    float sx = vp_fw / cur_sw;
+    float sy = vp_fh / cur_sh;
     float sc = (sx < sy) ? sx : sy;
-    float ox = ((float)g_win.vp_w - last_sw * sc) * 0.5f;
-    float oy = ((float)g_win.vp_h - last_sh * sc) * 0.5f;
-    float st_mx = (g_win.mouse_x - ox) / (sc > 0.001f ? sc : 1.0f);
-    float st_my = (g_win.mouse_y - oy) / (sc > 0.001f ? sc : 1.0f);
+    float ox = (vp_fw - cur_sw * sc) * 0.5f;
+    float oy = (vp_fh - cur_sh * sc) * 0.5f;
+    float inv_sc = (sc > 0.001f) ? (1.0f / sc) : 1.0f;
+    float st_mx = cur_min_x + (ev_mx - ox) * inv_sc;
+    float st_my = cur_min_y + (ev_my - oy) * inv_sc;
 
     uint16_t step_key = 0u, step_char = 0u;
     uint8_t step_is_up = 0u;
@@ -1817,7 +1936,7 @@ int main(int argc, char **argv) {
     double cm = 0.0, gm = 0.0;
     uint32_t alen = 0u, iolen = 0u;
     uint32_t live_keys = g_win.keys_mask | poll_async_keys_mask(g_win.vp_hwnd);
-    session_step(&sess, dt, st_mx, st_my, g_win.mouse_btns, ctrl, live_keys,
+    session_step(&sess, dt, st_mx, st_my, ev_btns, ctrl, live_keys,
                  step_key, step_char, g_win.preview_flags,
                  true, true, !g_win.muted, &tel, &alen, &iolen, &cm, &gm);
     if (tel.stage_w > 1.0f) last_sw = tel.stage_w;

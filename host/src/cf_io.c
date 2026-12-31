@@ -61,6 +61,7 @@
 #define IO_RESP_EXT_RESULT     4u
 
 #define CF_MAX_SOCKETS         16u
+#define CF_HTTP_WORKERS        4u
 #define CF_MAX_HTTP_BODY_BYTES (32u * 1024u * 1024u)
 #define CF_MAX_FILE_BYTES      (64u * 1024u * 1024u)
 
@@ -213,21 +214,75 @@ typedef struct {
   CfByteBuf tx_buf;
 } CfSockSlot;
 
+/* ---- Async WinHTTP Worker Pool Types ---- */
+
+typedef struct CfHttpJob {
+  uint32_t          gen;
+  uint32_t          req_id;
+  uint8_t           method;
+  uint8_t           owner_kind;
+  uint32_t          owner_obj_id;
+  char             *url;
+  char             *content_type;
+  uint8_t          *body;
+  uint32_t          body_len;
+  struct CfHttpJob *next;
+} CfHttpJob;
+
+typedef struct CfHttpDone {
+  uint32_t           gen;
+  uint32_t           req_id;
+  uint8_t            owner_kind;
+  uint32_t           owner_obj_id;
+  uint16_t           status_code;
+  uint8_t            ok;
+  char              *url;
+  uint8_t           *data;
+  size_t             len;
+  struct CfHttpDone *next;
+} CfHttpDone;
+
+static void free_http_job(CfHttpJob *j) {
+  if (!j) return;
+  free(j->url);
+  free(j->content_type);
+  free(j->body);
+  free(j);
+}
+
+static void free_http_done(CfHttpDone *d) {
+  if (!d) return;
+  free(d->url);
+  free(d->data);
+  free(d);
+}
+
 /* ---- Global Host I/O Engine State ---- */
 
 static struct {
-  bool       inited;
-  bool       offline;
-  bool       headless;
-  bool       wsa_ready;
-  HINTERNET  winhttp_session;
-  char       base_dir[MAX_PATH];
-  char       lso_dir[MAX_PATH];
-  CfSockSlot sockets[CF_MAX_SOCKETS];
-  CfByteBuf  stage_buf;   /* 10B reserved header + queued response items */
-  uint32_t   stage_count;
-  CfByteBuf  out_buf;     /* returned by cf_io_poll_responses */
-  CfIoStats  stats;
+  bool               inited;
+  bool               offline;
+  bool               headless;
+  bool               wsa_ready;
+  HINTERNET          winhttp_session;
+  char               base_dir[MAX_PATH];
+  char               lso_dir[MAX_PATH];
+  CfSockSlot         sockets[CF_MAX_SOCKETS];
+  CfByteBuf          stage_buf;   /* 10B reserved header + queued response items */
+  uint32_t           stage_count;
+  CfByteBuf          out_buf;     /* returned by cf_io_poll_responses */
+  CfIoStats          stats;
+  CRITICAL_SECTION   http_cs;
+  CONDITION_VARIABLE http_cv;
+  bool               http_cs_ready;
+  bool               http_pool_started;
+  bool               http_stop;
+  uint32_t           http_gen;
+  HANDLE             http_threads[CF_HTTP_WORKERS];
+  CfHttpJob         *job_head;
+  CfHttpJob         *job_tail;
+  CfHttpDone        *done_head;
+  CfHttpDone        *done_tail;
 } g_io;
 
 static void ensure_stage_header(void) {
@@ -461,8 +516,11 @@ static HINTERNET ensure_winhttp_session(void) {
     WINHTTP_NO_PROXY_BYPASS,
     0);
   if (g_io.winhttp_session) {
-    int timeout_ms = g_io.headless ? 10000 : 20000;
-    WinHttpSetTimeouts(g_io.winhttp_session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+    if (g_io.headless) {
+      WinHttpSetTimeouts(g_io.winhttp_session, 10000, 10000, 10000, 10000);
+    } else {
+      WinHttpSetTimeouts(g_io.winhttp_session, 5000, 8000, 10000, 15000);
+    }
   }
   return g_io.winhttp_session;
 }
@@ -684,6 +742,101 @@ void cf_io_queue_host_env_init(const char *swf_url, const char *flashvars_qs) {
   bb_free(&jb);
 }
 
+static DWORD WINAPI http_worker_proc(LPVOID param) {
+  (void)param;
+  for (;;) {
+    EnterCriticalSection(&g_io.http_cs);
+    while (!g_io.http_stop && !g_io.job_head) {
+      SleepConditionVariableCS(&g_io.http_cv, &g_io.http_cs, INFINITE);
+    }
+    if (g_io.http_stop) {
+      LeaveCriticalSection(&g_io.http_cs);
+      break;
+    }
+    CfHttpJob *job = g_io.job_head;
+    g_io.job_head = job->next;
+    if (!g_io.job_head) g_io.job_tail = NULL;
+    uint32_t cur_gen = g_io.http_gen;
+    LeaveCriticalSection(&g_io.http_cs);
+
+    if (job->gen != cur_gen) {
+      free_http_job(job);
+      continue;
+    }
+
+    CfByteBuf rx = { NULL, 0u, 0u };
+    uint16_t status_code = 0u;
+    bool ok = winhttp_do_request(job->method, job->url, job->content_type,
+                                 job->body, job->body_len, &rx, &status_code);
+
+    CfHttpDone *done = (CfHttpDone *)calloc(1u, sizeof(CfHttpDone));
+    if (done) {
+      done->gen          = job->gen;
+      done->req_id       = job->req_id;
+      done->owner_kind   = job->owner_kind;
+      done->owner_obj_id = job->owner_obj_id;
+      done->status_code  = status_code;
+      done->ok           = ok ? 1u : 0u;
+      done->url          = job->url;
+      job->url           = NULL;
+      done->data         = rx.data;
+      done->len          = rx.len;
+      done->next         = NULL;
+
+      EnterCriticalSection(&g_io.http_cs);
+      if (!g_io.http_stop && done->gen == g_io.http_gen) {
+        if (g_io.done_tail) g_io.done_tail->next = done;
+        else g_io.done_head = done;
+        g_io.done_tail = done;
+        done = NULL;
+      }
+      LeaveCriticalSection(&g_io.http_cs);
+      if (done) free_http_done(done);
+    } else {
+      bb_free(&rx);
+    }
+    free_http_job(job);
+  }
+  return 0;
+}
+
+static bool ensure_http_pool(void) {
+  if (!g_io.http_cs_ready) {
+    InitializeCriticalSection(&g_io.http_cs);
+    InitializeConditionVariable(&g_io.http_cv);
+    g_io.http_cs_ready = true;
+  }
+  if (g_io.http_pool_started) return true;
+  /* Create shared WinHTTP session on main thread before workers start */
+  if (!ensure_winhttp_session()) return false;
+  g_io.http_stop = false;
+  for (uint32_t i = 0u; i < CF_HTTP_WORKERS; i++) {
+    g_io.http_threads[i] = CreateThread(NULL, 0u, http_worker_proc, NULL, 0u, NULL);
+  }
+  g_io.http_pool_started = true;
+  return true;
+}
+
+static void drain_async_http_responses(void) {
+  if (!g_io.http_cs_ready) return;
+  EnterCriticalSection(&g_io.http_cs);
+  CfHttpDone *list = g_io.done_head;
+  g_io.done_head = NULL;
+  g_io.done_tail = NULL;
+  uint32_t cur_gen = g_io.http_gen;
+  LeaveCriticalSection(&g_io.http_cs);
+
+  while (list) {
+    CfHttpDone *d = list;
+    list = d->next;
+    if (d->gen == cur_gen) {
+      emit_resp_http(d->req_id, d->owner_kind, d->owner_obj_id,
+                     d->status_code, d->ok, d->url ? d->url : "", d->data, d->len);
+    }
+    free_http_done(d);
+  }
+}
+
 static void handle_http_req(uint32_t req_id, uint8_t method, uint8_t owner_kind,
                             uint32_t owner_obj_id, const char *url,
                             const char *content_type, const uint8_t *body, uint32_t body_len) {
@@ -715,6 +868,38 @@ static void handle_http_req(uint32_t req_id, uint8_t method, uint8_t owner_kind,
   if (g_io.offline) {
     emit_resp_http(req_id, owner_kind, owner_obj_id, 0u, 0u, resolved_url, NULL, 0u);
     return;
+  }
+
+  /* Interactive GUI mode: dispatch HTTP asynchronously on worker pool so the Win32
+   * message loop, D3D11 rendering, and active TCP socket polling NEVER stall on network I/O! */
+  if (!g_io.headless && ensure_http_pool()) {
+    CfHttpJob *job = (CfHttpJob *)calloc(1u, sizeof(CfHttpJob));
+    if (job) {
+      size_t ulen = strlen(resolved_url);
+      size_t clen = content_type ? strlen(content_type) : 0u;
+      job->url = (char *)malloc(ulen + 1u);
+      job->content_type = clen > 0u ? (char *)malloc(clen + 1u) : NULL;
+      job->body = (body && body_len > 0u) ? (uint8_t *)malloc(body_len) : NULL;
+      if (job->url && (clen == 0u || job->content_type) && (body_len == 0u || !body || job->body)) {
+        memcpy(job->url, resolved_url, ulen + 1u);
+        if (clen > 0u) memcpy(job->content_type, content_type, clen + 1u);
+        if (body && body_len > 0u) memcpy(job->body, body, body_len);
+        job->req_id       = req_id;
+        job->method       = method;
+        job->owner_kind   = owner_kind;
+        job->owner_obj_id = owner_obj_id;
+        job->body_len     = (body && body_len > 0u) ? body_len : 0u;
+        EnterCriticalSection(&g_io.http_cs);
+        job->gen = g_io.http_gen;
+        if (g_io.job_tail) g_io.job_tail->next = job;
+        else g_io.job_head = job;
+        g_io.job_tail = job;
+        LeaveCriticalSection(&g_io.http_cs);
+        WakeConditionVariable(&g_io.http_cv);
+        return;
+      }
+      free_http_job(job);
+    }
   }
 
   CfByteBuf rx = { NULL, 0u, 0u };
@@ -1168,6 +1353,7 @@ const uint8_t *cf_io_poll_responses(size_t *out_len) {
     if (out_len) *out_len = 0u;
     return NULL;
   }
+  drain_async_http_responses();
   poll_active_sockets();
 
   if (g_io.stage_count == 0u || g_io.stage_buf.len <= 10u) {
@@ -1210,12 +1396,50 @@ void cf_io_reset_sockets(void) {
     }
   }
   g_io.stats.active_sockets = 0u;
+  if (g_io.http_cs_ready) {
+    EnterCriticalSection(&g_io.http_cs);
+    g_io.http_gen++;
+    CfHttpJob *jobs = g_io.job_head;
+    g_io.job_head = NULL;
+    g_io.job_tail = NULL;
+    CfHttpDone *dones = g_io.done_head;
+    g_io.done_head = NULL;
+    g_io.done_tail = NULL;
+    LeaveCriticalSection(&g_io.http_cs);
+    while (jobs) { CfHttpJob *n = jobs->next; free_http_job(jobs); jobs = n; }
+    while (dones) { CfHttpDone *n = dones->next; free_http_done(dones); dones = n; }
+  }
   bb_clear(&g_io.stage_buf);
   g_io.stage_count = 0u;
 }
 
 void cf_io_shutdown(void) {
   cf_io_reset_sockets();
+  if (g_io.http_pool_started && g_io.http_cs_ready) {
+    EnterCriticalSection(&g_io.http_cs);
+    g_io.http_stop = true;
+    WakeAllConditionVariable(&g_io.http_cv);
+    LeaveCriticalSection(&g_io.http_cs);
+    HANDLE wait_h[CF_HTTP_WORKERS];
+    DWORD wait_n = 0u;
+    for (uint32_t i = 0u; i < CF_HTTP_WORKERS; i++) {
+      if (g_io.http_threads[i]) wait_h[wait_n++] = g_io.http_threads[i];
+    }
+    if (wait_n > 0u) {
+      WaitForMultipleObjects(wait_n, wait_h, TRUE, 3000u);
+    }
+    for (uint32_t i = 0u; i < CF_HTTP_WORKERS; i++) {
+      if (g_io.http_threads[i]) {
+        CloseHandle(g_io.http_threads[i]);
+        g_io.http_threads[i] = NULL;
+      }
+    }
+    g_io.http_pool_started = false;
+  }
+  if (g_io.http_cs_ready) {
+    DeleteCriticalSection(&g_io.http_cs);
+    g_io.http_cs_ready = false;
+  }
   if (g_io.winhttp_session) {
     WinHttpCloseHandle(g_io.winhttp_session);
     g_io.winhttp_session = NULL;
