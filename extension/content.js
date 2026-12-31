@@ -38,7 +38,7 @@
       const base = el.getAttribute("base") || "";
       return {
         swfUrl: resolveUrl(src, base),
-        baseUrl: base ? resolveUrl(base, "") : "",
+        baseUrl: base ? resolveUrl(base, "") : document.baseURI,
         flashvars: el.getAttribute("flashvars") || "",
         width: el.getAttribute("width") || "",
         height: el.getAttribute("height") || "",
@@ -63,7 +63,7 @@
       const base = el.getAttribute("base") || params.base || "";
       return {
         swfUrl: resolveUrl(movieUrl, base),
-        baseUrl: base ? resolveUrl(base, "") : "",
+        baseUrl: base ? resolveUrl(base, "") : document.baseURI,
         flashvars: el.getAttribute("flashvars") || params.flashvars || "",
         width: el.getAttribute("width") || "",
         height: el.getAttribute("height") || "",
@@ -108,9 +108,12 @@
     frame.style.height = cssH;
     frame.style.border = "0";
     frame.style.display = "inline-block";
+    frame.style.visibility = "visible";
     frame.style.background = "#0a0d16";
     frame.style.verticalAlign = "top";
     if (el.id) frame.id = el.id;
+    const elName = el.getAttribute("name");
+    if (elName) frame.name = elName;
 
     el.replaceWith(frame);
     replacedCount++;
@@ -144,9 +147,15 @@
 
     const socketProxy = String(cfg.socketProxy || "").trim();
     scanTree(document, socketProxy);
+    window.addEventListener("load", () => scanTree(document, socketProxy), { once: true });
 
     const obs = new MutationObserver((mutations) => {
       for (const m of mutations) {
+        if (m.target && m.target.nodeType === Node.ELEMENT_NODE) {
+          if (m.type === "attributes" || m.target.tagName === "OBJECT") {
+            scanTree(m.target, socketProxy);
+          }
+        }
         for (const node of m.addedNodes) {
           if (node.nodeType === Node.ELEMENT_NODE) {
             scanTree(node, socketProxy);
@@ -155,7 +164,12 @@
       }
     });
     if (document.documentElement) {
-      obs.observe(document.documentElement, { childList: true, subtree: true });
+      obs.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data", "src", "type"],
+      });
     }
   }).catch(() => {});
 })();

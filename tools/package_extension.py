@@ -28,6 +28,7 @@ def main() -> int:
     required = [
         ext_src / "manifest.json",
         ext_src / "background.js",
+        ext_src / "plugin_polyfill.js",
         ext_src / "content.js",
         ext_src / "popup.html",
         ext_src / "popup.js",
@@ -49,7 +50,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "icons").mkdir(parents=True, exist_ok=True)
 
-    for name in ["manifest.json", "background.js", "content.js", "popup.html", "popup.js", "player.html", "player.mjs"]:
+    for name in ["manifest.json", "background.js", "plugin_polyfill.js", "content.js", "popup.html", "popup.js", "player.html", "player.mjs"]:
         shutil.copy2(ext_src / name, out_dir / name)
 
     for icon in sorted((ext_src / "icons").glob("*.png")):

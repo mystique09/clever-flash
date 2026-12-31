@@ -27,6 +27,7 @@ $outZipP  = if ([System.IO.Path]::IsPathRooted($OutZip)) { $OutZip } else { Join
 $required = @(
   (Join-Path $extSrc "manifest.json"),
   (Join-Path $extSrc "background.js"),
+  (Join-Path $extSrc "plugin_polyfill.js"),
   (Join-Path $extSrc "content.js"),
   (Join-Path $extSrc "popup.html"),
   (Join-Path $extSrc "popup.js"),
@@ -49,7 +50,7 @@ if ($missing.Count -gt 0) {
 if (Test-Path $outDirP) { Remove-Item -Recurse -Force $outDirP }
 New-Item -ItemType Directory -Force (Join-Path $outDirP "icons") | Out-Null
 
-foreach ($name in @("manifest.json", "background.js", "content.js", "popup.html", "popup.js", "player.html", "player.mjs")) {
+foreach ($name in @("manifest.json", "background.js", "plugin_polyfill.js", "content.js", "popup.html", "popup.js", "player.html", "player.mjs")) {
   Copy-Item -Force (Join-Path $extSrc $name) (Join-Path $outDirP $name)
 }
 foreach ($icon in Get-ChildItem -Path (Join-Path $extSrc "icons") -Filter "*.png") {
