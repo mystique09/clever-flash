@@ -65,7 +65,69 @@ fun avm2RecordRectBounds(vm: &mut Avm2Vm, body: &Bytes, slotIdx: I32, charId: U1
   }
 }
 
+fun avm2SwfHashBucket2048(key: U32): U64 =
+  ((key ^ (key >> 11u32)) *% 2654435761u32).toU64() & 2047u64
+
+fun avm2PushSwfSprite(vm: &mut Avm2Vm, rec: Avm2SwfSpriteRec) {
+  if (vm.swfSpriteHead.len == 0u64) {
+    for (hi in 0u64 until 2048u64) { vm.swfSpriteHead.push(-1i32) }
+  }
+  val idx = vm.swfSprites.len.truncI32()
+  vm.swfSprites.push(rec)
+  val b = avm2SwfHashBucket2048(avm2PackSlotChar(rec.slotIdx, rec.charId))
+  vm.swfSpriteNext.push(vm.swfSpriteHead[b])
+  vm.swfSpriteHead[b] = idx
+}
+
+fun avm2PushSwfBtn(vm: &mut Avm2Vm, sp: Avm2SwfBtnSpan) {
+  if (vm.swfBtnHead.len == 0u64) {
+    for (hi in 0u64 until 2048u64) { vm.swfBtnHead.push(-1i32) }
+  }
+  val key = avm2PackSlotChar(sp.slotIdx, sp.charId)
+  vm.swfBtnChars.push(key)
+  val idx = vm.swfBtns.len.truncI32()
+  vm.swfBtns.push(sp)
+  val b = avm2SwfHashBucket2048(key)
+  vm.swfBtnNext.push(vm.swfBtnHead[b])
+  vm.swfBtnHead[b] = idx
+}
+
+fun avm2PushSwfTfChar(vm: &mut Avm2Vm, slotIdx: I32, charId: U16) {
+  if (vm.swfTfHead.len == 0u64) {
+    for (hi in 0u64 until 2048u64) { vm.swfTfHead.push(-1i32) }
+  }
+  val key = avm2PackSlotChar(slotIdx, charId)
+  val idx = vm.swfTfChars.len.truncI32()
+  vm.swfTfChars.push(key)
+  val b = avm2SwfHashBucket2048(key)
+  vm.swfTfNext.push(vm.swfTfHead[b])
+  vm.swfTfHead[b] = idx
+}
+
+fun avm2PushSwfEditText(vm: &mut Avm2Vm, sp: Avm2SwfEditTextSpan) {
+  if (vm.swfEtHead.len == 0u64) {
+    for (hi in 0u64 until 2048u64) { vm.swfEtHead.push(-1i32) }
+  }
+  val idx = vm.swfEditTexts.len.truncI32()
+  vm.swfEditTexts.push(sp)
+  val b = avm2SwfHashBucket2048(avm2PackSlotChar(sp.slotIdx, sp.charId))
+  vm.swfEtNext.push(vm.swfEtHead[b])
+  vm.swfEtHead[b] = idx
+}
+
 fun avm2FindSwfBtnSpan(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
+  if (vm.swfBtnHead.len == 2048u64) {
+    var cur = vm.swfBtnHead[avm2SwfHashBucket2048(avm2PackSlotChar(slotIdx, charId))]
+    var guard = vm.swfBtns.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.swfBtns.len) { break }
+      if (vm.swfBtns[cu].slotIdx == slotIdx && vm.swfBtns[cu].charId == charId) { return cur }
+      cur = if (cu < vm.swfBtnNext.len) { vm.swfBtnNext[cu] } else { -1i32 }
+    }
+    return -1i32
+  }
   for (i in 0u64 until vm.swfBtns.len) {
     if (vm.swfBtns[i].slotIdx == slotIdx && vm.swfBtns[i].charId == charId) {
       return i.truncI32()
@@ -75,6 +137,18 @@ fun avm2FindSwfBtnSpan(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
 }
 
 fun avm2FindSwfEditTextSpan(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
+  if (vm.swfEtHead.len == 2048u64) {
+    var cur = vm.swfEtHead[avm2SwfHashBucket2048(avm2PackSlotChar(slotIdx, charId))]
+    var guard = vm.swfEditTexts.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.swfEditTexts.len) { break }
+      if (vm.swfEditTexts[cu].slotIdx == slotIdx && vm.swfEditTexts[cu].charId == charId) { return cur }
+      cur = if (cu < vm.swfEtNext.len) { vm.swfEtNext[cu] } else { -1i32 }
+    }
+    return -1i32
+  }
   for (i in 0u64 until vm.swfEditTexts.len) {
     if (vm.swfEditTexts[i].slotIdx == slotIdx && vm.swfEditTexts[i].charId == charId) {
       return i.truncI32()
@@ -86,7 +160,7 @@ fun avm2FindSwfEditTextSpan(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
 // Populates transient DefineSprite/Button/TextField/Bounds lookup tables directly from a parsed `SwfMovie`!
 fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &SwfMovie, slotIdx: I32) {
   val sk = avm2SwfSlotKey(slotIdx)
-  if (sk >= 251u64) { return }
+  if (sk >= 4097u64) { return }
   while (vm.swfDictBuilt.len <= sk) decreases (sk + 1u64 - vm.swfDictBuilt.len) {
     vm.swfDictBuilt.push(0u8)
   }
@@ -95,12 +169,11 @@ fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &SwfMovie
     val sp = movie.sprites[i]
     val sPos = sp.off.toU64()
     val ePos = sPos + sp.len.toU64()
-    vm.swfSprites.push(Avm2SwfSpriteRec(slotIdx, sp.charId, sp.frameCount, sPos, ePos))
+    avm2PushSwfSprite(vm, Avm2SwfSpriteRec(slotIdx, sp.charId, sp.frameCount, sPos, ePos))
   }
   for (i in 0u64 until movie.buttons.len) {
     val bt = movie.buttons[i]
-    vm.swfBtnChars.push(avm2PackSlotChar(slotIdx, bt.charId))
-    vm.swfBtns.push(Avm2SwfBtnSpan(slotIdx, bt.charId, bt.isBtn2 != 0u8, bt.tagStart, bt.tagLen))
+    avm2PushSwfBtn(vm, Avm2SwfBtnSpan(slotIdx, bt.charId, bt.isBtn2 != 0u8, bt.tagStart, bt.tagLen))
   }
   for (i in 0u64 until movie.shapes.len) {
     val sh = movie.shapes[i]
@@ -112,13 +185,13 @@ fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &SwfMovie
   }
   for (i in 0u64 until movie.editTexts.len) {
     val et = movie.editTexts[i]
-    vm.swfTfChars.push(avm2PackSlotChar(slotIdx, et.charId))
-    vm.swfEditTexts.push(Avm2SwfEditTextSpan(slotIdx, et.charId, et.tagStart, et.tagLen))
+    avm2PushSwfTfChar(vm, slotIdx, et.charId)
+    avm2PushSwfEditText(vm, Avm2SwfEditTextSpan(slotIdx, et.charId, et.tagStart, et.tagLen))
     avm2RecordRectBounds(vm, body, slotIdx, et.charId, et.tagStart, et.tagLen)
   }
   for (i in 0u64 until movie.texts.len) {
     val tx = movie.texts[i]
-    vm.swfTfChars.push(avm2PackSlotChar(slotIdx, tx.charId))
+    avm2PushSwfTfChar(vm, slotIdx, tx.charId)
     avm2RecordRectBounds(vm, body, slotIdx, tx.charId, tx.tagStart, tx.tagLen)
   }
   for (i in 0u64 until movie.fonts.len) {
@@ -141,7 +214,7 @@ fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &SwfMovie
 // Fast single-pass SWF tag header scan (for frames after CFVM decode when `swfDictBuilt` is empty).
 fun avm2EnsureSwfDictIndexed(vm: &mut Avm2Vm, body: &Bytes, slotIdx: I32) {
   val sk = avm2SwfSlotKey(slotIdx)
-  if (sk >= 251u64 || body.len < 8u64) { return }
+  if (sk >= 4097u64 || body.len < 8u64) { return }
   while (vm.swfDictBuilt.len <= sk) decreases (sk + 1u64 - vm.swfDictBuilt.len) {
     vm.swfDictBuilt.push(0u8)
   }
@@ -168,16 +241,15 @@ fun avm2EnsureSwfDictIndexed(vm: &mut Avm2Vm, body: &Bytes, slotIdx: I32) {
     if (tagType == 39u16 && actualLen >= 4u64) {
       val cid = u16LeAt(body, pos)
       val fc = u16LeAt(body, pos + 2u64)
-      vm.swfSprites.push(Avm2SwfSpriteRec(slotIdx, cid, fc, pos + 4u64, tagEnd))
+      avm2PushSwfSprite(vm, Avm2SwfSpriteRec(slotIdx, cid, fc, pos + 4u64, tagEnd))
     } else if ((tagType == 7u16 || tagType == 34u16) && actualLen >= 2u64) {
       val cid = u16LeAt(body, pos)
-      vm.swfBtnChars.push(avm2PackSlotChar(slotIdx, cid))
-      vm.swfBtns.push(Avm2SwfBtnSpan(slotIdx, cid, tagType == 34u16, pos, actualLen))
+      avm2PushSwfBtn(vm, Avm2SwfBtnSpan(slotIdx, cid, tagType == 34u16, pos, actualLen))
     } else if ((tagType == 11u16 || tagType == 33u16 || tagType == 37u16) && actualLen >= 2u64) {
       val cid = u16LeAt(body, pos)
-      vm.swfTfChars.push(avm2PackSlotChar(slotIdx, cid))
+      avm2PushSwfTfChar(vm, slotIdx, cid)
       if (tagType == 37u16) {
-        vm.swfEditTexts.push(Avm2SwfEditTextSpan(slotIdx, cid, pos, actualLen))
+        avm2PushSwfEditText(vm, Avm2SwfEditTextSpan(slotIdx, cid, pos, actualLen))
       }
       avm2RecordRectBounds(vm, body, slotIdx, cid, pos, actualLen)
     } else if ((tagType == 10u16 || tagType == 48u16 || tagType == 75u16) && actualLen >= 4u64) {
@@ -436,8 +508,17 @@ fun avm2ApplyCharBoundsFromCache(
 }
 
 // Lazily indexes `DefineFont1/2/3` headers + code/advance tables from parent & loaded child SWFs.
-// O(1) when no new SWF slots were added since the last call!
+// O(1) fast-path when no new SWF slots or font tags were added since the last call!
 fun avm2EnsureSwfFontsParsed(vm: &mut Avm2Vm, fallbackParentBody: &Bytes) {
+  while (vm.swfFontsBuiltCount.len < 2u64) decreases (2u64 - vm.swfFontsBuiltCount.len) {
+    vm.swfFontsBuiltCount.push(if (vm.swfFontsBuiltCount.len == 0u64) { 0u32 } else { 0xFFFFFFFFu32 })
+  }
+  val nSlotsU32 = vm.nextChildSlotIdx.toU32()
+  if (vm.swfFontsBuiltCount[1u64] == nSlotsU32 &&
+      vm.swfFontsBuiltCount[0u64].toU64() >= vm.swfFonts.len &&
+      vm.swfDictBuilt.len > 0u64 && vm.swfDictBuilt[0u64] != 0u8) {
+    return
+  }
   val fbIsBank = vm.hasChildBank && fallbackParentBody.len >= 4u64 &&
     fallbackParentBody[0u64] == 67u8 && fallbackParentBody[1u64] == 70u8 &&
     fallbackParentBody[2u64] == 67u8 && fallbackParentBody[3u64] == 66u8
@@ -449,7 +530,9 @@ fun avm2EnsureSwfFontsParsed(vm: &mut Avm2Vm, fallbackParentBody: &Bytes) {
     avm2EnsureSwfDictIndexed(vm, fallbackParentBody, -1i32)
   }
   val nSlots = vm.nextChildSlotIdx.toU64()
-  for (su in 0u64 until nSlots) {
+  val prevScanned = if (vm.swfFontsBuiltCount[1u64] == 0xFFFFFFFFu32) { 0u64 } else { vm.swfFontsBuiltCount[1u64].toU64() }
+  val startSlot = if (prevScanned <= nSlots) { prevScanned } else { 0u64 }
+  for (su in startSlot until nSlots) {
     if (fbIsBank && (su >= vm.childBodies.len || vm.childBodies[su].len < 8u64)) {
       val _ok = avm2EnsureChildBody(vm, fallbackParentBody, su.truncI32())
     }
@@ -458,7 +541,7 @@ fun avm2EnsureSwfFontsParsed(vm: &mut Avm2Vm, fallbackParentBody: &Bytes) {
       avm2EnsureSwfDictIndexed(vm, cb, su.truncI32())
     }
   }
-  if (vm.swfFontsBuiltCount.len == 0u64) { vm.swfFontsBuiltCount.push(0u32) }
+  vm.swfFontsBuiltCount[1u64] = nSlotsU32
   val startIdx = vm.swfFontsBuiltCount[0u64].toU64()
   if (startIdx >= vm.swfFonts.len) { return }
   for (fi in startIdx until vm.swfFonts.len) {
@@ -612,6 +695,18 @@ fun avm2HydrateTimelineEditText(
 }
 
 fun avm2FindSwfSprite(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
+  if (vm.swfSpriteHead.len == 2048u64) {
+    var cur = vm.swfSpriteHead[avm2SwfHashBucket2048(avm2PackSlotChar(slotIdx, charId))]
+    var guard = vm.swfSprites.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.swfSprites.len) { break }
+      if (vm.swfSprites[cu].slotIdx == slotIdx && vm.swfSprites[cu].charId == charId) { return cur }
+      cur = if (cu < vm.swfSpriteNext.len) { vm.swfSpriteNext[cu] } else { -1i32 }
+    }
+    return -1i32
+  }
   for (i in 0u64 until vm.swfSprites.len) {
     if (vm.swfSprites[i].slotIdx == slotIdx && vm.swfSprites[i].charId == charId) {
       return i.truncI32()
@@ -621,6 +716,9 @@ fun avm2FindSwfSprite(vm: &Avm2Vm, slotIdx: I32, charId: U16): I32 {
 }
 
 fun avm2CharIsSwfBtn(vm: &Avm2Vm, slotIdx: I32, charId: U16): Bool {
+  if (vm.swfBtnHead.len == 2048u64) {
+    return avm2FindSwfBtnSpan(vm, slotIdx, charId) >= 0i32
+  }
   val key = avm2PackSlotChar(slotIdx, charId)
   for (i in 0u64 until vm.swfBtnChars.len) {
     if (vm.swfBtnChars[i] == key) { return true }
@@ -630,29 +728,67 @@ fun avm2CharIsSwfBtn(vm: &Avm2Vm, slotIdx: I32, charId: U16): Bool {
 
 fun avm2CharIsSwfTf(vm: &Avm2Vm, slotIdx: I32, charId: U16): Bool {
   val key = avm2PackSlotChar(slotIdx, charId)
+  if (vm.swfTfHead.len == 2048u64) {
+    var cur = vm.swfTfHead[avm2SwfHashBucket2048(key)]
+    var guard = vm.swfTfChars.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.swfTfChars.len) { break }
+      if (vm.swfTfChars[cu] == key) { return true }
+      cur = if (cu < vm.swfTfNext.len) { vm.swfTfNext[cu] } else { -1i32 }
+    }
+    return false
+  }
   for (i in 0u64 until vm.swfTfChars.len) {
     if (vm.swfTfChars[i] == key) { return true }
   }
   false
 }
 
-fun avm2FindSymbolNameForSlotChar(vm: &Avm2Vm, charId: U16, slotIdx: I32): String {
-  if (charId == 0u16) { return "" }
-  // Check already-registered classes for this exact (slotIdx, charId) first
-  var ci = vm.classes.len
-  while (ci > 0u64) decreases (ci) {
-    ci = ci - 1u64
-    if (vm.classes[ci].symbolCharId == charId && vm.classes[ci].childSlotIdx == slotIdx) {
-      return vm.classes[ci].qualifiedName.share()
-    }
+fun avm2EnsureSwfSymHash(vm: &mut Avm2Vm) {
+  while (vm.swfSymHashMeta.len < 2u64) decreases (2u64 - vm.swfSymHashMeta.len) {
+    vm.swfSymHashMeta.push(0u32)
   }
-  // Search vm.symbols strictly matching `(slotIdx, charId)` — never match a `charId` from another SWF slot!
-  var siRev = vm.symbols.len
-  while (siRev > 0u64) decreases (siRev) {
-    siRev = siRev - 1u64
-    if (vm.symbols[siRev].slotIdx == slotIdx && vm.symbols[siRev].charId == charId && vm.symbols[siRev].name.utf8.len > 0u64) {
-      return vm.symbols[siRev].name.share()
+  val prevSymCnt = vm.swfSymHashMeta[0u64].toU64()
+  if (vm.swfSymHead.len != 2048u64) {
+    vm.swfSymHead.clear()
+    for (hi in 0u64 until 2048u64) { vm.swfSymHead.push(-1i32) }
+    vm.swfSymNext.clear()
+    for (si in 0u64 until vm.symbols.len) {
+      val s = vm.symbols[si].share()
+      val b = avm2SwfHashBucket2048(avm2PackSlotChar(s.slotIdx, s.charId))
+      vm.swfSymNext.push(vm.swfSymHead[b])
+      vm.swfSymHead[b] = si.truncI32()
     }
+    vm.swfSymHashMeta[0u64] = vm.symbols.len.truncU32()
+    return
+  }
+  if (prevSymCnt < vm.symbols.len) {
+    for (si in prevSymCnt until vm.symbols.len) {
+      val s = vm.symbols[si].share()
+      val b = avm2SwfHashBucket2048(avm2PackSlotChar(s.slotIdx, s.charId))
+      vm.swfSymNext.push(vm.swfSymHead[b])
+      vm.swfSymHead[b] = si.truncI32()
+    }
+    vm.swfSymHashMeta[0u64] = vm.symbols.len.truncU32()
+  }
+}
+
+fun avm2FindSymbolNameForSlotChar(vm: &mut Avm2Vm, charId: U16, slotIdx: I32): String {
+  if (charId == 0u16) { return "" }
+  avm2EnsureSwfSymHash(vm)
+  val key = avm2PackSlotChar(slotIdx, charId)
+  var cur = vm.swfSymHead[avm2SwfHashBucket2048(key)]
+  var guard = vm.symbols.len + 1u64
+  while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.symbols.len) { break }
+    if (vm.symbols[cu].slotIdx == slotIdx && vm.symbols[cu].charId == charId && vm.symbols[cu].name.utf8.len > 0u64) {
+      return vm.symbols[cu].name.share()
+    }
+    cur = if (cu < vm.swfSymNext.len) { vm.swfSymNext[cu] } else { -1i32 }
   }
   ""
 }
@@ -881,6 +1017,7 @@ fun avm2PrebindTimelineOpsFrame0(
                   if (hasF0) {
                     val pfKey = vmIntern(vm.heap, "__cf_pending_f0")
                     vmSetPropForce(vm.heap, childObj, pfKey, valBool(true), PROP_DONT_ENUM, false)
+                    vm.pendingF0Objs.push(childObj)
                   }
                 }
               }
@@ -1049,7 +1186,7 @@ data Avm2ActiveTlEntry(
 )
 
 fun avm2SpriteTlHashBucket(key: U32): U64 =
-  ((key ^ (key >> 11u32)) *% 2654435761u32).toU64() & 255u64
+  ((key ^ (key >> 11u32)) *% 2654435761u32).toU64() & 1023u64
 
 fun avm2GetOrParseSpriteTl(
   vm: &mut Avm2Vm,
@@ -1062,8 +1199,8 @@ fun avm2GetOrParseSpriteTl(
 ): U64 {
   val key = avm2PackSlotChar(slotIdx, charId)
   val b = avm2SpriteTlHashBucket(key)
-  if (vm.spriteTlHead.len < 256u64) {
-    while (vm.spriteTlHead.len < 256u64) decreases (256u64 - vm.spriteTlHead.len) {
+  if (vm.spriteTlHead.len < 1024u64) {
+    while (vm.spriteTlHead.len < 1024u64) decreases (1024u64 - vm.spriteTlHead.len) {
       vm.spriteTlHead.push(-1i32)
     }
   }

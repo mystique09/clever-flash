@@ -24,25 +24,26 @@ const CHAR_EDIT_TEXT: U8 = 5u8
 const CHAR_MORPH: U8     = 6u8
 const CHAR_VIDEO: U8     = 7u8
 
-const MAX_CHILD_SWFS: U64            = 250u64
-const MAX_CHILD_SWF_TOTAL_BYTES: U64 = 134217728u64 // 128 MiB cap for loaded child SWFs
+const MAX_CHILD_SWFS: U64            = 4096u64
+const MAX_CHILD_SWF_TOTAL_BYTES: U64 = 536870912u64 // 512 MiB cap for loaded child SWFs
 
-const CFCB_MAGIC: U32       = 0x42434643u32 // "CFCB" LE (CleverFlash Child-SWF Bank v1)
-const CFCB_VERSION: U8      = 1u8
+const CFCB_MAGIC: U32       = 0x42434643u32 // "CFCB" LE (CleverFlash Child-SWF Bank v2)
+const CFCB_VERSION: U8      = 2u8
 const CFCB_FLAG_REPLACE: U8 = 1u8
 const CFCB_HEADER_SIZE: U64 = 12u64
+const CFCB_ENTRY_HDR: U64   = 14u64
 
 data ChildSwfSlot(
-  val slotIdx: U8,
+  val slotIdx: U16,
   val url: String,
   val rawBytes: Bytes,
   val metaBytes: Bytes,
   val body: Bytes
 )
 
-// Zero-copy index entry pointing directly into a host-pinned `CFCB` v1 bank buffer.
+// Zero-copy index entry pointing directly into a host-pinned `CFCB` v2 bank buffer.
 data ChildBankSpan(
-  val slotIdx: U8,
+  val slotIdx: U16,
   val urlStart: U64,
   val urlLen: U64,
   val metaStart: U64,
@@ -53,19 +54,23 @@ data ChildBankSpan(
 
 fun indexChildBank(bank: &Bytes): Buf<ChildBankSpan> {
   var out = Buf<ChildBankSpan>()
-  if (bank.len < CFCB_HEADER_SIZE || u32LeAt(bank, 0u64) != CFCB_MAGIC || bank[4u64] != CFCB_VERSION) {
+  if (bank.len < CFCB_HEADER_SIZE || u32LeAt(bank, 0u64) != CFCB_MAGIC) {
     return out
   }
+  val ver = bank[4u64]
+  if (ver != CFCB_VERSION && ver != 1u8) { return out }
   val rawCnt = u32LeAt(bank, 8u64).toU64()
   val lim = if (rawCnt > MAX_CHILD_SWFS) { MAX_CHILD_SWFS } else { rawCnt }
   var pos = CFCB_HEADER_SIZE
   for (i in 0u64 until lim) {
-    if (pos + 13u64 > bank.len) { break }
-    val slotIdx = bank[pos]
-    val urlLen = u32LeAt(bank, pos + 1u64).toU64()
-    val metaLen = u32LeAt(bank, pos + 5u64).toU64()
-    val bodyLen = u32LeAt(bank, pos + 9u64).toU64()
-    pos = pos + 13u64
+    val hdrSz = if (ver == 1u8) { 13u64 } else { CFCB_ENTRY_HDR }
+    if (pos + hdrSz > bank.len) { break }
+    val slotIdx = if (ver == 1u8) { bank[pos].toU16() } else { u16LeAt(bank, pos) }
+    val lenOff = if (ver == 1u8) { pos + 1u64 } else { pos + 2u64 }
+    val urlLen = u32LeAt(bank, lenOff).toU64()
+    val metaLen = u32LeAt(bank, lenOff + 4u64).toU64()
+    val bodyLen = u32LeAt(bank, lenOff + 8u64).toU64()
+    pos = pos + hdrSz
     if (urlLen > bank.len - pos) { break }
     val urlStart = pos
     pos = pos + urlLen
@@ -87,7 +92,7 @@ fun encodeChildBankSlice(slots: &Buf<ChildSwfSlot>, startIdx: U64, replaceFlag: 
   var cap = CFCB_HEADER_SIZE
   for (i in 0u64 until effN) {
     val sl = slots[startIdx + i].share()
-    cap = cap + 13u64 + sl.url.utf8.len + sl.metaBytes.len + sl.body.len
+    cap = cap + CFCB_ENTRY_HDR + sl.url.utf8.len + sl.metaBytes.len + sl.body.len
   }
   var out = Bytes.withCapacity(cap)
   binPushU32(out, CFCB_MAGIC)
@@ -97,7 +102,7 @@ fun encodeChildBankSlice(slots: &Buf<ChildSwfSlot>, startIdx: U64, replaceFlag: 
   binPushU32(out, effN.truncU32())
   for (i in 0u64 until effN) {
     val sl = slots[startIdx + i].share()
-    binPushU8(out, sl.slotIdx)
+    binPushU16(out, sl.slotIdx)
     binPushU32(out, sl.url.utf8.len.truncU32())
     binPushU32(out, sl.metaBytes.len.truncU32())
     binPushU32(out, sl.body.len.truncU32())
@@ -109,7 +114,8 @@ fun encodeChildBankSlice(slots: &Buf<ChildSwfSlot>, startIdx: U64, replaceFlag: 
 }
 
 fun mergeChildBank(existing: &Bytes, delta: &Bytes): Bytes {
-  if (delta.len < CFCB_HEADER_SIZE || u32LeAt(delta, 0u64) != CFCB_MAGIC || delta[4u64] != CFCB_VERSION) {
+  if (delta.len < CFCB_HEADER_SIZE || u32LeAt(delta, 0u64) != CFCB_MAGIC ||
+      (delta[4u64] != CFCB_VERSION && delta[4u64] != 1u8)) {
     var keep = Bytes.withCapacity(existing.len)
     if (existing.len > 0u64) { keep.append(existing) }
     return keep
@@ -121,7 +127,7 @@ fun mergeChildBank(existing: &Bytes, delta: &Bytes): Bytes {
     var cap = CFCB_HEADER_SIZE
     for (i in 0u64 until dSpans.len) {
       val sp = dSpans[i]
-      cap = cap + 13u64 + sp.urlLen + sp.metaLen + sp.bodyLen
+      cap = cap + CFCB_ENTRY_HDR + sp.urlLen + sp.metaLen + sp.bodyLen
     }
     var out = Bytes.withCapacity(cap)
     binPushU32(out, CFCB_MAGIC)
@@ -131,9 +137,13 @@ fun mergeChildBank(existing: &Bytes, delta: &Bytes): Bytes {
     binPushU32(out, dSpans.len.truncU32())
     for (i in 0u64 until dSpans.len) {
       val sp = dSpans[i]
-      val entryStart = sp.urlStart - 13u64
-      val entryLen = 13u64 + sp.urlLen + sp.metaLen + sp.bodyLen
-      out.append(delta.sub(entryStart, entryLen))
+      binPushU16(out, sp.slotIdx)
+      binPushU32(out, sp.urlLen.truncU32())
+      binPushU32(out, sp.metaLen.truncU32())
+      binPushU32(out, sp.bodyLen.truncU32())
+      if (sp.urlLen > 0u64) { out.append(delta.sub(sp.urlStart, sp.urlLen)) }
+      if (sp.metaLen > 0u64) { out.append(delta.sub(sp.metaStart, sp.metaLen)) }
+      if (sp.bodyLen > 0u64) { out.append(delta.sub(sp.bodyStart, sp.bodyLen)) }
     }
     return out
   }
@@ -155,7 +165,7 @@ fun mergeChildBank(existing: &Bytes, delta: &Bytes): Bytes {
     if (!overridden && keepIdx.len < MAX_CHILD_SWFS) {
       keepIdx.push(ei)
       payloadBytes = payloadBytes + esp.metaLen + esp.bodyLen
-      totalCap = totalCap + 13u64 + esp.urlLen + esp.metaLen + esp.bodyLen
+      totalCap = totalCap + CFCB_ENTRY_HDR + esp.urlLen + esp.metaLen + esp.bodyLen
     }
   }
   var addIdx = Buf<U64>()
@@ -165,7 +175,7 @@ fun mergeChildBank(existing: &Bytes, delta: &Bytes): Bytes {
     if (keepIdx.len + addIdx.len < MAX_CHILD_SWFS && payloadBytes + addPay <= MAX_CHILD_SWF_TOTAL_BYTES) {
       addIdx.push(di)
       payloadBytes = payloadBytes + addPay
-      totalCap = totalCap + 13u64 + dsp.urlLen + dsp.metaLen + dsp.bodyLen
+      totalCap = totalCap + CFCB_ENTRY_HDR + dsp.urlLen + dsp.metaLen + dsp.bodyLen
     }
   }
   val totalCnt = keepIdx.len + addIdx.len
@@ -178,15 +188,23 @@ fun mergeChildBank(existing: &Bytes, delta: &Bytes): Bytes {
   binPushU32(out, totalCnt.truncU32())
   for (ki in 0u64 until keepIdx.len) {
     val sp = eSpans[keepIdx[ki]]
-    val entryStart = sp.urlStart - 13u64
-    val entryLen = 13u64 + sp.urlLen + sp.metaLen + sp.bodyLen
-    out.append(existing.sub(entryStart, entryLen))
+    binPushU16(out, sp.slotIdx)
+    binPushU32(out, sp.urlLen.truncU32())
+    binPushU32(out, sp.metaLen.truncU32())
+    binPushU32(out, sp.bodyLen.truncU32())
+    if (sp.urlLen > 0u64) { out.append(existing.sub(sp.urlStart, sp.urlLen)) }
+    if (sp.metaLen > 0u64) { out.append(existing.sub(sp.metaStart, sp.metaLen)) }
+    if (sp.bodyLen > 0u64) { out.append(existing.sub(sp.bodyStart, sp.bodyLen)) }
   }
   for (ai in 0u64 until addIdx.len) {
     val sp = dSpans[addIdx[ai]]
-    val entryStart = sp.urlStart - 13u64
-    val entryLen = 13u64 + sp.urlLen + sp.metaLen + sp.bodyLen
-    out.append(delta.sub(entryStart, entryLen))
+    binPushU16(out, sp.slotIdx)
+    binPushU32(out, sp.urlLen.truncU32())
+    binPushU32(out, sp.metaLen.truncU32())
+    binPushU32(out, sp.bodyLen.truncU32())
+    if (sp.urlLen > 0u64) { out.append(delta.sub(sp.urlStart, sp.urlLen)) }
+    if (sp.metaLen > 0u64) { out.append(delta.sub(sp.metaStart, sp.metaLen)) }
+    if (sp.bodyLen > 0u64) { out.append(delta.sub(sp.bodyStart, sp.bodyLen)) }
   }
   out
 }

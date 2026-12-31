@@ -13,7 +13,7 @@ import std.strings.*
 fun ensureChildTextureUploaded(
   cMovie: &SwfMovie,
   cBody: &Bytes,
-  slotIdx: U8,
+  slotIdx: U16,
   bitmapId: U16,
   frameTick: U32,
   lruBudget: &mut LruBudget,
@@ -54,7 +54,7 @@ fun ensureChildTextureUploaded(
 fun remapCompiledShapeIds(
   cMovie: &SwfMovie,
   cBody: &Bytes,
-  slotIdx: U8,
+  slotIdx: U16,
   nsShapeId: U16,
   compiled: &CompiledShape,
   frameTick: U32,
@@ -85,7 +85,7 @@ fun remapCompiledShapeIds(
 fun ensureChildLeafUploaded(
   cMovie: &SwfMovie,
   cBody: &Bytes,
-  slotIdx: U8,
+  slotIdx: U16,
   kind: U8,
   charId: U16,
   ratio: U16,
@@ -173,7 +173,7 @@ fun ensureChildLeafUploaded(
 fun pointInChildCharHit(
   cMovie: &SwfMovie,
   cBody: &Bytes,
-  slotIdx: U8,
+  slotIdx: U16,
   charId: U16,
   frameTick: U32,
   lruBudget: &mut LruBudget,
@@ -229,7 +229,7 @@ fun pointInChildCharHit(
 fun pointInChildButtonHit(
   cMovie: &SwfMovie,
   cBody: &Bytes,
-  slotIdx: U8,
+  slotIdx: U16,
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
@@ -332,7 +332,7 @@ fun nodeInSkipList(skipNames: &Buf<String>, nm: &String, charId: U16, depth: U16
 fun renderChildNodeList(
   cMovie: &SwfMovie,
   cBody: &Bytes,
-  slotIdx: U8,
+  slotIdx: U16,
   nodes: &Buf<ChildDisplayNode>,
   minDepth: U16,
   maxDepth: U16,
@@ -465,7 +465,7 @@ fun renderChildNodeList(
 fun renderChildCharRec(
   cMovie: &SwfMovie,
   cBody: &Bytes,
-  slotIdx: U8,
+  slotIdx: U16,
   charId: U16,
   ratio: U16,
   spriteFrame0: U32,
@@ -567,16 +567,24 @@ fun renderChildCharRec(
 }
 
 data DecodedChildMovieCacheEntry(
-  val slotIdx: U8,
+  val slotIdx: U16,
   val inBank: Bool,
   val movie: SwfMovie,
   val body: Bytes
 )
 
+fun childMovieSlotSet(slotMap: &mut Buf<I32>, slotIdx: U16, cacheIdx: I32) {
+  val su = slotIdx.toU64()
+  while (slotMap.len <= su) decreases (su + 1u64 - slotMap.len) {
+    slotMap.push(-1i32)
+  }
+  slotMap[su] = cacheIdx
+}
+
 fun renderChildSwfDrawWithBody(
   cMovie: &SwfMovie,
   cBody: &Bytes,
-  su: U8,
+  su: U16,
   symbolCharId: U16,
   curFrame: U32,
   minDepth: U16,
@@ -645,6 +653,7 @@ fun renderChildSwfDraw(
   childBankSpans: &Buf<ChildBankSpan>,
   useChildBank: Bool,
   childMovieCache: &mut Buf<DecodedChildMovieCacheEntry>,
+  childMovieBySlot: &mut Buf<I32>,
   slotIdx: I32,
   symbolCharId: U16,
   curFrame: U32,
@@ -671,11 +680,25 @@ fun renderChildSwfDraw(
   visTris: &mut U32,
   visCurves: &mut U32
 ) {
-  if (slotIdx < 0i32) { return }
-  val su = slotIdx.truncU32().truncU8()
+  if (slotIdx < 0i32 || slotIdx >= MAX_CHILD_SWFS.truncI32()) { return }
+  val su = slotIdx.truncU32().truncU16()
+  val su64 = su.toU64()
   var cacheIdx = childMovieCache.len
-  for (ci in 0u64 until childMovieCache.len) {
-    if (childMovieCache[ci].slotIdx == su) { cacheIdx = ci; break }
+  if (su64 < childMovieBySlot.len) {
+    val mapped = childMovieBySlot[su64]
+    if (mapped >= 0i32 && mapped.truncU32().toU64() < childMovieCache.len &&
+        childMovieCache[mapped.truncU32().toU64()].slotIdx == su) {
+      cacheIdx = mapped.truncU32().toU64()
+    }
+  }
+  if (cacheIdx >= childMovieCache.len) {
+    for (ci in 0u64 until childMovieCache.len) {
+      if (childMovieCache[ci].slotIdx == su) {
+        cacheIdx = ci
+        childMovieSlotSet(childMovieBySlot, su, ci.truncI32())
+        break
+      }
+    }
   }
   if (cacheIdx >= childMovieCache.len) {
     var decoded = false
@@ -687,6 +710,7 @@ fun renderChildSwfDraw(
           if (cMovieOpt != null) {
             cacheIdx = childMovieCache.len
             childMovieCache.push(DecodedChildMovieCacheEntry(su, true, cMovieOpt.share(), Bytes()))
+            childMovieSlotSet(childMovieBySlot, su, cacheIdx.truncI32())
             decoded = true
           }
           break
@@ -695,8 +719,12 @@ fun renderChildSwfDraw(
     }
     if (!decoded) {
       var found = childSwfs.len
-      for (i in 0u64 until childSwfs.len) {
-        if (childSwfs[i].slotIdx == su) { found = i; break }
+      if (su64 < childSwfs.len && childSwfs[su64].slotIdx == su) {
+        found = su64
+      } else {
+        for (i in 0u64 until childSwfs.len) {
+          if (childSwfs[i].slotIdx == su) { found = i; break }
+        }
       }
       if (found >= childSwfs.len) { return }
       val slot = childSwfs[found].share()
@@ -704,6 +732,7 @@ fun renderChildSwfDraw(
       if (cMovieOpt == null) { return }
       cacheIdx = childMovieCache.len
       childMovieCache.push(DecodedChildMovieCacheEntry(su, false, cMovieOpt.share(), slot.body.share()))
+      childMovieSlotSet(childMovieBySlot, su, cacheIdx.truncI32())
     }
   }
   if (cacheIdx >= childMovieCache.len) { return }
@@ -763,7 +792,7 @@ fun renderParentSymDraw(
       val entry = movie.sprites[sIdx]
       val sfc = if (entry.frameCount > 0u16) { entry.frameCount.toU32() } else { 1u32 }
       val targetF = symFrame0 % sfc
-      val pKey = spriteFrameCacheKey(255u8, charId, targetF)
+      val pKey = spriteFrameCacheKey(0xFFFFu16, charId, targetF)
       var cacheSlot = spriteFrameCacheFind(spriteCache, pKey)
       if (cacheSlot >= spriteCache.keys.len) {
         val frameOps = if (targetF == 0u32) {

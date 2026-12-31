@@ -2902,18 +2902,18 @@ fun testChildBankAndLazyAbcCode(): U32 {
   val metaB = encodeSwfMovieMeta(bB.movie)
 
   var slotsA = Buf<ChildSwfSlot>()
-  slotsA.push(ChildSwfSlot(0u8, "a.swf", Bytes(), metaA.share(), bA.body.share()))
+  slotsA.push(ChildSwfSlot(0u16, "a.swf", Bytes(), metaA.share(), bA.body.share()))
   val deltaA = encodeChildBankSlice(slotsA, 0u64, false)
   val bank1 = mergeChildBank(Bytes(), deltaA)
   val idx1 = indexChildBank(bank1)
-  if (idx1.len != 1u64 || idx1[0u64].slotIdx != 0u8) { return 3u32 }
+  if (idx1.len != 1u64 || idx1[0u64].slotIdx != 0u16) { return 3u32 }
 
   var slotsB = Buf<ChildSwfSlot>()
-  slotsB.push(ChildSwfSlot(1u8, "b.swf", Bytes(), metaB.share(), bB.body.share()))
+  slotsB.push(ChildSwfSlot(1u16, "b.swf", Bytes(), metaB.share(), bB.body.share()))
   val deltaB = encodeChildBankSlice(slotsB, 0u64, false)
   val bank2 = mergeChildBank(bank1, deltaB)
   val idx2 = indexChildBank(bank2)
-  if (idx2.len != 2u64 || idx2[0u64].slotIdx != 0u8 || idx2[1u64].slotIdx != 1u8) { return 4u32 }
+  if (idx2.len != 2u64 || idx2[0u64].slotIdx != 0u16 || idx2[1u64].slotIdx != 1u16) { return 4u32 }
 
   // Verify zero-copy rebased `decodeSwfMovieMetaAt` offsets match `bodyStart + origOffset`
   val origMovA = decodeSwfMovieMeta(metaA)
@@ -3356,7 +3356,7 @@ fun testBankedFrameSyncCode(): U32 {
   var d0 = Bytes.withCapacity(ncbl0); d0.append(env0.sub(offCb0, ncbl0))
   curBank = mergeChildBank(curBank, d0)
   val bSpans = indexChildBank(curBank)
-  if (bSpans.len != 2u64 || bSpans[1u64].slotIdx != 1u8 || bSpans[1u64].bodyStart == 0u64) { return 5u32 }
+  if (bSpans.len != 2u64 || bSpans[1u64].slotIdx != 1u16 || bSpans[1u64].bodyStart == 0u64) { return 5u32 }
 
   // Frame 1: advances slot 1 (`BankedChildDoc`) from frame 1 -> frame 2 inside `avm2SyncMovieClipFrameWithBody`!
   // Both `Frame2Clip.iinit` and `BankedChildDoc.frame2` are lazily decoded from `curBank` at non-zero `bodyStart`.
@@ -3693,20 +3693,22 @@ fun testGpuIdPoolTextAutoSizeAndStateCode(): U32 {
   var resources = Buf<CachedResource>()
   var cmd = Buf<U8>()
   var cmap = childResMapBuild(resources)
-  var testSlots = Buf<U8>()
+  var testSlots = Buf<U16>()
   var testCids = Buf<U16>()
-  // High-density multi-slot collision pairs (16+ slots, high charIds)
-  testSlots.push(2u8);  testCids.push(410u16)
-  testSlots.push(2u8);  testCids.push(2458u16)
-  testSlots.push(4u8);  testCids.push(100u16)
-  testSlots.push(4u8);  testCids.push(7195u16)
-  testSlots.push(5u8);  testCids.push(50u16)
-  testSlots.push(13u8); testCids.push(50u16)
-  testSlots.push(6u8);  testCids.push(34u16)
-  testSlots.push(14u8); testCids.push(34u16)
-  testSlots.push(0u8);  testCids.push(1u16)
-  testSlots.push(15u8); testCids.push(65000u16)
-  testSlots.push(22u8); testCids.push(34u16)
+  // High-density multi-slot collision pairs (16+ slots, high charIds, and >255 slots!)
+  testSlots.push(2u16);   testCids.push(410u16)
+  testSlots.push(2u16);   testCids.push(2458u16)
+  testSlots.push(4u16);   testCids.push(100u16)
+  testSlots.push(4u16);   testCids.push(7195u16)
+  testSlots.push(5u16);   testCids.push(50u16)
+  testSlots.push(13u16);  testCids.push(50u16)
+  testSlots.push(6u16);   testCids.push(34u16)
+  testSlots.push(14u16);  testCids.push(34u16)
+  testSlots.push(0u16);   testCids.push(1u16)
+  testSlots.push(15u16);  testCids.push(65000u16)
+  testSlots.push(22u16);  testCids.push(34u16)
+  testSlots.push(260u16); testCids.push(34u16)
+  testSlots.push(900u16); testCids.push(2458u16)
 
   var assignedIds = Buf<U16>()
   for (i in 0u64 until testSlots.len) {
@@ -5355,7 +5357,7 @@ fun testTimelineMasksKeyboardAndJpegCode(): U32 {
   var cmd4 = Buf<U8>()
   var cb4 = 0u8; var fp4 = 0u32; var an4 = 0u32; var dc4 = 0u32; var vt4 = 0u32; var vc4 = 0u32
   renderChildSwfDrawWithBody(
-    deepB.movie, deepB.body, 0u8, 0u16, 1u32, 0u16, 65535u16, Buf<String>(),
+    deepB.movie, deepB.body, 0u16, 0u16, 1u32, 0u16, 65535u16, Buf<String>(),
     affineIdentity(), cxformIdentity(), 0u8, false, -10.0f32, -10.0f32, false, 1u32,
     lru4, res4, cmap4, scache4, cmd4, cb4, fp4, an4, dc4, vt4, vc4
   )
@@ -6786,3 +6788,64 @@ fun testHitboxTransformAndDrawCacheCode(): U32 {
 
 fun testHitboxTransformAndDrawCache(): Bool =
   testHitboxTransformAndDrawCacheCode() == 0u32
+
+// Regression test for >250 child SWFs (U16 slot cap up to 4096), O(1) SWF dict/symbol hashes,
+// and single-pass O(N) batch LRU eviction without per-victim vector cloning.
+fun testHighSlotAndBatchLruCode(): U32 {
+  // 1. Verify child SWF loading succeeds past the old 250-slot cap (e.g. slotIdx = 260)
+  val childRaw = buildDemo5ChildSwf()
+  var vm = avm2VmNew()
+  vm = vm.copy(heap = vm.heap.share(), nextChildSlotIdx = 260u16)
+  val ldrCls = avm2FindClassByNativeId(vm, NCLS_LOADER).truncU32()
+  val ldr = avm2AllocInstanceRaw(vm, ldrCls)
+  val _a = avm2DisplayAddChildAt(vm, vm.stageObj, ldr, 0i32)
+  if (!avm2LoadChildSwfBytes(vm, Bytes(), ldr, "highslot.swf", childRaw, AVM2_MAX_CALL_DEPTH)) { return 1u32 }
+  if (vm.nextChildSlotIdx != 261u16) { return 2u32 }
+  if (vm.childSwfLoads.len != 1u64 || vm.childSwfLoads[0u64].slotIdx != 260u16) { return 3u32 }
+  // Duplicate body must reuse slot 260 via O(1) body hash match!
+  val ldr2 = avm2AllocInstanceRaw(vm, ldrCls)
+  if (!avm2LoadChildSwfBytes(vm, Bytes(), ldr2, "highslot_dup.swf", childRaw, AVM2_MAX_CALL_DEPTH)) { return 4u32 }
+  if (vm.nextChildSlotIdx != 261u16) { return 5u32 }
+
+  // 2. Verify CFCB v2 child-bank round-trip for U16 slotIdx > 255
+  val ld = vm.childSwfLoads[0u64].share()
+  var slots = Buf<ChildSwfSlot>()
+  slots.push(ChildSwfSlot(ld.slotIdx, ld.url.share(), Bytes(), ld.metaBytes.share(), ld.body.share()))
+  val bank = mergeChildBank(Bytes(), encodeChildBankSlice(slots, 0u64, false))
+  val spans = indexChildBank(bank)
+  if (spans.len != 1u64 || spans[0u64].slotIdx != 260u16) { return 6u32 }
+
+  // 3. Verify childSourceKey(260..4095) never collides with DYN_SRC_* namespaces (bit 31 = 1)
+  val ck260 = childSourceKey(260u16, 42u16)
+  val ck4095 = childSourceKey(4095u16, 65535u16)
+  if ((ck260 & 0x80000000u32) != 0u32 || (ck4095 & 0x80000000u32) != 0u32) { return 7u32 }
+  if (ck260 == ck4095 || ck260 == dynSourceKey(DYN_SRC_GFX, 42u32)) { return 8u32 }
+
+  // 4. Verify O(1) batch LRU eviction reclaims stale entries down to budget & keeps active frame entries sorted
+  var lru = lruBudgetNew(1000u64)
+  var res = Buf<CachedResource>()
+  var cmd = Buf<U8>()
+  for (i in 0u32 until 10u32) {
+    admitResource(1u32 + (i % 3u32), lru, res, CachedResource(
+      RES_KIND_SHAPE, (100u32 + i).truncU16(), 0u16, 100u32, 1u32 + (i % 3u32), 2u32, 0u32,
+      0.0f32, 0.0f32, 10.0f32, 10.0f32, 0u32
+    ), cmd)
+  }
+  if (res.len != 10u64 || lru.usedBytes != 1000u64) { return 9u32 }
+  // Frame 10 adds a 300-byte shape -> must evict stale entries from frames 1..3 down to <= 850 bytes!
+  admitResource(10u32, lru, res, CachedResource(
+    RES_KIND_SHAPE, 500u16, 0u16, 300u32, 10u32, 4u32, 0u32,
+    0.0f32, 0.0f32, 10.0f32, 10.0f32, 0u32
+  ), cmd)
+  if (lru.usedBytes > 1000u64 || lru.evictions < 3u32) { return 10u32 }
+  if (findResourceIdx(res, RES_KIND_SHAPE, 500u16) >= res.len) { return 11u32 }
+  for (i in 1u64 until res.len) {
+    if (resSortKey(res[i - 1u64].kind, res[i - 1u64].charId) >= resSortKey(res[i].kind, res[i].charId)) {
+      return 12u32
+    }
+  }
+  0u32
+}
+
+fun testHighSlotAndBatchLru(): Bool =
+  testHighSlotAndBatchLruCode() == 0u32

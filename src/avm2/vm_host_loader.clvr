@@ -59,13 +59,31 @@ fun avm2BodySliceEquals(
   true
 }
 
+fun avm2HashBodyFast(b: &Bytes): U64 {
+  val n = b.len
+  var h = 14695981039346656037u64 ^ n
+  if (n == 0u64) { return h }
+  val step = if (n > 256u64) { n >> 6u64 } else { 1u64 }
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    h = (h ^ b[i].toU64()) *% 1099511628211u64
+    i = i + step
+  }
+  h = (h ^ b[n - 1u64].toU64()) *% 1099511628211u64
+  if (h == 0u64) { 1u64 } else { h }
+}
+
 fun avm2FindDuplicateChildSlot(
-  vm: &Avm2Vm,
+  vm: &mut Avm2Vm,
   parentSwfBody: &Bytes,
-  candBody: &Bytes
+  candBody: &Bytes,
+  candHash: U64
 ): I32 {
   val nSlots = vm.nextChildSlotIdx.toU64()
   for (s in 0u64 until nSlots) {
+    if (s < vm.childBodyHashes.len && vm.childBodyHashes[s] != 0u64 && vm.childBodyHashes[s] != candHash) {
+      continue
+    }
     if (s < vm.childBodies.len && vm.childBodies[s].len == candBody.len && candBody.len > 0u64) {
       if (avm2BodySliceEquals(vm.childBodies[s], 0u64, candBody.len, candBody)) {
         return s.truncI32()
@@ -240,18 +258,27 @@ fun avm2LoadChildSwfBytes(
     }
   }
 
-  val dupSlot = avm2FindDuplicateChildSlot(vm, parentSwfBody, bundle.body)
+  val candHash = avm2HashBodyFast(bundle.body)
+  val dupSlot = avm2FindDuplicateChildSlot(vm, parentSwfBody, bundle.body, candHash)
   val reusedSlot = dupSlot >= 0i32
-  val slotIdx = if (reusedSlot) { dupSlot.truncU32().truncU8() } else { vm.nextChildSlotIdx }
-  if (!reusedSlot && slotIdx >= 250u8) {
+  val slotIdx = if (reusedSlot) { dupSlot.truncU32().truncU16() } else { vm.nextChildSlotIdx }
+  if (!reusedSlot && slotIdx >= 4096u16) {
     if (vmDiagEnabled(vm.heap)) {
       var sb = stringBuilder()
-      sb.add("avm2LoadChildSwfBytes rejected (slotIdx>=250): slotIdx=")
+      sb.add("avm2LoadChildSwfBytes rejected (slotIdx>=4096): slotIdx=")
       sb.addU64(slotIdx.toU64())
       sb.add(" url=")
       sb.add(url)
       val msg = sb.build()
       vmDiagWarn(vm.heap, "IO", msg)
+    }
+    if (liObj != NO_OBJ) {
+      val evCls = avm2FindClassByNativeId(vm, NCLS_IO_ERROR_EVENT).truncU32()
+      val evObj = avm2AllocInstanceRaw(vm, evCls)
+      avm2SetPropStrVal(vm, evObj, "type", "ioError")
+      avm2SetPropStrVal(vm, evObj, "text", "Child SWF slot limit exceeded")
+      val _d = avm2DispatchEvent(vm, parentSwfBody, liObj, valObj(evObj), depth - 1u32)
+      avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.slotLimit")
     }
     return false
   }
@@ -261,13 +288,19 @@ fun avm2LoadChildSwfBytes(
     vm.parentBodyBuf.push(pCopy)
   }
   if (!reusedSlot) {
-    vm = vm.copy(heap = vm.heap.share(), nextChildSlotIdx = slotIdx + 1u8)
+    vm = vm.copy(heap = vm.heap.share(), nextChildSlotIdx = slotIdx + 1u16)
   }
   while (vm.childBodies.len <= slotIdx.toU64()) decreases (slotIdx.toU64() + 1u64 - vm.childBodies.len) {
     vm.childBodies.push(Bytes())
   }
+  while (vm.childBodyHashes.len <= slotIdx.toU64()) decreases (slotIdx.toU64() + 1u64 - vm.childBodyHashes.len) {
+    vm.childBodyHashes.push(0u64)
+  }
   if (vm.childBodies[slotIdx.toU64()].len == 0u64) {
     vm.childBodies[slotIdx.toU64()] = bundle.body.share()
+  }
+  if (vm.childBodyHashes[slotIdx.toU64()] == 0u64) {
+    vm.childBodyHashes[slotIdx.toU64()] = candHash
   }
 
   if (!reusedSlot) {

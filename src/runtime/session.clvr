@@ -46,6 +46,7 @@ data CfLiveSession(
   val avm2LastRootFrame: U32,
   val avm2Flags: U8,
   val childMovies: Buf<DecodedChildMovieCacheEntry>,
+  val childMovieBySlot: Buf<I32>,
   val childResMap: ChildResMap,
   val spriteFrameCache: ChildSpriteFrameCache
 )
@@ -78,6 +79,7 @@ private fun makeInvalidSession(err: String): CfLiveSession {
     Buf<Avm1Vm>(), 0u64, 0u64, 0u32, 0u32,
     Buf<Avm2Vm>(), 0u64, 0u64, 0u32, 0u32, 0u8,
     Buf<DecodedChildMovieCacheEntry>(),
+    Buf<I32>(),
     childResMapBuild(Buf<CachedResource>()),
     spriteFrameCacheNew()
   )
@@ -106,6 +108,7 @@ fun cfSessionAllocBuf(rawSwf: &Bytes): Buf<CfLiveSession> {
         Buf<Avm1Vm>(), 0u64, 0u64, 0u32, 0u32,
         Buf<Avm2Vm>(), 0u64, 0u64, 0u32, 0u32, 0u8,
         Buf<DecodedChildMovieCacheEntry>(),
+        Buf<I32>(),
         childResMapBuild(Buf<CachedResource>()),
         spriteFrameCacheNew()
       ))
@@ -363,6 +366,7 @@ private fun cfSessionStepAvm2(
   pendingIoReqs: &Buf<PendingIoReq>,
   childSwfs: &mut Buf<ChildSwfSlot>,
   childMovies: &mut Buf<DecodedChildMovieCacheEntry>,
+  childMovieBySlot: &mut Buf<I32>,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
   childMap: &mut ChildResMap,
@@ -473,16 +477,19 @@ private fun cfSessionStepAvm2(
     pushChildSwfSlotCapped(vm.heap, childSwfs, 0u64, ChildSwfSlot(ld.slotIdx, ld.url.share(), Bytes(), ld.metaBytes.share(), ld.body.share()))
     val cMovieOpt = decodeSwfMovieMeta(ld.metaBytes)
     if (cMovieOpt != null) {
+      val su64 = ld.slotIdx.toU64()
       var replaced = false
-      for (ci in 0u64 until childMovies.len) {
-        if (childMovies[ci].slotIdx == ld.slotIdx) {
-          childMovies[ci] = DecodedChildMovieCacheEntry(ld.slotIdx, false, cMovieOpt.share(), ld.body.share())
+      if (su64 < childMovieBySlot.len) {
+        val m = childMovieBySlot[su64]
+        if (m >= 0i32 && m.truncU32().toU64() < childMovies.len) {
+          childMovies[m.truncU32().toU64()] = DecodedChildMovieCacheEntry(ld.slotIdx, false, cMovieOpt.share(), ld.body.share())
           replaced = true
-          break
         }
       }
       if (!replaced) {
+        val newIdx = childMovies.len.truncI32()
         childMovies.push(DecodedChildMovieCacheEntry(ld.slotIdx, false, cMovieOpt.share(), ld.body.share()))
+        childMovieSlotSet(childMovieBySlot, ld.slotIdx, newIdx)
       }
     }
   }
@@ -633,6 +640,7 @@ fun cfSessionStepBuf(
   var expiredIoReqIds = st0.expiredIoReqIds.share()
 
   var childMovies = sess.childMovies.share()
+  var childMovieBySlot = sess.childMovieBySlot.share()
   var childResMap = sess.childResMap.share()
   var spriteFrameCache = sess.spriteFrameCache.share()
 
@@ -693,6 +701,7 @@ fun cfSessionStepBuf(
     lastSoundFrame = 0xFFFFFFFFu32
     childSwfs = Buf<ChildSwfSlot>()
     childMovies = Buf<DecodedChildMovieCacheEntry>()
+    childMovieBySlot = Buf<I32>()
     spriteFrameCache = spriteFrameCacheNew()
     streamLastFrame = 0xFFFFFFFFu32
     focusedEditCharId = 0u16
@@ -838,7 +847,7 @@ fun cfSessionStepBuf(
       nextTick, vmFrameTicks, frameDurMs,
       mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
       keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, ioResps, pendingIoReqs,
-      childSwfs, childMovies, lruBudget, resources, childResMap, sprites, cmd, diagFlags
+      childSwfs, childMovies, childMovieBySlot, lruBudget, resources, childResMap, sprites, cmd, diagFlags
     )
   } else if (vmMode == VM_MODE_AVM1) {
     cfSessionStepAvm1(
@@ -892,8 +901,8 @@ fun cfSessionStepBuf(
     cmd, curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
   )
 
-  // Bound persistent `spriteFrameCache` so long sessions stay memory-flat!
-  if (spriteFrameCache.keys.len >= 4096u64) {
+  // Bound persistent `spriteFrameCache` so long sessions stay memory-flat without thrashing 20-player scenes!
+  if (spriteFrameCache.keys.len >= 32768u64) {
     spriteFrameCache = spriteFrameCacheNew()
   }
 
@@ -965,7 +974,7 @@ fun cfSessionStepBuf(
       if (hasFilt) {
         var innerBlend = 0u8
         renderChildSwfDraw(
-          childSwfs, emptyBankBytes, emptyBankSpans, false, childMovies,
+          childSwfs, emptyBankBytes, emptyBankSpans, false, childMovies, childMovieBySlot,
           dd.childSlotIdx, dd.charId, dd.curFrame, dd.minDepth, dd.maxDepth, dd.skipNames, dd.worldMat, dd.worldCx,
           dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
           innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
@@ -973,7 +982,7 @@ fun cfSessionStepBuf(
         if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
       } else {
         renderChildSwfDraw(
-          childSwfs, emptyBankBytes, emptyBankSpans, false, childMovies,
+          childSwfs, emptyBankBytes, emptyBankSpans, false, childMovies, childMovieBySlot,
           dd.childSlotIdx, dd.charId, dd.curFrame, dd.minDepth, dd.maxDepth, dd.skipNames, dd.worldMat, dd.worldCx,
           dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
           curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
@@ -1108,7 +1117,7 @@ fun cfSessionStepBuf(
     avm1Spans, swfSyms, nextState,
     avm1VmBuf, avm1WmObjCnt, avm1WmClosCnt, avm1TotalOps, avm1LastRootFrame,
     avm2VmBuf, avm2WmObjCnt, avm2WmClosCnt, avm2TotalOps, avm2LastRootFrame, avm2Flags,
-    childMovies, childResMap, spriteFrameCache
+    childMovies, childMovieBySlot, childResMap, spriteFrameCache
   ))
 
   // Pack standard `CFFR` v3 28-byte envelope with `nextStateLen = 0`!

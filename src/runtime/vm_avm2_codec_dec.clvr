@@ -368,13 +368,13 @@ fun decodeAvm2VmDeltaFromBody(
   if (s3dActive) { s3dBufOut.push(s3dCtx) }
 
   var nextIoReqId = 1u32
-  var nextChildSlot = 0u8
+  var nextChildSlot = 0u16
   var focusObj = NO_OBJ
   var scenes = Buf<SwfSceneDef>()
   var rootLabels = Buf<SwfFrameLabel>()
-  if (cur.pos + 9u64 <= src.len) {
+  if (cur.pos + 10u64 <= src.len) {
     nextIoReqId = curReadU32(src, cur)
-    nextChildSlot = curReadU8(src, cur)
+    nextChildSlot = curReadU16(src, cur)
     focusObj = curReadU32(src, cur)
     if (cur.pos + 2u64 <= src.len) {
       val scCnt = curReadU16(src, cur).toU64()
@@ -401,6 +401,19 @@ fun decodeAvm2VmDeltaFromBody(
     if (u.utf8.len > 0u64) { persistedSwfUrl = u }
   }
 
+  var pendingF0 = Buf<U32>()
+  val pfDecKey = vmFindStr(hp, "__cf_pending_f0")
+  if (pfDecKey != NO_STR) {
+    for (di in 0u64 until displays.len) {
+      if (displays[di].alive && vmObjValid(hp, displays[di].objId)) {
+        val pv = vmGetPropOwn(hp, displays[di].objId, pfDecKey, false)
+        if (valTag(pv) == VAL_TAG_BOOL && valPayloadU32(pv) != 0u32) {
+          pendingF0.push(displays[di].objId)
+        }
+      }
+    }
+  }
+
   vm = vm.copy(
     heap = hp,
     scriptsRun = scriptsRun,
@@ -421,7 +434,8 @@ fun decodeAvm2VmDeltaFromBody(
     focusObj = focusObj,
     scenes = scenes,
     rootLabels = rootLabels,
-    swfUrl = persistedSwfUrl
+    swfUrl = persistedSwfUrl,
+    pendingF0Objs = pendingF0
   )
 }
 
