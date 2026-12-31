@@ -9,14 +9,17 @@
 param(
   [switch]$SkipProofs,
   [switch]$SkipDesktop,
-  [switch]$SkipWasm
+  [switch]$SkipWasm,
+  [switch]$UsePrebuiltC
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $env:CLEVER_CACHE) { $env:CLEVER_CACHE = "F:\.clever" }
+if (-not $env:CLEVER_CACHE) {
+  $env:CLEVER_CACHE = if (Test-Path "F:\.clever") { "F:\.clever" } else { Join-Path $env:USERPROFILE ".clever" }
+}
 
 New-Item -ItemType Directory -Force (Join-Path $Root "build") | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $Root "dist") | Out-Null
@@ -24,20 +27,22 @@ New-Item -ItemType Directory -Force (Join-Path $Root "screenshots") | Out-Null
 
 Push-Location $Root
 try {
-  Write-Host "[1/4] Type-checking CleverFlash core & formal laws..." -ForegroundColor Cyan
-  clever check src\clever_flash.clvr
-  if ($LASTEXITCODE -ne 0) { throw "clever check clever_flash.clvr failed" }
-  clever check src\proofs\laws.clvr
-  if ($LASTEXITCODE -ne 0) { throw "clever check proofs/laws.clvr failed" }
+  if (-not $UsePrebuiltC) {
+    Write-Host "[1/4] Type-checking CleverFlash core & formal laws..." -ForegroundColor Cyan
+    clever check src\clever_flash.clvr
+    if ($LASTEXITCODE -ne 0) { throw "clever check clever_flash.clvr failed" }
+    clever check src\proofs\laws.clvr
+    if ($LASTEXITCODE -ne 0) { throw "clever check proofs/laws.clvr failed" }
 
-  if (-not $SkipProofs) {
-    Write-Host "[2/4] Proving, verifying & property-testing 142 BV formal safety laws..." -ForegroundColor Cyan
-    clever prove src\proofs\laws.clvr -o build\clever_flash.proofs.json
-    if ($LASTEXITCODE -ne 0) { throw "clever prove failed" }
-    clever prove src\proofs\laws.clvr --verify build\clever_flash.proofs.json
-    if ($LASTEXITCODE -ne 0) { throw "clever prove --verify failed" }
-    clever test src\proofs\laws.clvr --n 200
-    if ($LASTEXITCODE -ne 0) { throw "clever test failed" }
+    if (-not $SkipProofs) {
+      Write-Host "[2/4] Proving, verifying & property-testing 142 BV formal safety laws..." -ForegroundColor Cyan
+      clever prove src\proofs\laws.clvr -o build\clever_flash.proofs.json
+      if ($LASTEXITCODE -ne 0) { throw "clever prove failed" }
+      clever prove src\proofs\laws.clvr --verify build\clever_flash.proofs.json
+      if ($LASTEXITCODE -ne 0) { throw "clever prove --verify failed" }
+      clever test src\proofs\laws.clvr --n 200
+      if ($LASTEXITCODE -ne 0) { throw "clever test failed" }
+    }
   }
 
   function Append-SessionShim {
@@ -86,9 +91,13 @@ try {
 
   if (-not $SkipDesktop) {
     Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/CleverFlash.exe..." -ForegroundColor Cyan
-    clever c src\clever_flash.clvr -o build\clever_flash.c
-    if ($LASTEXITCODE -ne 0) { throw "clever c failed" }
-    Append-SessionShim -CPath (Join-Path $Root "build\clever_flash.c") -IsWasm $false
+    if (-not $UsePrebuiltC) {
+      clever c src\clever_flash.clvr -o build\clever_flash.c
+      if ($LASTEXITCODE -ne 0) { throw "clever c failed" }
+      Append-SessionShim -CPath (Join-Path $Root "build\clever_flash.c") -IsWasm $false
+    } elseif (-not (Test-Path build\clever_flash.c)) {
+      throw "UsePrebuiltC set but build\clever_flash.c does not exist"
+    }
 
     clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_d3d11.c -o build\cf_d3d11.o
     if ($LASTEXITCODE -ne 0) { throw "clang cf_d3d11.c failed" }
@@ -114,7 +123,7 @@ try {
 
     $linkInputs = @("build\cf_main.o", "build\cf_d3d11.o", "build\cf_io.o", "build\clever_flash.o")
     if ($resInput) { $linkInputs += $resInput }
-    clang -O3 -mwindows -Xlinker /STACK:16777216 @linkInputs `
+    clang -O3 -mwindows "-Wl,--stack,16777216" @linkInputs `
       -ld3d11 -ldxgi -luser32 -lgdi32 -lcomdlg32 -lshell32 -lpsapi -lole32 -lwindowscodecs -lwinmm -lwinhttp -lws2_32 -lm `
       -o dist\CleverFlash.exe
     if ($LASTEXITCODE -ne 0) { throw "link CleverFlash.exe failed" }
