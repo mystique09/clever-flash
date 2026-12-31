@@ -2449,7 +2449,7 @@ async function boot() {
   requestAnimationFrame(tick);
 }
 
-if (typeof document !== "undefined" && document.getElementById("stage")) {
+if (typeof document !== "undefined" && document.getElementById("stage") && !globalThis.__CLEVERFLASH_EXTENSION_PLAYER__) {
   boot().catch((err) => {
     const statusEl = document.getElementById("status");
     if (statusEl) statusEl.textContent = `Error: ${err.message}`;
