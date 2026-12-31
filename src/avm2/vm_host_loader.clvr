@@ -79,6 +79,112 @@ fun avm2FindDuplicateChildSlot(
   -1i32
 }
 
+fun avm2LoadImageBytes(
+  vm: &mut Avm2Vm,
+  parentSwfBody: &Bytes,
+  loaderObj: U32,
+  liObj: U32,
+  url: &String,
+  rawBytes: &Bytes,
+  isPng: Bool,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32) { return false }
+  var imgCopy = Bytes.withCapacity(rawBytes.len)
+  imgCopy.append(rawBytes)
+  val dec = decodeSwfBitmapToRgba(DecodedSwfBitmap(0u16, true, BMP_KIND_JPEG, 0u32, 0u32, imgCopy, Bytes()))
+  if (!dec.valid || dec.kind != BMP_KIND_RGBA8 || dec.width == 0u32 || dec.height == 0u32 ||
+      dec.width > VM_MAX_BITMAP_DIM || dec.height > VM_MAX_BITMAP_DIM) {
+    if (vmDiagEnabled(vm.heap)) {
+      var sb = stringBuilder()
+      sb.add("avm2LoadImageBytes decode failed: url=")
+      sb.add(url)
+      sb.add(" bytes=")
+      sb.addU64(rawBytes.len)
+      val msg = sb.build()
+      vmDiagWarn(vm.heap, "IO", msg)
+    }
+    if (liObj != NO_OBJ) {
+      val evCls = avm2FindClassByNativeId(vm, NCLS_IO_ERROR_EVENT).truncU32()
+      val evObj = avm2AllocInstanceRaw(vm, evCls)
+      avm2SetPropStrVal(vm, evObj, "type", "ioError")
+      avm2SetPropStrVal(vm, evObj, "text", "Unsupported image format")
+      val _d = avm2DispatchEvent(vm, parentSwfBody, liObj, valObj(evObj), depth - 1u32)
+      avm2ClearAndLogException(vm, "avm2LoadImageBytes.ioError")
+    }
+    return false
+  }
+  val needBytes = dec.width.toU64() * dec.height.toU64() * 4u64
+  if (dec.pixels.len < needBytes || needBytes > 16777216u64) { return false }
+  val bid = vmAllocBitmapData(vm.heap, 1u32, 1u32, true, 0u32)
+  val bu = bid.toU64()
+  if (bu < vm.heap.bitmapDatas.len) {
+    val px = if (dec.pixels.len == needBytes) {
+      dec.pixels.share()
+    } else {
+      var sub = Buf<U8>.withCapacity(needBytes)
+      sub.append(dec.pixels.sub(0u64, needBytes))
+      sub
+    }
+    val upd = vm.heap.bitmapDatas[bu].share().copy(
+      width = dec.width, height = dec.height, transparent = isPng, pixels = px, dirty = true
+    )
+    vm.heap.bitmapDatas[bu] = upd
+  }
+  val bdCls = avm2FindClassByNativeId(vm, NCLS_BITMAP_DATA).truncU32()
+  val bdObj = avm2AllocInstanceRaw(vm, bdCls)
+  val oldBdH = vmObjNativeHandle(vm.heap, bdObj)
+  if (oldBdH != NO_HANDLE) { vmBmpDispose(vm.heap, oldBdH) }
+  vmObjSetNativeHandle(vm.heap, bdObj, bid)
+
+  val bmpCls = avm2FindClassByNativeId(vm, NCLS_BITMAP).truncU32()
+  val bmpObj = avm2AllocInstanceRaw(vm, bmpCls)
+  vmSetPropStr(vm.heap, bmpObj, "bitmapData", valObj(bdObj), false)
+  var bdi = avm2GetObjDisplayIdx(vm, bmpObj)
+  if (bdi < 0i32) {
+    bdi = avm2AllocDisplayMirror(vm, bmpObj, bmpCls).truncI32()
+  }
+  if (bdi >= 0i32 && bdi.truncU32().toU64() < vm.displays.len) {
+    val bdu = bdi.truncU32().toU64()
+    val upd = vm.displays[bdu].share().copy(
+      bitmapDataId = bid, width = dec.width.toF32(), height = dec.height.toF32(), dirty = true
+    )
+    vm.displays[bdu] = upd
+  }
+  val effLoaderUrl = avm2EffectiveSwfUrl(vm)
+  val effUrl = if (url.utf8.len > 0u64 && !avm2StrEqLit(url, b"bytes://child")) {
+    url.share()
+  } else {
+    effLoaderUrl.share()
+  }
+  if (liObj != NO_OBJ) {
+    avm2SetPropStrVal(vm, liObj, "url", effUrl)
+    avm2SetPropStrVal(vm, liObj, "loaderURL", effLoaderUrl)
+    vmSetPropStr(vm.heap, liObj, "content", valObj(bmpObj), false)
+    vmSetPropStr(vm.heap, liObj, "loader", valObj(loaderObj), false)
+    vmSetPropStr(vm.heap, liObj, "width", valInt32(dec.width.truncI32()), false)
+    vmSetPropStr(vm.heap, liObj, "height", valInt32(dec.height.truncI32()), false)
+    vmSetPropStr(vm.heap, liObj, "bytesLoaded", avm2ValUint(rawBytes.len.truncU32()), false)
+    vmSetPropStr(vm.heap, liObj, "bytesTotal", avm2ValUint(rawBytes.len.truncU32()), false)
+    vmSetPropStr(vm.heap, bmpObj, "__loaderInfo", valObj(liObj), false)
+  }
+  val _ac = avm2DisplayAddChildAt(vm, loaderObj, bmpObj, 0i32)
+  vmSetPropStr(vm.heap, loaderObj, "content", valObj(bmpObj), false)
+  avm2EmitBubblingEvent(vm, parentSwfBody, bmpObj, "added", depth - 1u32)
+  avm2ClearAndLogException(vm, "avm2LoadImageBytes.added")
+  if (avm2DisplayIsOnStage(vm, loaderObj)) {
+    avm2EmitAddedToStageRec(vm, parentSwfBody, bmpObj, depth - 1u32)
+    avm2ClearAndLogException(vm, "avm2LoadImageBytes.addedToStage")
+  }
+  if (liObj != NO_OBJ) {
+    avm2EmitSimpleEvent(vm, parentSwfBody, liObj, "init", depth - 1u32)
+    avm2ClearAndLogException(vm, "avm2LoadImageBytes.init")
+    avm2EmitSimpleEvent(vm, parentSwfBody, liObj, "complete", depth - 1u32)
+    avm2ClearAndLogException(vm, "avm2LoadImageBytes.complete")
+  }
+  true
+}
+
 fun avm2LoadChildSwfBytes(
   vm: &mut Avm2Vm,
   parentSwfBody: &Bytes,
@@ -99,6 +205,13 @@ fun avm2LoadChildSwfBytes(
   }
   val liVal = vmGetPropByName(vm.heap, loaderObj, "contentLoaderInfo", false)
   val liObj = if (valTag(liVal) == VAL_TAG_OBJ) { valPayloadU32(liVal) } else { NO_OBJ }
+
+  val isPng = rawBytes.len >= 8u64 && rawBytes[0u64] == 0x89u8 && rawBytes[1u64] == 0x50u8 &&
+              rawBytes[2u64] == 0x4Eu8 && rawBytes[3u64] == 0x47u8
+  val isJpeg = rawBytes.len >= 4u64 && rawBytes[0u64] == 0xFFu8 && rawBytes[1u64] == 0xD8u8
+  if (isPng || isJpeg) {
+    return avm2LoadImageBytes(vm, parentSwfBody, loaderObj, liObj, url, rawBytes, isPng, depth - 1u32)
+  }
 
   val parsed = parseSwfMovie(rawBytes)
   val bundle = when (parsed) {
@@ -336,10 +449,12 @@ fun avm2LoadChildSwfBytes(
     }
     avm2EmitBubblingEvent(vm, parentSwfBody, contentObj, "added", depth - 1u32)
     avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.added")
-    if (avm2DisplayIsOnStage(vm, loaderObj)) {
+    val loaderOnStage = avm2DisplayIsOnStage(vm, loaderObj)
+    if (loaderOnStage) {
       avm2EmitAddedToStageRec(vm, parentSwfBody, contentObj, depth - 1u32)
       avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.addedToStage")
     }
+    avm2EmitFrameConstructedRec(vm, parentSwfBody, contentObj, depth - 1u32)
     if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
       if (vm.displays[cdi.truncU32().toU64()].curFrame == 1u32) {
         val scripts = vm.displays[cdi.truncU32().toU64()].frameScripts.share()
@@ -348,6 +463,9 @@ fun avm2LoadChildSwfBytes(
             val _fr = avm2CallValue(vm, parentSwfBody, scripts[fi].callbackVal, valObj(contentObj), Buf<U64>(), depth - 1u32)
             avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.frame0Script")
           }
+        }
+        if (loaderOnStage) {
+          avm2FlushPendingFrame0Rec(vm, parentSwfBody, contentObj, depth - 1u32)
         }
       }
       val cdiAfter = avm2GetObjDisplayIdx(vm, contentObj)
@@ -362,9 +480,14 @@ fun avm2LoadChildSwfBytes(
     avm2PrebindRootTimelineFrame0(vm, parentSwfBody, bundle.body, bundle.movie, contentObj, slotIdx.toI32(), depth - 1u32)
     avm2EmitBubblingEvent(vm, parentSwfBody, contentObj, "added", depth - 1u32)
     avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.added")
-    if (avm2DisplayIsOnStage(vm, loaderObj)) {
+    val loaderOnStage2 = avm2DisplayIsOnStage(vm, loaderObj)
+    if (loaderOnStage2) {
       avm2EmitAddedToStageRec(vm, parentSwfBody, contentObj, depth - 1u32)
       avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.addedToStage")
+    }
+    avm2EmitFrameConstructedRec(vm, parentSwfBody, contentObj, depth - 1u32)
+    if (loaderOnStage2) {
+      avm2FlushPendingFrame0Rec(vm, parentSwfBody, contentObj, depth - 1u32)
     }
   }
 

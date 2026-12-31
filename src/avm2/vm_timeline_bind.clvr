@@ -865,8 +865,8 @@ fun avm2PrebindTimelineOpsFrame0(
                   val _r = avm2ExecMethod(vm, swfBody, cDef.abcIdx, iinit, valObj(childObj), Buf<U64>(), cDef.capturedScopes, chosenCls, depth - 1u32)
                   if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
                 }
-                // Run frame 0 scripts if child's iinit registered addFrameScript(0, ...) and stayed on frame 1
-                // (deferring until stage attachment if this subtree is currently detached from stage).
+                // Defer child frame-0 scripts until AFTER `parentObj`'s `iinit` AND
+                // `Event.FRAME_CONSTRUCTED` (`__setProp_handler`) have populated component properties!
                 val cdi2 = avm2GetObjDisplayIdx(vm, childObj)
                 if (cdi2 >= 0i32 && cdi2.truncU32().toU64() < vm.displays.len &&
                     vm.displays[cdi2.truncU32().toU64()].curFrame == 1u32 && vm.budgetBuf[0u64] > 0u64) {
@@ -879,17 +879,8 @@ fun avm2PrebindTimelineOpsFrame0(
                     }
                   }
                   if (hasF0) {
-                    if (!avm2DisplayIsOnStage(vm, childObj)) {
-                      val pfKey = vmIntern(vm.heap, "__cf_pending_f0")
-                      vmSetPropForce(vm.heap, childObj, pfKey, valBool(true), PROP_DONT_ENUM, false)
-                    } else {
-                      for (fi in 0u64 until fScripts.len) {
-                        if (fScripts[fi].frame == 0u32 && valTag(fScripts[fi].callbackVal) == VAL_TAG_OBJ) {
-                          val _fr = avm2CallValue(vm, swfBody, fScripts[fi].callbackVal, valObj(childObj), Buf<U64>(), depth - 1u32)
-                          if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
-                        }
-                      }
-                    }
+                    val pfKey = vmIntern(vm.heap, "__cf_pending_f0")
+                    vmSetPropForce(vm.heap, childObj, pfKey, valBool(true), PROP_DONT_ENUM, false)
                   }
                 }
               }

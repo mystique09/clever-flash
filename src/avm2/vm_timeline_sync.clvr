@@ -99,6 +99,7 @@ fun avm2SyncMovieClipFrameWithBody(
   var boundCnt = 0u32
   val parentOnStage = avm2DisplayIsOnStage(vm, mcObjId)
   val bindPassiveLeaves = active.len <= 128u64
+  var newChildren = Buf<U32>()
   for (ai in 0u64 until active.len) {
     if (boundCnt >= 256u32 || vm.budgetBuf[0u64] == 0u64) { break }
     val e = active[ai].share()
@@ -346,33 +347,56 @@ fun avm2SyncMovieClipFrameWithBody(
               avm2EmitAddedToStageRec(vm, execBody, childObj, depth - 1u32)
               if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
             }
-            val cdi2 = avm2GetObjDisplayIdx(vm, childObj)
-            if (cdi2 >= 0i32 && cdi2.truncU32().toU64() < vm.displays.len &&
-                vm.displays[cdi2.truncU32().toU64()].curFrame == 1u32) {
-              val fScripts = vm.displays[cdi2.truncU32().toU64()].frameScripts.share()
-              var hasF0 = false
-              for (fi in 0u64 until fScripts.len) {
-                if (fScripts[fi].frame == 0u32 && valTag(fScripts[fi].callbackVal) == VAL_TAG_OBJ) {
-                  hasF0 = true
-                  break
-                }
-              }
-              if (hasF0) {
-                if (!parentOnStage) {
-                  val pfKey = vmIntern(vm.heap, "__cf_pending_f0")
-                  vmSetPropForce(vm.heap, childObj, pfKey, valBool(true), PROP_DONT_ENUM, false)
-                } else {
-                  for (fi in 0u64 until fScripts.len) {
-                    if (fScripts[fi].frame == 0u32 && valTag(fScripts[fi].callbackVal) == VAL_TAG_OBJ) {
-                      val _fr = avm2CallValue(vm, execBody, fScripts[fi].callbackVal, valObj(childObj), Buf<U64>(), depth - 1u32)
-                      if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
-                    }
-                  }
-                }
+            newChildren.push(childObj)
+          }
+          boundCnt = boundCnt + 1u32
+        }
+      }
+    }
+  }
+
+  // 2b. Flash Player frame construction contract:
+  //     All newly placed timeline children for `targetFrame1` are now constructed and bound
+  //     on `mcObjId`. Fire `Event.FRAME_CONSTRUCTED` on `mcObjId` (so Animate/Flash CS6
+  //     `__setProp_handler` populates component inspector properties like `intScale`,
+  //     `npcLinkage`, `apopLinkage`, `strQuests`!) and on newly placed children BEFORE
+  //     executing any newly placed child's `frame1` script!
+  if (depth > 4u32 && vm.budgetBuf[0u64] > 0u64) {
+    avm2EmitSimpleEvent(vm, execBody, mcObjId, "frameConstructed", depth - 1u32)
+    avm2ClearAndLogException(vm, "avm2SyncMovieClipFrame.frameConstructed")
+    for (ni in 0u64 until newChildren.len) {
+      if (vm.budgetBuf[0u64] == 0u64) { break }
+      avm2EmitFrameConstructedRec(vm, execBody, newChildren[ni], depth - 1u32)
+    }
+    for (ni in 0u64 until newChildren.len) {
+      if (vm.budgetBuf[0u64] == 0u64) { break }
+      val childObj = newChildren[ni]
+      val cdi2 = avm2GetObjDisplayIdx(vm, childObj)
+      if (cdi2 >= 0i32 && cdi2.truncU32().toU64() < vm.displays.len &&
+          vm.displays[cdi2.truncU32().toU64()].curFrame == 1u32) {
+        val fScripts = vm.displays[cdi2.truncU32().toU64()].frameScripts.share()
+        var hasF0 = false
+        for (fi in 0u64 until fScripts.len) {
+          if (fScripts[fi].frame == 0u32 && valTag(fScripts[fi].callbackVal) == VAL_TAG_OBJ) {
+            hasF0 = true
+            break
+          }
+        }
+        if (hasF0) {
+          if (!parentOnStage) {
+            val pfKey = vmIntern(vm.heap, "__cf_pending_f0")
+            vmSetPropForce(vm.heap, childObj, pfKey, valBool(true), PROP_DONT_ENUM, false)
+          } else {
+            for (fi in 0u64 until fScripts.len) {
+              if (fScripts[fi].frame == 0u32 && valTag(fScripts[fi].callbackVal) == VAL_TAG_OBJ) {
+                val _fr = avm2CallValue(vm, execBody, fScripts[fi].callbackVal, valObj(childObj), Buf<U64>(), depth - 1u32)
+                if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
               }
             }
           }
-          boundCnt = boundCnt + 1u32
+        }
+        if (parentOnStage) {
+          avm2FlushPendingFrame0Rec(vm, execBody, childObj, depth - 1u32)
         }
       }
     }
@@ -731,10 +755,11 @@ fun avm2BootSwf(
         val iinit = vm.abcs[au].instances[aci].iinit
         val _r = avm2ExecMethod(vm, swfBody, cDef.abcIdx, iinit, valObj(rootId), Buf<U64>(), cDef.capturedScopes, cIdx.truncI32(), AVM2_MAX_CALL_DEPTH)
       }
-      // Dispatch ADDED + recursive ADDED_TO_STAGE on document root & prebound subtree
+      // Dispatch ADDED + recursive ADDED_TO_STAGE, then Event.FRAME_CONSTRUCTED BEFORE frame-0 scripts!
       if (!vm.hasException) {
         avm2EmitBubblingEvent(vm, swfBody, rootId, "added", AVM2_MAX_CALL_DEPTH)
         avm2EmitAddedToStageRec(vm, swfBody, rootId, AVM2_MAX_CALL_DEPTH)
+        avm2EmitFrameConstructedRec(vm, swfBody, rootId, AVM2_MAX_CALL_DEPTH)
       }
       // Run frame 0 scripts if registered via addFrameScript ONLY if iinit / ADDED_TO_STAGE
       // did not already navigate root away from frame 1 (1-based) via gotoAndPlay / gotoAndStop!
@@ -748,6 +773,7 @@ fun avm2BootSwf(
         }
       }
       if (vm.hasException) { vm = vm.copy(heap = vm.heap.share(), hasException = false) }
+      avm2FlushPendingFrame0Rec(vm, swfBody, rootId, AVM2_MAX_CALL_DEPTH)
       // Dispatch ProgressEvent.PROGRESS + Event.INIT + Event.COMPLETE on root.loaderInfo!
       avm2EmitLoaderInfoReady(vm, swfBody, vm.loaderInfoObj, swfLenU32, AVM2_MAX_CALL_DEPTH)
       if (vmDiagVerbose(vm.heap)) {
@@ -793,6 +819,8 @@ fun avm2BootSwf(
     val _ac = avm2DisplayAddChildAt(vm, vm.stageObj, fallbackRoot, 0i32)
     avm2PrebindRootTimelineFrame0(vm, swfBody, swfBody, movie, fallbackRoot, -1i32, AVM2_MAX_CALL_DEPTH)
     avm2EmitAddedToStageRec(vm, swfBody, fallbackRoot, AVM2_MAX_CALL_DEPTH)
+    avm2EmitFrameConstructedRec(vm, swfBody, fallbackRoot, AVM2_MAX_CALL_DEPTH)
+    avm2FlushPendingFrame0Rec(vm, swfBody, fallbackRoot, AVM2_MAX_CALL_DEPTH)
     avm2EmitLoaderInfoReady(vm, swfBody, vm.loaderInfoObj, swfLenU32, AVM2_MAX_CALL_DEPTH)
   }
 
@@ -869,6 +897,7 @@ fun avm2TickFrame(vm: &mut Avm2Vm, swfBody: &Bytes, dtMs: F32) {
       val objId = vm.displays[i].objId
       val pfv = vmGetPropOwn(vm.heap, objId, pfTickKey, false)
       if (valTag(pfv) == VAL_TAG_BOOL && valPayloadU32(pfv) != 0u32 && avm2DisplayIsOnStage(vm, objId)) {
+        avm2EmitFrameConstructedRec(vm, swfBody, objId, AVM2_MAX_CALL_DEPTH)
         avm2FlushPendingFrame0Rec(vm, swfBody, objId, AVM2_MAX_CALL_DEPTH)
       }
     }
@@ -894,6 +923,10 @@ fun avm2TickFrame(vm: &mut Avm2Vm, swfBody: &Bytes, dtMs: F32) {
       }
     }
   }
+
+  // 4. Broadcast `Event.FRAME_CONSTRUCTED` (for non-advancing listeners) and `Event.EXIT_FRAME`
+  avm2BroadcastDisplayEvent(vm, swfBody, "frameConstructed", AVM2_MAX_CALL_DEPTH)
+  avm2BroadcastDisplayEvent(vm, swfBody, "exitFrame", AVM2_MAX_CALL_DEPTH)
   vm = vm.copy(heap = vm.heap.share(), stepBudget = vm.budgetBuf[0u64].truncU32(), stepsExecuted = vm.budgetBuf[1u64])
 }
 

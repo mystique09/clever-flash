@@ -71,12 +71,18 @@ fun avm2DecodeEmbeddedBitmapTag(
   body: &Bytes,
   tag: SwfBitmapTag
 ): U32 {
-  val dec = decodeSwfBitmapTag(body, tag)
+  val decRaw = decodeSwfBitmapTag(body, tag)
+  val dec = if (decRaw.valid && decRaw.kind != BMP_KIND_RGBA8) {
+    decodeSwfBitmapToRgba(decRaw)
+  } else {
+    decRaw
+  }
   if (dec.valid && dec.width > 0u32 && dec.height > 0u32) {
     val w = if (dec.width > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { dec.width }
     val h = if (dec.height > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { dec.height }
     val needBytes = w.toU64() * h.toU64() * 4u64
-    if (dec.kind == BMP_KIND_RGBA8 && dec.pixels.len >= needBytes && needBytes <= 16777216u64) {
+    if (dec.kind == BMP_KIND_RGBA8 && w == dec.width && h == dec.height &&
+        dec.pixels.len >= needBytes && needBytes <= 16777216u64) {
       val bid = vmAllocBitmapData(vm.heap, 1u32, 1u32, true, 0u32)
       val bu = bid.toU64()
       if (bu < vm.heap.bitmapDatas.len) {

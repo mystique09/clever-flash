@@ -6177,7 +6177,312 @@ fun testAqwLiveRuntimeFixesCode(): U32 {
   val hdRes = avm2CallNativeMethod(vm, Bytes(), valObj(vm.appDomainObj), "hasDefinition", hdArgs, AVM2_MAX_CALL_DEPTH)
   if (!hdRes.found || !vmToBool(vm.heap, hdRes.value)) { return 40u32 }
 
+  // --- 5. Flash CS6/Animate `Event.FRAME_CONSTRUCTED` (`__setProp_handler`) & `Event.EXIT_FRAME` ---
+  // Reproduces AQW `town-battleon-11dec26.swf`:
+  //   - `FcMapDoc` jumps to Frame 2, placing `__id5_` (`FcNpcClip`) & `__id6_` (`FcSetupClip`)
+  //   - `Event.FRAME_CONSTRUCTED` MUST fire AFTER placing children and BEFORE `FcNpcClip.frame1`
+  //     so `__id5_.npcLinkage` ("Ragnar_NPC_Full") is already populated when `FcNpcClip.frame1` runs,
+  //     and `__id6_.intScale` (1) is populated when `FcSetupClip.frame2` runs on the next tick!
+  val fcSwf = buildFrameConstructedTestSwf()
+  var fcBox = cfSessionAllocBuf(fcSwf)
+  val fcF0 = cfSessionStepBuf(fcBox, 34.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (fcF0.len < 28u64 || u32LeAt(fcF0, 0u64) != CFFR_MAGIC) { return 50u32 }
+  val fcTr0Off = 28u64 + u32LeAt(fcF0, 4u64).toU64() + u32LeAt(fcF0, 8u64).toU64() + u32LeAt(fcF0, 12u64).toU64()
+  val fcTr0Len = u32LeAt(fcF0, 16u64).toU64()
+  var fcTr0B = Bytes.withCapacity(fcTr0Len); fcTr0B.append(fcF0.sub(fcTr0Off, fcTr0Len))
+  val fcTr0 = fromUtf8Lossy(fcTr0B)
+  val fcF1 = cfSessionStepBuf(fcBox, 34.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (fcF1.len < 28u64 || u32LeAt(fcF1, 0u64) != CFFR_MAGIC) { return 51u32 }
+  val fcTr1Off = 28u64 + u32LeAt(fcF1, 4u64).toU64() + u32LeAt(fcF1, 8u64).toU64() + u32LeAt(fcF1, 12u64).toU64()
+  val fcTr1Len = u32LeAt(fcF1, 16u64).toU64()
+  var fcTr1B = Bytes.withCapacity(fcTr1Len); fcTr1B.append(fcF1.sub(fcTr1Off, fcTr1Len))
+  val fcTr1 = fromUtf8Lossy(fcTr1B)
+  var fcAllSb = stringBuilder()
+  fcAllSb.add(fcTr0); fcAllSb.add("\n"); fcAllSb.add(fcTr1)
+  val fcAll = fcAllSb.build()
+  if (strIndexOf(fcAll, "NPC:Ragnar_NPC_Full", 0i32) < 0i32) { return 52u32 }
+  if (strIndexOf(fcAll, "SCALE:1", 0i32) < 0i32) { return 53u32 }
+  if (strIndexOf(fcAll, "EXIT_OK", 0i32) < 0i32) { return 54u32 }
+
+  // --- 6. Loader raw PNG image decoding (`avm2LoadImageBytes`) ---
+  val srcBmp = vmAllocBitmapData(vm.heap, 4u32, 3u32, true, 0xFF336699u32)
+  val pngBytes = ph7EncodeRgbaPng(vm.heap, srcBmp, 0i32, 0i32, 4u32, 3u32)
+  val imgLdr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_LOADER).truncU32())
+  avm2InitNativeInstance(vm, Bytes(), imgLdr, avm2FindClassByNativeId(vm, NCLS_LOADER).truncU32(), NCLS_LOADER, Buf<U64>())
+  if (!avm2LoadChildSwfBytes(vm, Bytes(), imgLdr, "https://game.aq.com/banner.png", pngBytes, AVM2_MAX_CALL_DEPTH)) { return 60u32 }
+  val imgContent = vmGetPropByName(vm.heap, imgLdr, "content", false)
+  if (valTag(imgContent) != VAL_TAG_OBJ) { return 61u32 }
+  val imgDi = avm2GetObjDisplayIdx(vm, valPayloadU32(imgContent))
+  if (imgDi < 0i32 || vm.displays[imgDi.truncU32().toU64()].bitmapDataId == NO_HANDLE) { return 62u32 }
+  val imgBid = vm.displays[imgDi.truncU32().toU64()].bitmapDataId
+  if (vmBmpWidth(vm.heap, imgBid) != 4u32 || vmBmpHeight(vm.heap, imgBid) != 3u32) { return 63u32 }
+  if (vmBmpGetPixel32(vm.heap, imgBid, 1i32, 1i32) != 0xFF336699u32) { return 64u32 }
+
   0u32
+}
+
+private fun buildFrameConstructedTestSwf(): Bytes {
+  var strs = Buf<String>()
+  val sEmpty        = d4AddStr(strs, "")
+  val sFlashDisplay = d4AddStr(strs, "flash.display")
+  val sFlashEvents  = d4AddStr(strs, "flash.events")
+  val sMovieClip    = d4AddStr(strs, "MovieClip")
+  val sEvent        = d4AddStr(strs, "Event")
+  val sDoc          = d4AddStr(strs, "FcMapDoc")
+  val sSetup        = d4AddStr(strs, "FcSetupClip")
+  val sNpc          = d4AddStr(strs, "FcNpcClip")
+  val sAddFS        = d4AddStr(strs, "addFrameScript")
+  val sAddEL        = d4AddStr(strs, "addEventListener")
+  val sFC           = d4AddStr(strs, "FRAME_CONSTRUCTED")
+  val sEF           = d4AddStr(strs, "EXIT_FRAME")
+  val sSetPropH     = d4AddStr(strs, "__setProp_handler")
+  val sOnExit       = d4AddStr(strs, "onExit")
+  val sFrame1       = d4AddStr(strs, "frame1")
+  val sFrame2       = d4AddStr(strs, "frame2")
+  val sGotoStop     = d4AddStr(strs, "gotoAndStop")
+  val sStop         = d4AddStr(strs, "stop")
+  val sCurFrame     = d4AddStr(strs, "currentFrame")
+  val sId5          = d4AddStr(strs, "__id5_")
+  val sId6          = d4AddStr(strs, "__id6_")
+  val sIntScale     = d4AddStr(strs, "intScale")
+  val sNpcLink      = d4AddStr(strs, "npcLinkage")
+  val sTrace        = d4AddStr(strs, "trace")
+  val sRagnar       = d4AddStr(strs, "Ragnar_NPC_Full")
+  val sNpcPref      = d4AddStr(strs, "NPC:")
+  val sScalePref    = d4AddStr(strs, "SCALE:")
+  val sExitOk       = d4AddStr(strs, "EXIT_OK")
+
+  val nsRoot = 1u32; val nsDisp = 2u32; val nsEv = 3u32
+  var mnBuf = Buf<U8>(); var mnCnt = 0u32
+  val mnMovieClip = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sMovieClip)
+  val mnEvent     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsEv, sEvent)
+  val mnDoc       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sDoc)
+  val mnSetup     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetup)
+  val mnNpc       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sNpc)
+  val mnAddFS     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAddFS)
+  val mnAddEL     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAddEL)
+  val mnFC        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFC)
+  val mnEF        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sEF)
+  val mnSetPropH  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetPropH)
+  val mnOnExit    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sOnExit)
+  val mnFrame1    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFrame1)
+  val mnFrame2    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFrame2)
+  val mnGotoStop  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sGotoStop)
+  val mnStop      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sStop)
+  val mnCurFrame  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCurFrame)
+  val mnId5       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sId5)
+  val mnId6       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sId6)
+  val mnIntScale  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sIntScale)
+  val mnNpcLink   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sNpcLink)
+  val mnTrace     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sTrace)
+
+  var abc = Bytes.withCapacity(1024u64)
+  binPushU16(abc, 16u16); binPushU16(abc, 46u16)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, strs.len.truncU32() + 1u32)
+  for (si in 0u64 until strs.len) {
+    val sb = strs[si].share().utf8
+    d4EmitU30(abc, sb.len.truncU32())
+    abc.append(sb)
+  }
+  d4EmitU30(abc, 4u32)
+  abc.push(0x16u8); d4EmitU30(abc, sEmpty)
+  abc.push(0x16u8); d4EmitU30(abc, sFlashDisplay)
+  abc.push(0x16u8); d4EmitU30(abc, sFlashEvents)
+  d4EmitU30(abc, 0u32) // ns_sets
+  d4EmitU30(abc, mnCnt + 1u32); for (i in 0u64 until mnBuf.len) { abc.push(mnBuf[i]) }
+
+  // Methods (12):
+  // 0=sinit
+  // 1=Setup.cinit, 2=Setup.iinit, 3=Setup.frame2
+  // 4=Npc.cinit, 5=Npc.iinit, 6=Npc.frame1
+  // 7=Doc.cinit, 8=Doc.iinit, 9=Doc.frame1, 10=Doc.__setProp_handler(e), 11=Doc.onExit(e)
+  d4EmitU30(abc, 12u32)
+  for (mi in 0u32 until 12u32) {
+    val pc = if (mi == 10u32 || mi == 11u32) { 1u32 } else { 0u32 }
+    d4EmitU30(abc, pc); d4EmitU30(abc, 0u32)
+    if (pc == 1u32) { d4EmitU30(abc, 0u32) }
+    d4EmitU30(abc, 0u32); abc.push(0u8)
+  }
+  d4EmitU30(abc, 0u32) // metadata
+
+  // Instances (3): 0=FcSetupClip, 1=FcNpcClip, 2=FcMapDoc
+  d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, mnSetup); d4EmitU30(abc, mnMovieClip); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnFrame2); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 3u32)
+
+  d4EmitU30(abc, mnNpc); d4EmitU30(abc, mnMovieClip); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnFrame1); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 6u32)
+
+  d4EmitU30(abc, mnDoc); d4EmitU30(abc, mnMovieClip); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 8u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, mnFrame1);   abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 9u32)
+  d4EmitU30(abc, mnSetPropH); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 10u32)
+  d4EmitU30(abc, mnOnExit);   abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 11u32)
+
+  // Classes (3)
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 4u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 7u32); d4EmitU30(abc, 0u32)
+
+  // Scripts (1)
+  d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, mnSetup); abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, mnNpc);   abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnDoc);   abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 3u32); d4EmitU30(abc, 2u32)
+
+  // Method Bodies (12)
+  d4EmitU30(abc, 12u32)
+  // Body 0: sinit
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x58u8); d4EmitU30(b0, 0u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnSetup)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x58u8); d4EmitU30(b0, 1u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnNpc)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x58u8); d4EmitU30(b0, 2u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnDoc)
+  b0.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b0.len.truncU32()); for (i in 0u64 until b0.len) { abc.push(b0[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 1: Setup.cinit
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 2: Setup.iinit -> super(); this.addFrameScript(1, this.frame2);
+  var b2 = Buf<U8>()
+  b2.push(0xD0u8); b2.push(0x30u8); b2.push(0xD0u8); b2.push(0x49u8); d4EmitU30(b2, 0u32)
+  b2.push(0xD0u8); b2.push(0x24u8); b2.push(1u8); b2.push(0xD0u8); b2.push(0x66u8); d4EmitU30(b2, mnFrame2)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnAddFS); d4EmitU30(b2, 2u32); b2.push(0x47u8)
+  d4EmitU30(abc, 2u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b2.len.truncU32()); for (i in 0u64 until b2.len) { abc.push(b2[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 3: Setup.frame2 -> this.stop(); trace("SCALE:" + this.intScale);
+  var b3 = Buf<U8>()
+  b3.push(0xD0u8); b3.push(0x30u8)
+  b3.push(0xD0u8); b3.push(0x4Fu8); d4EmitU30(b3, mnStop); d4EmitU30(b3, 0u32)
+  b3.push(0x5Du8); d4EmitU30(b3, mnTrace); b3.push(0x2Cu8); d4EmitU30(b3, sScalePref)
+  b3.push(0xD0u8); b3.push(0x66u8); d4EmitU30(b3, mnIntScale); b3.push(0xA0u8)
+  b3.push(0x4Fu8); d4EmitU30(b3, mnTrace); d4EmitU30(b3, 1u32); b3.push(0x47u8)
+  d4EmitU30(abc, 3u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b3.len.truncU32()); for (i in 0u64 until b3.len) { abc.push(b3[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 4: Npc.cinit
+  d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 5: Npc.iinit -> super(); this.addFrameScript(0, this.frame1);
+  var b5 = Buf<U8>()
+  b5.push(0xD0u8); b5.push(0x30u8); b5.push(0xD0u8); b5.push(0x49u8); d4EmitU30(b5, 0u32)
+  b5.push(0xD0u8); b5.push(0x24u8); b5.push(0u8); b5.push(0xD0u8); b5.push(0x66u8); d4EmitU30(b5, mnFrame1)
+  b5.push(0x4Fu8); d4EmitU30(b5, mnAddFS); d4EmitU30(b5, 2u32); b5.push(0x47u8)
+  d4EmitU30(abc, 5u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b5.len.truncU32()); for (i in 0u64 until b5.len) { abc.push(b5[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 6: Npc.frame1 -> trace("NPC:" + this.npcLinkage);
+  var b6 = Buf<U8>()
+  b6.push(0xD0u8); b6.push(0x30u8)
+  b6.push(0x5Du8); d4EmitU30(b6, mnTrace); b6.push(0x2Cu8); d4EmitU30(b6, sNpcPref)
+  b6.push(0xD0u8); b6.push(0x66u8); d4EmitU30(b6, mnNpcLink); b6.push(0xA0u8)
+  b6.push(0x4Fu8); d4EmitU30(b6, mnTrace); d4EmitU30(b6, 1u32); b6.push(0x47u8)
+  d4EmitU30(abc, 6u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b6.len.truncU32()); for (i in 0u64 until b6.len) { abc.push(b6[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 7: Doc.cinit
+  d4EmitU30(abc, 7u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 8: Doc.iinit -> super(); addFrameScript(0, frame1); addEventListener(Event.FRAME_CONSTRUCTED, __setProp_handler); addEventListener(Event.EXIT_FRAME, onExit);
+  var b8 = Buf<U8>()
+  b8.push(0xD0u8); b8.push(0x30u8); b8.push(0xD0u8); b8.push(0x49u8); d4EmitU30(b8, 0u32)
+  b8.push(0xD0u8); b8.push(0x24u8); b8.push(0u8); b8.push(0xD0u8); b8.push(0x66u8); d4EmitU30(b8, mnFrame1)
+  b8.push(0x4Fu8); d4EmitU30(b8, mnAddFS); d4EmitU30(b8, 2u32)
+  b8.push(0xD0u8); b8.push(0x60u8); d4EmitU30(b8, mnEvent); b8.push(0x66u8); d4EmitU30(b8, mnFC)
+  b8.push(0xD0u8); b8.push(0x66u8); d4EmitU30(b8, mnSetPropH)
+  b8.push(0x4Fu8); d4EmitU30(b8, mnAddEL); d4EmitU30(b8, 2u32)
+  b8.push(0xD0u8); b8.push(0x60u8); d4EmitU30(b8, mnEvent); b8.push(0x66u8); d4EmitU30(b8, mnEF)
+  b8.push(0xD0u8); b8.push(0x66u8); d4EmitU30(b8, mnOnExit)
+  b8.push(0x4Fu8); d4EmitU30(b8, mnAddEL); d4EmitU30(b8, 2u32)
+  b8.push(0x47u8)
+  d4EmitU30(abc, 8u32); d4EmitU30(abc, 6u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b8.len.truncU32()); for (i in 0u64 until b8.len) { abc.push(b8[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 9: Doc.frame1 -> this.gotoAndStop(2);
+  var b9 = Buf<U8>()
+  b9.push(0xD0u8); b9.push(0x30u8)
+  b9.push(0xD0u8); b9.push(0x24u8); b9.push(2u8); b9.push(0x4Fu8); d4EmitU30(b9, mnGotoStop); d4EmitU30(b9, 1u32)
+  b9.push(0x47u8)
+  d4EmitU30(abc, 9u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b9.len.truncU32()); for (i in 0u64 until b9.len) { abc.push(b9[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 10: Doc.__setProp_handler(e) -> if (this.currentFrame == 2) { this.__id6_.intScale = 1; this.__id5_.npcLinkage = "Ragnar_NPC_Full"; }
+  var b10 = Buf<U8>()
+  b10.push(0xD0u8); b10.push(0x30u8)
+  b10.push(0xD0u8); b10.push(0x66u8); d4EmitU30(b10, mnCurFrame); b10.push(0x24u8); b10.push(2u8)
+  var bodyTrue = Buf<U8>()
+  bodyTrue.push(0xD0u8); bodyTrue.push(0x66u8); d4EmitU30(bodyTrue, mnId6)
+  bodyTrue.push(0x24u8); bodyTrue.push(1u8); bodyTrue.push(0x61u8); d4EmitU30(bodyTrue, mnIntScale)
+  bodyTrue.push(0xD0u8); bodyTrue.push(0x66u8); d4EmitU30(bodyTrue, mnId5)
+  bodyTrue.push(0x2Cu8); d4EmitU30(bodyTrue, sRagnar); bodyTrue.push(0x61u8); d4EmitU30(bodyTrue, mnNpcLink)
+  b10.push(0x14u8) // ifne -> skip bodyTrue
+  val skipLen = bodyTrue.len.truncU32()
+  b10.push((skipLen & 0xFFu32).truncU8())
+  b10.push(((skipLen >> 8u32) & 0xFFu32).truncU8())
+  b10.push(((skipLen >> 16u32) & 0xFFu32).truncU8())
+  for (i in 0u64 until bodyTrue.len) { b10.push(bodyTrue[i]) }
+  b10.push(0x47u8)
+  d4EmitU30(abc, 10u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b10.len.truncU32()); for (i in 0u64 until b10.len) { abc.push(b10[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 11: Doc.onExit(e) -> trace("EXIT_OK");
+  var b11 = Buf<U8>()
+  b11.push(0xD0u8); b11.push(0x30u8)
+  b11.push(0x5Du8); d4EmitU30(b11, mnTrace); b11.push(0x2Cu8); d4EmitU30(b11, sExitOk)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnTrace); d4EmitU30(b11, 1u32); b11.push(0x47u8)
+  d4EmitU30(abc, 11u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b11.len.truncU32()); for (i in 0u64 until b11.len) { abc.push(b11[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  var tags = Bytes.withCapacity(1536u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  var bg = Bytes.withCapacity(3u64); bg.push(10u8); bg.push(10u8); bg.push(10u8)
+  writeSwfTag(tags, 9u16, bg)
+  // Char 5: DefineSprite (2 frames) bound to FcSetupClip
+  var sp5 = Bytes.withCapacity(24u64)
+  binPushU16(sp5, 5u16); binPushU16(sp5, 2u16)
+  writeSwfTag(sp5, 1u16, Bytes()); writeSwfTag(sp5, 1u16, Bytes()); writeSwfTag(sp5, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp5)
+  // Char 6: DefineSprite (1 frame) bound to FcNpcClip
+  var sp6 = Bytes.withCapacity(20u64)
+  binPushU16(sp6, 6u16); binPushU16(sp6, 1u16)
+  writeSwfTag(sp6, 1u16, Bytes()); writeSwfTag(sp6, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp6)
+
+  var abcTag = Bytes.withCapacity(24u64 + abc.len)
+  binPushU32(abcTag, 1u32); abcTag.append("FcMapDoc".utf8); abcTag.push(0u8); abcTag.append(abc)
+  writeSwfTag(tags, 82u16, abcTag)
+  var symTag = Bytes.withCapacity(64u64)
+  binPushU16(symTag, 3u16)
+  binPushU16(symTag, 0u16); symTag.append("FcMapDoc".utf8); symTag.push(0u8)
+  binPushU16(symTag, 5u16); symTag.append("FcSetupClip".utf8); symTag.push(0u8)
+  binPushU16(symTag, 6u16); symTag.append("FcNpcClip".utf8); symTag.push(0u8)
+  writeSwfTag(tags, 76u16, symTag)
+
+  // Frame 1: empty
+  writeSwfTag(tags, 1u16, Bytes())
+  // Frame 2: PlaceObject2 depth=1 ch=6 name="__id5_" and depth=2 ch=5 name="__id6_"
+  var p5 = Bytes.withCapacity(24u64)
+  p5.push(0x22u8); binPushU16(p5, 1u16); binPushU16(p5, 6u16); p5.append("__id5_".utf8); p5.push(0u8)
+  writeSwfTag(tags, 26u16, p5)
+  var p6 = Bytes.withCapacity(24u64)
+  p6.push(0x22u8); binPushU16(p6, 2u16); binPushU16(p6, 5u16); p6.append("__id6_".utf8); p6.push(0u8)
+  writeSwfTag(tags, 26u16, p6)
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 200i32, 200i32, 30u16, 2u16, tags)
 }
 
 fun testAqwLiveRuntimeFixes(): Bool =
