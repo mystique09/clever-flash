@@ -13,15 +13,16 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Cache CleverLang toolchain
+    - name: Cache CleverLang toolchain & package store
       id: toolchain-cache
       uses: actions/cache@v4
       with:
         path: ~/.clever
-        key: ${{ runner.os }}-clever-toolchain-${{ inputs.version }}
+        key: ${{ runner.os }}-clever-toolchain-${{ inputs.version }}-deps-${{ hashFiles('clever.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-clever-toolchain-${{ inputs.version }}-
 
     - name: Install CleverLang ${{ inputs.version }}
-      if: steps.toolchain-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         CLEVER_VERSION: ${{ inputs.version }}
@@ -31,7 +32,9 @@ runs:
         CLEVER_INSTALL_PLAIN: "1"
       run: |
         set -euo pipefail
-        curl -fsSL https://pkg.cleverlang.org/install.sh | sh
+        if [ ! -x "$HOME/.clever/bin/clever" ]; then
+          curl -fsSL https://pkg.cleverlang.org/install.sh | sh
+        fi
 
     - name: Configure CleverLang PATH and cache
       shell: bash
@@ -40,6 +43,15 @@ runs:
         mkdir -p "$HOME/.cache/clever"
         echo "$HOME/.clever/bin" >> "$GITHUB_PATH"
         echo "CLEVER_CACHE=$HOME/.cache/clever" >> "$GITHUB_ENV"
+
+    - name: Fetch CleverLang dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.clever/bin:$PATH"
+        if [ -f clever.toml ]; then
+          clever fetch
+        fi
 
     - name: Cache CleverLang check/proof cache
       uses: actions/cache@v4
