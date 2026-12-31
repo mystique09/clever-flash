@@ -248,10 +248,22 @@ static bool add_allow_rule(const char *host, uint16_t port) {
   return true;
 }
 
+static bool host_matches_rule(const char *rule_host, const char *req_host) {
+  if (!rule_host || !req_host || !rule_host[0] || !req_host[0]) return false;
+  if (rule_host[0] == '*' && rule_host[1] == '.' && rule_host[2] != '\0') {
+    const char *suffix = rule_host + 1; /* ".example.com" */
+    size_t slen = strlen(suffix);
+    size_t rlen = strlen(req_host);
+    if (rlen <= slen) return false;
+    return str_eq_ci(req_host + (rlen - slen), suffix) != 0;
+  }
+  return str_eq_ci(rule_host, req_host) != 0;
+}
+
 static bool is_target_allowed(const char *host, uint16_t port) {
   if (!host || !host[0] || port == 0u) return false;
   for (int i = 0; i < g_allow_count; i++) {
-    bool host_ok = str_eq_ci(g_allow[i].host, host) != 0;
+    bool host_ok = host_matches_rule(g_allow[i].host, host);
     bool port_ok = (g_allow[i].port == 0u) || (g_allow[i].port == port);
     if (host_ok && port_ok) return true;
   }
@@ -665,7 +677,7 @@ static void print_usage(const char *prog) {
           "Options:\n"
           "  --listen host:port   Listen address (default: 127.0.0.1:9340)\n"
           "  --target host:port   Default upstream TCP target (automatically allowlisted)\n"
-          "  --allow  host:port   Allowlisted upstream target (`host:*` allows any port on host)\n"
+          "  --allow  host:port   Allowlisted upstream target (`host:*` or `*.domain.com:port`)\n"
           "  --verbose            Log connections and closures\n",
           prog);
 }

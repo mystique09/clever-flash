@@ -350,11 +350,12 @@ export function parseSocketProxySpec(spec) {
   for (const rawPart of trimmed.split(/[;,]/)) {
     const part = rawPart.trim();
     if (!part) continue;
+    if (/^wss?:\/\//i.test(part)) {
+      out.push({ host: "*", port: 0, proxyUrl: part });
+      continue;
+    }
     const eq = part.indexOf("=");
     if (eq <= 0) {
-      if (/^wss?:\/\//i.test(part)) {
-        out.push({ host: "*", port: 0, proxyUrl: part });
-      }
       continue;
     }
     const lhs = part.slice(0, eq).trim();
@@ -395,9 +396,16 @@ export function resolveSocketProxyUrl(rules, host, port) {
       (rHost.startsWith("*.") && reqHost.endsWith(rHost.slice(1)) && reqHost.length > rHost.length - 1);
     const portOk = rPort === 0 || rPort === reqPort;
     if (hostOk && portOk) {
-      return String(rule.proxyUrl)
+      const rawUrl = String(rule.proxyUrl);
+      const hasTemplate = /\{host\}|\{port\}/i.test(rawUrl);
+      let outUrl = rawUrl
         .replace(/\{host\}/gi, encodeURIComponent(String(host || "").trim()))
         .replace(/\{port\}/gi, String(reqPort));
+      if (!hasTemplate && rHost === "*" && !/[?&]host=/i.test(outUrl) && reqHost && reqPort > 0) {
+        const sep = outUrl.includes("?") ? "&" : "?";
+        outUrl = `${outUrl}${sep}host=${encodeURIComponent(String(host || "").trim())}&port=${reqPort}`;
+      }
+      return outUrl;
     }
   }
   return null;
