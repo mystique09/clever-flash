@@ -30,18 +30,19 @@
 /* ---- Generated Pure-CleverLang C ABI ---- */
 extern uint32_t cfVersion(void);
 extern uint8_t *cfGenerateDemoSwf(uint32_t sceneId);
-extern uint8_t *cfLoadSwf(const uint8_t *restrict rawSwf, uint64_t rawSwf_len);
-extern uint8_t *cfStepFrameEx(
-  const uint8_t *restrict metaBytes, uint64_t metaBytes_len,
-  const uint8_t *restrict swfBody, uint64_t swfBody_len,
-  const uint8_t *restrict stateBytes, uint64_t stateBytes_len,
+extern uint32_t cfSessionCreate(const uint8_t *restrict rawSwf, uint64_t rawSwf_len);
+extern uint8_t *cfSessionLastError(void);
+extern uint8_t *cfSessionStep(
+  uint32_t sessionId,
   uint32_t dtMsBits, uint32_t mouseXBits, uint32_t mouseYBits,
   uint8_t mouseButtons, uint8_t ctrlFlags,
   uint32_t keysMask, uint16_t lastKeyCode, uint16_t lastCharCode,
   const uint8_t *restrict ioInBytes, uint64_t ioInBytes_len,
   uint8_t previewFlags);
-extern uint8_t *cfInspectSwfSymbols(
-  const uint8_t *restrict metaBytes, uint64_t metaBytes_len);
+extern uint8_t *cfSessionInspectSymbols(uint32_t sessionId);
+extern uint8_t *cfSessionGetBody(uint32_t sessionId);
+extern uint8_t *cfSessionGetMeta(uint32_t sessionId);
+extern void     cfSessionDestroy(uint32_t sessionId);
 extern uint8_t *cfJitCompileDemo(uint32_t demoId);
 extern uint8_t *cfJitScanSwf(
   const uint8_t *restrict metaBytes, uint64_t metaBytes_len,
@@ -188,24 +189,24 @@ static void headless_step_timing(
   }
 }
 
-/* ---- Loaded SWF Session (Zero-Copy Pinned Body + Tiny Mutable State) ---- */
+/* ---- Persistent In-Memory SWF Session (Zero Per-Frame State Serialization) ---- */
 
 typedef struct {
-  uint8_t *meta;
+  uint32_t handle;
   size_t   meta_len;
-  uint8_t *body;
   size_t   body_len;
-  uint8_t *state;
-  size_t   state_len;
   double   load_ms;
   size_t   raw_len;
   char     label[256];
 } CfSession;
 
 static void session_free(CfSession *s) {
-  free(s->meta); s->meta = NULL; s->meta_len = 0;
-  free(s->body); s->body = NULL; s->body_len = 0;
-  free(s->state); s->state = NULL; s->state_len = 0;
+  if (s->handle != 0u) {
+    cfSessionDestroy(s->handle);
+    s->handle = 0u;
+  }
+  s->meta_len = 0u;
+  s->body_len = 0u;
 }
 
 static bool session_load_bytes(CfSession *s, const uint8_t *raw, size_t raw_len, const char *label) {
@@ -214,50 +215,29 @@ static bool session_load_bytes(CfSession *s, const uint8_t *raw, size_t raw_len,
   cf_audio_reset();
   cf_io_reset_sockets();
   double t0 = cf_now_ms();
-  uint8_t *res = cfLoadSwf(raw, (uint64_t)raw_len);
+  uint32_t sid = cfSessionCreate(raw, (uint64_t)raw_len);
   double t1 = cf_now_ms();
-  if (!res) { fprintf(stderr, "CleverFlash: cfLoadSwf returned NULL\n"); return false; }
-
-  const uint8_t *p = clv_bytes_data(res);
-  uint64_t n = clv_bytes_len(res);
-  if (n < 8u) { clv_drop(res); return false; }
-
-  uint32_t magic = read_u32_le(p);
-  if (magic == 0x52524543u) { /* "CERR" */
-    uint32_t elen = read_u32_le(p + 4);
-    fprintf(stderr, "CleverFlash load error (%s): %.*s\n", label, (int)elen, (const char *)(p + 8));
-    clv_drop(res);
-    return false;
-  }
-  if (magic != 0x534C4643u || n < 16u) { /* "CFLS" */
-    fprintf(stderr, "CleverFlash: unexpected CFLS magic 0x%08x\n", magic);
-    clv_drop(res);
+  if (sid == 0u) {
+    uint8_t *err = cfSessionLastError();
+    if (err) {
+      fprintf(stderr, "CleverFlash load error (%s): %.*s\n", label, (int)clv_bytes_len(err), (const char *)clv_bytes_data(err));
+      clv_drop(err);
+    } else {
+      fprintf(stderr, "CleverFlash load error (%s): session creation failed\n", label);
+    }
     return false;
   }
 
-  uint32_t mlen = read_u32_le(p + 4);
-  uint32_t blen = read_u32_le(p + 8);
-  uint32_t slen = read_u32_le(p + 12);
-  if (16u + (uint64_t)mlen + (uint64_t)blen + (uint64_t)slen > n) {
-    fprintf(stderr, "CleverFlash: truncated CFLS bundle\n");
-    clv_drop(res);
-    return false;
-  }
-
-  s->meta = (uint8_t *)malloc(mlen ? mlen : 1u);
-  s->body = (uint8_t *)malloc(blen ? blen : 1u);
-  s->state = (uint8_t *)malloc(slen ? slen : 1u);
-  if (mlen) memcpy(s->meta, p + 16u, mlen);
-  if (blen) memcpy(s->body, p + 16u + mlen, blen);
-  if (slen) memcpy(s->state, p + 16u + mlen + blen, slen);
-  s->meta_len = mlen;
-  s->body_len = blen;
-  s->state_len = slen;
+  uint8_t *mb = cfSessionGetMeta(sid);
+  uint8_t *bb = cfSessionGetBody(sid);
+  s->handle = sid;
+  s->meta_len = mb ? (size_t)clv_bytes_len(mb) : 0u;
+  s->body_len = bb ? (size_t)clv_bytes_len(bb) : 0u;
+  if (mb) clv_drop(mb);
+  if (bb) clv_drop(bb);
   s->load_ms = t1 - t0;
   s->raw_len = raw_len;
   snprintf(s->label, sizeof(s->label), "%s", label);
-
-  clv_drop(res);
   return true;
 }
 
@@ -312,8 +292,8 @@ static bool session_load_file(CfSession *s, const char *path, bool has_explicit_
 }
 
 static void session_print_symbols(const CfSession *s) {
-  if (!s || !s->meta || s->meta_len == 0u) return;
-  uint8_t *res = cfInspectSwfSymbols(s->meta, (uint64_t)s->meta_len);
+  if (!s || s->handle == 0u) return;
+  uint8_t *res = cfSessionInspectSymbols(s->handle);
   if (!res) return;
   const uint8_t *p = clv_bytes_data(res);
   uint64_t n = clv_bytes_len(res);
@@ -361,10 +341,8 @@ static bool session_step(
   const uint8_t *io_in = cf_io_poll_responses(&io_in_len);
 
   double t0 = cf_now_ms();
-  uint8_t *env = cfStepFrameEx(
-    s->meta, (uint64_t)s->meta_len,
-    s->body, (uint64_t)s->body_len,
-    s->state, (uint64_t)s->state_len,
+  uint8_t *env = cfSessionStep(
+    s->handle,
     f32_to_bits(dt_ms), f32_to_bits(mx), f32_to_bits(my),
     mbtns, ctrl, keys_mask, last_key_code, last_char_code,
     io_in ? io_in : &k_empty_io, (uint64_t)io_in_len,
@@ -390,13 +368,6 @@ static bool session_step(
     clv_drop(env);
     return false;
   }
-
-  /* Swap compact mutable state */
-  uint8_t *next_st = (uint8_t *)malloc(slen ? slen : 1u);
-  if (slen) memcpy(next_st, p + 28u, slen);
-  free(s->state);
-  s->state = next_st;
-  s->state_len = slen;
 
   const uint8_t *cmd_ptr   = p + 28u + slen;
   const uint8_t *tel_ptr   = cmd_ptr + clen;
@@ -501,12 +472,16 @@ static bool run_jit_bench(const CfSession *sess_or_null) {
     clv_drop(pkt);
   }
 
-  if (sess_or_null && sess_or_null->meta && sess_or_null->body) {
+  if (sess_or_null && sess_or_null->handle != 0u) {
+    uint8_t *mb = cfSessionGetMeta(sess_or_null->handle);
+    uint8_t *bb = cfSessionGetBody(sess_or_null->handle);
     double s0 = cf_now_ms();
-    uint8_t *spkt = cfJitScanSwf(
-      sess_or_null->meta, (uint64_t)sess_or_null->meta_len,
-      sess_or_null->body, (uint64_t)sess_or_null->body_len);
+    uint8_t *spkt = (mb && bb)
+      ? cfJitScanSwf(clv_bytes_data(mb), clv_bytes_len(mb), clv_bytes_data(bb), clv_bytes_len(bb))
+      : NULL;
     double s1 = cf_now_ms();
+    if (mb) clv_drop(mb);
+    if (bb) clv_drop(bb);
     if (spkt) {
       const uint8_t *p = clv_bytes_data(spkt);
       uint64_t n = clv_bytes_len(spkt);

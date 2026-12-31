@@ -40,10 +40,55 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "clever test failed" }
   }
 
+  function Append-SessionShim {
+    param([string]$CPath, [bool]$IsWasm)
+    # Scan only the forward-declaration header (first 6,000 lines) for exact generated C symbols
+    $hdr = (Get-Content -Path $CPath -TotalCount 6000) -join "`n"
+    $mAlloc = [regex]::Match($hdr, 'static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionAllocBuf)\s*\(')
+    $mOp    = [regex]::Match($hdr, 'static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionMetaOpBuf)\s*\(')
+    $mStep  = [regex]::Match($hdr, 'static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionStepBuf)\s*\(')
+    if (-not ($mAlloc.Success -and $mOp.Success -and $mStep.Success)) {
+      throw "Append-SessionShim: failed to locate cfSession*Buf symbols in $CPath (alloc=$($mAlloc.Success), op=$($mOp.Success), step=$($mStep.Success))"
+    }
+    if ($IsWasm) {
+      $mNew  = [regex]::Match($hdr, 'export_name\("clv_bytes_new"\)\)\)\s+uint8_t\s*\*\s*(clv_f\d+_clv_abi_bytes_new)\s*\(')
+      $mData = [regex]::Match($hdr, 'export_name\("clv_bytes_data"\)\)\)\s+uint8_t\s*\*\s*(clv_f\d+_clv_abi_bytes_data)\s*\(')
+      $mLen  = [regex]::Match($hdr, 'export_name\("clv_bytes_len"\)\)\)\s+uint64_t\s+(clv_f\d+_clv_abi_bytes_len)\s*\(')
+      $mDrop = [regex]::Match($hdr, 'export_name\("clv_drop"\)\)\)\s+void\s+(clv_f\d+_clv_abi_drop)\s*\(')
+      if (-not ($mNew.Success -and $mData.Success -and $mLen.Success -and $mDrop.Success)) {
+        throw "Append-SessionShim: failed to locate clv_abi_* symbols in $CPath"
+      }
+      $fnNew  = $mNew.Groups[1].Value
+      $fnData = $mData.Groups[1].Value
+      $fnLen  = $mLen.Groups[1].Value
+      $fnDrop = $mDrop.Groups[1].Value
+    } else {
+      $fnNew  = "clv_bytes_new"
+      $fnData = "clv_bytes_data"
+      $fnLen  = "clv_bytes_len"
+      $fnDrop = "clv_drop"
+    }
+    $defs = @"
+
+/* ---- Auto-injected CleverFlash Persistent Session Shim ---- */
+#define CF_FN_ALLOC      $($mAlloc.Groups[1].Value)
+#define CF_FN_OP         $($mOp.Groups[1].Value)
+#define CF_FN_STEP       $($mStep.Groups[1].Value)
+#define CF_FN_BYTES_NEW  $fnNew
+#define CF_FN_BYTES_DATA $fnData
+#define CF_FN_BYTES_LEN  $fnLen
+#define CF_FN_DROP       $fnDrop
+
+"@
+    $shimBody = Get-Content -Raw (Join-Path $Root "host\src\cf_session_shim.inc")
+    Add-Content -Path $CPath -Value ($defs + $shimBody) -Encoding Ascii
+  }
+
   if (-not $SkipDesktop) {
     Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/clever_flash.exe..." -ForegroundColor Cyan
     clever c src\clever_flash.clvr -o build\clever_flash.c
     if ($LASTEXITCODE -ne 0) { throw "clever c failed" }
+    Append-SessionShim -CPath (Join-Path $Root "build\clever_flash.c") -IsWasm $false
 
     clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_d3d11.c -o build\cf_d3d11.o
     if ($LASTEXITCODE -ne 0) { throw "clang cf_d3d11.c failed" }
@@ -64,6 +109,7 @@ try {
     Write-Host "[4/4] Building WebAssembly module -> dist/clever_flash.wasm..." -ForegroundColor Cyan
     clever wasm-c src\clever_flash.clvr -o build\clever_flash_wasm.c --no-opt
     if ($LASTEXITCODE -ne 0) { throw "clever wasm-c failed" }
+    Append-SessionShim -CPath (Join-Path $Root "build\clever_flash_wasm.c") -IsWasm $true
     zig cc --target=wasm32-freestanding -g0 -Os -nostdlib -Wno-everything `
       -ffunction-sections -fdata-sections `
       "-Wl,--no-entry" "-Wl,--gc-sections" "-Wl,--strip-all" `

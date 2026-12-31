@@ -1285,14 +1285,20 @@ async function boot() {
   const verStr = `v${(ver >> 16) & 255}.${(ver >> 8) & 255}.${ver & 255}`;
   const isV4 = ver >= 0x00000400;
   const isV3 = ver >= 0x00000300;
+  const hasSession =
+    typeof ex.cfSessionCreate === "function" &&
+    typeof ex.cfSessionStep === "function" &&
+    typeof ex.cfSessionDestroy === "function";
   const hasStepEx = typeof ex.cfStepFrameEx === "function";
   const hasStepBank = typeof ex.cfStepFrameBank === "function" && typeof ex.cfMergeChildBank === "function";
-  const hasInspectSymbols = typeof ex.cfInspectSwfSymbols === "function";
+  const hasInspectSymbols =
+    typeof ex.cfSessionInspectSymbols === "function" || typeof ex.cfInspectSwfSymbols === "function";
   if (badgeVerEl) badgeVerEl.textContent = `Core ${verStr}`;
 
   // Reusable empty Bytes handle for zero-alloc idle `ioInBytes` / empty `childBankBytes`
   const emptyBytesH = allocBytes(ex, new Uint8Array(0));
 
+  let sessionId = 0;
   let metaH = 0, bodyH = 0, stateH = 0, childBankH = 0;
   let pendingCtrl = 0;
   let mouseX = -1000, mouseY = -1000, mouseBtns = 0;
@@ -1313,6 +1319,14 @@ async function boot() {
   }
 
   function inspectLoadedSymbols() {
+    if (sessionId && typeof ex.cfSessionInspectSymbols === "function") {
+      const sh = ex.cfSessionInspectSymbols(sessionId >>> 0);
+      const sp = ex.clv_bytes_data(sh) >>> 0;
+      const sl = Number(ex.clv_bytes_len(sh));
+      const txt = sl > 0 ? textDec.decode(new Uint8Array(ex.memory.buffer, sp, sl)) : "";
+      ex.clv_drop(sh);
+      return txt.split("\n").filter((l) => l.length > 0);
+    }
     if (!hasInspectSymbols || !metaH) return [];
     const mp = ex.clv_bytes_data(metaH) >>> 0;
     const ml = ex.clv_bytes_len(metaH);
@@ -1337,7 +1351,7 @@ async function boot() {
     previewModeIdx = idx >= 0 ? idx : 0;
     previewFlags = PREVIEW_MODES[previewModeIdx].flags;
     updatePreviewButtonUi();
-    if (metaH && bodyH && stateH) {
+    if (sessionId || (metaH && bodyH && stateH)) {
       pendingCtrl |= 8; // Re-initialize preview auto-fit cleanly on live SWF
     }
   }
@@ -1350,6 +1364,7 @@ async function boot() {
   }
 
   function freeSession() {
+    if (sessionId) { ex.cfSessionDestroy(sessionId >>> 0); sessionId = 0; }
     if (metaH) { ex.clv_drop(metaH); metaH = 0; }
     if (bodyH) { ex.clv_drop(bodyH); bodyH = 0; }
     if (stateH) { ex.clv_drop(stateH); stateH = 0; }
@@ -1367,32 +1382,60 @@ async function boot() {
     const t0 = performance.now();
     const rawH = allocBytes(ex, rawU8);
     const rawPtr = ex.clv_bytes_data(rawH) >>> 0;
-    const resH = ex.cfLoadSwf(rawPtr, BigInt(rawU8.byteLength));
-    ex.clv_drop(rawH);
+    let bodyCopy = null;
 
-    const resPtr = ex.clv_bytes_data(resH) >>> 0;
-    const resLen = Number(ex.clv_bytes_len(resH));
-    const view = new Uint8Array(ex.memory.buffer, resPtr, resLen);
-    const dv = new DataView(ex.memory.buffer, resPtr, resLen);
-    const magic = dv.getUint32(0, true);
-    if (magic === 0x52524543) {
-      const elen = dv.getUint32(4, true);
-      const msg = textDec.decode(view.subarray(8, 8 + elen));
+    if (hasSession) {
+      const sid = ex.cfSessionCreate(rawPtr, BigInt(rawU8.byteLength)) >>> 0;
+      ex.clv_drop(rawH);
+      if (!sid) {
+        let msg = "session creation failed";
+        if (typeof ex.cfSessionLastError === "function") {
+          const eh = ex.cfSessionLastError();
+          const ep = ex.clv_bytes_data(eh) >>> 0;
+          const el = Number(ex.clv_bytes_len(eh));
+          if (el > 0) msg = textDec.decode(new Uint8Array(ex.memory.buffer, ep, el));
+          ex.clv_drop(eh);
+        }
+        statusEl.textContent = `Load error (${label}): ${msg}`;
+        return;
+      }
+      sessionId = sid;
+      if (typeof ex.cfSessionGetBody === "function") {
+        const bh = ex.cfSessionGetBody(sessionId >>> 0);
+        const bp = ex.clv_bytes_data(bh) >>> 0;
+        const bl = Number(ex.clv_bytes_len(bh));
+        bodyCopy = new Uint8Array(new Uint8Array(ex.memory.buffer, bp, bl));
+        ex.clv_drop(bh);
+      }
+    } else {
+      const resH = ex.cfLoadSwf(rawPtr, BigInt(rawU8.byteLength));
+      ex.clv_drop(rawH);
+
+      const resPtr = ex.clv_bytes_data(resH) >>> 0;
+      const resLen = Number(ex.clv_bytes_len(resH));
+      const view = new Uint8Array(ex.memory.buffer, resPtr, resLen);
+      const dv = new DataView(ex.memory.buffer, resPtr, resLen);
+      const magic = dv.getUint32(0, true);
+      if (magic === 0x52524543) {
+        const elen = dv.getUint32(4, true);
+        const msg = textDec.decode(view.subarray(8, 8 + elen));
+        ex.clv_drop(resH);
+        statusEl.textContent = `Load error (${label}): ${msg}`;
+        return;
+      }
+      const mlen = dv.getUint32(4, true);
+      const blen = dv.getUint32(8, true);
+      const slen = dv.getUint32(12, true);
+      const metaCopy = new Uint8Array(view.subarray(16, 16 + mlen));
+      bodyCopy = new Uint8Array(view.subarray(16 + mlen, 16 + mlen + blen));
+      const stateCopy = new Uint8Array(view.subarray(16 + mlen + blen, 16 + mlen + blen + slen));
       ex.clv_drop(resH);
-      statusEl.textContent = `Load error (${label}): ${msg}`;
-      return;
-    }
-    const mlen = dv.getUint32(4, true);
-    const blen = dv.getUint32(8, true);
-    const slen = dv.getUint32(12, true);
-    const metaCopy = new Uint8Array(view.subarray(16, 16 + mlen));
-    const bodyCopy = new Uint8Array(view.subarray(16 + mlen, 16 + mlen + blen));
-    const stateCopy = new Uint8Array(view.subarray(16 + mlen + blen, 16 + mlen + blen + slen));
-    ex.clv_drop(resH);
 
-    metaH = allocBytes(ex, metaCopy);
-    bodyH = allocBytes(ex, bodyCopy);
-    stateH = allocBytes(ex, stateCopy);
+      metaH = allocBytes(ex, metaCopy);
+      bodyH = allocBytes(ex, bodyCopy);
+      stateH = allocBytes(ex, stateCopy);
+    }
+
     currentLabel = label;
     currentSymbols = inspectLoadedSymbols();
     const pageParams = {};
@@ -1400,7 +1443,7 @@ async function boot() {
       const usp = new URLSearchParams(window.location.search);
       for (const [k, v] of usp.entries()) pageParams[k] = v;
     }
-    const bootCoreBase64 = tryPredecodeEmbeddedRfasInSwfBody(bodyCopy);
+    const bootCoreBase64 = bodyCopy ? tryPredecodeEmbeddedRfasInSwfBody(bodyCopy) : "";
     const swfUrl = (typeof window !== "undefined" && window.location)
       ? new URL(encodeURIComponent(label || "movie.swf"), window.location.href).href
       : "http://localhost/movie.swf";
@@ -1414,8 +1457,9 @@ async function boot() {
     });
     const dt = (performance.now() - t0).toFixed(2);
     const symSuffix = hasInspectSymbols ? ` · ${currentSymbols.length} symbols` : "";
+    const modeTag = sessionId ? " · Session" : (hasStepBank ? " · Bank" : "");
     statusEl.textContent =
-      `CleverFlash ${verStr} (${(wasmBuf.byteLength / 1024).toFixed(1)} KB WASM) · ` +
+      `CleverFlash ${verStr} (${(wasmBuf.byteLength / 1024).toFixed(1)} KB WASM${modeTag}) · ` +
       `Loaded ${label} in ${dt} ms${symSuffix}`;
   }
 
@@ -1559,11 +1603,22 @@ async function boot() {
 
     // Also scan the currently loaded SWF via `cfJitScanSwf(meta, body)`
     let swfScan = null;
-    if (typeof ex.cfJitScanSwf === "function" && metaH && bodyH) {
+    if (typeof ex.cfJitScanSwf === "function" &&
+        ((sessionId && typeof ex.cfSessionGetMeta === "function" && typeof ex.cfSessionGetBody === "function") || (metaH && bodyH))) {
       const ts0 = performance.now();
-      const mp = ex.clv_bytes_data(metaH) >>> 0, ml = ex.clv_bytes_len(metaH);
-      const bp = ex.clv_bytes_data(bodyH) >>> 0, bl = ex.clv_bytes_len(bodyH);
+      let scanMetaH = metaH, scanBodyH = bodyH, dropScanHandles = false;
+      if (sessionId) {
+        scanMetaH = ex.cfSessionGetMeta(sessionId >>> 0);
+        scanBodyH = ex.cfSessionGetBody(sessionId >>> 0);
+        dropScanHandles = true;
+      }
+      const mp = ex.clv_bytes_data(scanMetaH) >>> 0, ml = ex.clv_bytes_len(scanMetaH);
+      const bp = ex.clv_bytes_data(scanBodyH) >>> 0, bl = ex.clv_bytes_len(scanBodyH);
       const sh = ex.cfJitScanSwf(mp, ml, bp, bl);
+      if (dropScanHandles) {
+        ex.clv_drop(scanMetaH);
+        ex.clv_drop(scanBodyH);
+      }
       const scanMs = performance.now() - ts0;
       const sp = ex.clv_bytes_data(sh) >>> 0;
       const sl = Number(ex.clv_bytes_len(sh));
@@ -1692,7 +1747,7 @@ async function boot() {
       previewModeIdx = (previewModeIdx + 1) % PREVIEW_MODES.length;
       previewFlags = PREVIEW_MODES[previewModeIdx].flags;
       updatePreviewButtonUi();
-      if (metaH && bodyH && stateH) {
+      if (sessionId || (metaH && bodyH && stateH)) {
         pendingCtrl |= 8;
       }
       if (typeof canvas.focus === "function") canvas.focus();
@@ -1824,12 +1879,9 @@ async function boot() {
     const dtMs = Math.min(200, Math.max(0, ts - lastTs));
     lastTs = ts;
 
-    if (metaH && bodyH && stateH) {
+    if (sessionId || (metaH && bodyH && stateH)) {
       const ctrl = pendingCtrl;
       pendingCtrl = 0;
-      const mp = ex.clv_bytes_data(metaH) >>> 0, ml = ex.clv_bytes_len(metaH);
-      const bp = ex.clv_bytes_data(bodyH) >>> 0, bl = ex.clv_bytes_len(bodyH);
-      const sp = ex.clv_bytes_data(stateH) >>> 0, sl = ex.clv_bytes_len(stateH);
 
       const kev = keyEventQueue.length > 0 ? keyEventQueue.shift() : null;
       const stepKeyCode = kev ? kev.keyCode : 0;
@@ -1841,30 +1893,10 @@ async function boot() {
       }
 
       let envH;
+      let usedSession = false;
       let usedBank = false;
-      if (hasStepBank) {
-        usedBank = true;
-        const ioIn = ioEngine.drainEncodedResponses();
-        let ioInH = emptyBytesH;
-        let tempIoH = 0;
-        if (ioIn.byteLength > 0) {
-          tempIoH = allocBytes(ex, ioIn);
-          ioInH = tempIoH;
-        }
-        const cbH = childBankH || emptyBytesH;
-        const cbp = ex.clv_bytes_data(cbH) >>> 0;
-        const cbl = ex.clv_bytes_len(cbH);
-        const ip = ex.clv_bytes_data(ioInH) >>> 0;
-        const il = ex.clv_bytes_len(ioInH);
-        envH = ex.cfStepFrameBank(
-          mp, ml, bp, bl, sp, sl, cbp, cbl,
-          f32Bits(dtMs), f32Bits(mouseX), f32Bits(mouseY),
-          mouseBtns, ctrl, stepKeysMask,
-          stepKeyCode, stepCharCode,
-          ip, il, getEffectivePreviewFlags()
-        );
-        if (tempIoH) ex.clv_drop(tempIoH);
-      } else if (hasStepEx) {
+      if (sessionId) {
+        usedSession = true;
         const ioIn = ioEngine.drainEncodedResponses();
         let ioInH = emptyBytesH;
         let tempIoH = 0;
@@ -1874,8 +1906,8 @@ async function boot() {
         }
         const ip = ex.clv_bytes_data(ioInH) >>> 0;
         const il = ex.clv_bytes_len(ioInH);
-        envH = ex.cfStepFrameEx(
-          mp, ml, bp, bl, sp, sl,
+        envH = ex.cfSessionStep(
+          sessionId >>> 0,
           f32Bits(dtMs), f32Bits(mouseX), f32Bits(mouseY),
           mouseBtns, ctrl, stepKeysMask,
           stepKeyCode, stepCharCode,
@@ -1883,25 +1915,70 @@ async function boot() {
         );
         if (tempIoH) ex.clv_drop(tempIoH);
       } else {
-        envH = ex.cfStepFrame(
-          mp, ml, bp, bl, sp, sl,
-          f32Bits(dtMs), f32Bits(mouseX), f32Bits(mouseY),
-          mouseBtns, ctrl, stepKeysMask, stepKeyCode
-        );
+        const mp = ex.clv_bytes_data(metaH) >>> 0, ml = ex.clv_bytes_len(metaH);
+        const bp = ex.clv_bytes_data(bodyH) >>> 0, bl = ex.clv_bytes_len(bodyH);
+        const sp = ex.clv_bytes_data(stateH) >>> 0, sl = ex.clv_bytes_len(stateH);
+        if (hasStepBank) {
+          usedBank = true;
+          const ioIn = ioEngine.drainEncodedResponses();
+          let ioInH = emptyBytesH;
+          let tempIoH = 0;
+          if (ioIn.byteLength > 0) {
+            tempIoH = allocBytes(ex, ioIn);
+            ioInH = tempIoH;
+          }
+          const cbH = childBankH || emptyBytesH;
+          const cbp = ex.clv_bytes_data(cbH) >>> 0;
+          const cbl = ex.clv_bytes_len(cbH);
+          const ip = ex.clv_bytes_data(ioInH) >>> 0;
+          const il = ex.clv_bytes_len(ioInH);
+          envH = ex.cfStepFrameBank(
+            mp, ml, bp, bl, sp, sl, cbp, cbl,
+            f32Bits(dtMs), f32Bits(mouseX), f32Bits(mouseY),
+            mouseBtns, ctrl, stepKeysMask,
+            stepKeyCode, stepCharCode,
+            ip, il, getEffectivePreviewFlags()
+          );
+          if (tempIoH) ex.clv_drop(tempIoH);
+        } else if (hasStepEx) {
+          const ioIn = ioEngine.drainEncodedResponses();
+          let ioInH = emptyBytesH;
+          let tempIoH = 0;
+          if (ioIn.byteLength > 0) {
+            tempIoH = allocBytes(ex, ioIn);
+            ioInH = tempIoH;
+          }
+          const ip = ex.clv_bytes_data(ioInH) >>> 0;
+          const il = ex.clv_bytes_len(ioInH);
+          envH = ex.cfStepFrameEx(
+            mp, ml, bp, bl, sp, sl,
+            f32Bits(dtMs), f32Bits(mouseX), f32Bits(mouseY),
+            mouseBtns, ctrl, stepKeysMask,
+            stepKeyCode, stepCharCode,
+            ip, il, getEffectivePreviewFlags()
+          );
+          if (tempIoH) ex.clv_drop(tempIoH);
+        } else {
+          envH = ex.cfStepFrame(
+            mp, ml, bp, bl, sp, sl,
+            f32Bits(dtMs), f32Bits(mouseX), f32Bits(mouseY),
+            mouseBtns, ctrl, stepKeysMask, stepKeyCode
+          );
+        }
       }
 
       const ep = ex.clv_bytes_data(envH) >>> 0;
       const el = Number(ex.clv_bytes_len(envH));
       const dv = new DataView(ex.memory.buffer, ep, el);
-      const hdrSize = usedBank ? 32 : (isV4 ? 28 : (isV3 ? 24 : 20));
+      const hdrSize = usedBank ? 32 : (usedSession || isV4 ? 28 : (isV3 ? 24 : 20));
 
       if (el >= hdrSize && dv.getUint32(0, true) === 0x52464643) {
         const nsl = dv.getUint32(4, true);
         const cl = dv.getUint32(8, true);
         const tl = dv.getUint32(12, true);
         const trl = dv.getUint32(16, true);
-        const al = isV3 ? dv.getUint32(20, true) : 0;
-        const iol = isV4 ? dv.getUint32(24, true) : 0;
+        const al = (usedSession || isV3) ? dv.getUint32(20, true) : 0;
+        const iol = (usedSession || isV4) ? dv.getUint32(24, true) : 0;
         const ncbl = usedBank ? dv.getUint32(28, true) : 0;
 
         const raw = new Uint8Array(ex.memory.buffer, ep, el);
@@ -1914,7 +1991,7 @@ async function boot() {
         const offChildBank = offIoOut + iol;
 
         if (offChildBank + ncbl <= el) {
-          const nextState = new Uint8Array(raw.subarray(offState, offCmd));
+          const nextState = (!usedSession && nsl > 0) ? new Uint8Array(raw.subarray(offState, offCmd)) : null;
           const bankDelta = ncbl > 0 ? new Uint8Array(raw.subarray(offChildBank, offChildBank + ncbl)) : null;
           const cmd = raw.subarray(offCmd, offTel);
           const tel = decodeTel(raw.subarray(offTel, offTrace));
@@ -1931,8 +2008,10 @@ async function boot() {
 
           renderer.execute(cmd);
           ex.clv_drop(envH);
-          ex.clv_drop(stateH);
-          stateH = allocBytes(ex, nextState);
+          if (!usedSession && nextState) {
+            ex.clv_drop(stateH);
+            stateH = allocBytes(ex, nextState);
+          }
           if (bankDelta) {
             const deltaH = allocBytes(ex, bankDelta);
             const curBankH = childBankH || emptyBytesH;
