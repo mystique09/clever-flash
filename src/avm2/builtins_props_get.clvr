@@ -413,21 +413,33 @@ fun avm2GetNativeProp(
     if (avm2StrEqLit(propName, b"alpha")) { return Avm2PropResult(true, valFromF64(d.alpha.toF64())) }
     if (avm2StrEqLit(propName, b"visible")) { return Avm2PropResult(true, valBool(d.visible)) }
     if (avm2StrEqLit(propName, b"width")) {
-      val sxAbs = if (d.scaleX < 0.0f32) { (0.0f32 - d.scaleX).toF64() } else { d.scaleX.toF64() }
       if (kind == OBJ_TEXTFIELD && vmTextFieldValid(vm.heap, d.tfId)) {
+        val sxAbs = if (d.scaleX < 0.0f32) { (0.0f32 - d.scaleX).toF64() } else { d.scaleX.toF64() }
         return Avm2PropResult(true, valFromF64(vm.heap.textFields[d.tfId.toU64()].widthPx.toF64() * sxAbs))
       }
       val bb = avm2ComputeDisplayBoundsRec(vm, oid, 8u32)
-      if (bb.width > 0.0f64) { return Avm2PropResult(true, valFromF64(bb.width * sxAbs)) }
+      val locM = avm2DisplayLocalAffine(d)
+      val linM = Affine2D(locM.a, locM.b, locM.c, locM.d, 0.0f32, 0.0f32)
+      if (bb.width > 0.0f64 || bb.height > 0.0f64) {
+        val tr = avm2TransformRectAffine(bb, linM)
+        return Avm2PropResult(true, valFromF64(tr.width))
+      }
+      val sxAbs = if (d.scaleX < 0.0f32) { (0.0f32 - d.scaleX).toF64() } else { d.scaleX.toF64() }
       return Avm2PropResult(true, valFromF64(d.width.toF64() * sxAbs))
     }
     if (avm2StrEqLit(propName, b"height")) {
-      val syAbs = if (d.scaleY < 0.0f32) { (0.0f32 - d.scaleY).toF64() } else { d.scaleY.toF64() }
       if (kind == OBJ_TEXTFIELD && vmTextFieldValid(vm.heap, d.tfId)) {
+        val syAbs = if (d.scaleY < 0.0f32) { (0.0f32 - d.scaleY).toF64() } else { d.scaleY.toF64() }
         return Avm2PropResult(true, valFromF64(vm.heap.textFields[d.tfId.toU64()].heightPx.toF64() * syAbs))
       }
       val bb = avm2ComputeDisplayBoundsRec(vm, oid, 8u32)
-      if (bb.height > 0.0f64) { return Avm2PropResult(true, valFromF64(bb.height * syAbs)) }
+      val locM = avm2DisplayLocalAffine(d)
+      val linM = Affine2D(locM.a, locM.b, locM.c, locM.d, 0.0f32, 0.0f32)
+      if (bb.width > 0.0f64 || bb.height > 0.0f64) {
+        val tr = avm2TransformRectAffine(bb, linM)
+        return Avm2PropResult(true, valFromF64(tr.height))
+      }
+      val syAbs = if (d.scaleY < 0.0f32) { (0.0f32 - d.scaleY).toF64() } else { d.scaleY.toF64() }
       return Avm2PropResult(true, valFromF64(d.height.toF64() * syAbs))
     }
     if (avm2StrEqLit(propName, b"measuredWidth")) { return Avm2PropResult(true, valFromF64(d.width.toF64())) }
@@ -438,7 +450,13 @@ fun avm2GetNativeProp(
     }
     if (avm2StrEqLit(propName, b"root")) {
       if (oid == vm.stageObj) { return Avm2PropResult(true, valObj(vm.stageObj)) }
-      // Walk up parent chain to locate a loaded child SWF root (`contentObj` under a `Loader`) if inside one!
+      // Flash Player DisplayObject.root: walk up the current parent chain and stop at:
+      //  - an ancestor whose parent is `Stage` (top-level root SWF or stage-mounted child SWF),
+      //  - an ancestor whose parent is a `Loader` (un-reparented loaded SWF content), or
+      //  - `vm.rootObj`.
+      // Crucially, once loaded SWF content (e.g. `world.map`) is reparented out of its `Loader`
+      // into another container (`world.addChildAt(world.map, 0)`), `root` walks straight through
+      // to the enclosing SWF's root (`Game`) instead of stopping at `world.map`!
       var curR = oid
       var gR = 64u32
       while (curR != NO_OBJ && gR > 0u32) decreases (gR) {
@@ -447,18 +465,16 @@ fun avm2GetNativeProp(
         val cdiR = avm2GetObjDisplayIdx(vm, curR)
         if (cdiR < 0i32) { break }
         val cdR = vm.displays[cdiR.truncU32().toU64()].share()
-        if (cdR.isChildSwfRoot) {
+        if (cdR.parentObj == vm.stageObj) {
           return Avm2PropResult(true, valObj(curR))
         }
-        if (cdR.childSlotIdx >= 0i32 && cdR.parentObj != NO_OBJ) {
-          val pClsR = avm2GetObjClassIdx(vm, cdR.parentObj)
-          if (pClsR >= 0i32 && avm2ClassInheritsNative(vm, pClsR, NCLS_LOADER)) {
-            return Avm2PropResult(true, valObj(curR))
-          }
-          val pdiR = avm2GetObjDisplayIdx(vm, cdR.parentObj)
-          if (pdiR >= 0i32 && vm.displays[pdiR.truncU32().toU64()].childSlotIdx != cdR.childSlotIdx) {
-            return Avm2PropResult(true, valObj(curR))
-          }
+        if (cdR.parentObj == NO_OBJ) {
+          if (cdR.isChildSwfRoot) { return Avm2PropResult(true, valObj(curR)) }
+          break
+        }
+        val pClsR = avm2GetObjClassIdx(vm, cdR.parentObj)
+        if (pClsR >= 0i32 && avm2ClassInheritsNative(vm, pClsR, NCLS_LOADER)) {
+          return Avm2PropResult(true, valObj(curR))
         }
         curR = cdR.parentObj
       }

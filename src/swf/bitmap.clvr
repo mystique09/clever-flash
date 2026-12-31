@@ -940,20 +940,29 @@ private fun decodeBaselineJpegToRgba(charId: U16, jpeg: &Bytes, alphaPlane: &Byt
           val pIdx = rowBase + px.toU64()
           val o = pIdx * 4u64
           val a = if (hasAlpha) { alphaPlane[pIdx] } else { 255u8 }
-          if (nComp == 1u32) {
-            val g = bmpClampU8I32(yv)
+          if (hasAlpha && a == 0u8) {
+            rgba[o] = 0u8; rgba[o + 1u64] = 0u8; rgba[o + 2u64] = 0u8; rgba[o + 3u64] = 0u8
+          } else if (nComp == 1u32) {
+            val g0 = bmpClampU8I32(yv)
+            val g = if (hasAlpha && a < 255u8) { unpremulU8(g0, a) } else { g0 }
             rgba[o] = g; rgba[o + 1u64] = g; rgba[o + 2u64] = g; rgba[o + 3u64] = a
           } else {
             val sx1 = (lx * compH[1u64] / maxH).toU64()
             val sx2 = (lx * compH[2u64] / maxH).toU64()
             val cb = mcuC1[sy1 * c1W + sx1].toI32() - 128i32
             val cr = mcuC2[sy2 * c2W + sx2].toI32() - 128i32
-            val rr = yv + ((1436i32 * cr + 512i32) >> 10u32)
-            val gg = yv - ((352i32 * cb + 731i32 * cr + 512i32) >> 10u32)
-            val bb = yv + ((1815i32 * cb + 512i32) >> 10u32)
-            rgba[o] = bmpClampU8I32(rr)
-            rgba[o + 1u64] = bmpClampU8I32(gg)
-            rgba[o + 2u64] = bmpClampU8I32(bb)
+            val rr = bmpClampU8I32(yv + ((1436i32 * cr + 512i32) >> 10u32))
+            val gg = bmpClampU8I32(yv - ((352i32 * cb + 731i32 * cr + 512i32) >> 10u32))
+            val bb = bmpClampU8I32(yv + ((1815i32 * cb + 512i32) >> 10u32))
+            if (hasAlpha && a < 255u8) {
+              rgba[o] = unpremulU8(rr, a)
+              rgba[o + 1u64] = unpremulU8(gg, a)
+              rgba[o + 2u64] = unpremulU8(bb, a)
+            } else {
+              rgba[o] = rr
+              rgba[o + 1u64] = gg
+              rgba[o + 2u64] = bb
+            }
             rgba[o + 3u64] = a
           }
         }

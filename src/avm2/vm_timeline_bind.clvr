@@ -354,16 +354,47 @@ fun avm2ApplyBoundsRectToDisplay(
   val bh = maxY - minY
   if (!(bw > 0.0f32 && bh > 0.0f32)) { return }
   val di = avm2GetObjDisplayIdx(vm, objId)
+  var isTf = false
   if (di >= 0i32 && di.truncU32().toU64() < vm.displays.len) {
     val du = di.truncU32().toU64()
     val d = vm.displays[du].share()
+    isTf = vmTextFieldValid(vm.heap, d.tfId)
     if (d.width <= 0.0f32 && d.height <= 0.0f32) {
       vm.displays[du] = d.copy(width = bw, height = bh)
-      if (vmTextFieldValid(vm.heap, d.tfId)) {
+      if (isTf) {
         val tfu = d.tfId.toU64()
         val updTf = vm.heap.textFields[tfu].share().copy(widthPx = bw, heightPx = bh)
         vm.heap.textFields[tfu] = updTf
       }
+    }
+    if (isTf) {
+      // Flash Player: TextField.x/y is already the top-left of DefineEditText bounds
+      // (`placeMat * (minX, minY)`), and local glyph coordinates start at (0, 0) so
+      // script writes like `ybtn.ti.x = 56.5` NEVER double-add `bounds.xMin`!
+      if (minX != 0.0f32 || minY != 0.0f32) {
+        val kOx = vmIntern(vm.heap, "__cf_et_ox")
+        val kOy = vmIntern(vm.heap, "__cf_et_oy")
+        vmSetPropForce(vm.heap, objId, kOx, valFromF64(minX.toF64()), PROP_DONT_ENUM, false)
+        vmSetPropForce(vm.heap, objId, kOy, valFromF64(minY.toF64()), PROP_DONT_ENUM, false)
+        val kFold = vmIntern(vm.heap, "__cf_et_folded")
+        val fv = vmGetPropOwn(vm.heap, objId, kFold, false)
+        val alreadyFolded = valTag(fv) == VAL_TAG_BOOL && valPayloadU32(fv) != 0u32
+        if (!alreadyFolded) {
+          vmSetPropForce(vm.heap, objId, kFold, valBool(true), PROP_DONT_ENUM, false)
+          val dNow = vm.displays[du].share()
+          if ((dNow.scriptFlags & DISP_SCRIPT_TRANSFORM) == 0u8) {
+            val locM = avm2DisplayLocalAffine(dNow)
+            val nx = dNow.x + locM.a * minX + locM.c * minY
+            val ny = dNow.y + locM.b * minX + locM.d * minY
+            vm.displays[du] = dNow.copy(x = nx, y = ny)
+          }
+        }
+      }
+      val kx0 = vmFindStr(vm.heap, "__cf_bminx")
+      if (kx0 != NO_STR) { vmSetPropForce(vm.heap, objId, kx0, valFromF64(0.0f64), PROP_DONT_ENUM, false) }
+      val ky0 = vmFindStr(vm.heap, "__cf_bminy")
+      if (ky0 != NO_STR) { vmSetPropForce(vm.heap, objId, ky0, valFromF64(0.0f64), PROP_DONT_ENUM, false) }
+      return
     }
   }
   if (minX != 0.0f32) {
@@ -643,6 +674,12 @@ fun avm2PrebindTimelineOpsFrame0(
   if (depth <= 3u32 || parentObj == NO_OBJ || ops.len == 0u64 || vm.budgetBuf[0u64] == 0u64) { return }
   val tlFrameKey = vmIntern(vm.heap, "__cf_tl_frame")
   vmSetPropForce(vm.heap, parentObj, tlFrameKey, valInt32(1i32), PROP_DONT_ENUM, false)
+  var frame0Places = 0u64
+  for (fi in 0u64 until ops.len) {
+    if (ops[fi].frameIdx > 0u32) { break }
+    if (ops[fi].kind == OP_PLACE) { frame0Places = frame0Places + 1u64 }
+  }
+  val bindPassiveLeaves = frame0Places <= 128u64
   var boundCnt = 0u32
   for (i in 0u64 until ops.len) {
     if (boundCnt >= 256u32 || vm.budgetBuf[0u64] == 0u64) { break }
@@ -650,11 +687,13 @@ fun avm2PrebindTimelineOpsFrame0(
     if (op.frameIdx > 0u32) { break }
     if (op.kind == OP_PLACE) {
       val hasName = op.name.utf8.len > 0u64
+      val hasClip = (op.flags & 0x20u8) != 0u8 && op.clipDepth > 0u16
       var symNm = ""
       if (op.charId > 0u16) {
         symNm = avm2FindSymbolNameForSlotChar(vm, op.charId, slotIdx)
       }
-      if (hasName || symNm.utf8.len > 0u64) {
+      val isPassiveCand = !hasName && symNm.utf8.len == 0u64 && !hasClip && bindPassiveLeaves && op.charId > 0u16
+      if (hasName || symNm.utf8.len > 0u64 || hasClip || isPassiveCand) {
         // Skip if removed later on frame 0
         var removed = false
         for (j in i + 1u64 until ops.len) {
@@ -700,9 +739,9 @@ fun avm2PrebindTimelineOpsFrame0(
           } else { 1.0f32 }
           val vis = if ((op.flags2 & 0x08u8) != 0u8) { (op.flags2 & 0x10u8) != 0u8 } else { true }
 
-          // Resolve class for this child (SymbolClass for this slot -> SimpleButton / TextField / MovieClip)
+          // Resolve class for this child (SymbolClass for this slot -> SimpleButton / TextField / MovieClip / Shape)
           var chosenCls = -1i32
-          if (op.charId > 0u16) {
+          if (op.charId > 0u16 && (hasName || symNm.utf8.len > 0u64)) {
             var ci = vm.classes.len
             while (ci > 0u64) decreases (ci) {
               ci = ci - 1u64
@@ -723,10 +762,9 @@ fun avm2PrebindTimelineOpsFrame0(
             }
           }
           var skipChild = false
+          var isPassive = false
           if (chosenCls < 0i32) {
-            if (!hasName) {
-              skipChild = true // Unnamed placement without a display-compatible SymbolClass -> skip
-            } else {
+            if (hasName) {
               chosenCls = if (isBtn) {
                 avm2FindClassByNativeId(vm, NCLS_SIMPLE_BUTTON)
               } else if (isTf) {
@@ -734,6 +772,13 @@ fun avm2PrebindTimelineOpsFrame0(
               } else {
                 avm2FindClassByNativeId(vm, NCLS_MOVIECLIP)
               }
+            } else if (hasClip) {
+              chosenCls = avm2FindClassByNativeId(vm, NCLS_SHAPE)
+            } else if (isPassiveCand && !isBtn && !isTf && (spRecIdx < 0i32 || (frame0Places <= 8u64 && tf == 1u32))) {
+              chosenCls = avm2FindClassByNativeId(vm, NCLS_SHAPE)
+              isPassive = true
+            } else {
+              skipChild = true
             }
           }
           if (!skipChild) {
@@ -767,7 +812,7 @@ fun avm2PrebindTimelineOpsFrame0(
               val effName = if (hasName) { op.name.share() } else { vm.displays[cu].name.share() }
               val effSpriteIdx = if (slotIdx < 0i32) { 0xFFFFFFFEu32 } else { NO_OBJ }
               val hasMatOp = (op.flags & 0x04u8) != 0u8
-              val clipD = if ((op.flags & 0x20u8) != 0u8) { op.clipDepth } else { 0u16 }
+              val clipD = if (hasClip) { op.clipDepth } else { 0u16 }
               val updC = vm.displays[cu].share().copy(
                 parentObj = parentObj,
                 name = effName,
@@ -789,30 +834,29 @@ fun avm2PrebindTimelineOpsFrame0(
               val kTlCid = vmIntern(vm.heap, "__cf_tl_cid")
               vmSetPropForce(vm.heap, childObj, kTlDepth, valInt32(op.depth.toI32()), PROP_DONT_ENUM, false)
               vmSetPropForce(vm.heap, childObj, kTlCid, valInt32(op.charId.toI32()), PROP_DONT_ENUM, false)
+              if (isPassive) {
+                val kTlPassive = vmIntern(vm.heap, "__cf_tl_passive")
+                vmSetPropForce(vm.heap, childObj, kTlPassive, valBool(true), PROP_DONT_ENUM, false)
+              }
               if (op.charId > 0u16) {
                 avm2ApplyCharBoundsToDisplay(vm, swfBody, childObj, slotIdx, op.charId)
-                avm2HydrateTimelineEditText(vm, swfBody, childObj, slotIdx, op.charId)
+                if (!isPassive && !hasClip) {
+                  avm2HydrateTimelineEditText(vm, swfBody, childObj, slotIdx, op.charId)
+                }
               }
 
-              val pdi = avm2GetObjDisplayIdx(vm, parentObj)
-              if (pdi >= 0i32 && pdi.truncU32().toU64() < vm.displays.len) {
-                val pu = pdi.truncU32().toU64()
-                var nextCh = vm.displays[pu].children.share()
-                nextCh.push(childObj)
-                val updP = vm.displays[pu].share().copy(children = nextCh)
-                vm.displays[pu] = updP
-              }
+              avm2InsertChildByTlDepth(vm, parentObj, childObj, op.depth.toI32())
               if (hasName) {
                 vmSetPropStr(vm.heap, parentObj, op.name, valObj(childObj), false)
               }
 
               // Recursively pre-bind nested DefineSprite children BEFORE invoking child `iinit`!
-              if (spRecIdx >= 0i32 && depth > 4u32) {
+              if (!isPassive && !hasClip && spRecIdx >= 0i32 && depth > 4u32) {
                 avm2PrebindSpriteFrame0(vm, swfBody, childObj, op.charId, slotIdx, depth - 1u32)
               }
 
               // Invoke custom ABC constructor `iinit` on newly instantiated SymbolClass timeline child!
-              if (clsU.toU64() < vm.classes.len && !vm.classes[clsU.toU64()].isNative && depth > 4u32 && vm.budgetBuf[0u64] > 0u64) {
+              if (!isPassive && clsU.toU64() < vm.classes.len && !vm.classes[clsU.toU64()].isNative && depth > 4u32 && vm.budgetBuf[0u64] > 0u64) {
                 val cDef = vm.classes[clsU.toU64()].share()
                 val au = cDef.abcIdx.toU64()
                 val aci = cDef.abcClassIdx.toU64()

@@ -608,6 +608,43 @@ private fun swfFilterFlagsToWire(rawFlags: U8): U8 {
   out
 }
 
+private fun swfFltAbsF32(v: F32): F32 = if (v < 0.0f32) { 0.0f32 - v } else { v }
+
+// Returns true when `f` is a guaranteed visual no-op so render emitters can skip GPU FBO passes!
+fun swfFilterIsNoOp(f: &SwfFilter): Bool {
+  if (f.kind == FILTER_COLORMATRIX) {
+    if (f.matrix.len < 20u64) { return true }
+    for (i in 0u64 until 20u64) {
+      val expected = if (i == 0u64 || i == 6u64 || i == 12u64 || i == 18u64) { 1.0f32 } else { 0.0f32 }
+      if (swfFltAbsF32(f.matrix[i] - expected) > 0.0001f32) { return false }
+    }
+    return true
+  }
+  if (f.kind == FILTER_BLUR) {
+    return f.blurX <= 1.0f32 && f.blurY <= 1.0f32
+  }
+  if (f.kind == FILTER_GLOW || f.kind == FILTER_DROPSHADOW) {
+    val isKnockout = (f.flags & 0x02u8) != 0u8
+    val compSrc = (f.flags & 0x04u8) != 0u8
+    return !isKnockout && compSrc && (f.strength <= 0.001f32 || f.a == 0u8)
+  }
+  false
+}
+
+fun swfStripNoOpFilters(filters: &Buf<SwfFilter>): Buf<SwfFilter> {
+  if (filters.len == 0u64) { return Buf<SwfFilter>() }
+  var anyNoOp = false
+  for (i in 0u64 until filters.len) {
+    if (swfFilterIsNoOp(filters[i])) { anyNoOp = true; break }
+  }
+  if (!anyNoOp) { return filters.share() }
+  var out = Buf<SwfFilter>.withCapacity(filters.len)
+  for (i in 0u64 until filters.len) {
+    if (!swfFilterIsNoOp(filters[i])) { out.push(filters[i].share()) }
+  }
+  out
+}
+
 private fun brReadFixed16_16(src: &Bytes, br: &mut BitReader): F32 =
   brReadU32Le(src, br).truncI32().toF32() / 65536.0f32
 

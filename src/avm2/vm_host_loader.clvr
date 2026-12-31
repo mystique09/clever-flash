@@ -443,6 +443,65 @@ fun avm2GfxHitTest(heap: &VmHeap, gfxId: U32, lx: F32, ly: F32): Bool {
   hasDraw && hasPt && lx >= mnX && lx <= mxX && ly >= mnY && ly <= mxY
 }
 
+fun avm2TestSwfButtonHitWithBody(
+  vm: &mut Avm2Vm,
+  body: &Bytes,
+  slotIdx: I32,
+  bs: &Avm2SwfBtnSpan,
+  lx: F32,
+  ly: F32
+): Bool {
+  if (body.len < 8u64 || bs.tagStart >= body.len) { return false }
+  val btn = parseDefineButton(body, bs.tagStart, bs.tagLen, bs.isBtn2)
+  var hasHit = false
+  for (ri in 0u64 until btn.records.len) {
+    if ((btn.records[ri].stateMask & BTN_STATE_HIT) != 0u8) { hasHit = true; break }
+  }
+  val testMask = if (hasHit) { BTN_STATE_HIT } else { BTN_STATE_UP }
+  for (ri in 0u64 until btn.records.len) {
+    val rec = btn.records[ri]
+    if ((rec.stateMask & testMask) != 0u8 && rec.charId > 0u16) {
+      val ci = avm2ResolveSwfCharBoundsWithBody(vm, body, slotIdx, rec.charId, 8u32)
+      if (ci >= 0i32 && ci.truncU32().toU64() < vm.swfBounds.len) {
+        val cb = vm.swfBounds[ci.truncU32().toU64()]
+        if (cb.maxX > cb.minX && cb.maxY > cb.minY) {
+          val m = rec.matrix
+          val det = m.a * m.d - m.b * m.c
+          if (det < -0.0000001f32 || det > 0.0000001f32) {
+            val inv = affineInvert(m)
+            val sx = inv.a * lx + inv.c * ly + inv.tx
+            val sy = inv.b * lx + inv.d * ly + inv.ty
+            if (sx >= cb.minX && sx <= cb.maxX && sy >= cb.minY && sy <= cb.maxY) {
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+fun avm2TestSwfButtonHit(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  slotIdx: I32,
+  bs: &Avm2SwfBtnSpan,
+  lx: F32,
+  ly: F32
+): Bool {
+  if (slotIdx >= 0i32 && avm2EnsureChildBody(vm, swfBody, slotIdx) &&
+      vm.childBodies[slotIdx.truncU32().toU64()].len >= 8u64) {
+    val cb = vm.childBodies[slotIdx.truncU32().toU64()].share()
+    return avm2TestSwfButtonHitWithBody(vm, cb, slotIdx, bs, lx, ly)
+  }
+  if (slotIdx < 0i32 && vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len >= 8u64) {
+    val pb = vm.parentBodyBuf[0u64].share()
+    return avm2TestSwfButtonHitWithBody(vm, pb, slotIdx, bs, lx, ly)
+  }
+  avm2TestSwfButtonHitWithBody(vm, swfBody, slotIdx, bs, lx, ly)
+}
+
 fun avm2TestDisplaySelfHit(
   vm: &mut Avm2Vm,
   swfBody: &Bytes,
@@ -470,6 +529,14 @@ fun avm2TestDisplaySelfHit(
     val bh = vmBmpHeight(vm.heap, d.bitmapDataId).toF32()
     if (bw > 0.0f32 && bh > 0.0f32 && lx >= 0.0f32 && lx <= bw && ly >= 0.0f32 && ly <= bh) {
       return true
+    }
+  }
+  // Timeline-bound SWF DefineButton / DefineButton2: hit-test exact per-record HIT-state (fallback UP) shapes!
+  if (d.symbolCharId > 0u16) {
+    val btnSpanIdx = avm2FindSwfBtnSpan(vm, d.childSlotIdx, d.symbolCharId)
+    if (btnSpanIdx >= 0i32 && btnSpanIdx.truncU32().toU64() < vm.swfBtns.len) {
+      val bs = vm.swfBtns[btnSpanIdx.truncU32().toU64()]
+      return avm2TestSwfButtonHit(vm, swfBody, d.childSlotIdx, bs, lx, ly)
     }
   }
   // Frame-synced MovieClips store exact current-frame unnamed self-hit bounds so empty/closed frames
@@ -750,8 +817,13 @@ fun avm2FireKeyEvent(vm: &mut Avm2Vm, swfBody: &Bytes, keyCode: U16, charCode: U
   vmSetPropStr(vm.heap, evtObj, "bubbles", valBool(true), false)
   vmSetPropStr(vm.heap, evtObj, "keyCode", avm2ValUint(keyCode.toU32()), false)
   vmSetPropStr(vm.heap, evtObj, "charCode", avm2ValUint(charCode.toU32()), false)
-  if (vm.stageObj != NO_OBJ) {
-    val _ok = avm2DispatchEvent(vm, swfBody, vm.stageObj, valObj(evtObj), AVM2_MAX_CALL_DEPTH)
+  val targetObj = if (vm.focusObj != NO_OBJ && vmObjValid(vm.heap, vm.focusObj) && avm2DisplayIsOnStage(vm, vm.focusObj)) {
+    vm.focusObj
+  } else {
+    vm.stageObj
+  }
+  if (targetObj != NO_OBJ) {
+    val _ok = avm2DispatchEvent(vm, swfBody, targetObj, valObj(evtObj), AVM2_MAX_CALL_DEPTH)
     avm2ClearAndLogException(vm, "avm2FireKeyEvent")
   }
   vm = vm.copy(heap = vm.heap.share(), stepBudget = vm.budgetBuf[0u64].truncU32(), stepsExecuted = vm.budgetBuf[1u64])

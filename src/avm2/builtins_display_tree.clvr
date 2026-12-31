@@ -678,6 +678,45 @@ fun avm2UnmarkRemovedChildName(vm: &mut Avm2Vm, parentObj: U32, childName: &Stri
   vmSetPropForce(vm.heap, parentObj, kId, valStr(vId), PROP_DONT_ENUM, false)
 }
 
+fun avm2TlDepthSkipToken(depth: I32): String {
+  var sb = stringBuilder()
+  sb.add("__cf_tl_d:")
+  sb.addU64(depth.truncU32().toU64())
+  sb.build()
+}
+
+fun avm2InsertChildByTlDepth(vm: &mut Avm2Vm, parentObj: U32, childObj: U32, tlDepth: I32) {
+  val pdi = avm2GetObjDisplayIdx(vm, parentObj)
+  if (pdi < 0i32 || pdi.truncU32().toU64() >= vm.displays.len) { return }
+  val pu = pdi.truncU32().toU64()
+  val curCh = vm.displays[pu].children.share()
+  val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
+  var insertAt = curCh.len
+  if (kTlDepth != NO_STR && tlDepth >= 0i32) {
+    for (i in 0u64 until curCh.len) {
+      val co = curCh[i]
+      if (vmObjValid(vm.heap, co)) {
+        val dv = vmGetPropOwn(vm.heap, co, kTlDepth, false)
+        if (valTag(dv) == VAL_TAG_INT32) {
+          val dVal = valPayloadI32(dv)
+          if (dVal >= 0i32 && dVal > tlDepth) {
+            insertAt = i
+            break
+          }
+        }
+      }
+    }
+  }
+  var nextCh = Buf<U32>.withCapacity(curCh.len + 1u64)
+  for (i in 0u64 until curCh.len) {
+    if (i == insertAt) { nextCh.push(childObj) }
+    nextCh.push(curCh[i])
+  }
+  if (insertAt >= curCh.len) { nextCh.push(childObj) }
+  val updP = vm.displays[pu].share().copy(children = nextCh)
+  vm.displays[pu] = updP
+}
+
 fun avm2DisplayAddChildAt(vm: &mut Avm2Vm, parentObj: U32, childObj: U32, idxIn: I32): U64 {
   val pdi = avm2GetObjDisplayIdx(vm, parentObj)
   val cdi = avm2GetObjDisplayIdx(vm, childObj)
@@ -685,6 +724,12 @@ fun avm2DisplayAddChildAt(vm: &mut Avm2Vm, parentObj: U32, childObj: U32, idxIn:
   val pu = pdi.truncU32().toU64()
   val cu = cdi.truncU32().toU64()
   val chName = vm.displays[cu].name.share()
+  val kTlDepthPre = vmFindStr(vm.heap, "__cf_tl_depth")
+  var origTlDepth = -1i32
+  if (kTlDepthPre != NO_STR && vmObjValid(vm.heap, childObj)) {
+    val dvPre = vmGetPropOwn(vm.heap, childObj, kTlDepthPre, false)
+    if (valTag(dvPre) == VAL_TAG_INT32) { origTlDepth = valPayloadI32(dvPre) }
+  }
 
   // Detach from previous parent if any
   val oldParent = vm.displays[cu].parentObj
@@ -700,8 +745,13 @@ fun avm2DisplayAddChildAt(vm: &mut Avm2Vm, parentObj: U32, childObj: U32, idxIn:
       val updOld = vm.displays[opu].share().copy(children = nextCh, dirty = true)
       vm.displays[opu] = updOld
     }
-    if (oldParent != parentObj && chName.utf8.len > 0u64) {
-      avm2MarkRemovedChildName(vm, oldParent, chName)
+    if (oldParent != parentObj) {
+      if (chName.utf8.len > 0u64) {
+        avm2MarkRemovedChildName(vm, oldParent, chName)
+      }
+      if (origTlDepth >= 0i32) {
+        avm2MarkRemovedChildName(vm, oldParent, avm2TlDepthSkipToken(origTlDepth))
+      }
     }
   }
 
@@ -736,6 +786,13 @@ fun avm2DisplayAddChildAt(vm: &mut Avm2Vm, parentObj: U32, childObj: U32, idxIn:
       vmSetPropForce(vm.heap, childObj, kTlDepth, valInt32(-1i32), PROP_DONT_ENUM, false)
     }
   }
+  val kTlPassive = vmFindStr(vm.heap, "__cf_tl_passive")
+  if (kTlPassive != NO_STR && vmObjValid(vm.heap, childObj)) {
+    val pv = vmGetPropOwn(vm.heap, childObj, kTlPassive, false)
+    if (valTag(pv) == VAL_TAG_BOOL && valPayloadU32(pv) != 0u32) {
+      vmSetPropForce(vm.heap, childObj, kTlPassive, valBool(false), PROP_DONT_ENUM, false)
+    }
+  }
   if (chName.utf8.len > 0u64) {
     avm2UnmarkRemovedChildName(vm, parentObj, chName)
   }
@@ -764,6 +821,13 @@ fun avm2DisplayRemoveChildAt(vm: &mut Avm2Vm, parentObj: U32, idxIn: I32): U64 {
     vm.displays[ru] = updR
     if (rName.utf8.len > 0u64) {
       avm2MarkRemovedChildName(vm, parentObj, rName)
+    }
+    val kTlDepthR = vmFindStr(vm.heap, "__cf_tl_depth")
+    if (kTlDepthR != NO_STR && vmObjValid(vm.heap, removedObj)) {
+      val dvR = vmGetPropOwn(vm.heap, removedObj, kTlDepthR, false)
+      if (valTag(dvR) == VAL_TAG_INT32 && valPayloadI32(dvR) >= 0i32) {
+        avm2MarkRemovedChildName(vm, parentObj, avm2TlDepthSkipToken(valPayloadI32(dvR)))
+      }
     }
   }
   avm2PushHostCmd(vm, AVM2_CMD_REMOVE_CHILD, parentObj, removedObj, idxIn.truncU32(), 0.0f32, 0.0f32, "")
