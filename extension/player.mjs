@@ -4,11 +4,12 @@
 globalThis.__CLEVERFLASH_EXTENSION_PLAYER__ = true;
 
 import { WebGL2FlashRenderer } from "./webgl2_renderer.mjs";
-import { BrowserCfioEngine, decodeTel } from "./app.mjs";
+import { BrowserCfioEngine, decodeTel, resolveSocketProxyUrl } from "./app.mjs";
 
 const f32Buf = new Float32Array(1);
 const u32Buf = new Uint32Array(f32Buf.buffer);
 const f32Bits = (v) => { f32Buf[0] = v; return u32Buf[0] >>> 0; };
+const traceDec = new TextDecoder();
 
 function allocBytes(ex, u8) {
   const h = ex.clv_bytes_new(BigInt(u8.byteLength));
@@ -110,10 +111,104 @@ class ExtAudioRing {
   }
 }
 
+function createExtensionSocketTransport(getProxyRules, isDebugFn) {
+  const dbg = () => (typeof isDebugFn === "function" ? isDebugFn() : false);
+  return {
+    connect(req, callbacks) {
+      const host = String(req.host || "").trim();
+      const port = Number(req.port || 0) & 0xFFFF;
+      const rules = typeof getProxyRules === "function" ? getProxyRules() : (getProxyRules || []);
+      let wsUrl = resolveSocketProxyUrl(rules, host, port);
+      if (!wsUrl) {
+        if (dbg()) {
+          console.warn("[CleverFlash] No Socket Proxy configured in extension popup; attempting direct WebSocket to", `${host}:${port}`);
+        }
+        wsUrl = host;
+        if (!/^wss?:\/\//i.test(wsUrl)) {
+          const proto = (req.useTls || port === 443) ? "wss://" : "ws://";
+          wsUrl = port > 0 ? `${proto}${host}:${port}` : `${proto}${host}`;
+        }
+      }
+      if (dbg()) console.log("[CleverFlash] Socket connect ->", wsUrl);
+
+      if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.connect === "function") {
+        let closed = false;
+        let connected = false;
+        let errored = false;
+        const sendQueue = [];
+        const bgPort = chrome.runtime.connect({ name: "cf-ws-relay" });
+        bgPort.onMessage.addListener((msg) => {
+          if (closed || !msg) return;
+          if (msg.type === "open") {
+            connected = true;
+            const q = sendQueue.splice(0, sendQueue.length);
+            for (const chunk of q) {
+              try { bgPort.postMessage({ type: "send", base64: bytesToBase64(chunk) }); } catch {}
+            }
+            if (callbacks && callbacks.onConnect) callbacks.onConnect();
+          } else if (msg.type === "data") {
+            const bytes = base64ToBytes(msg.base64 || "");
+            if (bytes.byteLength > 0 && callbacks && callbacks.onData) callbacks.onData(bytes);
+          } else if (msg.type === "error") {
+            if (!errored) {
+              errored = true;
+              if (callbacks && callbacks.onError) callbacks.onError(msg.message || "WebSocket relay error");
+            }
+          } else if (msg.type === "close") {
+            if (!closed && !errored && callbacks && callbacks.onClose) callbacks.onClose();
+            closed = true;
+          }
+        });
+        bgPort.onDisconnect.addListener(() => {
+          if (!closed && !errored && callbacks && callbacks.onClose) callbacks.onClose();
+          closed = true;
+        });
+        bgPort.postMessage({ type: "connect", url: wsUrl });
+        return {
+          url: wsUrl,
+          send(bytes) {
+            if (closed) return;
+            const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            if (!connected) {
+              sendQueue.push(u8.slice());
+            } else {
+              try { bgPort.postMessage({ type: "send", base64: bytesToBase64(u8) }); } catch {}
+            }
+          },
+          close() {
+            if (closed) return;
+            closed = true;
+            try { bgPort.postMessage({ type: "close" }); } catch {}
+            try { bgPort.disconnect(); } catch {}
+          },
+        };
+      }
+
+      // Fallback outside extension runtime
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => { if (callbacks && callbacks.onConnect) callbacks.onConnect(); };
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer && callbacks && callbacks.onData) {
+          callbacks.onData(new Uint8Array(ev.data));
+        }
+      };
+      ws.onerror = () => { if (callbacks && callbacks.onError) callbacks.onError("WebSocket error"); };
+      ws.onclose = () => { if (callbacks && callbacks.onClose) callbacks.onClose(); };
+      return {
+        url: wsUrl,
+        send(bytes) { if (ws.readyState === WebSocket.OPEN) ws.send(bytes); },
+        close() { try { ws.close(); } catch {} },
+      };
+    },
+  };
+}
+
 class ExtensionCfioEngine extends BrowserCfioEngine {
   constructor(logFn, targetEl, options = {}) {
     super(logFn, targetEl, options);
     this.baseUrl = options.baseUrl || "";
+    this.setSocketTransport(createExtensionSocketTransport(() => this.socketProxy, options.isDebug));
   }
   setBaseUrl(u) {
     this.baseUrl = u || "";
@@ -228,10 +323,12 @@ async function bootExtensionPlayer() {
   };
 
   let storedProxy = params.get("socketProxy") || "";
-  if (!storedProxy && typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+  let debugLogs = false;
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
     try {
-      const cfg = await chrome.storage.local.get(["socketProxy"]);
-      storedProxy = String(cfg.socketProxy || "").trim();
+      const cfg = await chrome.storage.local.get(["socketProxy", "debugLogs"]);
+      if (!storedProxy) storedProxy = String(cfg.socketProxy || "").trim();
+      debugLogs = cfg.debugLogs === true;
     } catch {}
   }
 
@@ -247,9 +344,27 @@ async function bootExtensionPlayer() {
   const ex = instance.exports;
   const renderer = new WebGL2FlashRenderer(canvas);
   const audio = new ExtAudioRing();
-  const ioEngine = new ExtensionCfioEngine((line) => console.log("[CleverFlash]", line), canvas, {
-    socketProxy: storedProxy,
-  });
+  const ioEngine = new ExtensionCfioEngine(
+    (line) => { if (debugLogs) console.log("[CleverFlash]", line); },
+    canvas,
+    { socketProxy: storedProxy, isDebug: () => debugLogs }
+  );
+  if (debugLogs && storedProxy) {
+    console.log("[CleverFlash] Socket proxy configured:", storedProxy);
+  }
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      if (changes.socketProxy) {
+        const nextProxy = String(changes.socketProxy.newValue || "").trim();
+        ioEngine.setSocketProxy(nextProxy);
+        if (debugLogs) console.log("[CleverFlash] Socket proxy updated:", nextProxy || "(none)");
+      }
+      if (changes.debugLogs) {
+        debugLogs = changes.debugLogs.newValue === true;
+      }
+    });
+  }
 
   const emptyBytesH = allocBytes(ex, new Uint8Array(0));
   let sessionId = 0;
@@ -274,6 +389,9 @@ async function bootExtensionPlayer() {
   }
   syncCanvasSize();
   window.addEventListener("resize", syncCanvasSize);
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(syncCanvasSize).observe(canvas);
+  }
 
   function clientToStage(clientX, clientY) {
     const rect = canvas.getBoundingClientRect();
@@ -447,6 +565,8 @@ async function bootExtensionPlayer() {
   let lastTs = performance.now();
   let hudTs = lastTs;
   let frames = 0;
+  let wasmMsAcc = 0;
+  let gpuMsAcc = 0;
 
   function tick(ts) {
     const dt = Math.min(200, Math.max(0, ts - lastTs));
@@ -473,13 +593,16 @@ async function bootExtensionPlayer() {
       const ioH = ioBytes.byteLength > 0 ? allocBytes(ex, ioBytes) : 0;
       const effIoH = ioH || emptyBytesH;
 
+      const t0 = performance.now();
       const envH = ex.cfSessionStep(
         sessionId,
         f32Bits(dt), f32Bits(evX), f32Bits(evY),
         evBtns, ctrl, keysMask, keyCode, charCode,
         ex.clv_bytes_data(effIoH) >>> 0, ex.clv_bytes_len(effIoH),
-        0x04
+        debugLogs ? 0x04 : 0x00
       );
+      const t1 = performance.now();
+      wasmMsAcc += (t1 - t0);
       if (ioH) ex.clv_drop(ioH);
 
       const ep = ex.clv_bytes_data(envH) >>> 0;
@@ -502,20 +625,55 @@ async function bootExtensionPlayer() {
           if (offIo + iol <= el) {
             const cmd = raw.subarray(offCmd, offTel);
             const tel = decodeTel(raw.subarray(offTel, offTrace));
+            if (debugLogs && trl > 0) {
+              const txt = traceDec.decode(raw.subarray(offTrace, offAudio));
+              for (const line of txt.split("\n")) {
+                if (!line) continue;
+                if (line.startsWith("[CF:ERR") || line.startsWith("[CF:WARN")) {
+                  console.warn("[CleverFlash]", line);
+                } else {
+                  console.log("[CleverFlash]", line);
+                }
+              }
+            }
             if (al >= 4) audio.pushStereoI16(raw.subarray(offAudio, offIo));
             if (iol >= 10) ioEngine.handleRequestBytes(raw.subarray(offIo, offIo + iol));
+            const g0 = performance.now();
             renderer.execute(cmd);
+            gpuMsAcc += (performance.now() - g0);
+            if (isEmbed) {
+              if (tel.drawCalls === 0 && ioEngine.inFlightCount > 0) {
+                showOverlay("Loading assets...");
+              } else if (overlayStatus && overlayStatus.textContent === "Loading assets...") {
+                showOverlay("");
+              }
+            }
             frames++;
-            if (!isEmbed && ts - hudTs >= 300) {
-              const fps = (frames * 1000) / (ts - hudTs);
+            if (ts - hudTs >= 350) {
+              const fps = (frames * 1000) / Math.max(1, ts - hudTs);
+              const wasmMs = wasmMsAcc / Math.max(1, frames);
+              const gpuMs = gpuMsAcc / Math.max(1, frames);
               const wasmMb = (ex.memory.buffer.byteLength / (1024 * 1024)).toFixed(1);
-              setHud(
-                `${currentLabel} · SWF v${tel.swfVersion} ${tel.isAvm2 ? "AVM2" : "AVM1"} · ` +
-                `${fps.toFixed(0)} FPS · WASM ${wasmMb} MB · Draws ${tel.drawCalls} · ` +
-                `Filt ${tel.filterPassCount} · Child ${tel.childSwfCount}`
-              );
+              const jsMb = (performance && performance.memory && performance.memory.usedJSHeapSize)
+                ? ` · JS ${(performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(1)} MB`
+                : "";
+              const lruMb = (tel.lruUsed / (1024 * 1024)).toFixed(1);
+              const hudLine =
+                `CleverFlash · SWF v${tel.swfVersion} ${tel.isAvm2 ? "AVM2" : "AVM1"} · ` +
+                `${fps.toFixed(0)} FPS (WASM ${wasmMs.toFixed(1)}ms / GPU ${gpuMs.toFixed(1)}ms) · ` +
+                `WASM ${wasmMb} MB${jsMb} · LRU ${lruMb} MB · ` +
+                `Draws ${tel.drawCalls} · Tris ${tel.visibleTris} · Filt ${tel.filterPassCount} · Child ${tel.childSwfCount}`;
+              if (isEmbed) {
+                try {
+                  window.parent.postMessage({ type: "cfHudStats", text: hudLine }, "*");
+                } catch {}
+              } else {
+                setHud(`${currentLabel} · ${hudLine}`);
+              }
               hudTs = ts;
               frames = 0;
+              wasmMsAcc = 0;
+              gpuMsAcc = 0;
             }
           }
         }

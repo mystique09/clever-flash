@@ -2,8 +2,9 @@
 
 const DEFAULT_SETTINGS = {
   enabled: true,
+  showHud: true,
+  debugLogs: false,
   socketProxy: "",
-  disabledHosts: {},
 };
 
 const tabEmbedCounts = new Map();
@@ -96,4 +97,60 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   return false;
+});
+
+// Relay WebSocket connections through the extension service worker so embedded
+// players on HTTPS pages can reach loopback ws://127.0.0.1 bridges without
+// triggering top-frame Mixed Content blocks.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "cf-ws-relay") return;
+  let ws = null;
+  let closed = false;
+
+  const safePost = (msg) => {
+    if (closed) return;
+    try { port.postMessage(msg); } catch {}
+  };
+
+  port.onMessage.addListener((msg) => {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "connect") {
+      try {
+        ws = new WebSocket(String(msg.url || ""));
+        ws.binaryType = "arraybuffer";
+      } catch (err) {
+        safePost({ type: "error", message: String(err && err.message ? err.message : err) });
+        return;
+      }
+      ws.onopen = () => safePost({ type: "open" });
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          safePost({ type: "data", base64: arrayBufferToBase64(ev.data) });
+        } else if (typeof ev.data === "string") {
+          const enc = new TextEncoder().encode(ev.data);
+          safePost({ type: "data", base64: arrayBufferToBase64(enc.buffer) });
+        } else if (ev.data && typeof ev.data.arrayBuffer === "function") {
+          ev.data.arrayBuffer().then((ab) => {
+            safePost({ type: "data", base64: arrayBufferToBase64(ab) });
+          }).catch(() => {});
+        }
+      };
+      ws.onerror = () => safePost({ type: "error", message: "WebSocket connection failed" });
+      ws.onclose = () => safePost({ type: "close" });
+    } else if (msg.type === "send" && ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        const bin = atob(String(msg.base64 || ""));
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i) & 0xFF;
+        ws.send(u8);
+      } catch {}
+    } else if (msg.type === "close") {
+      if (ws) { try { ws.close(); } catch {} ws = null; }
+    }
+  });
+
+  port.onDisconnect.addListener(() => {
+    closed = true;
+    if (ws) { try { ws.close(); } catch {} ws = null; }
+  });
 });
