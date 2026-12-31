@@ -290,6 +290,17 @@ fun avm2CallNativeMethodDisplay(
     if (avm2StrEqLit(methodName, b"hitTestPoint")) {
       val px = avm2ArgF64(vm.heap, args, 0u64, 0.0f64).toF32()
       val py = avm2ArgF64(vm.heap, args, 1u64, 0.0f64).toF32()
+      val shapeFlag = avm2ArgBool(vm.heap, args, 2u64, false)
+      if (shapeFlag) {
+        val d = vm.displays[du].share()
+        val pMat = if (d.parentObj != NO_OBJ && d.parentObj != vm.stageObj) {
+          avm2ComputeDisplayWorldAffine(vm, d.parentObj)
+        } else {
+          affineIdentity()
+        }
+        val res = avm2HitTestPointRecEx(vm, swfBody, oid, px, py, pMat, false, true, 32u32)
+        return Avm2PropResult(true, valBool(res.hit))
+      }
       val world = avm2ComputeDisplayWorldAffine(vm, oid)
       val det = world.a * world.d - world.b * world.c
       if (det > -0.0000001f32 && det < 0.0000001f32) {
@@ -303,6 +314,20 @@ fun avm2CallNativeMethodDisplay(
                 lx >= lb.x && lx <= lb.x + lb.width &&
                 ly >= lb.y && ly <= lb.y + lb.height
       return Avm2PropResult(true, valBool(hit))
+    }
+    if (avm2StrEqLit(methodName, b"getObjectsUnderPoint")) {
+      val arr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+      if (args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_OBJ) {
+        val pt = vmPointRead(vm.heap, valPayloadU32(args[0u64]))
+        val d = vm.displays[du].share()
+        val pMat = if (d.parentObj != NO_OBJ && d.parentObj != vm.stageObj) {
+          avm2ComputeDisplayWorldAffine(vm, d.parentObj)
+        } else {
+          affineIdentity()
+        }
+        avm2CollectObjectsUnderPointRec(vm, swfBody, oid, pt.x.toF32(), pt.y.toF32(), pMat, arr, 32u32)
+      }
+      return Avm2PropResult(true, valObj(arr))
     }
     if (avm2StrEqLit(methodName, b"hitTestObject") && args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_OBJ) {
       val otherObj = valPayloadU32(args[0u64])

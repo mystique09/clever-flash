@@ -891,6 +891,71 @@ fun avm2PrebindTimelineOpsFrame0(
       }
     }
   }
+
+  // Record exact frame-0 unnamed self-hit status (`__cf_tl_has_self_hit`) so pure containers
+  // (e.g. composite character/UI MovieClips with all children mirrored) NEVER
+  // self-hit or inflate `getBounds()` with a stale unscaled frame-1 union AABB!
+  val pdiEnd = avm2GetObjDisplayIdx(vm, parentObj)
+  if (pdiEnd >= 0i32 && pdiEnd.truncU32().toU64() < vm.displays.len) {
+    val pdEnd = vm.displays[pdiEnd.truncU32().toU64()].share()
+    if (pdEnd.alive && !vmTextFieldValid(vm.heap, pdEnd.tfId) && pdEnd.bitmapDataId == NO_HANDLE) {
+      val kTlDepth2 = vmIntern(vm.heap, "__cf_tl_depth")
+      val kTlCid2 = vmIntern(vm.heap, "__cf_tl_cid")
+      val finalCh = pdEnd.children.share()
+      var hasSelf = false
+      var sMinX = 0.0f32; var sMinY = 0.0f32; var sMaxX = 0.0f32; var sMaxY = 0.0f32
+      for (i in 0u64 until ops.len) {
+        val op = ops[i].share()
+        if (op.frameIdx > 0u32) { break }
+        if (op.kind != OP_PLACE || op.charId == 0u16) { continue }
+        val hasClipOp = (op.flags & 0x20u8) != 0u8 && op.clipDepth > 0u16
+        if (hasClipOp) { continue }
+        val eVis = if ((op.flags2 & 0x08u8) != 0u8) { (op.flags2 & 0x10u8) != 0u8 } else { true }
+        if (!eVis) { continue }
+        var removed = false
+        for (j in i + 1u64 until ops.len) {
+          if (ops[j].frameIdx > 0u32) { break }
+          if (ops[j].kind == OP_REMOVE && ops[j].depth == op.depth) { removed = true; break }
+        }
+        if (removed) { continue }
+        var isMirrored = false
+        for (ci in 0u64 until finalCh.len) {
+          val cObj = finalCh[ci]
+          if (vmObjValid(vm.heap, cObj)) {
+            val dv = vmGetPropOwn(vm.heap, cObj, kTlDepth2, false)
+            val cv = vmGetPropOwn(vm.heap, cObj, kTlCid2, false)
+            if (valTag(dv) == VAL_TAG_INT32 && valTag(cv) == VAL_TAG_INT32 &&
+                valPayloadI32(dv) == op.depth.toI32() && valPayloadI32(cv) == op.charId.toI32()) {
+              isMirrored = true
+              break
+            }
+          }
+        }
+        if (!isMirrored) {
+          val bi = avm2ResolveSwfCharBounds(vm, swfBody, slotIdx, op.charId)
+          if (bi >= 0i32 && bi.truncU32().toU64() < vm.swfBounds.len) {
+            val rec = vm.swfBounds[bi.truncU32().toU64()]
+            if (rec.maxX > rec.minX && rec.maxY > rec.minY) {
+              val mat = if ((op.flags & 0x04u8) != 0u8) { op.matrix } else { affineIdentity() }
+              avm2UnionTransformedRect(mat, rec.minX, rec.minY, rec.maxX, rec.maxY, hasSelf, sMinX, sMinY, sMaxX, sMaxY)
+            }
+          }
+        }
+      }
+      val shKey = vmIntern(vm.heap, "__cf_tl_has_self_hit")
+      vmSetPropForce(vm.heap, parentObj, shKey, valBool(hasSelf), PROP_DONT_ENUM, false)
+      if (hasSelf) {
+        val sx0K = vmIntern(vm.heap, "__cf_tl_self_minx")
+        val sy0K = vmIntern(vm.heap, "__cf_tl_self_miny")
+        val sx1K = vmIntern(vm.heap, "__cf_tl_self_maxx")
+        val sy1K = vmIntern(vm.heap, "__cf_tl_self_maxy")
+        vmSetPropForce(vm.heap, parentObj, sx0K, valFromF64(sMinX.toF64()), PROP_DONT_ENUM, false)
+        vmSetPropForce(vm.heap, parentObj, sy0K, valFromF64(sMinY.toF64()), PROP_DONT_ENUM, false)
+        vmSetPropForce(vm.heap, parentObj, sx1K, valFromF64(sMaxX.toF64()), PROP_DONT_ENUM, false)
+        vmSetPropForce(vm.heap, parentObj, sy1K, valFromF64(sMaxY.toF64()), PROP_DONT_ENUM, false)
+      }
+    }
+  }
 }
 
 fun avm2PrebindSpriteFrame0WithBody(
@@ -918,6 +983,9 @@ fun avm2PrebindSpriteFrame0WithBody(
   val ops = parseSpriteFrameOps(tlBody, sp.startPos, sp.endPos, 0u32)
   if (ops.len > 0u64) {
     avm2PrebindTimelineOpsFrame0(vm, execBody, ops, parentObj, slotIdx, depth - 1u32)
+  } else {
+    val shKey = vmIntern(vm.heap, "__cf_tl_has_self_hit")
+    vmSetPropForce(vm.heap, parentObj, shKey, valBool(false), PROP_DONT_ENUM, false)
   }
 }
 
@@ -959,7 +1027,11 @@ fun avm2PrebindRootTimelineFrame0(
   avm2PopulateSwfDictFromMovie(vm, tlBody, movie, slotIdx)
   val tlFrameKey = vmIntern(vm.heap, "__cf_tl_frame")
   vmSetPropForce(vm.heap, rootObj, tlFrameKey, valInt32(1i32), PROP_DONT_ENUM, false)
-  if (movie.rootTimeline.ops.len == 0u64) { return }
+  if (movie.rootTimeline.ops.len == 0u64) {
+    val shKey = vmIntern(vm.heap, "__cf_tl_has_self_hit")
+    vmSetPropForce(vm.heap, rootObj, shKey, valBool(false), PROP_DONT_ENUM, false)
+    return
+  }
   val ops = movie.rootTimeline.ops.share()
   avm2PrebindTimelineOpsFrame0(vm, execBody, ops, rootObj, slotIdx, depth - 1u32)
 }

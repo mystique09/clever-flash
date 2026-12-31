@@ -176,25 +176,42 @@ fun avm2DrawEnsureBitmap(
   idx
 }
 
-fun avm2DrawEnsureShape(
+fun avm2DrawEnsureShapeEx(
   cache: &mut Avm2DrawSwfCache,
   body: &Bytes,
   charId: U16,
   tagType: U8,
   start: U64,
-  len: U64
+  len: U64,
+  decodeBitmaps: Bool
 ): U64 {
   for (i in 0u64 until cache.shapeIds.len) {
-    if (cache.shapeIds[i] == charId) { return i }
+    if (cache.shapeIds[i] == charId) {
+      if (decodeBitmaps) {
+        val shExist = cache.shapes[i].share()
+        for (li in 0u64 until shExist.layers.len) {
+          for (fi in 0u64 until shExist.layers[li].fills.len) {
+            val flKind = shExist.layers[li].fills[fi].fill.kind
+            val flBmpId = shExist.layers[li].fills[fi].fill.bitmapId
+            if (flKind == FILL_BITMAP && flBmpId > 0u16) {
+              val _bi = avm2DrawEnsureBitmap(cache, body, flBmpId)
+            }
+          }
+        }
+      }
+      return i
+    }
   }
   val shVer = if (tagType == 2u8) { 1u8 } else if (tagType == 22u8) { 2u8 } else if (tagType == 32u8) { 3u8 } else { 4u8 }
   val sh = compileDefineShape(body, start, len, shVer)
-  for (li in 0u64 until sh.layers.len) {
-    for (fi in 0u64 until sh.layers[li].fills.len) {
-      val flKind = sh.layers[li].fills[fi].fill.kind
-      val flBmpId = sh.layers[li].fills[fi].fill.bitmapId
-      if (flKind == FILL_BITMAP && flBmpId > 0u16) {
-        val _bi = avm2DrawEnsureBitmap(cache, body, flBmpId)
+  if (decodeBitmaps) {
+    for (li in 0u64 until sh.layers.len) {
+      for (fi in 0u64 until sh.layers[li].fills.len) {
+        val flKind = sh.layers[li].fills[fi].fill.kind
+        val flBmpId = sh.layers[li].fills[fi].fill.bitmapId
+        if (flKind == FILL_BITMAP && flBmpId > 0u16) {
+          val _bi = avm2DrawEnsureBitmap(cache, body, flBmpId)
+        }
       }
     }
   }
@@ -202,6 +219,112 @@ fun avm2DrawEnsureShape(
   cache.shapeIds.push(charId)
   cache.shapes.push(sh)
   idx
+}
+
+fun avm2DrawEnsureShape(
+  cache: &mut Avm2DrawSwfCache,
+  body: &Bytes,
+  charId: U16,
+  tagType: U8,
+  start: U64,
+  len: U64
+): U64 =
+  avm2DrawEnsureShapeEx(cache, body, charId, tagType, start, len, true)
+
+// Exact Loop-Blinn fill (even-odd / non-zero) + stroke triangle hit-test in shape-local pixels.
+fun compiledShapeHitTest(sh: &CompiledShape, px: F32, py: F32): Bool {
+  if (sh.layers.len == 0u64) { return false }
+  if (sh.boundsMaxX > sh.boundsMinX && sh.boundsMaxY > sh.boundsMinY) {
+    if (px < sh.boundsMinX - 1.5f32 || px > sh.boundsMaxX + 1.5f32 ||
+        py < sh.boundsMinY - 1.5f32 || py > sh.boundsMaxY + 1.5f32) {
+      return false
+    }
+  }
+  for (li in 0u64 until sh.layers.len) {
+    val lay = sh.layers[li].share()
+    for (fi in 0u64 until lay.fills.len) {
+      val fb = lay.fills[fi].share()
+      if (fb.triCount == 0u32 || fb.verts.len < fb.triCount.toU64() * 12u64) { continue }
+      if (px < fb.minX - 0.5f32 || px > fb.maxX + 0.5f32 ||
+          py < fb.minY - 0.5f32 || py > fb.maxY + 0.5f32) {
+        continue
+      }
+      var winding = 0i32
+      val nTris = fb.triCount.toU64()
+      for (ti in 0u64 until nTris) {
+        val base = ti * 12u64
+        var ax = fb.verts[base];        var ay = fb.verts[base + 1u64]
+        var au = fb.verts[base + 2u64]; var av = fb.verts[base + 3u64]
+        var bx = fb.verts[base + 4u64]; var by = fb.verts[base + 5u64]
+        var bu = fb.verts[base + 6u64]; var bv = fb.verts[base + 7u64]
+        var cx = fb.verts[base + 8u64]; var cy = fb.verts[base + 9u64]
+        var cu = fb.verts[base + 10u64]; var cv = fb.verts[base + 11u64]
+        var area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if (area2 > -1.0e-6f32 && area2 < 1.0e-6f32) { continue }
+        var sign = 1i32
+        if (area2 < 0.0f32) {
+          sign = -1i32
+          area2 = 0.0f32 - area2
+          val tx = bx; bx = cx; cx = tx
+          val ty = by; by = cy; cy = ty
+          val tu = bu; bu = cu; cu = tu
+          val tv = bv; bv = cv; cv = tv
+        }
+        val tl0 = (cy < by) || (cy == by && cx > bx)
+        val tl1 = (ay < cy) || (ay == cy && ax > cx)
+        val tl2 = (by < ay) || (by == ay && bx > ax)
+        val e0 = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+        val e1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+        val e2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+        val in0 = if (tl0) { e0 >= 0.0f32 } else { e0 > 0.0f32 }
+        val in1 = if (tl1) { e1 >= 0.0f32 } else { e1 > 0.0f32 }
+        val in2 = if (tl2) { e2 >= 0.0f32 } else { e2 > 0.0f32 }
+        if (in0 && in1 && in2) {
+          val isFan = (au == 0.0f32 && av == 1.0f32 && bu == 0.0f32 && bv == 1.0f32 && cu == 0.0f32 && cv == 1.0f32)
+          var keep = true
+          if (!isFan) {
+            val invA = 1.0f32 / area2
+            val w0 = e0 * invA
+            val w1 = e1 * invA
+            val w2 = e2 * invA
+            val u = w0 * au + w1 * bu + w2 * cu
+            val v = w0 * av + w1 * bv + w2 * cv
+            keep = (u * u - v) < 0.0f32
+          }
+          if (keep) { winding = winding +% sign }
+        }
+      }
+      if (sh.usesNonZeroWinding) {
+        if (winding != 0i32) { return true }
+      } else {
+        if ((winding & 1i32) != 0i32) { return true }
+      }
+    }
+    for (si in 0u64 until lay.strokes.len) {
+      val sb = lay.strokes[si].share()
+      val nTris = sb.triCount.toU64()
+      if (nTris == 0u64 || sb.verts.len < nTris * 6u64) { continue }
+      for (ti in 0u64 until nTris) {
+        val base = ti * 6u64
+        var ax = sb.verts[base];        var ay = sb.verts[base + 1u64]
+        var bx = sb.verts[base + 2u64]; var by = sb.verts[base + 3u64]
+        var cx = sb.verts[base + 4u64]; var cy = sb.verts[base + 5u64]
+        val area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if (area2 > -1.0e-6f32 && area2 < 1.0e-6f32) { continue }
+        if (area2 < 0.0f32) {
+          val tx = bx; bx = cx; cx = tx
+          val ty = by; by = cy; cy = ty
+        }
+        val e0 = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+        val e1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+        val e2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+        if (e0 >= -1.0e-4f32 && e1 >= -1.0e-4f32 && e2 >= -1.0e-4f32) {
+          return true
+        }
+      }
+    }
+  }
+  false
 }
 
 fun avm2DrawEvalTimelineOps(

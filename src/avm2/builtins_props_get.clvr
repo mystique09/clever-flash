@@ -39,9 +39,30 @@ fun avm2ComputeDisplayBoundsRec(vm: &Avm2Vm, objId: U32, depth: U32): VmRect dec
   }
   val d = vm.displays[di.truncU32().toU64()].share()
   if (!d.alive) { return VmRect(0.0f64, 0.0f64, 0.0f64, 0.0f64) }
+  if (d.hasScrollRect) {
+    return VmRect(0.0f64, 0.0f64, d.srW.toF64(), d.srH.toF64())
+  }
   var hasAny = false
   var mnX = 0.0f64; var mnY = 0.0f64; var mxX = 0.0f64; var mxY = 0.0f64
-  if (d.width > 0.0f32 && d.height > 0.0f32) {
+  val shKey = vmFindStr(vm.heap, "__cf_tl_has_self_hit")
+  val shV = if (shKey != NO_STR) { vmGetPropOwn(vm.heap, objId, shKey, false) } else { valUndefined() }
+  if (valTag(shV) == VAL_TAG_BOOL) {
+    if (valPayloadU32(shV) != 0u32) {
+      val sx0V = vmGetPropByName(vm.heap, objId, "__cf_tl_self_minx", false)
+      val sy0V = vmGetPropByName(vm.heap, objId, "__cf_tl_self_miny", false)
+      val sx1V = vmGetPropByName(vm.heap, objId, "__cf_tl_self_maxx", false)
+      val sy1V = vmGetPropByName(vm.heap, objId, "__cf_tl_self_maxy", false)
+      if (vmValIsNumeric(sx0V) && vmValIsNumeric(sy0V) && vmValIsNumeric(sx1V) && vmValIsNumeric(sy1V)) {
+        avm2UnionRectMut(
+          vmToF64(vm.heap, sx0V, VM_MODE_AS3),
+          vmToF64(vm.heap, sy0V, VM_MODE_AS3),
+          vmToF64(vm.heap, sx1V, VM_MODE_AS3),
+          vmToF64(vm.heap, sy1V, VM_MODE_AS3),
+          hasAny, mnX, mnY, mxX, mxY
+        )
+      }
+    }
+  } else if (d.width > 0.0f32 && d.height > 0.0f32) {
     val bxV = vmGetPropByName(vm.heap, objId, "__cf_bminx", false)
     val byV = vmGetPropByName(vm.heap, objId, "__cf_bminy", false)
     val bx = if (vmValIsNumeric(bxV)) { vmToF64(vm.heap, bxV, VM_MODE_AS3) } else { 0.0f64 }
@@ -132,6 +153,10 @@ fun avm2ComputeDisplayWorldAffine(vm: &Avm2Vm, objId: U32): Affine2D {
     if (di < 0i32 || di.truncU32().toU64() >= vm.displays.len) { break }
     val d = vm.displays[di.truncU32().toU64()].share()
     if (!d.alive) { break }
+    if (d.hasScrollRect && cur != objId) {
+      val srShift = Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32 - d.srX, 0.0f32 - d.srY)
+      world = affineMul(srShift, world)
+    }
     val loc = avm2DisplayLocalAffine(d)
     world = affineMul(loc, world)
     cur = d.parentObj
@@ -531,6 +556,12 @@ fun avm2GetNativeProp(
       if (!d.hasScale9Grid) { return Avm2PropResult(true, valNull()) }
       val rObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_RECTANGLE).truncU32())
       vmRectWrite(vm.heap, rObj, VmRect(d.s9MinX.toF64(), d.s9MinY.toF64(), (d.s9MaxX - d.s9MinX).toF64(), (d.s9MaxY - d.s9MinY).toF64()))
+      return Avm2PropResult(true, valObj(rObj))
+    }
+    if (avm2StrEqLit(propName, b"scrollRect")) {
+      if (!d.hasScrollRect) { return Avm2PropResult(true, valNull()) }
+      val rObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_RECTANGLE).truncU32())
+      vmRectWrite(vm.heap, rObj, VmRect(d.srX.toF64(), d.srY.toF64(), d.srW.toF64(), d.srH.toF64()))
       return Avm2PropResult(true, valObj(rObj))
     }
     if (avm2StrEqLit(propName, b"filters")) {
@@ -1148,6 +1179,80 @@ fun avm2GetNativeProp(
       vmSetPropStr(vm.heap, xfObj, "pan", valFromF64(0.0f64), false)
       vmSetPropStr(vm.heap, oid, "__soundTransform", valObj(xfObj), false)
       return Avm2PropResult(true, valObj(xfObj))
+    }
+  }
+
+  // Transform dynamic getters (`matrix`, `concatenatedMatrix`, `colorTransform`, `concatenatedColorTransform`)
+  if (cIdx >= 0i32 && vm.classes[cIdx.truncU32().toU64()].nativeId == NCLS_TRANSFORM) {
+    val ownK = vmFindStr(vm.heap, "__ownerDisplayObj")
+    val ownV = if (ownK != NO_STR) { vmGetPropOwn(vm.heap, oid, ownK, false) } else { valUndefined() }
+    val ownerObj = if (valTag(ownV) == VAL_TAG_OBJ) { valPayloadU32(ownV) } else { NO_OBJ }
+    if (ownerObj != NO_OBJ && vmObjValid(vm.heap, ownerObj)) {
+      if (avm2StrEqLit(propName, b"concatenatedMatrix")) {
+        val w = avm2ComputeDisplayWorldAffine(vm, ownerObj)
+        val mObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_MATRIX).truncU32())
+        vmMatrixWrite(vm.heap, mObj, VmMatrix(
+          w.a.toF64(), w.b.toF64(), w.c.toF64(), w.d.toF64(), w.tx.toF64(), w.ty.toF64()
+        ))
+        return Avm2PropResult(true, valObj(mObj))
+      }
+      if (avm2StrEqLit(propName, b"matrix")) {
+        val odi = avm2GetObjDisplayIdx(vm, ownerObj)
+        if (odi >= 0i32 && odi.truncU32().toU64() < vm.displays.len) {
+          val loc = avm2DisplayLocalAffine(vm.displays[odi.truncU32().toU64()])
+          val mObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_MATRIX).truncU32())
+          vmMatrixWrite(vm.heap, mObj, VmMatrix(
+            loc.a.toF64(), loc.b.toF64(), loc.c.toF64(), loc.d.toF64(), loc.tx.toF64(), loc.ty.toF64()
+          ))
+          return Avm2PropResult(true, valObj(mObj))
+        }
+      }
+      if (avm2StrEqLit(propName, b"concatenatedColorTransform")) {
+        var rM = 1.0f64; var gM = 1.0f64; var bM = 1.0f64; var aM = 1.0f64
+        var rO = 0.0f64; var gO = 0.0f64; var bO = 0.0f64; var aO = 0.0f64
+        var cur = ownerObj
+        var guard = 64u32
+        while (cur != NO_OBJ && cur != vm.stageObj && guard > 0u32) decreases (guard) {
+          guard = guard - 1u32
+          val cdi = avm2GetObjDisplayIdx(vm, cur)
+          if (cdi < 0i32 || cdi.truncU32().toU64() >= vm.displays.len) { break }
+          val cd = vm.displays[cdi.truncU32().toU64()].share()
+          if (!cd.alive) { break }
+          var lrM = 1.0f64; var lgM = 1.0f64; var lbM = 1.0f64; var laM = cd.alpha.toF64()
+          var lrO = 0.0f64; var lgO = 0.0f64; var lbO = 0.0f64; var laO = 0.0f64
+          val ctv = vmGetPropByName(vm.heap, cur, "__transform", false)
+          if (valTag(ctv) == VAL_TAG_OBJ) {
+            val ccxV = vmGetPropByName(vm.heap, valPayloadU32(ctv), "colorTransform", false)
+            if (valTag(ccxV) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(ccxV)) &&
+                vmObjKind(vm.heap, valPayloadU32(ccxV)) == OBJ_CXFORM) {
+              val ccx = vmCxRead(vm.heap, valPayloadU32(ccxV))
+              lrM = ccx.redMultiplier; lgM = ccx.greenMultiplier; lbM = ccx.blueMultiplier; laM = ccx.alphaMultiplier
+              lrO = ccx.redOffset; lgO = ccx.greenOffset; lbO = ccx.blueOffset; laO = ccx.alphaOffset
+            }
+          }
+          rO = lrM * rO + lrO; gO = lgM * gO + lgO; bO = lbM * bO + lbO; aO = laM * aO + laO
+          rM = lrM * rM; gM = lgM * gM; bM = lbM * bM; aM = laM * aM
+          cur = cd.parentObj
+        }
+        val cxObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_COLOR_TRANSFORM).truncU32())
+        vmCxWrite(vm.heap, cxObj, VmColorTransform(rM, gM, bM, aM, rO, gO, bO, aO))
+        return Avm2PropResult(true, valObj(cxObj))
+      }
+      if (avm2StrEqLit(propName, b"colorTransform")) {
+        val ccxV = vmGetPropByName(vm.heap, oid, "colorTransform", false)
+        val cxObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_COLOR_TRANSFORM).truncU32())
+        if (valTag(ccxV) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(ccxV)) &&
+            vmObjKind(vm.heap, valPayloadU32(ccxV)) == OBJ_CXFORM) {
+          vmCxWrite(vm.heap, cxObj, vmCxRead(vm.heap, valPayloadU32(ccxV)))
+        } else {
+          val odi = avm2GetObjDisplayIdx(vm, ownerObj)
+          val oa = if (odi >= 0i32 && odi.truncU32().toU64() < vm.displays.len) {
+            vm.displays[odi.truncU32().toU64()].alpha.toF64()
+          } else { 1.0f64 }
+          vmCxWrite(vm.heap, cxObj, VmColorTransform(1.0f64, 1.0f64, 1.0f64, oa, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+        }
+        return Avm2PropResult(true, valObj(cxObj))
+      }
     }
   }
 
