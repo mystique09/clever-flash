@@ -468,9 +468,27 @@ fun avm2CallNativeMethodNet3d(
     if (avm2StrEqLit(methodName, b"close")) { return Avm2PropResult(true, valUndefined()) }
   }
   if (avm2ClassInheritsNative(vm, clsIdx, NCLS_SOCKET)) {
+    // Ensure internal buffers exist even for user subclasses that skipped `super()`
+    if (valTag(vmGetPropByName(vm.heap, oid, "__sockOutBa", false)) != VAL_TAG_OBJ) {
+      val baCls = avm2FindClassByNativeId(vm, NCLS_BYTEARRAY).truncU32()
+      val outBa = avm2AllocInstanceRaw(vm, baCls)
+      vmSetPropStr(vm.heap, oid, "__sockOutBa", valObj(outBa), false)
+    }
+    if (valTag(vmGetPropByName(vm.heap, oid, "__sockInBa", false)) != VAL_TAG_OBJ) {
+      val baCls = avm2FindClassByNativeId(vm, NCLS_BYTEARRAY).truncU32()
+      val inBa = avm2AllocInstanceRaw(vm, baCls)
+      vmSetPropStr(vm.heap, oid, "__sockInBa", valObj(inBa), false)
+    }
     if (avm2StrEqLit(methodName, b"connect") && args.len >= 2u64) {
       val host = vmToString(vm.heap, args[0u64], VM_MODE_AS3)
       val port = avm2ArgU32(vm.heap, args, 1u64, 0u32).truncU16()
+      val outV = vmGetPropByName(vm.heap, oid, "__sockOutBa", false)
+      if (valTag(outV) == VAL_TAG_OBJ) {
+        vmBaClear(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(outV)))
+      }
+      avm2SetPropStrVal(vm, oid, "remoteAddress", host)
+      vmSetPropStr(vm.heap, oid, "remotePort", valInt32(port.toI32()), false)
+      vmSetPropStr(vm.heap, oid, "connected", valBool(false), false)
       val rid = avm2NextIoReqId(vm)
       avm2PushIoReq(vm, hostIoReqSockConnect(rid, 0u8, oid, host, port))
       return Avm2PropResult(true, valUndefined())
@@ -493,10 +511,15 @@ fun avm2CallNativeMethodNet3d(
       val rid = avm2NextIoReqId(vm)
       avm2PushIoReq(vm, hostIoReqSockClose(rid, 0u8, oid))
       vmSetPropStr(vm.heap, oid, "connected", valBool(false), false)
+      val outV = vmGetPropByName(vm.heap, oid, "__sockOutBa", false)
+      if (valTag(outV) == VAL_TAG_OBJ) {
+        vmBaClear(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(outV)))
+      }
       return Avm2PropResult(true, valUndefined())
     }
     // Delegate binary write*/read* methods to internal ByteArray buffers!
     if (avm2StrEqLit(methodName, b"writeUTFBytes") || avm2StrEqLit(methodName, b"writeUTF") ||
+        avm2StrEqLit(methodName, b"writeMultiByte") ||
         avm2StrEqLit(methodName, b"writeByte") || avm2StrEqLit(methodName, b"writeShort") ||
         avm2StrEqLit(methodName, b"writeInt") || avm2StrEqLit(methodName, b"writeUnsignedInt") ||
         avm2StrEqLit(methodName, b"writeFloat") || avm2StrEqLit(methodName, b"writeDouble") ||
@@ -508,6 +531,7 @@ fun avm2CallNativeMethodNet3d(
       }
     }
     if (avm2StrEqLit(methodName, b"readUTFBytes") || avm2StrEqLit(methodName, b"readUTF") ||
+        avm2StrEqLit(methodName, b"readMultiByte") ||
         avm2StrEqLit(methodName, b"readByte") || avm2StrEqLit(methodName, b"readUnsignedByte") ||
         avm2StrEqLit(methodName, b"readShort") || avm2StrEqLit(methodName, b"readUnsignedShort") ||
         avm2StrEqLit(methodName, b"readInt") || avm2StrEqLit(methodName, b"readUnsignedInt") ||

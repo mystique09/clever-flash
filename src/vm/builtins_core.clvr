@@ -152,6 +152,35 @@ fun vmBaLoadBytes(heap: &mut VmHeap, baId: U32, src: &Bytes) {
   baSetPos(heap, u, 0u32)
 }
 
+// Compacts already-consumed prefix `[0..pos)` out of `baId` before appending `src`,
+// keeping unread tail bytes intact at `pos = 0` so streaming sockets never leak memory.
+fun vmBaCompactAndAppend(heap: &mut VmHeap, baId: U32, src: &Bytes) {
+  if (!baValid(heap, baId)) { return }
+  if (vmBaCheckLazy(heap, baId)) { return }
+  val u = baId.toU64()
+  val curPos = heap.byteArrays[u].pos.toU64()
+  val curLen = heap.byteArrays[u].buf.len
+  if (curPos >= curLen) {
+    heap.byteArrays[u].buf.clear()
+    baSetPos(heap, u, 0u32)
+  } else if (curPos > 0u64) {
+    val rem = curLen - curPos
+    for (i in 0u64 until rem) {
+      val b = heap.byteArrays[u].buf[curPos + i]
+      heap.byteArrays[u].buf[i] = b
+    }
+    heap.byteArrays[u].buf.truncate(rem)
+    baSetPos(heap, u, 0u32)
+  }
+  val baseLen = heap.byteArrays[u].buf.len
+  val capRem = if (baseLen < VM_MAX_BYTEARRAY_LEN.toU64()) { VM_MAX_BYTEARRAY_LEN.toU64() - baseLen } else { 0u64 }
+  val take = if (src.len < capRem) { src.len } else { capRem }
+  for (bi in 0u64 until take) {
+    heap.byteArrays[u].buf.push(src[bi])
+  }
+  baMarkDirty(heap, u)
+}
+
 fun vmBaToBytes(heap: &VmHeap, baId: U32): Bytes {
   if (!baValid(heap, baId)) { return Bytes() }
   val u = baId.toU64()

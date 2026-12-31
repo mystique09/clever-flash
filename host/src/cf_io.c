@@ -210,6 +210,7 @@ typedef struct {
   uint32_t  owner_obj_id;
   SOCKET    sock;
   CfByteBuf xml_rx;
+  CfByteBuf tx_buf;
 } CfSockSlot;
 
 /* ---- Global Host I/O Engine State ---- */
@@ -454,13 +455,13 @@ static void handle_lso_save(const char *name, const uint8_t *sol_bytes, size_t s
 static HINTERNET ensure_winhttp_session(void) {
   if (g_io.winhttp_session) return g_io.winhttp_session;
   g_io.winhttp_session = WinHttpOpen(
-    L"CleverFlash/0.4.0",
+    L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) CleverFlash/1.0",
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_NO_PROXY_NAME,
     WINHTTP_NO_PROXY_BYPASS,
     0);
   if (g_io.winhttp_session) {
-    int timeout_ms = g_io.headless ? 1500 : 5000;
+    int timeout_ms = g_io.headless ? 10000 : 20000;
     WinHttpSetTimeouts(g_io.winhttp_session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
   }
   return g_io.winhttp_session;
@@ -476,39 +477,40 @@ static wchar_t *utf8_to_wide(const char *s) {
   return w;
 }
 
-static void handle_http_req(uint32_t req_id, uint8_t method, uint8_t owner_kind,
-                            uint32_t owner_obj_id, const char *url,
-                            const char *content_type, const uint8_t *body, uint32_t body_len) {
-  bool is_network = starts_with_icase(url, "http://") || starts_with_icase(url, "https://");
-
-  if (!is_network) {
-    /* Local disk file read */
-    g_io.stats.file_reqs++;
-    char path[1536];
-    resolve_local_file_path(url, path, sizeof(path));
-    uint8_t *data = NULL;
-    size_t len = 0u;
-    if (read_disk_file(path, &data, &len)) {
-      emit_resp_http(req_id, owner_kind, owner_obj_id, 200u, 1u, url, data, len);
-    } else {
-      emit_resp_http(req_id, owner_kind, owner_obj_id, 404u, 0u, url, NULL, 0u);
-    }
-    free(data);
+static void resolve_http_relative_url(const char *base_url, const char *rel, char *out, size_t out_cap) {
+  if (!out || out_cap == 0u) return;
+  out[0] = '\0';
+  if (!rel || !rel[0]) return;
+  if (starts_with_icase(rel, "http://") || starts_with_icase(rel, "https://")) {
+    snprintf(out, out_cap, "%s", rel);
     return;
   }
-
-  g_io.stats.http_reqs++;
-  if (g_io.offline) {
-    emit_resp_http(req_id, owner_kind, owner_obj_id, 0u, 0u, url, NULL, 0u);
+  if (!base_url || !(starts_with_icase(base_url, "http://") || starts_with_icase(base_url, "https://"))) {
+    snprintf(out, out_cap, "%s", rel);
     return;
   }
+  if (rel[0] == '/') {
+    const char *scheme_end = strstr(base_url, "://");
+    const char *host_start = scheme_end ? (scheme_end + 3) : base_url;
+    const char *slash = strchr(host_start, '/');
+    size_t origin_len = slash ? (size_t)(slash - base_url) : strlen(base_url);
+    snprintf(out, out_cap, "%.*s%s", (int)origin_len, base_url, rel);
+  } else {
+    size_t blen = strlen(base_url);
+    bool has_sep = (blen > 0u && base_url[blen - 1u] == '/');
+    snprintf(out, out_cap, "%s%s%s", base_url, has_sep ? "" : "/", rel);
+  }
+}
 
+static bool winhttp_do_request(uint8_t method, const char *url,
+                               const char *content_type, const uint8_t *body, uint32_t body_len,
+                               CfByteBuf *out_rx, uint16_t *out_status) {
+  if (out_status) *out_status = 0u;
   HINTERNET hSess = ensure_winhttp_session();
   wchar_t *wurl = utf8_to_wide(url);
   if (!hSess || !wurl) {
     free(wurl);
-    emit_resp_http(req_id, owner_kind, owner_obj_id, 0u, 0u, url, NULL, 0u);
-    return;
+    return false;
   }
 
   wchar_t host[256];
@@ -523,9 +525,8 @@ static void handle_http_req(uint32_t req_id, uint8_t method, uint8_t owner_kind,
 
   HINTERNET hConn = NULL;
   HINTERNET hReq = NULL;
-  CfByteBuf rx = { NULL, 0u, 0u };
   uint16_t status_code = 0u;
-  uint8_t ok = 0u;
+  bool ok = false;
 
   if (!WinHttpCrackUrl(wurl, 0u, 0u, &uc)) goto done;
   bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
@@ -569,24 +570,157 @@ static void handle_http_req(uint32_t req_id, uint8_t method, uint8_t owner_kind,
   for (;;) {
     DWORD avail = 0u;
     if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0u) break;
-    if (rx.len >= CF_MAX_HTTP_BODY_BYTES) break;
+    if (out_rx->len >= CF_MAX_HTTP_BODY_BYTES) break;
     DWORD to_read = avail;
-    if (to_read > CF_MAX_HTTP_BODY_BYTES - rx.len) {
-      to_read = (DWORD)(CF_MAX_HTTP_BODY_BYTES - rx.len);
+    if (to_read > CF_MAX_HTTP_BODY_BYTES - out_rx->len) {
+      to_read = (DWORD)(CF_MAX_HTTP_BODY_BYTES - out_rx->len);
     }
-    if (!bb_reserve(&rx, to_read)) break;
+    if (!bb_reserve(out_rx, to_read)) break;
     DWORD got = 0u;
-    if (!WinHttpReadData(hReq, rx.data + rx.len, to_read, &got) || got == 0u) break;
-    rx.len += got;
+    if (!WinHttpReadData(hReq, out_rx->data + out_rx->len, to_read, &got) || got == 0u) break;
+    out_rx->len += got;
   }
 
-  ok = (status_code >= 200u && status_code < 400u) ? 1u : 0u;
+  ok = (status_code >= 200u && status_code < 400u);
 
 done:
   if (hReq) WinHttpCloseHandle(hReq);
   if (hConn) WinHttpCloseHandle(hConn);
   free(wurl);
-  emit_resp_http(req_id, owner_kind, owner_obj_id, status_code, ok, url, rx.data, rx.len);
+  if (out_status) *out_status = status_code;
+  return ok;
+}
+
+bool cf_io_fetch_url(const char *url, uint8_t **out_data, size_t *out_len, uint16_t *out_status) {
+  if (out_data) *out_data = NULL;
+  if (out_len) *out_len = 0u;
+  if (out_status) *out_status = 0u;
+  if (!url || !(starts_with_icase(url, "http://") || starts_with_icase(url, "https://"))) return false;
+  if (!g_io.inited) cf_io_init(NULL, false, false);
+  if (g_io.offline) return false;
+  CfByteBuf rx = { NULL, 0u, 0u };
+  uint16_t sc = 0u;
+  bool ok = winhttp_do_request(IO_HTTP_GET, url, NULL, NULL, 0u, &rx, &sc);
+  if (out_status) *out_status = sc;
+  if (!ok || rx.len == 0u) {
+    bb_free(&rx);
+    return false;
+  }
+  if (out_data) *out_data = rx.data; else free(rx.data);
+  if (out_len) *out_len = rx.len;
+  return true;
+}
+
+static void bb_push_json_escaped(CfByteBuf *b, const char *s, size_t n) {
+  bb_push_u8(b, '"');
+  for (size_t i = 0u; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '"' || c == '\\') { bb_push_u8(b, '\\'); bb_push_u8(b, c); }
+    else if (c == '\n') { bb_push_bytes(b, "\\n", 2u); }
+    else if (c == '\r') { bb_push_bytes(b, "\\r", 2u); }
+    else if (c == '\t') { bb_push_bytes(b, "\\t", 2u); }
+    else if (c >= 0x20u) { bb_push_u8(b, c); }
+  }
+  bb_push_u8(b, '"');
+}
+
+static void url_decode_str(const char *s, size_t n, CfByteBuf *out) {
+  for (size_t i = 0u; i < n; i++) {
+    if (s[i] == '%' && i + 2u < n) {
+      int h0 = hex_val(s[i + 1u]), h1 = hex_val(s[i + 2u]);
+      if (h0 >= 0 && h1 >= 0) {
+        bb_push_u8(out, (uint8_t)((h0 << 4) | h1));
+        i += 2u;
+        continue;
+      }
+    }
+    bb_push_u8(out, (uint8_t)(s[i] == '+' ? ' ' : s[i]));
+  }
+}
+
+void cf_io_queue_host_env_init(const char *swf_url, const char *flashvars_qs) {
+  if (!g_io.inited) cf_io_init(NULL, false, false);
+  bool is_remote = swf_url && (starts_with_icase(swf_url, "http://") || starts_with_icase(swf_url, "https://"));
+  CfByteBuf jb = { NULL, 0u, 0u };
+  bb_push_bytes(&jb, "{\"playerType\":\"StandAlone\",\"sandboxType\":", 41u);
+  if (is_remote) bb_push_bytes(&jb, "\"remote\"", 8u);
+  else bb_push_bytes(&jb, "\"localWithNetwork\"", 18u);
+  if (swf_url && swf_url[0]) {
+    bb_push_bytes(&jb, ",\"url\":", 7u);
+    bb_push_json_escaped(&jb, swf_url, strlen(swf_url));
+  }
+  bb_push_bytes(&jb, ",\"parameters\":{", 15u);
+  if (flashvars_qs && flashvars_qs[0]) {
+    const char *p = flashvars_qs;
+    bool first = true;
+    while (*p) {
+      const char *amp = strchr(p, '&');
+      size_t seg_len = amp ? (size_t)(amp - p) : strlen(p);
+      if (seg_len > 0u) {
+        const char *eq = (const char *)memchr(p, '=', seg_len);
+        size_t klen = eq ? (size_t)(eq - p) : seg_len;
+        const char *vptr = eq ? (eq + 1) : "";
+        size_t vlen = eq ? (seg_len - klen - 1u) : 0u;
+        if (klen > 0u) {
+          CfByteBuf kb = { NULL, 0u, 0u }, vb = { NULL, 0u, 0u };
+          url_decode_str(p, klen, &kb);
+          url_decode_str(vptr, vlen, &vb);
+          if (!first) bb_push_u8(&jb, ',');
+          first = false;
+          bb_push_json_escaped(&jb, (const char *)kb.data, kb.len);
+          bb_push_u8(&jb, ':');
+          bb_push_json_escaped(&jb, (const char *)vb.data, vb.len);
+          bb_free(&kb);
+          bb_free(&vb);
+        }
+      }
+      if (!amp) break;
+      p = amp + 1;
+    }
+  }
+  bb_push_bytes(&jb, "}}", 2u);
+  bb_push_u8(&jb, 0u);
+  emit_resp_ext_result(0xFFFFFFFFu, 1u, (const char *)jb.data);
+  bb_free(&jb);
+}
+
+static void handle_http_req(uint32_t req_id, uint8_t method, uint8_t owner_kind,
+                            uint32_t owner_obj_id, const char *url,
+                            const char *content_type, const uint8_t *body, uint32_t body_len) {
+  bool base_is_http = starts_with_icase(g_io.base_dir, "http://") || starts_with_icase(g_io.base_dir, "https://");
+  bool is_explicit_file = starts_with_icase(url, "file://");
+  bool is_network = starts_with_icase(url, "http://") || starts_with_icase(url, "https://") ||
+                    (base_is_http && !is_explicit_file && url && url[0]);
+
+  if (!is_network) {
+    /* Local disk file read */
+    g_io.stats.file_reqs++;
+    char path[1536];
+    resolve_local_file_path(url, path, sizeof(path));
+    uint8_t *data = NULL;
+    size_t len = 0u;
+    if (read_disk_file(path, &data, &len)) {
+      emit_resp_http(req_id, owner_kind, owner_obj_id, 200u, 1u, url, data, len);
+    } else {
+      emit_resp_http(req_id, owner_kind, owner_obj_id, 404u, 0u, url, NULL, 0u);
+    }
+    free(data);
+    return;
+  }
+
+  char resolved_url[2048];
+  resolve_http_relative_url(g_io.base_dir, url, resolved_url, sizeof(resolved_url));
+
+  g_io.stats.http_reqs++;
+  if (g_io.offline) {
+    emit_resp_http(req_id, owner_kind, owner_obj_id, 0u, 0u, resolved_url, NULL, 0u);
+    return;
+  }
+
+  CfByteBuf rx = { NULL, 0u, 0u };
+  uint16_t status_code = 0u;
+  bool ok = winhttp_do_request(method, resolved_url, content_type, body, body_len, &rx, &status_code);
+  emit_resp_http(req_id, owner_kind, owner_obj_id, status_code, ok ? 1u : 0u, resolved_url, rx.data, rx.len);
   bb_free(&rx);
 }
 
@@ -608,6 +742,7 @@ static void close_sock_slot(CfSockSlot *s) {
     closesocket(s->sock);
   }
   bb_free(&s->xml_rx);
+  bb_free(&s->tx_buf);
   memset(s, 0, sizeof(*s));
   s->sock = INVALID_SOCKET;
 }
@@ -663,6 +798,8 @@ static void handle_sock_connect(uint32_t req_id, uint8_t is_xml, uint32_t owner_
 
   u_long nonblock = 1u;
   ioctlsocket(s, (long)FIONBIO, &nonblock);
+  int nodelay = 1;
+  setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, (int)sizeof(nodelay));
 
   int rc = connect(s, res->ai_addr, (int)res->ai_addrlen);
   freeaddrinfo(res);
@@ -693,18 +830,70 @@ static void handle_sock_connect(uint32_t req_id, uint8_t is_xml, uint32_t owner_
   }
 }
 
-static void handle_sock_send(uint32_t owner_obj_id, const uint8_t *payload, uint32_t len) {
-  CfSockSlot *slot = find_sock_by_owner(owner_obj_id);
-  if (!slot || !slot->connected || !payload || len == 0u) return;
-
+static bool drain_sock_tx(CfSockSlot *slot) {
+  if (!slot || !slot->connected || slot->tx_buf.len == 0u) return true;
   size_t sent_total = 0u;
-  while (sent_total < len) {
-    int n = send(slot->sock, (const char *)(payload + sent_total), (int)(len - sent_total), 0);
+  while (sent_total < slot->tx_buf.len) {
+    size_t remain = slot->tx_buf.len - sent_total;
+    int chunk = remain > 65536u ? 65536 : (int)remain;
+    int n = send(slot->sock, (const char *)(slot->tx_buf.data + sent_total), chunk, 0);
     if (n > 0) {
       sent_total += (size_t)n;
     } else {
       int err = WSAGetLastError();
       if (err == WSAEWOULDBLOCK) break;
+      uint32_t rid = slot->req_id;
+      uint8_t is_xml = slot->is_xml;
+      uint32_t oid = slot->owner_obj_id;
+      close_sock_slot(slot);
+      emit_resp_sock_event(rid, is_xml, oid, IO_SOCK_EV_ERROR, NULL, 0u);
+      return false;
+    }
+  }
+  if (sent_total > 0u) {
+    size_t rem = slot->tx_buf.len - sent_total;
+    if (rem > 0u) {
+      memmove(slot->tx_buf.data, slot->tx_buf.data + sent_total, rem);
+    }
+    slot->tx_buf.len = rem;
+  }
+  return true;
+}
+
+static void handle_sock_send(uint32_t owner_obj_id, const uint8_t *payload, uint32_t len) {
+  CfSockSlot *slot = find_sock_by_owner(owner_obj_id);
+  if (!slot || (!slot->connected && !slot->connecting) || !payload || len == 0u) return;
+
+  if (slot->connecting || slot->tx_buf.len > 0u) {
+    if (!bb_push_bytes(&slot->tx_buf, payload, (size_t)len)) {
+      uint32_t rid = slot->req_id;
+      uint8_t is_xml = slot->is_xml;
+      uint32_t oid = slot->owner_obj_id;
+      close_sock_slot(slot);
+      emit_resp_sock_event(rid, is_xml, oid, IO_SOCK_EV_ERROR, NULL, 0u);
+    }
+    return;
+  }
+
+  size_t sent_total = 0u;
+  while (sent_total < len) {
+    size_t remain = (size_t)len - sent_total;
+    int chunk = remain > 65536u ? 65536 : (int)remain;
+    int n = send(slot->sock, (const char *)(payload + sent_total), chunk, 0);
+    if (n > 0) {
+      sent_total += (size_t)n;
+    } else {
+      int err = WSAGetLastError();
+      if (err == WSAEWOULDBLOCK) {
+        if (!bb_push_bytes(&slot->tx_buf, payload + sent_total, (size_t)len - sent_total)) {
+          uint32_t rid = slot->req_id;
+          uint8_t is_xml = slot->is_xml;
+          uint32_t oid = slot->owner_obj_id;
+          close_sock_slot(slot);
+          emit_resp_sock_event(rid, is_xml, oid, IO_SOCK_EV_ERROR, NULL, 0u);
+        }
+        return;
+      }
       uint32_t rid = slot->req_id;
       uint8_t is_xml = slot->is_xml;
       uint32_t oid = slot->owner_obj_id;
@@ -760,6 +949,9 @@ static void poll_active_sockets(void) {
       FD_SET(s->sock, &efds);
     } else if (s->connected) {
       FD_SET(s->sock, &rfds);
+      if (s->tx_buf.len > 0u) {
+        FD_SET(s->sock, &wfds);
+      }
     }
   }
   g_io.stats.active_sockets = active;
@@ -786,9 +978,14 @@ static void poll_active_sockets(void) {
         int so_err = 0;
         int slen = (int)sizeof(so_err);
         if (getsockopt(s->sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) == 0 && so_err == 0) {
+          int nodelay = 1;
+          setsockopt(s->sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, (int)sizeof(nodelay));
           s->connecting = false;
           s->connected = true;
           emit_resp_sock_event(s->req_id, s->is_xml, s->owner_obj_id, IO_SOCK_EV_CONNECT, NULL, 0u);
+          if (s->tx_buf.len > 0u) {
+            drain_sock_tx(s);
+          }
         } else {
           uint32_t rid = s->req_id, oid = s->owner_obj_id;
           uint8_t x = s->is_xml;
@@ -797,6 +994,10 @@ static void poll_active_sockets(void) {
         }
       }
       continue;
+    }
+
+    if (s->connected && s->tx_buf.len > 0u && FD_ISSET(s->sock, &wfds)) {
+      if (!drain_sock_tx(s)) continue;
     }
 
     if (s->connected && FD_ISSET(s->sock, &rfds)) {

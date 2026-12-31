@@ -74,6 +74,8 @@ void cf_audio_shutdown(void);
 /* Live Native Windows CFIO v1 Host I/O Engine (WinHTTP + WinSock2 + File + .sol LSO) */
 bool cf_io_init(const char *base_dir, bool offline, bool headless);
 void cf_io_set_base_dir(const char *base_dir);
+bool cf_io_fetch_url(const char *url, uint8_t **out_data, size_t *out_len, uint16_t *out_status);
+void cf_io_queue_host_env_init(const char *swf_url, const char *flashvars_qs);
 void cf_io_process_requests(const uint8_t *cfio_reqs, size_t len);
 const uint8_t *cf_io_poll_responses(size_t *out_len);
 void cf_io_get_stats(CfIoStats *out);
