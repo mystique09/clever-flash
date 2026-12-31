@@ -81,6 +81,16 @@ src/runtime/ (Persistent Live Session + 256 MiB LRU + 4,096-Slot Multi-SWF + CFF
   └──▶ Chrome Ext MV3  ──▶ extension/ (Auto-replaces <object>/<embed> Flash embeds + standalone SWF player tab)
 ```
 
+## Downloads
+
+Pre-built installers, portable builds, and the Chrome Extension are published on the [GitHub Releases](https://github.com/mystique09/clever-flash/releases) page:
+
+- **Windows (x64):** `CleverFlash-windows-x64-setup.exe` (installer with `.swf` file association) or portable `CleverFlash-windows-x64.zip`
+- **macOS (Apple Silicon):** `CleverFlash-macos-arm64.dmg` (drag-to-Applications installer) or `CleverFlash-macos-arm64.tar.gz`
+- **Linux (x64):** `CleverFlash-linux-x64.deb` (Debian/Ubuntu package) or portable `CleverFlash-linux-x64.tar.gz`
+- **Chrome Extension (MV3):** `CleverFlash-chrome-extension.zip` (drag onto `chrome://extensions` with Developer mode enabled)
+- **Web WASM Bundle:** `CleverFlash-web-wasm.zip`
+
 ## Quick Start
 
 ### 1. Build & Verify Everything (Windows: 142 BV Proofs + Desktop + WASM + Chrome Extension)

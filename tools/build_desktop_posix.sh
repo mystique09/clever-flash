@@ -82,12 +82,27 @@ if [ "$OS" = "Darwin" ]; then
   <key>CFBundleName</key><string>CleverFlash</string>
   <key>CFBundleDisplayName</key><string>CleverFlash</string>
   <key>CFBundleIdentifier</key><string>org.cleverflash.player</string>
-  <key>CFBundleVersion</key><string>1.0.0</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1.0.1</string>
+  <key>CFBundleShortVersionString</key><string>1.0.1</string>
   <key>CFBundleExecutable</key><string>CleverFlash</string>
   <key>CFBundleIconFile</key><string>cleverflash.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>swf</string>
+      </array>
+      <key>CFBundleTypeMIMETypes</key>
+      <array>
+        <string>application/x-shockwave-flash</string>
+      </array>
+      <key>CFBundleTypeName</key><string>Shockwave Flash Movie</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST
