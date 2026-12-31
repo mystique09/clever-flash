@@ -1,0 +1,184 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- AS2 Canonical `XML` / `XMLNode` Wrapper & `.attributes` Helpers -------
+
+fun avm1XmlWrapperMapObj(vm: &mut Avm1Vm): U32 {
+  if (vm.globalObj == NO_OBJ || !vmObjValid(vm.heap, vm.globalObj)) { return NO_OBJ }
+  val k = vmIntern(vm.heap, "__cf_xml_nodes")
+  val existing = vmGetPropOwn(vm.heap, vm.globalObj, k, false)
+  if (valTag(existing) == VAL_TAG_OBJ) {
+    val mObj = valPayloadU32(existing)
+    if (vmObjValid(vm.heap, mObj)) { return mObj }
+  }
+  val arr = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE)
+  vmSetPropForce(vm.heap, vm.globalObj, k, valObj(arr), PROP_DONT_ENUM | PROP_DONT_DELETE, false)
+  arr
+}
+
+fun avm1RegisterXmlWrapper(vm: &mut Avm1Vm, nid: U32, oid: U32) {
+  if (nid == NO_HANDLE || nid == XML_NO_NODE || nid >= VM_MAX_ARRAY_LEN) { return }
+  val mapObj = avm1XmlWrapperMapObj(vm)
+  if (mapObj != NO_OBJ) {
+    vmSetElem(vm.heap, mapObj, nid, valObj(oid))
+  }
+}
+
+fun avm1WrapXmlNode(vm: &mut Avm1Vm, nid: U32): U64 {
+  if (nid == NO_HANDLE || nid == XML_NO_NODE) { return valNull() }
+  val mapObj = avm1XmlWrapperMapObj(vm)
+  if (mapObj != NO_OBJ && nid < VM_MAX_ARRAY_LEN) {
+    val cached = vmGetElem(vm.heap, mapObj, nid)
+    if (valTag(cached) == VAL_TAG_OBJ) {
+      val coid = valPayloadU32(cached)
+      if (vmObjValid(vm.heap, coid) && vmObjKind(vm.heap, coid) == OBJ_XML &&
+          vmObjNativeHandle(vm.heap, coid) == nid) {
+        return cached
+      }
+    }
+  }
+  val w = avm1AllocObjNamed(vm.heap, OBJ_XML, vm.protos.xmlNodeProto, "XMLNode", nid)
+  avm1SetPropForceStr(vm.heap, w, "__isDoc", valBool(false), PROP_DONT_ENUM | PROP_DONT_DELETE, false)
+  if (mapObj != NO_OBJ && nid < VM_MAX_ARRAY_LEN) {
+    vmSetElem(vm.heap, mapObj, nid, valObj(w))
+  }
+  valObj(w)
+}
+
+fun avm1AllocXmlDocContainer(vm: &mut Avm1Vm): U32 {
+  vmEnsureXmlStore(vm.heap)
+  var st = vm.heap.xmlStoreBuf[0u64].share()
+  val docNid = xmlNewElement(st, "")
+  vm.heap.xmlStoreBuf[0u64] = st
+  docNid
+}
+
+fun avm1EnsureXmlDocNode(vm: &mut Avm1Vm, oid: U32): U32 {
+  val cur = vmObjNativeHandle(vm.heap, oid)
+  if (cur != NO_HANDLE && cur != XML_NO_NODE && xmlNodeValid(vmGetXmlStore(vm.heap), cur)) {
+    return cur
+  }
+  val isDoc = vmToBool(vm.heap, vmGetPropByName(vm.heap, oid, "__isDoc", false))
+  if (!isDoc) { return cur }
+  val docNid = avm1AllocXmlDocContainer(vm)
+  vmObjSetNativeHandle(vm.heap, oid, docNid)
+  avm1RegisterXmlWrapper(vm, docNid, oid)
+  docNid
+}
+
+fun avm1GetOrCreateXmlAttrsObj(vm: &mut Avm1Vm, nodeObj: U32, nid: U32, ci: Bool): U32 {
+  val kAttr = vmIntern(vm.heap, "__cf_attrs")
+  val existing = vmGetPropOwn(vm.heap, nodeObj, kAttr, false)
+  if (valTag(existing) == VAL_TAG_OBJ) {
+    val aoid = valPayloadU32(existing)
+    if (vmObjValid(vm.heap, aoid)) { return aoid }
+  }
+  val aObj = avm1AllocObjNamed(vm.heap, OBJ_PLAIN, vm.protos.objProto, "Object", NO_HANDLE)
+  val isDoc = vmToBool(vm.heap, vmGetPropByName(vm.heap, nodeObj, "__isDoc", false))
+  val xst = vmGetXmlStore(vm.heap)
+  if (!isDoc && nid != NO_HANDLE && nid != XML_NO_NODE && xmlNodeValid(xst, nid)) {
+    val attrs = xst.nodes[nid.toU64()].attrs.share()
+    for (ai in 0u64 until attrs.len) {
+      val av = valStr(vmIntern(vm.heap, attrs[ai].value))
+      vmSetPropStr(vm.heap, aObj, attrs[ai].name, av, ci)
+    }
+  }
+  vmSetPropForce(vm.heap, nodeObj, kAttr, valObj(aObj), PROP_DONT_ENUM | PROP_DONT_DELETE, false)
+  aObj
+}
+
+fun avm1SyncXmlAttrsTree(vm: &mut Avm1Vm, nid: U32, depth: U32) decreases (depth) {
+  if (depth == 0u32 || nid == NO_HANDLE || nid == XML_NO_NODE || vm.heap.xmlStoreBuf.len == 0u64) { return }
+  val mapK = vmFindStr(vm.heap, "__cf_xml_nodes")
+  if (mapK == NO_STR) { return }
+  val mapVal = vmGetPropOwn(vm.heap, vm.globalObj, mapK, false)
+  if (valTag(mapVal) != VAL_TAG_OBJ) { return }
+  val mapObj = valPayloadU32(mapVal)
+  if (!vmObjValid(vm.heap, mapObj)) { return }
+  val ver = avm1EffVer(vm)
+  if (nid < vmArrayLen(vm.heap, mapObj)) {
+    val wVal = vmGetElem(vm.heap, mapObj, nid)
+    if (valTag(wVal) == VAL_TAG_OBJ) {
+      val wObj = valPayloadU32(wVal)
+      if (vmObjValid(vm.heap, wObj)) {
+        val kAttr = vmFindStr(vm.heap, "__cf_attrs")
+        if (kAttr != NO_STR) {
+          val aVal = vmGetPropOwn(vm.heap, wObj, kAttr, false)
+          if (valTag(aVal) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(aVal))) {
+            val aObj = valPayloadU32(aVal)
+            val keys = vmEnumPropKeys(vm.heap, aObj, false)
+            var st = vm.heap.xmlStoreBuf[0u64].share()
+            if (xmlNodeValid(st, nid) && st.nodes[nid.toU64()].kind == XML_NODE_ELEMENT) {
+              var nextAttrs = Buf<VmXmlAttr>.withCapacity(keys.len)
+              for (ki in 0u64 until keys.len) {
+                val aName = vmGetStr(vm.heap, keys[ki])
+                val aStr = vmToString(vm.heap, vmGetPropOwn(vm.heap, aObj, keys[ki], false), ver)
+                nextAttrs.push(VmXmlAttr(aName, "", aStr))
+              }
+              val upd = st.nodes[nid.toU64()].share().copy(attrs = nextAttrs)
+              st.nodes[nid.toU64()] = upd
+              vm.heap.xmlStoreBuf[0u64] = st
+            }
+          }
+        }
+      }
+    }
+  }
+  if (depth > 1u32) {
+    val ch = xmlChildren(vmGetXmlStore(vm.heap), nid)
+    for (i in 0u64 until ch.len) {
+      avm1SyncXmlAttrsTree(vm, ch[i], depth - 1u32)
+    }
+  }
+}
+
+fun avm1IsAllAsciiWs(s: &String): Bool {
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8) { return false }
+  }
+  true
+}
+
+fun avm1XmlDocParseInto(vm: &mut Avm1Vm, docObj: U32, raw: &String, ignWs: Bool): I32 {
+  val docNid = avm1EnsureXmlDocNode(vm, docObj)
+  if (docNid == NO_HANDLE || docNid == XML_NO_NODE) { return 0i32 }
+  vmEnsureXmlStore(vm.heap)
+  var st = vm.heap.xmlStoreBuf[0u64].share()
+  if (!xmlNodeValid(st, docNid)) { return 0i32 }
+  // Detach any previous top-level children from `docNid`
+  val oldCh = xmlChildren(st, docNid)
+  for (i in 0u64 until oldCh.len) {
+    val _rm = xmlRemoveChild(st, docNid, oldCh[i])
+  }
+  if (raw.utf8.len == 0u64 || (ignWs && avm1IsAllAsciiWs(raw))) {
+    vm.heap.xmlStoreBuf[0u64] = st
+    return 0i32
+  }
+  val res = xmlParseList(st, raw, ignWs)
+  var status = 0i32
+  when (res) {
+    is Ok -> {
+      for (i in 0u64 until res.value.len) {
+        val _ok = xmlAppendChild(st, docNid, res.value[i])
+      }
+    }
+    is Err -> {
+      val tid = xmlNewText(st, raw)
+      if (tid != XML_NO_NODE) {
+        val _ok = xmlAppendChild(st, docNid, tid)
+      }
+      status = -10i32
+    }
+  }
+  vm.heap.xmlStoreBuf[0u64] = st
+  status
+}
+

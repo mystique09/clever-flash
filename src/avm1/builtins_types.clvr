@@ -1,0 +1,702 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+
+// ============================================================================
+// CleverFlash — AVM1 Global Environment, Clip Mirrors & Standard Library
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Zero circular dependency with DisplayList host:
+//   - `Avm1ClipMirror` mirrors MovieClip / Button / TextField spatial,
+//     timeline, graphics (`gfxId`), and text state with dirty flags.
+//   - `Avm1HostCmd` queues timeline, hierarchy, and drag commands for the
+//     DisplayList host (`player.clvr`) to drain and apply each frame.
+//   - Full AS1/AS2 built-in standard library wired to shared `VmHeap`,
+//     `vmGfx*` (Loop-Blinn vector drawing), `vmPoint*`/`vmRect*`/`vmMatrix*`/
+//     `vmCx*`, `vmBmp*`, `vmMathCall`, `str*`, and `arr*`.
+// ============================================================================
+
+// ---- Host Command Opcodes --------------------------------------------------
+
+const AVM1_CMD_PLAY: U8            = 1u8
+const AVM1_CMD_STOP: U8            = 2u8
+const AVM1_CMD_GOTO_PLAY: U8       = 3u8
+const AVM1_CMD_GOTO_STOP: U8       = 4u8
+const AVM1_CMD_GOTO_LABEL: U8      = 5u8
+const AVM1_CMD_NEXT_FRAME: U8      = 6u8
+const AVM1_CMD_PREV_FRAME: U8      = 7u8
+const AVM1_CMD_CREATE_EMPTY_MC: U8 = 8u8
+const AVM1_CMD_REMOVE_MC: U8       = 9u8
+const AVM1_CMD_ATTACH_MOVIE: U8    = 10u8
+const AVM1_CMD_SWAP_DEPTHS: U8     = 11u8
+const AVM1_CMD_DUPLICATE_MC: U8    = 12u8
+const AVM1_CMD_START_DRAG: U8      = 13u8
+const AVM1_CMD_END_DRAG: U8        = 14u8
+const AVM1_CMD_GET_URL: U8         = 15u8
+const AVM1_CMD_STOP_SOUNDS: U8     = 16u8
+const AVM1_CMD_TOGGLE_QUALITY: U8  = 17u8
+const AVM1_CMD_SOUND_START: U8     = 18u8
+const AVM1_CMD_SOUND_STOP: U8      = 19u8
+const AVM1_CMD_SOUND_TRANSFORM: U8 = 20u8
+const AVM1_CMD_UNLOAD_MOVIE: U8    = 21u8
+
+// Clip mirror kind constants for `avm1RegisterClip`
+const AVM1_CLIP_MOVIECLIP: U8 = 0u8
+const AVM1_CLIP_BUTTON: U8    = 1u8
+const AVM1_CLIP_TEXTFIELD: U8 = 2u8
+
+// ---- Sync & Timer Data Structures ------------------------------------------
+
+// Sync state for DisplayList MovieClips / Buttons / TextFields.
+// Note: `scaleX`, `scaleY`, `alpha` follow AVM1 percentage convention (100.0 = 100%);
+// `rotation` is in degrees; `curFrame` is 0-based (AS `_currentframe` returns `curFrame + 1`).
+data Avm1ClipMirror(
+  val objId: U32,
+  val spriteIdx: U32,
+  val charId: U16,
+  val depth: I32,
+  val name: String,
+  val parentObj: U32,
+  val x: F32,
+  val y: F32,
+  val scaleX: F32,
+  val scaleY: F32,
+  val rotation: F32,
+  val alpha: F32,
+  val visible: Bool,
+  val width: F32,
+  val height: F32,
+  val curFrame: U32,
+  val totalFrames: U32,
+  val playing: Bool,
+  val gfxId: U32,
+  val text: String,
+  val dirtyTransform: Bool,
+  val dirtyGfx: Bool,
+  val dirtyText: Bool,
+  val spriteUid: U32,
+  val baseW: F32,
+  val baseH: F32,
+  val baseMinX: F32,
+  val baseMinY: F32
+)
+
+data Avm1HostCmd(
+  val kind: U8,
+  val targetObj: U32,
+  val spriteIdx: U32,
+  val argI32: I32,
+  val argU32: U32,
+  val argStr: String,
+  val argStr2: String
+)
+
+data Avm1Interval(
+  val id: U32,
+  val alive: Bool,
+  val oneShot: Bool,
+  val intervalMs: U32,
+  val accumMs: U32,
+  val callbackVal: U64,
+  val thisVal: U64,
+  val args: Buf<U64>
+)
+
+data Avm1HitPart(
+  val ownerObj: U32,
+  val charId: U16,
+  val localMat: Affine2D,
+  val minX: F32,
+  val minY: F32,
+  val maxX: F32,
+  val maxY: F32
+)
+
+// All-scalar prototype & singleton object ID cache (zero heap fields).
+data Avm1Protos(
+  val objProto: U32,
+  val fnProto: U32,
+  val arrProto: U32,
+  val strProto: U32,
+  val numProto: U32,
+  val boolProto: U32,
+  val mcProto: U32,
+  val btnProto: U32,
+  val tfProto: U32,
+  val tfmtProto: U32,
+  val colorProto: U32,
+  val dateProto: U32,
+  val soProto: U32,
+  val soundProto: U32,
+  val pointProto: U32,
+  val rectProto: U32,
+  val matrixProto: U32,
+  val cxProto: U32,
+  val bmpProto: U32,
+  val errProto: U32,
+  val xmlProto: U32,
+  val xmlNodeProto: U32,
+  val keyObj: U32,
+  val mouseObj: U32,
+  val stageObj: U32,
+  val mathObj: U32,
+  val ssProto: U32,
+  val lvProto: U32,
+  val mclProto: U32,
+  val xsProto: U32,
+  val txProto: U32,
+  val filtProto: U32,
+  val asBroadObj: U32,
+  val asBroadProto: U32,
+  val selObj: U32,
+  val lcProto: U32,
+  val cmProto: U32,
+  val cmiProto: U32,
+  val ncProto: U32,
+  val nsProto: U32,
+  val tsProto: U32,
+  val videoProto: U32,
+  val camProto: U32,
+  val micProto: U32,
+  val fileRefProto: U32,
+  val fileRefListProto: U32,
+  val printJobProto: U32,
+  val sysObj: U32,
+  val sysCapObj: U32,
+  val sysSecObj: U32,
+  val sysImeObj: U32,
+  val extIfObj: U32,
+  val textRendObj: U32,
+  val accObj: U32,
+  val customActObj: U32
+)
+
+fun avm1EmptyProtos(): Avm1Protos =
+  Avm1Protos(
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ, NO_OBJ,
+    NO_OBJ, NO_OBJ, NO_OBJ
+  )
+
+// ---- Native Dispatch Group & Method IDs ------------------------------------
+
+const NAT_GLOBAL: U32     = 1u32
+const NAT_OBJECT: U32     = 2u32
+const NAT_FUNCTION: U32   = 3u32
+const NAT_ARRAY: U32      = 4u32
+const NAT_STRING: U32     = 5u32
+const NAT_NUMBER: U32     = 6u32
+const NAT_BOOLEAN: U32    = 7u32
+const NAT_MATH: U32       = 8u32
+const NAT_MOVIECLIP: U32  = 9u32
+const NAT_BUTTON: U32     = 10u32
+const NAT_TEXTFIELD: U32  = 11u32
+const NAT_TEXTFORMAT: U32 = 12u32
+const NAT_KEY: U32        = 13u32
+const NAT_MOUSE: U32      = 14u32
+const NAT_STAGE: U32      = 15u32
+const NAT_COLOR: U32      = 16u32
+const NAT_DATE: U32       = 17u32
+const NAT_SHAREDOBJ: U32  = 18u32
+const NAT_SOUND: U32      = 19u32
+const NAT_POINT: U32      = 20u32
+const NAT_RECT: U32       = 21u32
+const NAT_MATRIX: U32     = 22u32
+const NAT_CXFORM: U32     = 23u32
+const NAT_BITMAPDATA: U32 = 24u32
+const NAT_XML: U32           = 25u32
+const NAT_XMLNODE: U32       = 26u32
+const NAT_ASBROADCASTER: U32 = 27u32
+const NAT_SELECTION: U32     = 28u32
+const NAT_STYLESHEET: U32    = 29u32
+const NAT_LOADVARS: U32      = 30u32
+const NAT_MCL: U32           = 31u32
+const NAT_XMLSOCKET: U32     = 32u32
+const NAT_TRANSFORM: U32       = 33u32
+const NAT_FILTER: U32          = 34u32
+const NAT_LOCALCONN: U32       = 35u32
+const NAT_CONTEXTMENU: U32     = 36u32
+const NAT_CONTEXTMENUITEM: U32 = 37u32
+const NAT_NETCONN: U32         = 38u32
+const NAT_NETSTREAM: U32       = 39u32
+
+// ---- Internal String / Utility Helpers -------------------------------------
+
+fun avm1CaseInsensitive(vm: &Avm1Vm): Bool = vm.swfVersion <= 6u8
+
+fun avm1EffVer(vm: &Avm1Vm): U8 =
+  if (vm.swfVersion >= 9u8) { 8u8 } else if (vm.swfVersion == 0u8) { 8u8 } else { vm.swfVersion }
+
+fun avm1StrEqLit(s: &String, lit: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len != lit.len) { return false }
+  for (i in 0u64 until b.len) {
+    if (b[i] != lit[i]) { return false }
+  }
+  true
+}
+
+fun avm1StrEqLitCI(s: &String, litLower: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len != litLower.len) { return false }
+  for (i in 0u64 until b.len) {
+    var c = b[i]
+    if (c >= 65u8 && c <= 90u8) { c = c + 32u8 }
+    if (c != litLower[i]) { return false }
+  }
+  true
+}
+
+fun avm1StrEqMatch(s: &String, litLower: &Bytes, ci: Bool): Bool =
+  if (ci) { avm1StrEqLitCI(s, litLower) } else { avm1StrEqLit(s, litLower) }
+
+fun avm1ParseArrayIndex(s: &String): I32 {
+  val b = s.utf8
+  if (b.len == 0u64 || b.len > 9u64) { return -1i32 }
+  if (b.len > 1u64 && b[0u64] == 48u8) { return -1i32 }
+  var acc = 0u32
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8) { return -1i32 }
+    acc = acc * 10u32 + (c - 48u8).toU32()
+  }
+  if (acc >= VM_MAX_ARRAY_LEN) { return -1i32 }
+  acc.truncI32()
+}
+
+fun avm1I32ToStr(n: I32): String {
+  var sb = stringBuilder()
+  sb.addI64(n.toI64())
+  sb.build()
+}
+
+fun avm1U32ToStr(n: U32): String {
+  var sb = stringBuilder()
+  sb.addU64(n.toU64())
+  sb.build()
+}
+
+fun avm1HexDigit(n: U8): U8 =
+  if (n < 10u8) { 48u8 + n } else { 55u8 + n }
+
+fun avm1FromHex(c: U8): I32 {
+  if (c >= 48u8 && c <= 57u8) { return (c - 48u8).toI32() }
+  if (c >= 65u8 && c <= 70u8) { return (c - 55u8).toI32() }
+  if (c >= 97u8 && c <= 102u8) { return (c - 87u8).toI32() }
+  -1i32
+}
+
+fun avm1IsEscapeSafe(c: U8): Bool =
+  (c >= 65u8 && c <= 90u8) ||
+  (c >= 97u8 && c <= 122u8) ||
+  (c >= 48u8 && c <= 57u8) ||
+  c == 64u8 || c == 42u8 || c == 95u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 47u8
+
+fun avm1EscapeStr(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (avm1IsEscapeSafe(c)) {
+      out.push(c)
+    } else {
+      out.push(37u8) // '%'
+      out.push(avm1HexDigit((c >> 4u8) & 0x0Fu8))
+      out.push(avm1HexDigit(c & 0x0Fu8))
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+fun avm1UnescapeStr(s: &String): String {
+  val b = s.utf8
+  val n = b.len
+  var out = Bytes.withCapacity(n)
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    if (b[i] == 37u8 && i + 2u64 < n) {
+      if ((b[i + 1u64] == 117u8 || b[i + 1u64] == 85u8) && i + 5u64 < n) {
+        val h0 = avm1FromHex(b[i + 2u64])
+        val h1 = avm1FromHex(b[i + 3u64])
+        val h2 = avm1FromHex(b[i + 4u64])
+        val h3 = avm1FromHex(b[i + 5u64])
+        if (h0 >= 0i32 && h1 >= 0i32 && h2 >= 0i32 && h3 >= 0i32) {
+          val cp = ((h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3).truncU32()
+          var sb = stringBuilder()
+          sb.addChar(cp)
+          val enc = sb.build().utf8
+          for (k in 0u64 until enc.len) { out.push(enc[k]) }
+          i = i + 6u64
+        } else {
+          out.push(b[i])
+          i = i + 1u64
+        }
+      } else {
+        val hi = avm1FromHex(b[i + 1u64])
+        val lo = avm1FromHex(b[i + 2u64])
+        if (hi >= 0i32 && lo >= 0i32) {
+          out.push(((hi << 4u32) | lo).truncU8())
+          i = i + 3u64
+        } else {
+          out.push(b[i])
+          i = i + 1u64
+        }
+      }
+    } else {
+      out.push(b[i])
+      i = i + 1u64
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+fun avm1ClampF64ToI32(x: F64, lo: I32, hi: I32, defVal: I32): I32 {
+  if (f64IsNaN(x)) { return defVal }
+  if (x <= lo.toF64()) { return lo }
+  if (x >= hi.toF64()) { return hi }
+  x.truncI32()
+}
+
+fun avm1NumberToRadixStr(x: F64, radix: I32): String {
+  if (radix == 10i32 || f64IsNaN(x) || f64IsInf(x) || radix < 2i32 || radix > 36i32) {
+    return vmF64ToString(x)
+  }
+  if (x == 0.0f64) { return "0" }
+  val neg = x < 0.0f64
+  var mag = if (neg) { 0.0f64 - x } else { x }
+  var intPart = mag.floor()
+  var digits = Buf<U8>()
+  val rF = radix.toF64()
+  var guard = 64u32
+  if (intPart == 0.0f64) {
+    digits.push(48u8)
+  } else {
+    while (intPart >= 1.0f64 && guard > 0u32) decreases (guard) {
+      guard = guard - 1u32
+      val q = (intPart / rF).floor()
+      val rem = avm1ClampF64ToI32(intPart - q * rF, 0i32, 35i32, 0i32)
+      val ch = if (rem < 10i32) { (48i32 + rem).truncU8() } else { (87i32 + rem).truncU8() }
+      digits.push(ch)
+      intPart = q
+    }
+  }
+  var out = Bytes.withCapacity(digits.len + 2u64)
+  if (neg) { out.push(45u8) }
+  var i = digits.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    out.push(digits[i])
+  }
+  fromUtf8Lossy(out)
+}
+
+fun avm1StripHtml(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len)
+  var inTag = false
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 60u8) { inTag = true }
+    else if (c == 62u8) { inTag = false }
+    else if (!inTag) { out.push(c) }
+  }
+  fromUtf8Lossy(out)
+}
+
+// ---- Clip Mirror Lookup, Spatial Math & Command Helpers --------------------
+
+fun avm1FindClipIdxByObj(vm: &Avm1Vm, objId: U32): U64 {
+  if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return vm.clips.len }
+  val kind = vmObjKind(vm.heap, objId)
+  if (kind == OBJ_DISPLAY) {
+    val h = vmObjNativeHandle(vm.heap, objId)
+    if (h != NO_HANDLE) {
+      val hu = h.toU64()
+      return if (hu < vm.clips.len && vm.clips[hu].objId == objId) { hu } else { vm.clips.len }
+    }
+  } else if (kind != OBJ_TEXTFIELD) {
+    return vm.clips.len
+  }
+  for (i in 0u64 until vm.clips.len) {
+    if (vm.clips[i].objId == objId) { return i }
+  }
+  vm.clips.len
+}
+
+fun avm1FindClipBySpriteIdx(vm: &Avm1Vm, spriteIdx: U32): U32 {
+  for (i in 0u64 until vm.clips.len) {
+    if (vm.clips[i].objId != NO_OBJ && vm.clips[i].spriteIdx == spriteIdx) {
+      return vm.clips[i].objId
+    }
+  }
+  NO_OBJ
+}
+
+fun avm1ClipToAffine2D(c: &Avm1ClipMirror): Affine2D {
+  val rad = c.rotation * 0.0174532925f32
+  val cs = rad.cos()
+  val sn = rad.sin()
+  val sx = c.scaleX * 0.01f32
+  val sy = c.scaleY * 0.01f32
+  Affine2D(sx * cs, sx * sn, (0.0f32 - sy) * sn, sy * cs, c.x, c.y)
+}
+
+fun avm1ClipToCxform(c: &Avm1ClipMirror): SwfCxform {
+  val aMul = clampI16I32(avm1ClampF64ToI32(c.alpha.toF64() * 2.56f64, -32768i32, 32767i32, 256i32))
+  SwfCxform(256i16, 256i16, 256i16, aMul, 0i16, 0i16, 0i16, 0i16)
+}
+
+fun avm1ClipWorldAffine(vm: &Avm1Vm, clipObj: U32): Affine2D {
+  var chain = Buf<U64>()
+  var cur = clipObj
+  var guard = 32u32
+  while (cur != NO_OBJ && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val ci = avm1FindClipIdxByObj(vm, cur)
+    if (ci >= vm.clips.len) { break }
+    chain.push(ci)
+    cur = vm.clips[ci].parentObj
+  }
+  var m = affineIdentity()
+  var k = chain.len
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    val local = avm1ClipToAffine2D(vm.clips[chain[k]])
+    m = affineMul(m, local)
+  }
+  m
+}
+
+fun avm1ClipTargetPathSlash(vm: &Avm1Vm, clipObj: U32): String {
+  if (clipObj == vm.rootObj) { return "/" }
+  var parts = Buf<String>()
+  var cur = clipObj
+  var guard = 32u32
+  while (cur != NO_OBJ && cur != vm.rootObj && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val ci = avm1FindClipIdxByObj(vm, cur)
+    if (ci >= vm.clips.len) { break }
+    parts.push(vm.clips[ci].name.share())
+    cur = vm.clips[ci].parentObj
+  }
+  if (parts.len == 0u64) { return "/" }
+  var sb = stringBuilder()
+  var i = parts.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    sb.add("/")
+    sb.add(parts[i])
+  }
+  sb.build()
+}
+
+fun avm1ClipTargetPathDot(vm: &Avm1Vm, clipObj: U32): String {
+  if (clipObj == vm.rootObj) { return "_level0" }
+  var parts = Buf<String>()
+  var cur = clipObj
+  var guard = 32u32
+  while (cur != NO_OBJ && cur != vm.rootObj && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val ci = avm1FindClipIdxByObj(vm, cur)
+    if (ci >= vm.clips.len) { break }
+    parts.push(vm.clips[ci].name.share())
+    cur = vm.clips[ci].parentObj
+  }
+  var sb = stringBuilder()
+  sb.add("_level0")
+  var i = parts.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    sb.add(".")
+    sb.add(parts[i])
+  }
+  sb.build()
+}
+
+fun avm1PushCmd(
+  vm: &mut Avm1Vm,
+  kind: U8,
+  targetObj: U32,
+  spriteIdx: U32,
+  argI32: I32,
+  argU32: U32,
+  argStr: &String,
+  argStr2: &String
+) {
+  vm.cmds.push(Avm1HostCmd(kind, targetObj, spriteIdx, argI32, argU32, argStr.share(), argStr2.share()))
+}
+
+fun avm1EnsureClipGfx(vm: &mut Avm1Vm, clipIdx: U64): U32 {
+  if (clipIdx >= vm.clips.len) { return NO_HANDLE }
+  val cur = vm.clips[clipIdx].gfxId
+  if (cur != NO_HANDLE) { return cur }
+  val clipObj = vm.clips[clipIdx].objId
+  val gid = vmAllocGraphics(vm.heap)
+  val gfxObj = avm1AllocObjNamed(vm.heap, OBJ_GRAPHICS, NO_OBJ, "Graphics", gid)
+  if (clipObj != NO_OBJ) {
+    avm1SetPropForceStr(vm.heap, clipObj, "__gfx", valObj(gfxObj), PROP_DONT_ENUM | PROP_DONT_DELETE | PROP_READ_ONLY, false)
+  }
+  { val _u = vm.clips[clipIdx].share().copy(gfxId = gid, dirtyGfx = true); vm.clips[clipIdx] = _u }
+  gid
+}
+
+fun avm1MarkClipGfxDirty(vm: &mut Avm1Vm, clipIdx: U64) {
+  if (clipIdx >= vm.clips.len) { return }
+  { val _u = vm.clips[clipIdx].share().copy(dirtyGfx = true); vm.clips[clipIdx] = _u }
+}
+
+fun avm1FindChildClipByName(vm: &Avm1Vm, parentObj: U32, name: &String): U32 {
+  if (name.utf8.len == 0u64) { return NO_OBJ }
+  val ci = avm1CaseInsensitive(vm)
+  val low = if (ci) { name.toLowerAscii() } else { name.share() }
+  for (i in 0u64 until vm.clips.len) {
+    if (vm.clips[i].objId != NO_OBJ && vm.clips[i].parentObj == parentObj) {
+      val cn = vm.clips[i].name.share()
+      if (ci) {
+        if (avm1StrEqLit(cn.toLowerAscii(), low.utf8)) { return vm.clips[i].objId }
+      } else {
+        if (avm1StrEqLit(cn, name.utf8)) { return vm.clips[i].objId }
+      }
+    }
+  }
+  NO_OBJ
+}
+
+// Resolves Flash slash/dot target paths ("/", "..", "/a/b", "_root.mc", "_parent.child", "mc").
+fun avm1ResolveTarget(vm: &Avm1Vm, baseObj: U32, path: &String): U32 {
+  val b = path.utf8
+  if (b.len == 0u64) { return baseObj }
+  val ci = avm1CaseInsensitive(vm)
+  if (avm1StrEqLit(path, b"/") || avm1StrEqLitCI(path, b"_root") || avm1StrEqLitCI(path, b"_level0")) {
+    return vm.rootObj
+  }
+  var cur = baseObj
+  var pos = 0u64
+  if (b[0u64] == 47u8) {
+    cur = vm.rootObj
+    pos = 1u64
+  }
+  while (pos < b.len) decreases (b.len - pos) {
+    val ch = b[pos]
+    if (ch == 47u8) {
+      pos = pos + 1u64
+    } else if (ch == 46u8) {
+      if (pos + 1u64 < b.len && b[pos + 1u64] == 46u8 && (pos + 2u64 == b.len || b[pos + 2u64] == 47u8)) {
+        // Parent segment ".."
+        pos = pos + 2u64
+        if (cur == NO_OBJ) { return NO_OBJ }
+        val cIdx = avm1FindClipIdxByObj(vm, cur)
+        if (cIdx < vm.clips.len && vm.clips[cIdx].parentObj != NO_OBJ) {
+          cur = vm.clips[cIdx].parentObj
+        } else {
+          return NO_OBJ
+        }
+      } else if (pos + 1u64 == b.len || b[pos + 1u64] == 47u8) {
+        // Current clip segment "."
+        pos = pos + 1u64
+        if (cur == NO_OBJ) { return NO_OBJ }
+      } else {
+        // Dot path separator
+        pos = pos + 1u64
+      }
+    } else {
+      var segEnd = pos + 1u64
+      while (segEnd < b.len && b[segEnd] != 47u8 && b[segEnd] != 46u8) decreases (b.len - segEnd) {
+        segEnd = segEnd + 1u64
+      }
+      val seg = fromUtf8Lossy(b.sub(pos, segEnd - pos))
+      pos = segEnd
+      if (avm1StrEqLitCI(seg, b"_root") || avm1StrEqLitCI(seg, b"_level0")) {
+        cur = vm.rootObj
+      } else if (avm1StrEqLitCI(seg, b"_parent")) {
+        if (cur == NO_OBJ) { return NO_OBJ }
+        val cIdx = avm1FindClipIdxByObj(vm, cur)
+        if (cIdx < vm.clips.len && vm.clips[cIdx].parentObj != NO_OBJ) {
+          cur = vm.clips[cIdx].parentObj
+        } else {
+          return NO_OBJ
+        }
+      } else if (avm1StrEqLitCI(seg, b"this")) {
+        if (cur == NO_OBJ) { return NO_OBJ }
+      } else {
+        if (cur == NO_OBJ) { return NO_OBJ }
+        val child = avm1FindChildClipByName(vm, cur, seg)
+        if (child != NO_OBJ) {
+          cur = child
+        } else {
+          val pv = vmGetPropByName(vm.heap, cur, seg, ci)
+          if (valTag(pv) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(pv))) {
+            cur = valPayloadU32(pv)
+          } else {
+            return NO_OBJ
+          }
+        }
+      }
+    }
+  }
+  cur
+}
+
+fun avm1ClipLocalBounds(vm: &Avm1Vm, clipIdx: U64): VmRect {
+  val c = vm.clips[clipIdx].share()
+  if (c.gfxId != NO_HANDLE) {
+    val compiled = vmGfxCompile(vm.heap, c.gfxId, c.charId)
+    if (compiled.totalTris > 0u32) {
+      return VmRect(
+        compiled.boundsMinX.toF64(),
+        compiled.boundsMinY.toF64(),
+        (compiled.boundsMaxX - compiled.boundsMinX).toF64(),
+        (compiled.boundsMaxY - compiled.boundsMinY).toF64()
+      )
+    }
+  }
+  if (c.baseW > 0.0f32 || c.baseH > 0.0f32) {
+    return VmRect(c.baseMinX.toF64(), c.baseMinY.toF64(), c.baseW.toF64(), c.baseH.toF64())
+  }
+  VmRect(0.0f64, 0.0f64, c.width.toF64(), c.height.toF64())
+}
+
+fun avm1ClipWorldBounds(vm: &Avm1Vm, clipIdx: U64): VmRect {
+  val local = avm1ClipLocalBounds(vm, clipIdx)
+  val m = avm1ClipWorldAffine(vm, vm.clips[clipIdx].objId)
+  val x0 = local.x.toF32()
+  val y0 = local.y.toF32()
+  val x1 = (local.x + local.width).toF32()
+  val y1 = (local.y + local.height).toF32()
+
+  val px0 = m.a * x0 + m.c * y0 + m.tx
+  val py0 = m.b * x0 + m.d * y0 + m.ty
+  val px1 = m.a * x1 + m.c * y0 + m.tx
+  val py1 = m.b * x1 + m.d * y0 + m.ty
+  val px2 = m.a * x1 + m.c * y1 + m.tx
+  val py2 = m.b * x1 + m.d * y1 + m.ty
+  val px3 = m.a * x0 + m.c * y1 + m.tx
+  val py3 = m.b * x0 + m.d * y1 + m.ty
+
+  var minX = px0; var maxX = px0
+  if (px1 < minX) { minX = px1 }; if (px1 > maxX) { maxX = px1 }
+  if (px2 < minX) { minX = px2 }; if (px2 > maxX) { maxX = px2 }
+  if (px3 < minX) { minX = px3 }; if (px3 > maxX) { maxX = px3 }
+
+  var minY = py0; var maxY = py0
+  if (py1 < minY) { minY = py1 }; if (py1 > maxY) { maxY = py1 }
+  if (py2 < minY) { minY = py2 }; if (py2 > maxY) { maxY = py2 }
+  if (py3 < minY) { minY = py3 }; if (py3 > maxY) { maxY = py3 }
+
+  VmRect(minX.toF64(), minY.toF64(), (maxX - minX).toF64(), (maxY - minY).toF64())
+}
+
+

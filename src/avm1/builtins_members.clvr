@@ -1,0 +1,716 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- Unified Dynamic Member Get / Set --------------------------------------
+
+fun avm1GetMember(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String): U64 =
+  avm1GetMemberDepth(vm, targetVal, keyStr, AVM1_DEFAULT_DEPTH)
+
+fun avm1GetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, depth: U32): U64 decreases (depth) {
+  if (depth == 0u32) { return valUndefined() }
+  val tag = valTag(targetVal)
+  val ci = avm1CaseInsensitive(vm)
+
+  if (tag == VAL_TAG_UNDEF || tag == VAL_TAG_NULL) {
+    return valUndefined()
+  }
+  if (tag == VAL_TAG_STR) {
+    val s = vmGetStr(vm.heap, valPayloadU32(targetVal))
+    if (avm1StrEqMatch(keyStr, b"length", ci)) {
+      return valFromF64(strCharLen(s).toF64())
+    }
+    return vmGetPropStr(vm.heap, vm.protos.strProto, keyStr, ci)
+  }
+  if (tag == VAL_TAG_NUM || tag == VAL_TAG_INT32) {
+    return vmGetPropStr(vm.heap, vm.protos.numProto, keyStr, ci)
+  }
+  if (tag == VAL_TAG_BOOL) {
+    return vmGetPropStr(vm.heap, vm.protos.boolProto, keyStr, ci)
+  }
+  if (tag == VAL_TAG_DISPLAY) {
+    val slot = valPayloadU32(targetVal)
+    val prom = avm1PackedGetPromoted(vm, slot)
+    if (prom != NO_OBJ) {
+      return avm1GetMemberDepth(vm, valObj(prom), keyStr, depth - 1u32)
+    }
+    if (avm1StrEqMatch(keyStr, b"__proto__", ci)) {
+      return valObj(vm.protos.arrProto)
+    }
+    if (avm1StrEqMatch(keyStr, b"length", ci)) {
+      return valFromF64(avm1PackedLen(vm, slot).toF64())
+    }
+    val idx = avm1ParseArrayIndex(keyStr)
+    if (idx >= 0i32) {
+      return avm1PackedGetElem(vm, slot, idx.truncU32())
+    }
+    return vmGetPropStr(vm.heap, vm.protos.arrProto, keyStr, ci)
+  }
+  if (tag != VAL_TAG_OBJ) {
+    return valUndefined()
+  }
+
+  val oid = valPayloadU32(targetVal)
+  if (!vmObjValid(vm.heap, oid)) { return valUndefined() }
+
+  // `super` proxy member read: resolve on `superProto` with `this = realThis`
+  if (avm1IsSuperObj(vm, targetVal)) {
+    val spVal = vmGetPropByName(vm.heap, oid, "__cf_super_proto", false)
+    val rtVal = vmGetPropByName(vm.heap, oid, "__cf_super_this", false)
+    val sProto = if (valTag(spVal) == VAL_TAG_OBJ) { valPayloadU32(spVal) } else { NO_OBJ }
+    val realThisObj = if (valTag(rtVal) == VAL_TAG_OBJ) { valPayloadU32(rtVal) } else { oid }
+    if (sProto != NO_OBJ && vmObjValid(vm.heap, sProto)) {
+      var foundSuperAcc = false
+      val superAccVal = avm1TryGetAccessorOn(vm, sProto, realThisObj, keyStr, ci, depth - 1u32, foundSuperAcc)
+      if (foundSuperAcc) { return superAccVal }
+      return vmGetPropStr(vm.heap, sProto, keyStr, ci)
+    }
+    return valUndefined()
+  }
+
+  // `__proto__` universal accessor
+  if (avm1StrEqMatch(keyStr, b"__proto__", ci)) {
+    val p = vmObjProto(vm.heap, oid)
+    return if (p == NO_OBJ) { valUndefined() } else { valObj(p) }
+  }
+
+  // `_global` synced global properties (`_quality`, `_highquality`, `_focusrect`, `_soundbuftime`)
+  if (oid == vm.globalObj) {
+    if (avm1StrEqLitCI(keyStr, b"_quality")) { return avm1GetGlobalQuality(vm) }
+    if (avm1StrEqLitCI(keyStr, b"_highquality")) { return avm1GetGlobalHighQuality(vm) }
+    if (avm1StrEqLitCI(keyStr, b"_focusrect")) { return avm1GetGlobalFocusRect(vm) }
+    if (avm1StrEqLitCI(keyStr, b"_soundbuftime")) { return avm1GetGlobalSoundBufTime(vm) }
+  }
+
+  // `Stage` dynamic singleton properties
+  if (oid == vm.protos.stageObj) {
+    if (avm1StrEqMatch(keyStr, b"width", ci)) { return valFromF64(vm.stageW.toF64()) }
+    if (avm1StrEqMatch(keyStr, b"height", ci)) { return valFromF64(vm.stageH.toF64()) }
+    if (avm1StrEqMatch(keyStr, b"scalemode", ci) || avm1StrEqLit(keyStr, b"scaleMode")) {
+      return valStr(vm.stageScaleModeStr)
+    }
+    if (avm1StrEqMatch(keyStr, b"align", ci)) {
+      return valStr(vm.stageAlignStr)
+    }
+    if (avm1StrEqMatch(keyStr, b"fullscreenwidth", ci) || avm1StrEqLit(keyStr, b"fullScreenWidth")) {
+      return valFromF64(1920.0f64)
+    }
+    if (avm1StrEqMatch(keyStr, b"fullscreenheight", ci) || avm1StrEqLit(keyStr, b"fullScreenHeight")) {
+      return valFromF64(1080.0f64)
+    }
+  }
+
+  val kind = vmObjKind(vm.heap, oid)
+
+  // Dense Array length & numeric index access
+  if (kind == OBJ_ARRAY) {
+    if (avm1StrEqMatch(keyStr, b"length", ci)) {
+      return valFromF64(vmArrayLen(vm.heap, oid).toF64())
+    }
+    val idx = avm1ParseArrayIndex(keyStr)
+    if (idx >= 0i32) {
+      return vmGetElem(vm.heap, oid, idx.truncU32())
+    }
+  }
+
+  // MovieClip / Button / TextField mirror properties
+  if (kind == OBJ_DISPLAY || kind == OBJ_TEXTFIELD) {
+    val pIdx = avm1ClipPropNameToIndex(keyStr)
+    if (pIdx >= 0i32) {
+      return avm1GetClipPropByIndex(vm, oid, pIdx)
+    }
+    if (avm1StrEqLitCI(keyStr, b"_parent")) {
+      val cIdx = avm1FindClipIdxByObj(vm, oid)
+      if (cIdx < vm.clips.len && vm.clips[cIdx].parentObj != NO_OBJ) {
+        return valObj(vm.clips[cIdx].parentObj)
+      }
+      return valUndefined()
+    }
+    if (avm1StrEqLitCI(keyStr, b"_root") || avm1StrEqLitCI(keyStr, b"_level0")) {
+      return valObj(vm.rootObj)
+    }
+    if (kind == OBJ_TEXTFIELD) {
+      val cIdx = avm1FindClipIdxByObj(vm, oid)
+      val tfId = vmObjNativeHandle(vm.heap, oid)
+      if (vmTextFieldValid(vm.heap, tfId)) {
+        val tfu = tfId.toU64()
+        if (avm1StrEqMatch(keyStr, b"text", ci)) {
+          val txt = vm.heap.textFields[tfu].text.share()
+          return valStr(vmIntern(vm.heap, txt))
+        }
+        if (avm1StrEqMatch(keyStr, b"htmltext", ci) || avm1StrEqLit(keyStr, b"htmlText")) {
+          val ht = vm.heap.textFields[tfu].htmlText.share()
+          return valStr(vmIntern(vm.heap, ht))
+        }
+        if (avm1StrEqMatch(keyStr, b"type", ci)) {
+          return valStr(vmIntern(vm.heap, if (vm.heap.textFields[tfu].isInput) { "input" } else { "dynamic" }))
+        }
+        if (avm1StrEqMatch(keyStr, b"password", ci)) { return valBool(vm.heap.textFields[tfu].displayAsPassword) }
+        if (avm1StrEqMatch(keyStr, b"multiline", ci)) { return valBool(vm.heap.textFields[tfu].multiline) }
+        if (avm1StrEqMatch(keyStr, b"wordwrap", ci) || avm1StrEqLit(keyStr, b"wordWrap")) { return valBool(vm.heap.textFields[tfu].wordWrap) }
+        if (avm1StrEqMatch(keyStr, b"selectable", ci)) { return valBool(vm.heap.textFields[tfu].selectable) }
+        if (avm1StrEqMatch(keyStr, b"maxchars", ci) || avm1StrEqLit(keyStr, b"maxChars")) { return valFromF64(vm.heap.textFields[tfu].maxChars.toF64()) }
+        if (avm1StrEqMatch(keyStr, b"restrict", ci)) {
+          val rs = vm.heap.textFields[tfu].restrict.share()
+          return if (rs.utf8.len == 0u64) { valNull() } else { valStr(vmIntern(vm.heap, rs)) }
+        }
+        if (avm1StrEqMatch(keyStr, b"background", ci)) { return valBool(vm.heap.textFields[tfu].hasBg) }
+        if (avm1StrEqMatch(keyStr, b"backgroundcolor", ci) || avm1StrEqLit(keyStr, b"backgroundColor")) {
+          val c = vm.heap.textFields[tfu].bgColor
+          return valFromF64(((c.r.toU32() << 16u32) | (c.g.toU32() << 8u32) | c.b.toU32()).toF64())
+        }
+        if (avm1StrEqMatch(keyStr, b"border", ci)) { return valBool(vm.heap.textFields[tfu].hasBorder) }
+        if (avm1StrEqMatch(keyStr, b"bordercolor", ci) || avm1StrEqLit(keyStr, b"borderColor")) {
+          val c = vm.heap.textFields[tfu].borderColor
+          return valFromF64(((c.r.toU32() << 16u32) | (c.g.toU32() << 8u32) | c.b.toU32()).toF64())
+        }
+        if (avm1StrEqMatch(keyStr, b"textcolor", ci) || avm1StrEqLit(keyStr, b"textColor")) {
+          val c = vm.heap.textFields[tfu].textColor
+          return valFromF64(((c.r.toU32() << 16u32) | (c.g.toU32() << 8u32) | c.b.toU32()).toF64())
+        }
+        if (avm1StrEqMatch(keyStr, b"length", ci)) { return valFromF64(tfTextCharLen(vm.heap.textFields[tfu].text).toF64()) }
+        if (avm1StrEqMatch(keyStr, b"textwidth", ci) || avm1StrEqLit(keyStr, b"textWidth")) {
+          val n = tfTextCharLen(vm.heap.textFields[tfu].text).toF64()
+          return valFromF64(n * vm.heap.textFields[tfu].fontSizePx.toF64() * 0.6f64)
+        }
+        if (avm1StrEqMatch(keyStr, b"textheight", ci) || avm1StrEqLit(keyStr, b"textHeight")) {
+          return valFromF64(vm.heap.textFields[tfu].fontSizePx.toF64() * 1.25f64)
+        }
+      } else if (cIdx < vm.clips.len) {
+        if (avm1StrEqMatch(keyStr, b"text", ci)) {
+          val txt = vm.clips[cIdx].text.share()
+          return valStr(vmIntern(vm.heap, txt))
+        }
+        if (avm1StrEqMatch(keyStr, b"htmltext", ci) || avm1StrEqLit(keyStr, b"htmlText")) {
+          val hp = vmGetPropByName(vm.heap, oid, "htmlText", ci)
+          if (valTag(hp) != VAL_TAG_UNDEF) { return hp }
+          val txt = vm.clips[cIdx].text.share()
+          return valStr(vmIntern(vm.heap, txt))
+        }
+      }
+    }
+    if (kind == OBJ_DISPLAY) {
+      if (avm1StrEqMatch(keyStr, b"transform", ci)) {
+        val kTx = vmIntern(vm.heap, "__cf_transform")
+        if (vmHasPropOwn(vm.heap, oid, kTx, false)) {
+          val cachedTx = vmGetPropOwn(vm.heap, oid, kTx, false)
+          if (valTag(cachedTx) == VAL_TAG_OBJ) { return cachedTx }
+        }
+        var tArgs = Buf<U64>.withCapacity(1u64)
+        tArgs.push(valObj(oid))
+        val txVal = avm1CallNative(vm, NAT_TRANSFORM, 0u32, valUndefined(), tArgs, true, depth - 1u32)
+        vmSetPropForce(vm.heap, oid, kTx, txVal, PROP_DONT_ENUM, false)
+        return txVal
+      }
+      if (avm1StrEqMatch(keyStr, b"filters", ci)) {
+        val kFl = vmIntern(vm.heap, "filters")
+        if (vmHasPropOwn(vm.heap, oid, kFl, ci)) {
+          return vmGetPropOwn(vm.heap, oid, kFl, ci)
+        }
+        return valObj(avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE))
+      }
+    }
+    // Check virtual accessor (`addProperty`) first, then own/prototype props, then child clip lookup
+    var foundClipAcc = false
+    val clipAccVal = avm1TryGetAccessorOn(vm, oid, oid, keyStr, ci, depth - 1u32, foundClipAcc)
+    if (foundClipAcc) { return clipAccVal }
+    val ownOrProto = vmGetPropStr(vm.heap, oid, keyStr, ci)
+    if (valTag(ownOrProto) != VAL_TAG_UNDEF) { return ownOrProto }
+    val child = avm1FindChildClipByName(vm, oid, keyStr)
+    if (child != NO_OBJ) { return valObj(child) }
+    return valUndefined()
+  }
+
+  // flash.geom.Transform dynamic synced properties (`matrix`, `concatenatedMatrix`, `colorTransform`, `concatenatedColorTransform`, `pixelBounds`)
+  if (kind == OBJ_PLAIN && vmObjProto(vm.heap, oid) == vm.protos.txProto) {
+    val mcVal = vmGetPropByName(vm.heap, oid, "__mc", false)
+    if (valTag(mcVal) == VAL_TAG_OBJ) {
+      val mcObj = valPayloadU32(mcVal)
+      val mci = avm1FindClipIdxByObj(vm, mcObj)
+      if (mci < vm.clips.len) {
+        if (avm1StrEqMatch(keyStr, b"matrix", ci)) {
+          val af = avm1ClipToAffine2D(vm.clips[mci])
+          return valObj(vmMatrixAlloc(vm.heap, vm.protos.matrixProto, VmMatrix(af.a.toF64(), af.b.toF64(), af.c.toF64(), af.d.toF64(), af.tx.toF64(), af.ty.toF64())))
+        }
+        if (avm1StrEqMatch(keyStr, b"concatenatedmatrix", ci) || avm1StrEqLit(keyStr, b"concatenatedMatrix")) {
+          val af = avm1ClipWorldAffine(vm, mcObj)
+          return valObj(vmMatrixAlloc(vm.heap, vm.protos.matrixProto, VmMatrix(af.a.toF64(), af.b.toF64(), af.c.toF64(), af.d.toF64(), af.tx.toF64(), af.ty.toF64())))
+        }
+        if (avm1StrEqMatch(keyStr, b"colortransform", ci) || avm1StrEqLit(keyStr, b"colorTransform") ||
+            avm1StrEqMatch(keyStr, b"concatenatedcolortransform", ci) || avm1StrEqLit(keyStr, b"concatenatedColorTransform")) {
+          val ownCx = vmGetPropByName(vm.heap, oid, "__cf_cx", false)
+          if (valTag(ownCx) == VAL_TAG_OBJ) { return ownCx }
+          val aMul = vm.clips[mci].alpha.toF64() * 0.01f64
+          return valObj(vmCxAlloc(vm.heap, vm.protos.cxProto, VmColorTransform(1.0f64, 1.0f64, 1.0f64, aMul, 0.0f64, 0.0f64, 0.0f64, 0.0f64)))
+        }
+        if (avm1StrEqMatch(keyStr, b"pixelbounds", ci) || avm1StrEqLit(keyStr, b"pixelBounds")) {
+          val wb = avm1ClipWorldBounds(vm, mci)
+          return valObj(vmRectAlloc(vm.heap, vm.protos.rectProto, wb.x, wb.y, wb.width, wb.height))
+        }
+      }
+    }
+  }
+
+  // flash.geom.Point dynamic `.length`
+  if (kind == OBJ_POINT && avm1StrEqMatch(keyStr, b"length", ci)) {
+    return valFromF64(vmPointLength(vmPointRead(vm.heap, oid)))
+  }
+
+  // flash.geom.Rectangle dynamic properties
+  if (kind == OBJ_RECT) {
+    if (avm1StrEqMatch(keyStr, b"left", ci)) { return valFromF64(vmRectLeft(vmRectRead(vm.heap, oid))) }
+    if (avm1StrEqMatch(keyStr, b"right", ci)) { return valFromF64(vmRectRight(vmRectRead(vm.heap, oid))) }
+    if (avm1StrEqMatch(keyStr, b"top", ci)) { return valFromF64(vmRectTop(vmRectRead(vm.heap, oid))) }
+    if (avm1StrEqMatch(keyStr, b"bottom", ci)) { return valFromF64(vmRectBottom(vmRectRead(vm.heap, oid))) }
+    if (avm1StrEqMatch(keyStr, b"topleft", ci) || avm1StrEqLit(keyStr, b"topLeft")) {
+      val r = vmRectRead(vm.heap, oid)
+      return valObj(vmPointAlloc(vm.heap, vm.protos.pointProto, r.x, r.y))
+    }
+    if (avm1StrEqMatch(keyStr, b"bottomright", ci) || avm1StrEqLit(keyStr, b"bottomRight")) {
+      val r = vmRectRead(vm.heap, oid)
+      return valObj(vmPointAlloc(vm.heap, vm.protos.pointProto, r.x + r.width, r.y + r.height))
+    }
+    if (avm1StrEqMatch(keyStr, b"size", ci)) {
+      val r = vmRectRead(vm.heap, oid)
+      return valObj(vmPointAlloc(vm.heap, vm.protos.pointProto, r.width, r.height))
+    }
+  }
+
+  // flash.geom.ColorTransform dynamic `.rgb`
+  if (kind == OBJ_CXFORM && avm1StrEqMatch(keyStr, b"rgb", ci)) {
+    return valFromF64(vmCxGetColor(vmCxRead(vm.heap, oid)).toF64())
+  }
+
+  // flash.display.BitmapData dynamic properties
+  if (kind == OBJ_BITMAPDATA) {
+    val bmpId = vmObjNativeHandle(vm.heap, oid)
+    if (avm1StrEqMatch(keyStr, b"width", ci)) { return valFromF64(vmBmpWidth(vm.heap, bmpId).toF64()) }
+    if (avm1StrEqMatch(keyStr, b"height", ci)) { return valFromF64(vmBmpHeight(vm.heap, bmpId).toF64()) }
+    if (avm1StrEqMatch(keyStr, b"transparent", ci)) { return valBool(vmBmpTransparent(vm.heap, bmpId)) }
+    if (avm1StrEqMatch(keyStr, b"rectangle", ci)) {
+      val w = vmBmpWidth(vm.heap, bmpId).toF64()
+      val h = vmBmpHeight(vm.heap, bmpId).toF64()
+      return valObj(vmRectAlloc(vm.heap, vm.protos.rectProto, 0.0f64, 0.0f64, w, h))
+    }
+  }
+
+  // AS2 XML & XMLNode dynamic DOM properties (backed by `vm.heap.xmlStoreBuf`
+  // with 1-to-1 wrapper identity & persistent `.attributes` object!)
+  if (kind == OBJ_XML) {
+    val nid = vmObjNativeHandle(vm.heap, oid)
+    val isDoc = vmToBool(vm.heap, vmGetPropByName(vm.heap, oid, "__isDoc", false))
+    val xst = vmGetXmlStore(vm.heap)
+    if (avm1StrEqMatch(keyStr, b"firstchild", ci) || avm1StrEqLit(keyStr, b"firstChild")) {
+      val ch = xmlChildren(xst, nid)
+      if (ch.len == 0u64) { return valNull() }
+      return avm1WrapXmlNode(vm, ch[0u64])
+    }
+    if (avm1StrEqMatch(keyStr, b"lastchild", ci) || avm1StrEqLit(keyStr, b"lastChild")) {
+      val ch = xmlChildren(xst, nid)
+      if (ch.len == 0u64) { return valNull() }
+      return avm1WrapXmlNode(vm, ch[ch.len - 1u64])
+    }
+    if (avm1StrEqMatch(keyStr, b"childnodes", ci) || avm1StrEqLit(keyStr, b"childNodes")) {
+      val arr = avm1AllocObjNamed(vm.heap, OBJ_ARRAY, vm.protos.arrProto, "Array", NO_HANDLE)
+      val ch = xmlChildren(xst, nid)
+      for (i in 0u64 until ch.len) {
+        val wVal = avm1WrapXmlNode(vm, ch[i])
+        val _l = vmArrayPush(vm.heap, arr, wVal)
+      }
+      return valObj(arr)
+    }
+    if (avm1StrEqMatch(keyStr, b"nodename", ci) || avm1StrEqLit(keyStr, b"nodeName")) {
+      if (isDoc || !xmlNodeValid(xst, nid)) { return valNull() }
+      val nk = xst.nodes[nid.toU64()].kind
+      if (nk != XML_NODE_ELEMENT) { return valNull() }
+      val nm = xmlName(xst, nid)
+      if (nm.utf8.len == 0u64) { return valNull() }
+      return valStr(vmIntern(vm.heap, nm))
+    }
+    if (avm1StrEqMatch(keyStr, b"nodevalue", ci) || avm1StrEqLit(keyStr, b"nodeValue")) {
+      if (isDoc || !xmlNodeValid(xst, nid)) { return valNull() }
+      val nk = xst.nodes[nid.toU64()].kind
+      if (nk == XML_NODE_ELEMENT) { return valNull() }
+      val tv = xst.nodes[nid.toU64()].textVal.share()
+      return valStr(vmIntern(vm.heap, tv))
+    }
+    if (avm1StrEqMatch(keyStr, b"nodetype", ci) || avm1StrEqLit(keyStr, b"nodeType")) {
+      if (isDoc || !xmlNodeValid(xst, nid)) { return valFromF64(1.0f64) }
+      val nk = xst.nodes[nid.toU64()].kind
+      return valFromF64(if (nk == XML_NODE_TEXT) { 3.0f64 } else { 1.0f64 })
+    }
+    if (avm1StrEqMatch(keyStr, b"attributes", ci)) {
+      return valObj(avm1GetOrCreateXmlAttrsObj(vm, oid, nid, ci))
+    }
+    if (avm1StrEqMatch(keyStr, b"parentnode", ci) || avm1StrEqLit(keyStr, b"parentNode")) {
+      if (isDoc) { return valNull() }
+      val pid = xmlParent(xst, nid)
+      if (pid == XML_NO_NODE) { return valNull() }
+      return avm1WrapXmlNode(vm, pid)
+    }
+    if (avm1StrEqMatch(keyStr, b"nextsibling", ci) || avm1StrEqLit(keyStr, b"nextSibling") ||
+        avm1StrEqMatch(keyStr, b"previoussibling", ci) || avm1StrEqLit(keyStr, b"previousSibling")) {
+      val isNext = avm1StrEqMatch(keyStr, b"nextsibling", ci) || avm1StrEqLit(keyStr, b"nextSibling")
+      val pid = xmlParent(xst, nid)
+      if (isDoc || pid == XML_NO_NODE) { return valNull() }
+      val sibs = xmlChildren(xst, pid)
+      for (si in 0u64 until sibs.len) {
+        if (sibs[si] == nid) {
+          if (isNext && si + 1u64 < sibs.len) {
+            return avm1WrapXmlNode(vm, sibs[si + 1u64])
+          }
+          if (!isNext && si > 0u64) {
+            return avm1WrapXmlNode(vm, sibs[si - 1u64])
+          }
+          break
+        }
+      }
+      return valNull()
+    }
+  }
+
+  var foundAcc = false
+  val accVal = avm1TryGetAccessorOn(vm, oid, oid, keyStr, ci, depth - 1u32, foundAcc)
+  if (foundAcc) { return accVal }
+
+  vmGetPropStr(vm.heap, oid, keyStr, ci)
+}
+
+fun avm1SetMember(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, v: U64) {
+  avm1SetMemberDepth(vm, targetVal, keyStr, v, AVM1_DEFAULT_DEPTH)
+}
+
+fun avm1SetMemberDepth(vm: &mut Avm1Vm, targetVal: U64, keyStr: &String, v: U64, depth: U32) decreases (depth) {
+  if (depth == 0u32) { return }
+  if (valTag(targetVal) == VAL_TAG_DISPLAY) {
+    val slot = valPayloadU32(targetVal)
+    val prom = avm1PackedGetPromoted(vm, slot)
+    if (prom != NO_OBJ) {
+      avm1SetMemberDepth(vm, valObj(prom), keyStr, v, depth - 1u32)
+      return
+    }
+    val idx = avm1ParseArrayIndex(keyStr)
+    if (idx >= 0i32 && avm1PackedTrySetElemInPlace(vm, slot, idx.truncU32(), v)) {
+      return
+    }
+    val newArr = avm1PromotePackedArray(vm, slot)
+    if (newArr != NO_OBJ) {
+      avm1SetMemberDepth(vm, valObj(newArr), keyStr, v, depth - 1u32)
+    }
+    return
+  }
+  if (valTag(targetVal) != VAL_TAG_OBJ) { return }
+  val oid = valPayloadU32(targetVal)
+  if (!vmObjValid(vm.heap, oid)) { return }
+  val ci = avm1CaseInsensitive(vm)
+  val ver = avm1EffVer(vm)
+
+  // `super` proxy member write: invoke setter on `superProto` with `this = realThis`, else write to `realThis`
+  if (avm1IsSuperObj(vm, targetVal)) {
+    val spVal = vmGetPropByName(vm.heap, oid, "__cf_super_proto", false)
+    val rtVal = vmGetPropByName(vm.heap, oid, "__cf_super_this", false)
+    val sProto = if (valTag(spVal) == VAL_TAG_OBJ) { valPayloadU32(spVal) } else { NO_OBJ }
+    val realThisObj = if (valTag(rtVal) == VAL_TAG_OBJ) { valPayloadU32(rtVal) } else { NO_OBJ }
+    if (realThisObj != NO_OBJ) {
+      if (sProto != NO_OBJ && avm1TrySetAccessorOn(vm, sProto, realThisObj, keyStr, v, ci, depth - 1u32)) { return }
+      vmSetPropStr(vm.heap, realThisObj, keyStr, v, ci)
+    }
+    return
+  }
+
+  if (avm1StrEqMatch(keyStr, b"__proto__", ci)) {
+    if (valTag(v) == VAL_TAG_OBJ) {
+      vmObjSetProto(vm.heap, oid, valPayloadU32(v))
+    } else if (valTag(v) == VAL_TAG_NULL || valTag(v) == VAL_TAG_UNDEF) {
+      vmObjSetProto(vm.heap, oid, NO_OBJ)
+    }
+    return
+  }
+
+  if (oid == vm.globalObj) {
+    if (avm1StrEqLitCI(keyStr, b"_quality")) { avm1SetGlobalQuality(vm, v); return }
+    if (avm1StrEqLitCI(keyStr, b"_highquality")) { avm1SetGlobalHighQuality(vm, v); return }
+    if (avm1StrEqLitCI(keyStr, b"_focusrect")) { avm1SetGlobalFocusRect(vm, v); return }
+    if (avm1StrEqLitCI(keyStr, b"_soundbuftime")) { avm1SetGlobalSoundBufTime(vm, v); return }
+  }
+
+  if (oid == vm.protos.stageObj) {
+    if (avm1StrEqMatch(keyStr, b"scalemode", ci) || avm1StrEqLit(keyStr, b"scaleMode")) {
+      val sid = avm1InternValStr(vm.heap, v, ver)
+      vm = vm.copy(heap = vm.heap.share(), stageScaleModeStr = sid)
+      return
+    }
+    if (avm1StrEqMatch(keyStr, b"align", ci)) {
+      val sid = avm1InternValStr(vm.heap, v, ver)
+      vm = vm.copy(heap = vm.heap.share(), stageAlignStr = sid)
+      return
+    }
+    if (avm1StrEqMatch(keyStr, b"displaystate", ci) || avm1StrEqLit(keyStr, b"displayState")) {
+      val ds = vmToString(vm.heap, v, ver)
+      val norm = if (avm1StrEqLitCI(ds, b"fullscreen")) { "fullScreen" } else { "normal" }
+      val nSid = vmIntern(vm.heap, norm)
+      avm1SetPropForceStr(vm.heap, oid, "displayState", valStr(nSid), PROP_DONT_ENUM, false)
+      return
+    }
+  }
+
+  val kind = vmObjKind(vm.heap, oid)
+
+  if (kind == OBJ_ARRAY) {
+    if (avm1StrEqMatch(keyStr, b"length", ci)) {
+      val n = vmF64ToUint32(vmToF64(vm.heap, v, ver))
+      vmArraySetLen(vm.heap, oid, n)
+      return
+    }
+    val idx = avm1ParseArrayIndex(keyStr)
+    if (idx >= 0i32) {
+      vmSetElem(vm.heap, oid, idx.truncU32(), v)
+      return
+    }
+  }
+
+  if (kind == OBJ_DISPLAY || kind == OBJ_TEXTFIELD) {
+    val pIdx = avm1ClipPropNameToIndex(keyStr)
+    if (pIdx >= 0i32) {
+      avm1SetClipPropByIndex(vm, oid, pIdx, v)
+      return
+    }
+    if (kind == OBJ_TEXTFIELD) {
+      val cIdx = avm1FindClipIdxByObj(vm, oid)
+      val tfId = vmObjNativeHandle(vm.heap, oid)
+      if (vmTextFieldValid(vm.heap, tfId)) {
+        val tfu = tfId.toU64()
+        if (avm1StrEqMatch(keyStr, b"text", ci)) {
+          val txt = if (valTag(v) == VAL_TAG_UNDEF || valTag(v) == VAL_TAG_NULL) { "" } else { vmToString(vm.heap, v, ver) }
+          var tf = vm.heap.textFields[tfu].share()
+          tfSetText(tf, txt)
+          vm.heap.textFields[tfu] = tf
+          if (cIdx < vm.clips.len) { { val _u = vm.clips[cIdx].share().copy(text = txt, dirtyText = true); vm.clips[cIdx] = _u } }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"htmltext", ci) || avm1StrEqLit(keyStr, b"htmlText")) {
+          val rawHtml = if (valTag(v) == VAL_TAG_UNDEF || valTag(v) == VAL_TAG_NULL) { "" } else { vmToString(vm.heap, v, ver) }
+          var tf = vm.heap.textFields[tfu].share()
+          val ss = if (vmStyleSheetValid(vm.heap, tf.styleSheetIdx)) { vm.heap.styleSheets[tf.styleSheetIdx.toU64()].share() } else { styleSheetNew() }
+          tfSetHtmlText(tf, rawHtml, ss)
+          val plain = tf.text.share()
+          vm.heap.textFields[tfu] = tf
+          if (cIdx < vm.clips.len) { { val _u = vm.clips[cIdx].share().copy(text = plain, dirtyText = true); vm.clips[cIdx] = _u } }
+          val rawSid = vmIntern(vm.heap, rawHtml)
+          vmSetPropStr(vm.heap, oid, "htmlText", valStr(rawSid), ci)
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"type", ci)) {
+          val ts = vmToString(vm.heap, v, ver)
+          val isInp = avm1StrEqLitCI(ts, b"input")
+          { val _u = vm.heap.textFields[tfu].share().copy(isInput = isInp, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"password", ci)) {
+          val b = vmToBoolVer(vm.heap, v, ver)
+          { val _u = vm.heap.textFields[tfu].share().copy(displayAsPassword = b, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"multiline", ci)) {
+          val b = vmToBoolVer(vm.heap, v, ver)
+          { val _u = vm.heap.textFields[tfu].share().copy(multiline = b, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"wordwrap", ci) || avm1StrEqLit(keyStr, b"wordWrap")) {
+          val b = vmToBoolVer(vm.heap, v, ver)
+          { val _u = vm.heap.textFields[tfu].share().copy(wordWrap = b, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"selectable", ci)) {
+          val b = vmToBoolVer(vm.heap, v, ver)
+          { val _u = vm.heap.textFields[tfu].share().copy(selectable = b, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"maxchars", ci) || avm1StrEqLit(keyStr, b"maxChars")) {
+          val mc = vmToUint32(vm.heap, v)
+          { val _u = vm.heap.textFields[tfu].share().copy(maxChars = mc); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"restrict", ci)) {
+          val rs = if (valTag(v) == VAL_TAG_NULL || valTag(v) == VAL_TAG_UNDEF) { "" } else { vmToString(vm.heap, v, ver) }
+          { val _u = vm.heap.textFields[tfu].share().copy(restrict = rs); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"background", ci)) {
+          val b = vmToBoolVer(vm.heap, v, ver)
+          { val _u = vm.heap.textFields[tfu].share().copy(hasBg = b, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"backgroundcolor", ci) || avm1StrEqLit(keyStr, b"backgroundColor")) {
+          val rgb = vmToUint32(vm.heap, v)
+          val col = SwfRgba(((rgb >> 16u32) & 0xFFu32).truncU8(), ((rgb >> 8u32) & 0xFFu32).truncU8(), (rgb & 0xFFu32).truncU8(), 255u8)
+          { val _u = vm.heap.textFields[tfu].share().copy(bgColor = col, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"border", ci)) {
+          val b = vmToBoolVer(vm.heap, v, ver)
+          { val _u = vm.heap.textFields[tfu].share().copy(hasBorder = b, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"bordercolor", ci) || avm1StrEqLit(keyStr, b"borderColor")) {
+          val rgb = vmToUint32(vm.heap, v)
+          val col = SwfRgba(((rgb >> 16u32) & 0xFFu32).truncU8(), ((rgb >> 8u32) & 0xFFu32).truncU8(), (rgb & 0xFFu32).truncU8(), 255u8)
+          { val _u = vm.heap.textFields[tfu].share().copy(borderColor = col, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"textcolor", ci) || avm1StrEqLit(keyStr, b"textColor")) {
+          val rgb = vmToUint32(vm.heap, v)
+          val col = SwfRgba(((rgb >> 16u32) & 0xFFu32).truncU8(), ((rgb >> 8u32) & 0xFFu32).truncU8(), (rgb & 0xFFu32).truncU8(), 255u8)
+          { val _u = vm.heap.textFields[tfu].share().copy(textColor = col, dirty = true); vm.heap.textFields[tfu] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"stylesheet", ci) || avm1StrEqLit(keyStr, b"styleSheet")) {
+          var ssIdx = NO_HANDLE
+          if (valTag(v) == VAL_TAG_OBJ) {
+            val sso = valPayloadU32(v)
+            if (vmObjKind(vm.heap, sso) == OBJ_STYLESHEET) { ssIdx = vmObjNativeHandle(vm.heap, sso) }
+          }
+          { val _u = vm.heap.textFields[tfu].share().copy(styleSheetIdx = ssIdx, dirty = true); vm.heap.textFields[tfu] = _u }
+          vmSetPropStr(vm.heap, oid, "styleSheet", v, ci)
+          return
+        }
+      } else if (cIdx < vm.clips.len) {
+        if (avm1StrEqMatch(keyStr, b"text", ci)) {
+          val txt = if (valTag(v) == VAL_TAG_UNDEF || valTag(v) == VAL_TAG_NULL) { "" } else { vmToString(vm.heap, v, ver) }
+          { val _u = vm.clips[cIdx].share().copy(text = txt, dirtyText = true); vm.clips[cIdx] = _u }
+          return
+        }
+        if (avm1StrEqMatch(keyStr, b"htmltext", ci) || avm1StrEqLit(keyStr, b"htmlText")) {
+          val rawHtml = if (valTag(v) == VAL_TAG_UNDEF || valTag(v) == VAL_TAG_NULL) { "" } else { vmToString(vm.heap, v, ver) }
+          val plain = avm1StripHtml(rawHtml)
+          { val _u = vm.clips[cIdx].share().copy(text = plain, dirtyText = true); vm.clips[cIdx] = _u }
+          val rawSid = vmIntern(vm.heap, rawHtml)
+          vmSetPropStr(vm.heap, oid, "htmlText", valStr(rawSid), ci)
+          return
+        }
+      }
+    }
+  }
+
+  if (kind == OBJ_PLAIN && vmObjProto(vm.heap, oid) == vm.protos.txProto) {
+    val mcVal = vmGetPropByName(vm.heap, oid, "__mc", false)
+    if (valTag(mcVal) == VAL_TAG_OBJ) {
+      val mcObj = valPayloadU32(mcVal)
+      val mci = avm1FindClipIdxByObj(vm, mcObj)
+      if (mci < vm.clips.len) {
+        if (avm1StrEqMatch(keyStr, b"matrix", ci) && valTag(v) == VAL_TAG_OBJ) {
+          val m = vmMatrixRead(vm.heap, valPayloadU32(v))
+          val sxMag = (m.a * m.a + m.b * m.b).sqrt() * 100.0f64
+          val syMag = (m.c * m.c + m.d * m.d).sqrt() * 100.0f64
+          val det = m.a * m.d - m.b * m.c
+          val rotDeg = m.b.atan2(m.a) * 57.29577951308232f64
+          val sySigned = if (det < 0.0f64) { 0.0f64 - syMag } else { syMag }
+          { val _u = vm.clips[mci].share().copy(x = m.tx.toF32(), y = m.ty.toF32(), scaleX = sxMag.toF32(), scaleY = sySigned.toF32(), rotation = rotDeg.toF32(), dirtyTransform = true); vm.clips[mci] = _u }
+          vmSetPropStr(vm.heap, oid, "matrix", v, false)
+          return
+        }
+        if ((avm1StrEqMatch(keyStr, b"colortransform", ci) || avm1StrEqLit(keyStr, b"colorTransform")) && valTag(v) == VAL_TAG_OBJ) {
+          val cx = vmCxRead(vm.heap, valPayloadU32(v))
+          val alphaPct = (cx.alphaMultiplier * 100.0f64).toF32()
+          { val _u = vm.clips[mci].share().copy(alpha = alphaPct, dirtyTransform = true); vm.clips[mci] = _u }
+          avm1SetPropForceStr(vm.heap, oid, "__cf_cx", v, PROP_DONT_ENUM, false)
+          vmSetPropStr(vm.heap, oid, "colorTransform", v, false)
+          return
+        }
+      }
+    }
+  }
+
+  if (kind == OBJ_RECT) {
+    var r = vmRectRead(vm.heap, oid)
+    val f = vmToF64(vm.heap, v, ver)
+    if (avm1StrEqMatch(keyStr, b"left", ci)) {
+      val right = r.x + r.width
+      vmRectWrite(vm.heap, oid, VmRect(f, r.y, right - f, r.height))
+      return
+    }
+    if (avm1StrEqMatch(keyStr, b"right", ci)) {
+      vmRectWrite(vm.heap, oid, VmRect(r.x, r.y, f - r.x, r.height))
+      return
+    }
+    if (avm1StrEqMatch(keyStr, b"top", ci)) {
+      val bot = r.y + r.height
+      vmRectWrite(vm.heap, oid, VmRect(r.x, f, r.width, bot - f))
+      return
+    }
+    if (avm1StrEqMatch(keyStr, b"bottom", ci)) {
+      vmRectWrite(vm.heap, oid, VmRect(r.x, r.y, r.width, f - r.y))
+      return
+    }
+  }
+
+  if (kind == OBJ_CXFORM && avm1StrEqMatch(keyStr, b"rgb", ci)) {
+    val cx = vmCxRead(vm.heap, oid)
+    val rgb = vmToUint32(vm.heap, v)
+    vmCxWrite(vm.heap, oid, vmCxSetColor(cx, rgb))
+    return
+  }
+
+  if (kind == OBJ_XML) {
+    val nid = vmObjNativeHandle(vm.heap, oid)
+    val isDoc = vmToBool(vm.heap, vmGetPropByName(vm.heap, oid, "__isDoc", false))
+    if (!isDoc && nid != NO_HANDLE && nid != XML_NO_NODE) {
+      if (avm1StrEqMatch(keyStr, b"nodename", ci) || avm1StrEqLit(keyStr, b"nodeName")) {
+        vmEnsureXmlStore(vm.heap)
+        var st = vm.heap.xmlStoreBuf[0u64].share()
+        if (xmlNodeValid(st, nid) && st.nodes[nid.toU64()].kind == XML_NODE_ELEMENT) {
+          val nm = if (valTag(v) == VAL_TAG_NULL || valTag(v) == VAL_TAG_UNDEF) { "" } else { vmToString(vm.heap, v, ver) }
+          val upd = st.nodes[nid.toU64()].share().copy(name = nm, prefix = "")
+          st.nodes[nid.toU64()] = upd
+          vm.heap.xmlStoreBuf[0u64] = st
+        }
+        return
+      }
+      if (avm1StrEqMatch(keyStr, b"nodevalue", ci) || avm1StrEqLit(keyStr, b"nodeValue")) {
+        vmEnsureXmlStore(vm.heap)
+        var st = vm.heap.xmlStoreBuf[0u64].share()
+        if (xmlNodeValid(st, nid) && st.nodes[nid.toU64()].kind != XML_NODE_ELEMENT) {
+          val tv = if (valTag(v) == VAL_TAG_NULL || valTag(v) == VAL_TAG_UNDEF) { "" } else { vmToString(vm.heap, v, ver) }
+          val upd = st.nodes[nid.toU64()].share().copy(textVal = tv)
+          st.nodes[nid.toU64()] = upd
+          vm.heap.xmlStoreBuf[0u64] = st
+        }
+        return
+      }
+    }
+    if (avm1StrEqMatch(keyStr, b"attributes", ci)) {
+      if (valTag(v) == VAL_TAG_OBJ) {
+        avm1SetPropForceStr(vm.heap, oid, "__cf_attrs", v, PROP_DONT_ENUM | PROP_DONT_DELETE, false)
+      }
+      return
+    }
+  }
+
+  if (avm1TrySetAccessorOn(vm, oid, oid, keyStr, v, ci, depth - 1u32)) { return }
+
+  vmSetPropStr(vm.heap, oid, keyStr, v, ci)
+}
+
+// ---- Borrow-Clean Heap Helpers ---------------------------------------------
+
+fun avm1SetPropForceStr(heap: &mut VmHeap, objId: U32, key: &String, v: U64, flags: U8, ci: Bool) {
+  val k = vmIntern(heap, key)
+  vmSetPropForce(heap, objId, k, v, flags, ci)
+}
+
+fun avm1AllocObjNamed(heap: &mut VmHeap, kind: U8, proto: U32, cls: &String, handle: U32): U32 {
+  val s = vmIntern(heap, cls)
+  vmAllocObj(heap, kind, proto, s, handle)
+}
+
+fun avm1InternValStr(heap: &mut VmHeap, v: U64, ver: U8): U32 {
+  val s = vmValToStrEx(heap, v, ver)
+  vmIntern(heap, s)
+}
+
+
