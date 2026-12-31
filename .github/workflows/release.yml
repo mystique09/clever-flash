@@ -244,6 +244,7 @@ jobs:
             --gunzip
 
       - name: Setup LLVM-MinGW UCRT64 Clang toolchain
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
@@ -254,8 +255,13 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          $env:Path = "C:\msys64\clang64\bin;" + $env:Path
+          $clangBin = Join-Path $env:MSYS2_LOC "clang64\bin"
+          if (-not (Test-Path (Join-Path $clangBin "clang.exe"))) {
+            throw "CLANG64 clang.exe not found at $clangBin"
+          }
+          $env:Path = "$clangBin;" + $env:Path
           clang --version
           .\build.ps1 -SkipProofs -SkipWasm -UsePrebuiltC
           New-Item -ItemType Directory -Force build\pkg-win\host\shaders | Out-Null
@@ -269,7 +275,7 @@ jobs:
   build-macos:
     name: Build macOS arm64 Desktop (Cocoa + OpenGL 3.3)
     needs: verify
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

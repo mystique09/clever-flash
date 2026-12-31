@@ -3,6 +3,10 @@
  * (host/src/cf_audio_posix.c — macOS AudioToolbox / Linux ALSA)
  */
 
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "cf_host.h"
 #include <pthread.h>
 #include <stdlib.h>

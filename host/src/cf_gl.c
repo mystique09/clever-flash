@@ -788,7 +788,7 @@ static void upload_tex_jpeg(uint16_t id, const uint8_t *jpg, uint32_t jlen, cons
   uint8_t *rgba = (uint8_t *)calloc(w * h, 4u);
   if (rgba && w > 0u && h > 0u && w <= 8192u && h <= 8192u) {
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, w * 4u, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, w * 4u, cs, (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
     if (ctx) {
       CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
       CGContextRelease(ctx);
