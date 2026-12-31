@@ -77,15 +77,15 @@ Property testing (`clever test src\proofs\laws.clvr --n 200`): **110/110 laws pa
 
 ## 4. Real-World SWF & GPU Benchmarks (Windows x64, D3D11 4× MSAA, 960×600)
 
-Measured via `dist\clever_flash.exe --capture` on both synthetic SWF v10 showcases and real production SWFs from `F:\Dev\reforged`:
+Measured via `dist\clever_flash.exe --capture` on both synthetic SWF v10 showcases and real production SWFs from real-world SWF test suites:
 
 | SWF Target | Format | Dictionary (Cached / Total) | Visible Curves / Tris | Load Time | Steady Frame (CPU / GPU) | Process Working Set / Private | LRU GPU Cache / State |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Showcase #0** (Frame 26/120, Up) | FWS v10 (AVM2) | 8/10 shapes, 1/1 bmp, 1 sprite | 48 curves / 892 tris | 0.22 ms | **0.05 ms** / **0.33 ms** | **25.71 MB** / 42.29 MB | 41.6 KB / 875 B |
 | **Showcase #0** (Button Hover) | FWS v10 (AVM2) | 9/10 shapes, 1/1 bmp, 1 sprite | 48 curves / 892 tris | 0.18 ms | **0.04 ms** / **0.26 ms** | **26.01 MB** / 42.44 MB | 45.1 KB / 910 B |
 | **Showcase #1** (Curve Stress) | FWS v10 (AVM1) | 3/10 shapes, 0/1 bmp, 1 sprite | 240 curves / 8,548 tris | 0.76 ms | **0.30 ms** / **0.26 ms** | **25.09 MB** / 41.06 MB | 18.7 KB / 1,496 B |
-| **Loader3-Web.swf** (104 KB real) | CWS v14 (AVM2) | 0 shapes, 1 DoABC block | 0 curves / 0 tris | 0.26 ms | **0.00 ms** / **0.21 ms** | **23.13 MB** / 37.67 MB | 0.0 KB / 66 B |
-| **Game3089-WS.raw.swf** (2.17 MB real MMO client) | CWS v9 (AVM2) | **41/1,274 shapes**, 1/10 bmp, 1,956 sprites | **4,180 curves** / 21,590 tris | **21.00 ms** | **4.25 ms** / **2.83 ms** | **34.04 MB** / 51.02 MB | **1.68 MB** / 9.5 KB |
+| **zws-loader-web.swf** (104 KB real) | CWS v14 (AVM2) | 0 shapes, 1 DoABC block | 0 curves / 0 tris | 0.26 ms | **0.00 ms** / **0.21 ms** | **23.13 MB** / 37.67 MB | 0.0 KB / 66 B |
+| **large-avm2-app.swf** (2.17 MB real MMO client) | CWS v9 (AVM2) | **41/1,274 shapes**, 1/10 bmp, 1,956 sprites | **4,180 curves** / 21,590 tris | **21.00 ms** | **4.25 ms** / **2.83 ms** | **34.04 MB** / 51.02 MB | **1.68 MB** / 9.5 KB |
 
 ### Artifact Sizes & Live Browser WASM + WebGL2 Verification
 
@@ -98,18 +98,18 @@ Measured via `dist\clever_flash.exe --capture` on both synthetic SWF v10 showcas
 
 ### Visual Verification Notes
 
-All captured 4× MSAA renders were visually inspected (`screenshots/showcase0.png`, `showcase0_hover.png`, `showcase1.png`, `real_game3089.png`):
+All captured 4× MSAA renders were visually inspected (`screenshots/showcase0.png`, `showcase0_hover.png`, `showcase1.png`, `real_avm2_app.png`):
 - **Showcase #0:** Smooth vertical linear sky gradient, 4× MSAA radial sun orb visible cleanly through the golden quadratic Bézier torus cutout hole, nested looping `DefineSprite` concave star + glowing orb, circular `clipDepth` spotlight masking the `DefineBitsLossless2` RGBA8 checkerboard panel, and interactive `DefineButton2` transitioning from cyan (`UP`) to scaled amber (`OVER`) on pointer hover.
-- **Game3089-WS.raw.swf (RedRealm):** Rendered the production ornate dragon crest, calligraphic "RedRealm" logo with complex quadratic curves and inner letter holes, metallic gradient UI panel with notched corners, and username/password inputs with specular gradients cleanly on the very first run with zero stencil leaks or broken triangles.
+- **large-avm2-app.swf (multi-SWF client):** Rendered the production ornate dragon crest, calligraphic "multi-SWF client" logo with complex quadratic curves and inner letter holes, metallic gradient UI panel with notched corners, and username/password inputs with specular gradients cleanly on the very first run with zero stencil leaks or broken triangles.
 
 ---
 
 ## 5. Known Phase 1 Boundaries & Phase 2/3 Roadmap
 
 ### Current Phase 1 Scope Boundaries (Intentional)
-- **ZWS (LZMA) SWFs** (e.g., `Loader3.swf` desktop wrapper) are detected cleanly and scheduled for Phase 1.5 (pure-CleverLang LZMA decoder).
-- **Static & dynamic text (`DefineFont1..4`, `DefineText`, `DefineEditText`)** and **MorphShapes (`DefineMorphShape1/2`)** are not yet rendered (notice text labels in `Game3089` are blank until font glyph rendering lands).
-- **Steady CPU time on massive metadata SWFs (`4.25 ms` on 2.29 MB `Game3089` metadata):** Currently `cfStepFrame` decodes `CFSW` metadata per step to stay stateless across the FFI boundary. Moving to a persistent indexed handle table (or lazy per-sprite timeline slice lookup without deserializing unused sprites) will drop `Game3089` steady CPU time from `4.25 ms` to **`< 0.15 ms`**!
+- **ZWS (LZMA) SWFs** (e.g., `zws-loader.swf` desktop wrapper) are detected cleanly and scheduled for Phase 1.5 (pure-CleverLang LZMA decoder).
+- **Static & dynamic text (`DefineFont1..4`, `DefineText`, `DefineEditText`)** and **MorphShapes (`DefineMorphShape1/2`)** are not yet rendered (notice text labels in `large-avm2-app` are blank until font glyph rendering lands).
+- **Steady CPU time on massive metadata SWFs (`4.25 ms` on 2.29 MB `large-avm2-app` metadata):** Currently `cfStepFrame` decodes `CFSW` metadata per step to stay stateless across the FFI boundary. Moving to a persistent indexed handle table (or lazy per-sprite timeline slice lookup without deserializing unused sprites) will drop `large-avm2-app` steady CPU time from `4.25 ms` to **`< 0.15 ms`**!
 
 ### Next Phases
 - **Phase 1.5 (Quick Polish):** O(1) zero-deserialization `CFSW` slice lookup (10× faster steady CPU on 2,000-sprite SWFs), `ZWS` LZMA decompression, `DefineMorphShape`, `DefineFont` + `DefineText` glyph outlines (rendered with the exact same Loop-Blinn quadratic curve pipeline!).

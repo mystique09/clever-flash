@@ -119,7 +119,7 @@ Decouples networking, sockets, persistent `.sol` LSO storage, and `ExternalInter
 | Reference Vector 4 | MPEG-2 22.05 kHz 64 kbps Joint Stereo | `1.000000` | `0.08 LSB` | `1` | **`102.9 dB`** |
 | Reference Vector 5 | MPEG-2.5 11.025 kHz 16 kbps Mono | `1.000000` | `0.08 LSB` | `1` | **`104.7 dB`** |
 | Reference Vector 6 | MPEG-2.5 8 kHz 16 kbps Mono | `1.000000` | `0.09 LSB` | `1` | **`103.6 dB`** |
-| **Real SWF `maps/arena.swf`** (`DefineSound` tag 14) | MPEG-2.5 11.025 kHz 16 kbps Mono (858 frames, `seekSamples=1633`) | `1.000000` | `0.05 LSB` | `1` | **`98.2 dB`** *(exact `491,400` stereo frames)* |
+| **Real SWF `scene-audio.swf`** (`DefineSound` tag 14) | MPEG-2.5 11.025 kHz 16 kbps Mono (858 frames, `seekSamples=1633`) | `1.000000` | `0.05 LSB` | `1` | **`98.2 dB`** *(exact `491,400` stereo frames)* |
 
 - **Frame-Synced `SoundStreamBlock` (`src/media/audio.clvr`):** `decodeSwfSoundStreamBlock` and `SwfStreamPlayer` decode per-frame `SoundStreamBlock` (tag 19) payloads across `SOUND_FMT_MP3` (4-byte `[sampleCount: U16, seekSamples: I16]` prefix with persistent `Mp3DecoderState` reservoir/overlap across frames), `SOUND_FMT_ADPCM`, and raw 8/16-bit PCM, alongside `StartSound2` (tag 89) and `DefineButtonSound` (tag 17).
 
@@ -131,7 +131,7 @@ Decouples networking, sockets, persistent `.sol` LSO storage, and `ExternalInter
 ### 4.3 Multi-SWF `Loader` + `ApplicationDomain` & `--preview-symbols` (`src/runtime/{player,vm_bridge}.clvr`)
 - **`ChildSwfSlot` Registry:** Supports up to **16 simultaneous child SWFs** (bounded within a strict **16 MiB** aggregate memory budget) loaded via AS3 `Loader.load()` (over `CFIO` v1 HTTP/file), `Loader.loadBytes()` (zero-I/O in-memory SWF `ByteArray` decode), or AVM1 `loadMovie()` / `MovieClipLoader.loadClip()`.
 - Each child SWF receives isolated namespaced GPU IDs (`0x8000 + slotIdx * 0x0600`), renders its own DisplayList inside the host `Loader` / `MovieClip` transform, registers its ABC scripts and `SymbolClass` exports into `LoaderInfo.applicationDomain`, and supports `applicationDomain.getDefinition(name)` / `new ChildClass()` instantiation from parent scripts.
-- **Library SWF Preview (`--preview-symbols` / `--fit-stage`):** Many real-world Flash asset SWFs (such as AQW class armors and weapons) have an empty root timeline and expose all art strictly via `SymbolClass` / `ExportAssets`. When `previewFlags` bit `0` is set and the root timeline has `0` placed nodes, CleverFlash automatically instantiates exported `DefineSprite`/`DefineShape` symbols onto the stage (and auto-centers/scales to fit when bit `1` `--fit-stage` is set).
+- **Library SWF Preview (`--preview-symbols` / `--fit-stage`):** Many real-world Flash asset SWFs (such as character/sprite asset libraries) have an empty root timeline and expose all art strictly via `SymbolClass` / `ExportAssets`. When `previewFlags` bit `0` is set and the root timeline has `0` placed nodes, CleverFlash automatically instantiates exported `DefineSprite`/`DefineShape` symbols onto the stage (and auto-centers/scales to fit when bit `1` `--fit-stage` is set).
 
 ### 4.4 `DefineScalingGrid` 9-Slice & Interactive `TextField` + HTML/CSS (`src/swf/scale9.clvr`, `src/vm/textfield.clvr`)
 - **9-Slice Scaling (`scale9.clvr`):** Parses `DefineScalingGrid` (tag 78) and applies 3-zone axis remapping (`scale9MapAxis`, `compileShapeWithScale9`) directly on Loop-Blinn fill `[x, y, u, v]` and stroke `[x, y]` vertices—preserving `(u, v)` quadratic Bézier curve invariants, crisp 1:1 rounded corners, updated cover bounding boxes, and scaled `invFillMat` gradient matrices (handling degenerate small scales without inversion). Cached in dedicated GPU ID namespace `0xE000..0xE7FF`.
@@ -172,7 +172,7 @@ Verified end-to-end via compiled native C11 execution (6/6 demos `#0..#5` passin
 - **AMF3, Persistent `.sol` LSO & `CFIO` v1 Networking:** `ByteArray` AMF3 round-trip traces **`amf3=AMF3:9001`**; `SharedObject.getLocal("cf_p6")` + `.flush()` + `URLLoader.load(...)` emit **`175 B` `CFIO` v1** containing **3 requests** (`IO_REQ_LSO_LOAD`, `IO_REQ_LSO_SAVE` with valid `0x00BF..TCSO` `.sol` payload, and `IO_REQ_HTTP`).
 - **`BitmapData`, `Graphics.drawGraphicsData`, `Matrix3D` & `CFGR` v3 Filters:** Executes `perlinNoise` + `floodFill` + `draw` → GPU texture upload (`bmpTex=1`), `GraphicsSolidFill`/`GraphicsPath`/`GraphicsEndFill`, `Matrix3D.invert()` + `decompose()` tracing **`m3d=true:-10`**, plus `PlaceObject3` 3×3 **`ConvolutionFilter`** (`conv=1`) and **`GradientGlowFilter`** (`gradGlow=1`).
 
-### 6.2 Final Verified Artifacts, Desktop D3D11 & Real-World AQW Assets (v0.4.0)
+### 6.2 Final Verified Artifacts, Desktop D3D11 & Real-World SWF Assets (v0.4.0)
 
 **Final Verified v0.4.0 Binaries & Purity:**
 - `dist/clever_flash.exe`: **`3,900.0 KB`** (`3,993,600 B`, `-Wall -Wextra -Werror`, `0` external DLLs; Windows built-in `d3d11`, `dxgi`, `windowscodecs`, `winmm`, `winhttp`, `ws2_32`, dynamic `d3dcompiler_47.dll`)
@@ -183,11 +183,11 @@ Verified end-to-end via compiled native C11 execution (6/6 demos `#0..#5` passin
 | SWF Target | Mode / Test | Verified v0.4.0 Desktop D3D11 Results |
 | :--- | :--- | :--- |
 | **Demo `#5` (Phase 6 Full)** | `--demo 5 --type "!!" --offline` | `9` draws · `1,209` tris · `3` filters · `44,100 B` decoded MP3 PCM · `childSwfCount=1` · `ioOut=175 B` (`http=1 lsoLoad=1 lsoSave=1`) · traces `child_star=true`, `amf3=AMF3:9001`, `m3d=true:-10`, `tf_changed:Hero!!` |
-| **`Game3089-WS.raw.swf`** (2.17 MB MMO) | `--frames 15 --offline` | Full RedRealm login UI incl. 9-slice buttons (`Link & Play`, `NEW HERO`, `DESIGN NOTES`, `X`): `185` nodes · `90` draws · `43,294` tris · `11,590` curves · `9` filters · `21,785` AVM2 ops · **`ioOut=197 B` (`lsoLoad=4 lsoSave=1`)** |
-| **`LoaderCore.swf`** (CWS v25) | `--frames 5 --offline` | All 3 `[LoaderCore]` traces · **`ioOut=133 B` (`http=1` live `URLLoader` request)** · `0.58 ms/f` steady CPU |
-| **`maps/arena.swf`** (AQW Map w/ MP3) | `--frames 15 --offline` | `868` nodes · `381` draws · `32,429` tris · `13,703` curves · `15` filters · `0.44 ms/f` steady CPU; `89,241 B` MP3 `DefineSound` verified **`98.2 dB` SNR** vs `ffmpeg` (`491,400` exact stereo frames) |
-| **`classes/M/AbyssalAngel2.swf`** | `--preview-symbols` | 27 exported symbols · `238` nodes · `108` draws · `11,058` tris · `1,853` curves · `7` filters · `0.43 ms/f` |
-| **`items/daggers/ThytonGun.swf`** | `--preview-symbols` | Auto-centered steampunk bayonet gun · `10,301` tris · `1,657` curves · `0.08 ms/f` |
+| **`large-avm2-app.swf`** (2.17 MB MMO) | `--frames 15 --offline` | Full complex multi-SWF login UI incl. 9-slice buttons (`Play`, `New`, `Notes`, `Close`): `185` nodes · `90` draws · `43,294` tris · `11,590` curves · `9` filters · `21,785` AVM2 ops · **`ioOut=197 B` (`lsoLoad=4 lsoSave=1`)** |
+| **`child-loader.swf`** (CWS v25) | `--frames 5 --offline` | All 3 `[child-loader]` traces · **`ioOut=133 B` (`http=1` live `URLLoader` request)** · `0.58 ms/f` steady CPU |
+| **`scene-audio.swf`** (Complex Map SWF w/ MP3) | `--frames 15 --offline` | `868` nodes · `381` draws · `32,429` tris · `13,703` curves · `15` filters · `0.44 ms/f` steady CPU; `89,241 B` MP3 `DefineSound` verified **`98.2 dB` SNR** vs `ffmpeg` (`491,400` exact stereo frames) |
+| **`classes/M/character-asset.swf`** | `--preview-symbols` | 27 exported symbols · `238` nodes · `108` draws · `11,058` tris · `1,853` curves · `7` filters · `0.43 ms/f` |
+| **`items/daggers/prop-asset.swf`** | `--preview-symbols` | Auto-centered steampunk bayonet gun · `10,301` tris · `1,657` curves · `0.08 ms/f` |
 | **`items/bows/PaintballGun.swf`** | `--preview-symbols` | Auto-centered paintball gun · `5` draws · `2,531` tris · `307` curves · `0.05 ms/f` |
 | **`items/maces/ChaosDragonMace1.swf`** | `--preview-symbols` | Auto-centered purple/crimson dragon mace |
 | **`items/helms/albedohornedlocks.swf`** | `--preview-symbols` | `65` nodes · `24` draws · `1,909` tris · `371` curves · `0.24 ms/f` |

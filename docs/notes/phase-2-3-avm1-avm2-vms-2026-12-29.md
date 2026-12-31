@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary
 
-Building on Phase 1's pure-CleverLang Loop-Blinn SWF renderer, we shipped a full **dual-VM (AVM1 + AVM2) Flash emulator** in **100% pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`)** compiling to both **Native Desktop Direct3D 11 (`1.94 MB`, 0 DLLs)** and **WebAssembly (`1.14 MB`, 0 external imports)**—verified across **60/60 machine-checked SAT/LRAT BV formal proofs**, **138/138 property tests**, 4 built-in showcases (including live scripted AVM1 & AVM2 SWFs), 8 real production SWFs (`Game3089`, `LoaderCore`, `Loader3` ZWS AIR 51, `VwWheel`, `Assets_20240227`), and live 120 FPS WebGL2 browser execution.
+Building on Phase 1's pure-CleverLang Loop-Blinn SWF renderer, we shipped a full **dual-VM (AVM1 + AVM2) Flash emulator** in **100% pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`)** compiling to both **Native Desktop Direct3D 11 (`1.94 MB`, 0 DLLs)** and **WebAssembly (`1.14 MB`, 0 external imports)**—verified across **60/60 machine-checked SAT/LRAT BV formal proofs**, **138/138 property tests**, 4 built-in showcases (including live scripted AVM1 & AVM2 SWFs), 8 real production SWFs (`large-avm2-app`, `child-loader`, `zws-loader` ZWS AIR 51, `asset-bundle-a`, `shared-assets`), and live 120 FPS WebGL2 browser execution.
 
 See the complete Ruffle-aligned API tracking checklist in [avm1-avm2-api-roadmap-2026-12-29.md](./avm1-avm2-api-roadmap-2026-12-29.md).
 
@@ -17,10 +17,10 @@ See the complete Ruffle-aligned API tracking checklist in [avm1-avm2-api-roadmap
 ## 2. Subsystems Delivered
 
 ### 2.1 SWF Phase 1.5 Completeness & 25× Steady CPU Win (`src/swf/`, `src/runtime/`)
-- **Pure-CleverLang `ZWS` (LZMA1) Decompressor (`src/swf/lzma.clvr`):** Full range-decoder + 12-state context machine verified decompressing real Harman AIR 51 `Loader3.swf` (`105,114 B → 106,624 B` in `5.41 ms`, `23.14 MB` WS).
-- **4× MSAA Loop-Blinn Vector Typography (`src/swf/font_text.clvr`):** Lazy per-glyph `DefineFont1/2/3` (`10`/`48`/`75`) decoding compiled straight into Loop-Blinn quadratic Bézier batches for `DefineText1/2` (`11`/`33`) and `DefineEditText` (`37`) with HTML stripping, word-wrap, alignment, and zero bitmap font atlases. Verified rendering all 28 fonts / 370 static texts / 428 edit texts on `Game3089-WS.raw.swf` and serif `"Loading..."` on `LoaderCore.swf`.
+- **Pure-CleverLang `ZWS` (LZMA1) Decompressor (`src/swf/lzma.clvr`):** Full range-decoder + 12-state context machine verified decompressing real Harman AIR 51 `zws-loader.swf` (`105,114 B → 106,624 B` in `5.41 ms`, `23.14 MB` WS).
+- **4× MSAA Loop-Blinn Vector Typography (`src/swf/font_text.clvr`):** Lazy per-glyph `DefineFont1/2/3` (`10`/`48`/`75`) decoding compiled straight into Loop-Blinn quadratic Bézier batches for `DefineText1/2` (`11`/`33`) and `DefineEditText` (`37`) with HTML stripping, word-wrap, alignment, and zero bitmap font atlases. Verified rendering all 28 fonts / 370 static texts / 428 edit texts on `large-avm2-app.swf` and serif `"Loading..."` on `child-loader.swf`.
 - **MorphShapes & Legacy Bitmaps (`src/swf/morph.clvr`, `bitmap.clvr`):** `DefineMorphShape1/2` (`46`/`84`) ratio-interpolated fills (incl. focal gradients), strokes, and curves; `DefineBits` (`6`) + `JPEGTables` (`8`) merge; `DefineBinaryData` (`87`) indexing; `PlaceObject.ratio` + `CLIPACTIONS` + `DefineButton2` action spans.
-- **O(1) Indexed `CFSW` v2 (`src/swf/package_codec.clvr`):** Replaced full-sprite deserialization with a 160-byte fixed directory + 12-byte/sprite index pointing into zero-copy `swfBody`. On 1,956-sprite `Game3089-WS.raw.swf`: metadata dropped **30×** (`2.29 MB → 76.3 KB`), load dropped **2.3×** (`22.35 ms → 9.78 ms`), and warm steady CPU dropped **25×** (`4.91 ms → 0.193 ms` renderer-only / `0.48 ms` with AVM2 bridge).
+- **O(1) Indexed `CFSW` v2 (`src/swf/package_codec.clvr`):** Replaced full-sprite deserialization with a 160-byte fixed directory + 12-byte/sprite index pointing into zero-copy `swfBody`. On 1,956-sprite `large-avm2-app.swf`: metadata dropped **30×** (`2.29 MB → 76.3 KB`), load dropped **2.3×** (`22.35 ms → 9.78 ms`), and warm steady CPU dropped **25×** (`4.91 ms → 0.193 ms` renderer-only / `0.48 ms` with AVM2 bridge).
 
 ### 2.2 Shared Flat-Arena VM Substrate (`src/vm/`)
 - **`heap.clvr`:** Flat-arena `VmHeap` with hash-interned string pool, flat `VmObject` pool (`22` object kinds, prototype chains, property flags `DontEnum`/`DontDelete`/`ReadOnly`, dense array elements), BFS mark-sweep GC (`vmCollectGarbage`), bounded 256-line `trace()` ring buffer, deterministic PRNG, and typed auxiliary arenas (`ByteArray`, `Graphics`, `EventListener`, `Closure`, `BitmapData`).
@@ -61,9 +61,9 @@ See the complete Ruffle-aligned API tracking checklist in [avm1-avm2-api-roadmap
 | **Showcase #1** | FWS v10 / AVM1 | 1 op / 0 traces | `0.35 ms` | `36.96 MB` | 24 orbiting curved rings + concave stars |
 | **Showcase #2 (AVM1)** | FWS v8 / **AVM1** | **4,149 ops / 2 traces** | `0.30 ms` | `37.11 MB` | Live AVM1 `MovieClip` Loop-Blinn wave/orb/star |
 | **Showcase #3 (AVM2)** | FWS v10 / **AVM2** | **881 ops / 8 traces** | `0.60 ms` | `35.72 MB` | Live AS3 `Sprite.graphics` + `Point`/`ByteArray`/`Vector`/try-catch |
-| **`LoaderCore.swf`** (real) | CWS v25 / **AVM2** | **627 ops / 3 real traces** | `0.02 ms` | `42.20 MB` | Real `[LoaderCore]` AS3 boot traces + sword crest + `"Loading..."` |
-| **`Game3089-WS.raw.swf`** (2.17 MB) | CWS v9 / **AVM2** | **5,279 ops / 0 traps** | `0.48 ms` | `49.16 MB` | 618 nodes, 15,873 curves, full crisp vector HUD text |
-| **`Loader3.swf`** (real ZWS) | **ZWS v51 (47.16)** | **306 ops / 0 traps** | `0.00 ms` | `37.72 MB` | Pure-CleverLang LZMA1 + Harman AIR 51 ABC 47.16 |
+| **`child-loader.swf`** (real) | CWS v25 / **AVM2** | **627 ops / 3 real traces** | `0.02 ms` | `42.20 MB` | Real `[child-loader]` AS3 boot traces + sword crest + `"Loading..."` |
+| **`large-avm2-app.swf`** (2.17 MB) | CWS v9 / **AVM2** | **5,279 ops / 0 traps** | `0.48 ms` | `49.16 MB` | 618 nodes, 15,873 curves, full crisp vector HUD text |
+| **`zws-loader.swf`** (real ZWS) | **ZWS v51 (47.16)** | **306 ops / 0 traps** | `0.00 ms` | `37.72 MB` | Pure-CleverLang LZMA1 + Harman AIR 51 ABC 47.16 |
 
 ### 3.3 Live Browser WASM + WebGL2 Verification (`http://127.0.0.1:8791/web/`)
 Verified live in Chromium WebGL2 with **0 console/page errors** across all 4 demos:
