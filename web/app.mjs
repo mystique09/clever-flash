@@ -1792,13 +1792,16 @@ async function boot() {
     return tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT";
   }
 
-  function queueKeyEvent(keyCode, charCode, shiftDown, ctrlDown) {
+  const CTRL_FLAG_KEY_UP = 0x10;
+
+  function queueKeyEvent(keyCode, charCode, shiftDown, ctrlDown, isUp = false) {
     if (keyEventQueue.length >= 64) keyEventQueue.shift();
     keyEventQueue.push({
       keyCode: keyCode & 0xFFFF,
       charCode: charCode & 0xFFFF,
       shiftDown: !!shiftDown,
       ctrlDown: !!ctrlDown,
+      isUp: !!isUp,
     });
   }
 
@@ -1855,6 +1858,24 @@ async function boot() {
   window.addEventListener("keyup", (e) => {
     const bit = KEY_CODE_BITS[e.code] || 0;
     if (bit) keysMask = (keysMask & ~bit) >>> 0;
+    if (!isStageTypingActive()) return;
+    if (MODIFIER_ONLY_KEYS.has(e.key)) return;
+    const shiftDown = !!e.shiftKey;
+    const ctrlDown = !!(e.ctrlKey || e.metaKey);
+    let kc = (e.keyCode || 0) & 0xFFFF;
+    let cc = 0;
+    if (e.key === "Backspace") { kc = 8; cc = 8; }
+    else if (e.key === "Delete") { kc = 46; }
+    else if (e.key === "Enter") { kc = 13; cc = 13; }
+    else if (e.key === "Escape") { kc = 27; cc = 27; }
+    else if (e.key.length === 1 && !ctrlDown && !e.altKey) {
+      const ch = e.key.charCodeAt(0);
+      if (ch >= 32 && ch <= 0xFFFF && ch !== 127) {
+        cc = ch;
+        if (!kc) kc = ch;
+      }
+    }
+    if (kc > 0 || cc > 0) queueKeyEvent(kc, cc, shiftDown, ctrlDown, true);
   });
   window.addEventListener("blur", () => {
     keysMask = 0;
@@ -1880,12 +1901,13 @@ async function boot() {
     lastTs = ts;
 
     if (sessionId || (metaH && bodyH && stateH)) {
-      const ctrl = pendingCtrl;
+      let ctrl = pendingCtrl;
       pendingCtrl = 0;
 
       const kev = keyEventQueue.length > 0 ? keyEventQueue.shift() : null;
       const stepKeyCode = kev ? kev.keyCode : 0;
       const stepCharCode = kev ? kev.charCode : 0;
+      if (kev && kev.isUp) ctrl |= CTRL_FLAG_KEY_UP;
       let stepKeysMask = keysMask >>> 0;
       if (kev) {
         if (kev.shiftDown) stepKeysMask = (stepKeysMask | (1 << 6)) >>> 0;

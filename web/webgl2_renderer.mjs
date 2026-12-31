@@ -75,6 +75,12 @@ uniform vec4 u_tex_params;  // 1/w, 1/h, clipped, hasTex
 uniform vec4 u_grad_colors[16];
 uniform float u_grad_ratios[16];
 uniform sampler2D u_tex;
+uniform int u_cm_on;
+uniform vec4 u_cm_m0;
+uniform vec4 u_cm_m1;
+uniform vec4 u_cm_m2;
+uniform vec4 u_cm_m3;
+uniform vec4 u_cm_off;
 out vec4 o_col;
 
 float applySpread(float t, int mode) {
@@ -129,16 +135,30 @@ void main() {
       }
     }
     col = evalGrad(applySpread(t, spread));
-  } else if (kind == 4 && u_tex_params.w > 0.5) {
+  } else if (kind == 4) {
+    if (u_tex_params.w < 0.5) discard;
     vec2 bp = vec2(
       u_inv_fill0.x * v_local.x + u_inv_fill0.y * v_local.y + u_inv_fill0.z,
       u_inv_fill1.x * v_local.x + u_inv_fill1.y * v_local.y + u_inv_fill1.z
     );
     vec2 uv = bp * u_tex_params.xy;
-    uv = (u_tex_params.z > 0.5) ? clamp(uv, 0.0, 1.0) : fract(uv);
+    if (u_tex_params.z > 0.5) {
+      vec2 halfTex = 0.5 * u_tex_params.xy;
+      uv = clamp(uv, halfTex, 1.0 - halfTex);
+    } else {
+      uv = fract(uv);
+    }
     col = texture(u_tex, uv);
   }
   vec4 c = clamp(col * u_cx_mul + u_cx_add, 0.0, 1.0);
+  if (u_cm_on != 0 && c.a > 1e-4) {
+    c = clamp(vec4(
+      dot(u_cm_m0, c) + u_cm_off.r,
+      dot(u_cm_m1, c) + u_cm_off.g,
+      dot(u_cm_m2, c) + u_cm_off.b,
+      dot(u_cm_m3, c) + u_cm_off.a
+    ), 0.0, 1.0);
+  }
   o_col = vec4(c.rgb * c.a, c.a);
 }`;
 
@@ -161,9 +181,23 @@ precision highp float;
 uniform vec4 u_solid_color;
 uniform vec4 u_cx_mul;
 uniform vec4 u_cx_add;
+uniform int u_cm_on;
+uniform vec4 u_cm_m0;
+uniform vec4 u_cm_m1;
+uniform vec4 u_cm_m2;
+uniform vec4 u_cm_m3;
+uniform vec4 u_cm_off;
 out vec4 o_col;
 void main() {
   vec4 c = clamp(u_solid_color * u_cx_mul + u_cx_add, 0.0, 1.0);
+  if (u_cm_on != 0 && c.a > 1e-4) {
+    c = clamp(vec4(
+      dot(u_cm_m0, c) + u_cm_off.r,
+      dot(u_cm_m1, c) + u_cm_off.g,
+      dot(u_cm_m2, c) + u_cm_off.b,
+      dot(u_cm_m3, c) + u_cm_off.a
+    ), 0.0, 1.0);
+  }
   o_col = vec4(c.rgb * c.a, c.a);
 }`;
 
@@ -527,7 +561,26 @@ void main() {
   }
 }`;
 
+const VS_QUAD = `#version 300 es
+precision highp float;
+uniform vec4 u_rect_ndc; // x0, y0, x1, y1 in [-1..1]
+out vec2 v_uv;
+void main() {
+  vec2 uv;
+  if (gl_VertexID == 0)      uv = vec2(0.0, 0.0);
+  else if (gl_VertexID == 1) uv = vec2(1.0, 0.0);
+  else if (gl_VertexID == 2) uv = vec2(1.0, 1.0);
+  else if (gl_VertexID == 3) uv = vec2(0.0, 0.0);
+  else if (gl_VertexID == 4) uv = vec2(1.0, 1.0);
+  else                       uv = vec2(0.0, 1.0);
+  v_uv = uv;
+  gl_Position = vec4(mix(u_rect_ndc.xy, u_rect_ndc.zw, uv), 0.0, 1.0);
+}`;
+
 const MAX_FILTER_DEPTH = 4;
+const FILTER_CACHE_MAX_BYTES = 96 * 1024 * 1024; // 96 MiB LRU cap for static filtered groups
+const FILTER_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024; // 8 MiB max single cached group
+const FILTER_CACHE_TTL_FRAMES = 120;
 
 function compileProgram(gl, vsSrc, fsSrc) {
   const mk = (type, src) => {
@@ -642,6 +695,7 @@ export class WebGL2FlashRenderer {
     this.pDisplacement = compileProgram(gl, VS_POST, FS_DISPLACEMENT);
     this.pGradientFilter = compileProgram(gl, VS_POST, FS_GRADIENT_FILTER);
     this.pComposite = compileProgram(gl, VS_POST, FS_COMPOSITE);
+    this.pCompositeQuad = compileProgram(gl, VS_QUAD, FS_COMPOSITE);
 
     this.emptyVao = gl.createVertexArray();
     this.s3dVao = gl.createVertexArray();
@@ -667,6 +721,12 @@ export class WebGL2FlashRenderer {
       gc: gl.getUniformLocation(this.pCover, "u_grad_colors"),
       gr: gl.getUniformLocation(this.pCover, "u_grad_ratios"),
       tex: gl.getUniformLocation(this.pCover, "u_tex"),
+      cmOn: gl.getUniformLocation(this.pCover, "u_cm_on"),
+      cm0: gl.getUniformLocation(this.pCover, "u_cm_m0"),
+      cm1: gl.getUniformLocation(this.pCover, "u_cm_m1"),
+      cm2: gl.getUniformLocation(this.pCover, "u_cm_m2"),
+      cm3: gl.getUniformLocation(this.pCover, "u_cm_m3"),
+      cmOff: gl.getUniformLocation(this.pCover, "u_cm_off"),
     };
     this.uStroke = {
       m0: gl.getUniformLocation(this.pStroke, "u_mat_row0"),
@@ -675,6 +735,12 @@ export class WebGL2FlashRenderer {
       col: gl.getUniformLocation(this.pStroke, "u_solid_color"),
       cxm: gl.getUniformLocation(this.pStroke, "u_cx_mul"),
       cxa: gl.getUniformLocation(this.pStroke, "u_cx_add"),
+      cmOn: gl.getUniformLocation(this.pStroke, "u_cm_on"),
+      cm0: gl.getUniformLocation(this.pStroke, "u_cm_m0"),
+      cm1: gl.getUniformLocation(this.pStroke, "u_cm_m1"),
+      cm2: gl.getUniformLocation(this.pStroke, "u_cm_m2"),
+      cm3: gl.getUniformLocation(this.pStroke, "u_cm_m3"),
+      cmOff: gl.getUniformLocation(this.pStroke, "u_cm_off"),
     };
     this.uBlur = {
       tex: gl.getUniformLocation(this.pBlur, "u_tex"),
@@ -726,10 +792,22 @@ export class WebGL2FlashRenderer {
       tex: gl.getUniformLocation(this.pComposite, "u_tex"),
       blendMode: gl.getUniformLocation(this.pComposite, "u_blend_mode"),
     };
+    this.uCompositeQuad = {
+      rectNdc: gl.getUniformLocation(this.pCompositeQuad, "u_rect_ndc"),
+      tex: gl.getUniformLocation(this.pCompositeQuad, "u_tex"),
+      blendMode: gl.getUniformLocation(this.pCompositeQuad, "u_blend_mode"),
+    };
 
-    // 2D resources
+    // 2D resources + version tracking for static GPU filter texture cache
     this.shapes = new Map();
     this.textures = new Map();
+    this.pendingJpegTids = new Set();
+    this.resourceVer = 1;
+    this.frameNo = 0;
+    this.filterCache = new Map();
+    this.filterCacheBytes = 0;
+    this.coverCmState = 0;
+    this.strokeCmState = 0;
 
     // Main MSAA framebuffer
     this.msaaFbo = null;
@@ -866,8 +944,18 @@ export class WebGL2FlashRenderer {
     }
   }
 
+  clearFilterCache() {
+    const gl = this.gl;
+    for (const entry of this.filterCache.values()) {
+      if (entry.tex) gl.deleteTexture(entry.tex);
+    }
+    this.filterCache.clear();
+    this.filterCacheBytes = 0;
+  }
+
   destroyFilterPool() {
     const gl = this.gl;
+    this.clearFilterCache();
     for (const s of this.filterMsaa) {
       if (s.fbo) gl.deleteFramebuffer(s.fbo);
       if (s.colorRb) gl.deleteRenderbuffer(s.colorRb);
@@ -959,7 +1047,7 @@ export class WebGL2FlashRenderer {
         this.destroyFilterPool();
         return false;
       }
-      this.filterMsaa.push({ fbo, colorRb, dsRb, dirtyRect: { x: 0, y: 0, w, h } });
+      this.filterMsaa.push({ fbo, colorRb, dsRb, dirtyRect: { x: 0, y: 0, w, h }, stencilVal: 0 });
     }
 
     for (let i = 0; i < 3; i++) {
@@ -1061,6 +1149,8 @@ export class WebGL2FlashRenderer {
     this.shapes.clear();
     for (const t of this.textures.values()) gl.deleteTexture(t.tex);
     this.textures.clear();
+    this.pendingJpegTids.clear();
+    this.clearFilterCache();
 
     for (const vb of this.s3dVbs.values()) gl.deleteBuffer(vb.buf);
     this.s3dVbs.clear();
@@ -1080,13 +1170,14 @@ export class WebGL2FlashRenderer {
     const prev = this.textures.get(texId);
     if (prev) gl.deleteTexture(prev.tex);
     const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-    this.textures.set(texId, { tex, w, h });
+    this.textures.set(texId, { tex, w, h, ver: ++this.resourceVer });
   }
 
   uploadJpegTex(texId, w, h, jpegCopy, alphaCopy) {
@@ -1096,6 +1187,7 @@ export class WebGL2FlashRenderer {
     } else if (jpegCopy.length >= 4 && jpegCopy[0] === 0x47 && jpegCopy[1] === 0x49 && jpegCopy[2] === 0x46 && jpegCopy[3] === 0x38) {
       mime = "image/gif";
     }
+    this.pendingJpegTids.add(texId);
     const blob = new Blob([jpegCopy], { type: mime });
     createImageBitmap(blob).then((bmp) => {
       const off = new OffscreenCanvas(bmp.width, bmp.height);
@@ -1127,9 +1219,315 @@ export class WebGL2FlashRenderer {
           }
         }
       }
+      this.pendingJpegTids.delete(texId);
       this.uploadRgbaTex(texId, bmp.width, bmp.height, img.data);
       bmp.close();
-    }).catch(() => {});
+    }).catch(() => {
+      this.pendingJpegTids.delete(texId);
+    });
+  }
+
+  storeFilterCacheEntry(cacheKey, ppIdx, rect, compMode, parentClipLvl) {
+    if (!cacheKey || !rect || rect.w <= 0 || rect.h <= 0) return;
+    const byteSize = rect.w * rect.h * 4;
+    if (byteSize > FILTER_CACHE_MAX_ENTRY_BYTES) return;
+    const gl = this.gl;
+    const prev = this.filterCache.get(cacheKey);
+    if (prev) {
+      if (prev.tex) gl.deleteTexture(prev.tex);
+      this.filterCacheBytes -= prev.bytes;
+      this.filterCache.delete(cacheKey);
+    }
+    while (this.filterCacheBytes + byteSize > FILTER_CACHE_MAX_BYTES && this.filterCache.size > 0) {
+      const oldestKey = this.filterCache.keys().next().value;
+      const old = this.filterCache.get(oldestKey);
+      if (old && old.tex) gl.deleteTexture(old.tex);
+      if (old) this.filterCacheBytes -= old.bytes;
+      this.filterCache.delete(oldestKey);
+    }
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, rect.w, rect.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[ppIdx].fbo);
+    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, rect.x, rect.y, rect.w, rect.h);
+    this.filterCache.set(cacheKey, {
+      tex,
+      rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+      compMode,
+      parentClipLvl,
+      bytes: byteSize,
+      lastFrame: this.frameNo,
+    });
+    this.filterCacheBytes += byteSize;
+  }
+
+  drawCachedFilterEntry(entry, targetFbo, cw, ch, vpX, vpY, vpW, vpH) {
+    const gl = this.gl;
+    const r = entry.rect;
+    // Touch LRU order (delete + re-insert moves key to Map tail in O(1))
+    entry.lastFrame = this.frameNo;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+    gl.viewport(0, 0, cw, ch);
+    gl.disable(gl.SCISSOR_TEST);
+    this.setColorMask(true);
+    if (entry.parentClipLvl > 0) {
+      this.setStencilEnabled(true);
+      this.setStencilMask(0x00);
+      this.setStencilFunc(gl.EQUAL, entry.parentClipLvl << 1, 0xFE);
+      this.setStencilOpZPass(gl.KEEP);
+    } else {
+      this.setStencilEnabled(false);
+    }
+    this.enableBlendMode(entry.compMode, true);
+    this.useProg(this.pCompositeQuad);
+    this.bindVao(this.emptyVao);
+    const x0 = (r.x / cw) * 2.0 - 1.0;
+    const y0 = (r.y / ch) * 2.0 - 1.0;
+    const x1 = ((r.x + r.w) / cw) * 2.0 - 1.0;
+    const y1 = ((r.y + r.h) / ch) * 2.0 - 1.0;
+    gl.uniform4f(this.uCompositeQuad.rectNdc, x0, y0, x1, y1);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+    gl.uniform1i(this.uCompositeQuad.tex, 0);
+    gl.uniform1i(this.uCompositeQuad.blendMode, entry.compMode);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    this.setStencilEnabled(true);
+    this.setStencilMask(0xFF);
+    gl.viewport(vpX, vpY, vpW, vpH);
+  }
+
+  scanFilterGroup(cmdBytes, dv, startPos, activeBlend, inFilterStack, minX, minY, sc, cw, ch, vpX, vpY, vpW, vpH) {
+    const len = cmdBytes.byteLength;
+    let p = startPos;
+    let depth = 1;
+    let drawCount = 0;
+    let hasNestedFilter = false;
+    let hasUploadOrEvict = false;
+    let hasStage3d = false;
+    let hasMaskPush = false;
+    let hasClipPop = false;
+    let hasMissingRes = false;
+    let blendOps = 0;
+    let lastBlend = activeBlend;
+    let hasBlendAfterDraw = false;
+    let hasDrawYet = false;
+    let firstDrawAlphaSafe = true;
+    let gMinX = Infinity, gMinY = Infinity, gMaxX = -Infinity, gMaxY = -Infinity;
+    let h1 = 0x811c9dc5 >>> 0;
+    let h2 = 0x01000193 >>> 0;
+    const mixU32 = (v) => {
+      h1 = Math.imul(h1 ^ (v >>> 0), 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ ((v >>> 0) + 0x9e3779b9), 0x85ebca6b) >>> 0;
+    };
+    let endFilterStart = -1;
+    let endAfterFilterEnd = -1;
+    let outerFilterCount = 0;
+    let outerSingleCm = null;
+    let outerPadX = 4;
+    let outerPadY = 4;
+    let outerFullScreen = false;
+
+    while (p < len && depth > 0) {
+      const op = cmdBytes[p++];
+      if (op === 0xFF) return null;
+      if (op === 1) { p += 4; hasUploadOrEvict = true; }
+      else if (op === 2) { const bl = dv.getUint32(p + 6, true); p += 10 + bl; hasUploadOrEvict = true; }
+      else if (op === 3) { const jl = dv.getUint32(p + 6, true), al = dv.getUint32(p + 10, true); p += 14 + jl + al; hasUploadOrEvict = true; }
+      else if (op === 4 || op === 6) { p += 2; hasUploadOrEvict = true; }
+      else if (op === 5) {
+        hasUploadOrEvict = true;
+        const lcnt = dv.getUint16(p + 3, true); p += 5;
+        for (let li = 0; li < lcnt; li++) {
+          const fcnt = dv.getUint16(p, true); p += 2;
+          for (let fi = 0; fi < fcnt; fi++) {
+            const scnt = cmdBytes[p + 3]; p += 54 + scnt * 5;
+            const tc = dv.getUint32(p, true); p += 4 + tc * 48;
+          }
+          const scnt2 = dv.getUint16(p, true); p += 2;
+          for (let si = 0; si < scnt2; si++) {
+            const tc = dv.getUint32(p + 4, true); p += 8 + tc * 24;
+          }
+        }
+      } else if (op === 7) {
+        if (p + 60 > len) return null;
+        const cid = dv.getUint16(p, true);
+        const isMask = (cmdBytes[p + 3] & 1) !== 0;
+        if (isMask) hasMaskPush = true;
+        const ma = dv.getFloat32(p + 4, true), mb = dv.getFloat32(p + 8, true);
+        const mc = dv.getFloat32(p + 12, true), md = dv.getFloat32(p + 16, true);
+        const mtx = dv.getFloat32(p + 20, true), mty = dv.getFloat32(p + 24, true);
+        p += 60;
+        drawCount++;
+        hasDrawYet = true;
+        const sh = this.shapes.get(cid);
+        if (!sh) {
+          hasMissingRes = true;
+          firstDrawAlphaSafe = false;
+        } else {
+          if (drawCount === 1) {
+            firstDrawAlphaSafe = (sh.layers.length === 1 && (sh.layers[0].fills.length + sh.layers[0].strokes.length) <= 1);
+          } else {
+            firstDrawAlphaSafe = false;
+          }
+          mixU32(sh.ver);
+          if (sh.bmpIds) {
+            for (let bi = 0; bi < sh.bmpIds.length; bi++) {
+              const bid = sh.bmpIds[bi];
+              if (this.pendingJpegTids.has(bid)) { hasMissingRes = true; break; }
+              const gt = this.textures.get(bid);
+              if (!gt) { hasMissingRes = true; break; }
+              mixU32(gt.ver);
+            }
+          }
+          if (sh.minX <= sh.maxX && sh.minY <= sh.maxY) {
+            const x0 = sh.minX, y0 = sh.minY, x1 = sh.maxX, y1 = sh.maxY;
+            const s0x = ma * x0 + mc * y0 + mtx, s0y = mb * x0 + md * y0 + mty;
+            const s1x = ma * x1 + mc * y0 + mtx, s1y = mb * x1 + md * y0 + mty;
+            const s2x = ma * x1 + mc * y1 + mtx, s2y = mb * x1 + md * y1 + mty;
+            const s3x = ma * x0 + mc * y1 + mtx, s3y = mb * x0 + md * y1 + mty;
+            const loX = Math.min(s0x, s1x, s2x, s3x);
+            const hiX = Math.max(s0x, s1x, s2x, s3x);
+            const loY = Math.min(s0y, s1y, s2y, s3y);
+            const hiY = Math.max(s0y, s1y, s2y, s3y);
+            const pMinX = vpX + (loX - minX) * sc;
+            const pMaxX = vpX + (hiX - minX) * sc;
+            const pMinY = vpY + vpH - (hiY - minY) * sc;
+            const pMaxY = vpY + vpH - (loY - minY) * sc;
+            if (pMinX < gMinX) gMinX = pMinX;
+            if (pMaxX > gMaxX) gMaxX = pMaxX;
+            if (pMinY < gMinY) gMinY = pMinY;
+            if (pMaxY > gMaxY) gMaxY = pMaxY;
+          }
+        }
+      } else if (op === 8) {
+        p += 1;
+        hasClipPop = true;
+      } else if (op === 9) {
+        const bm = cmdBytes[p++];
+        lastBlend = bm;
+        if (hasDrawYet) hasBlendAfterDraw = true;
+        blendOps++;
+      } else if (op === 10) {
+        p += 1;
+        depth++;
+        hasNestedFilter = true;
+      } else if (op === 11) {
+        const isOuter = (depth === 1);
+        if (isOuter) endFilterStart = p - 1;
+        const cnt = cmdBytes[p++];
+        if (isOuter) outerFilterCount = cnt;
+        for (let fi = 0; fi < cnt; fi++) {
+          const kind = cmdBytes[p];
+          const bx = dv.getFloat32(p + 5, true), by = dv.getFloat32(p + 9, true);
+          const dist = dv.getFloat32(p + 17, true);
+          const passes = cmdBytes[p + 25];
+          p += 27;
+          if (kind === 4) {
+            if (isOuter && cnt === 1) {
+              const m = new Float32Array(20);
+              for (let mi = 0; mi < 20; mi++) m[mi] = dv.getFloat32(p + mi * 4, true);
+              outerSingleCm = m;
+              if (Math.abs(m[19]) > 0.5) outerFullScreen = true;
+            } else {
+              const aOff = dv.getFloat32(p + 19 * 4, true);
+              if (Math.abs(aOff) > 0.5) outerFullScreen = true;
+            }
+            p += 80;
+          } else if (kind === 5) {
+            const mx = cmdBytes[p], my = cmdBytes[p + 1];
+            p += 10 + mx * my * 4;
+            const cp = Math.ceil(3 * Math.max(1.0, sc));
+            outerPadX += cp; outerPadY += cp;
+          } else if (kind === 6) {
+            const dTid = dv.getUint16(p, true);
+            p += 26;
+            outerFullScreen = true;
+            if (dTid) {
+              if (this.pendingJpegTids.has(dTid)) hasMissingRes = true;
+              else {
+                const gt = this.textures.get(dTid);
+                if (gt) mixU32(gt.ver); else hasMissingRes = true;
+              }
+            }
+          } else if (kind === 7 || kind === 8) {
+            const scnt = cmdBytes[p];
+            p += 1 + scnt * 5;
+            const np = Math.max(1, Math.min(3, passes | 0));
+            const px = bx > 0.25 ? Math.ceil(Math.max(bx * sc, 3.0)) * np : 0;
+            const py = by > 0.25 ? Math.ceil(Math.max(by * sc, 3.0)) * np : 0;
+            const dp = Math.ceil(Math.abs(dist * sc));
+            outerPadX += px + dp + 4; outerPadY += py + dp + 4;
+          } else {
+            const np = Math.max(1, Math.min(3, passes | 0));
+            const px = bx > 0.25 ? Math.ceil(Math.max(bx * sc, 3.0)) * np : 0;
+            const py = by > 0.25 ? Math.ceil(Math.max(by * sc, 3.0)) * np : 0;
+            const dp = (kind === 1) ? 0 : Math.ceil(Math.abs(dist * sc));
+            outerPadX += px + dp + 4; outerPadY += py + dp + 4;
+          }
+        }
+        depth--;
+        if (depth === 0) endAfterFilterEnd = p;
+      } else if (op === 12) {
+        const bl = dv.getUint32(p, true); p += 4 + bl;
+        hasStage3d = true;
+      } else {
+        return null;
+      }
+    }
+    if (depth !== 0 || endAfterFilterEnd < 0) return null;
+
+    // Viewport cull check: when all shapes + padded filter halo are strictly offscreen
+    const offscreen = !outerFullScreen && !hasStage3d && !hasUploadOrEvict && !hasMaskPush && !hasClipPop && (
+      drawCount === 0 ||
+      (gMinX <= gMaxX && gMinY <= gMaxY &&
+       (gMaxX + outerPadX <= 0 || gMinX - outerPadX >= cw || gMaxY + outerPadY <= 0 || gMinY - outerPadY >= ch))
+    );
+
+    // Direct shader ColorMatrix fast-path (no MSAA FBO bind/blit/resolve!):
+    // 100% pixel-identical for single-draw ColorMatrixFilter groups with alphaOffset == 0
+    // and either single-batch geometry or alpha-preserving matrix
+    const cmAlphaUnchanged = outerSingleCm !== null &&
+      Math.abs(outerSingleCm[15]) <= 1e-4 && Math.abs(outerSingleCm[16]) <= 1e-4 &&
+      Math.abs(outerSingleCm[17]) <= 1e-4 && Math.abs(outerSingleCm[18] - 1.0) <= 1e-4 &&
+      Math.abs(outerSingleCm[19]) <= 1e-4;
+    const canDirectCm = !offscreen && outerFilterCount === 1 && outerSingleCm !== null &&
+      Math.abs(outerSingleCm[19]) <= 1e-4 && (firstDrawAlphaSafe || cmAlphaUnchanged) &&
+      drawCount === 1 && !hasNestedFilter && !hasUploadOrEvict && !hasStage3d && !hasMaskPush && !hasClipPop &&
+      (blendOps === 0 || (blendOps === 1 && !hasBlendAfterDraw && !inFilterStack));
+
+    // Compute cache key over the raw slice + stage/viewport/blend/resource versions
+    let cacheKey = null;
+    if (!offscreen && !canDirectCm && !hasUploadOrEvict && !hasStage3d && !hasMissingRes && drawCount > 0) {
+      mixU32(cw); mixU32(ch); mixU32(vpX); mixU32(vpY); mixU32(vpW); mixU32(vpH);
+      mixU32(activeBlend);
+      mixU32((minX * 16) | 0); mixU32((minY * 16) | 0); mixU32((sc * 1024) | 0);
+      // Fast 32-bit word hash across raw command bytes [startPos .. endAfterFilterEnd]
+      let q = startPos;
+      const end4 = endAfterFilterEnd - 3;
+      while (q < end4) {
+        mixU32(dv.getUint32(q, true));
+        q += 4;
+      }
+      while (q < endAfterFilterEnd) {
+        mixU32(cmdBytes[q++]);
+      }
+      cacheKey = `${h1.toString(36)}_${h2.toString(36)}_${endAfterFilterEnd - startPos}`;
+    }
+
+    return {
+      endFilterStart,
+      endAfterFilterEnd,
+      offscreen,
+      canDirectCm,
+      outerSingleCm,
+      cacheKey,
+      lastBlend,
+    };
   }
 
   runSeparableBlur(srcIdx, tmpIdx, dstIdx, blurX, blurY, passes, scale, cw, ch, scRect) {
@@ -1450,6 +1848,13 @@ export class WebGL2FlashRenderer {
       }
     }
 
+    const compMode = (frame.compositeBlend <= 1 || frame.compositeBlend > 14) ? 1 : frame.compositeBlend;
+
+    // Cache tight-bbox filtered texture for static groups before compositing onto parent FBO!
+    if (frame.cacheKey && compRect && !fullScreen) {
+      this.storeFilterCacheEntry(frame.cacheKey, cur, compRect, compMode, frame.parentClipLvl);
+    }
+
     // 3. Composite filtered result onto parent FBO with the group's BlendMode (scissored to compRect!)
     gl.bindFramebuffer(gl.FRAMEBUFFER, frame.prevFbo);
     gl.viewport(0, 0, cw, ch);
@@ -1468,7 +1873,6 @@ export class WebGL2FlashRenderer {
     } else {
       this.setStencilEnabled(false);
     }
-    const compMode = (frame.compositeBlend <= 1 || frame.compositeBlend > 14) ? 1 : frame.compositeBlend;
     this.enableBlendMode(compMode, true);
 
     this.useProg(this.pComposite);
@@ -1823,6 +2227,7 @@ export class WebGL2FlashRenderer {
 
     const cw = this.canvas.width, ch = this.canvas.height;
     this.ensureFbo(cw, ch);
+    this.frameNo++;
 
     const sx = cw / stageW, sy = ch / stageH;
     const sc = Math.min(sx, sy);
@@ -1834,6 +2239,10 @@ export class WebGL2FlashRenderer {
     let activeBlend = 0; // reset to normal every frame
     const filterStack = [];
     let filterOverflow = 0;
+    let directCmMat = null;
+    let directCmEnd = -1;
+    this.coverCmState = -1;
+    this.strokeCmState = -1;
 
     this.invalidateStateCache();
     gl.bindFramebuffer(gl.FRAMEBUFFER, currentFbo);
@@ -1888,8 +2297,9 @@ export class WebGL2FlashRenderer {
       } else if (op === 4) {
         // CMD_EVICT_TEX
         const tid = u16();
+        this.pendingJpegTids.delete(tid);
         const prev = this.textures.get(tid);
-        if (prev) { gl.deleteTexture(prev.tex); this.textures.delete(tid); }
+        if (prev) { gl.deleteTexture(prev.tex); this.textures.delete(tid); this.resourceVer++; }
       } else if (op === 5) {
         // CMD_UPLOAD_SHAPE
         const cid = u16(), flags = u8(), lcnt = u16();
@@ -1961,6 +2371,7 @@ export class WebGL2FlashRenderer {
           layers.push({ fills, strokes });
         }
         let shMinX = Infinity, shMinY = Infinity, shMaxX = -Infinity, shMaxY = -Infinity;
+        let bmpIds = null;
         for (const ly of layers) {
           for (const fb of ly.fills) {
             if (fb.triCnt > 0 && fb.bbox) {
@@ -1968,6 +2379,10 @@ export class WebGL2FlashRenderer {
               if (fb.bbox[1] < shMinY) shMinY = fb.bbox[1];
               if (fb.bbox[2] > shMaxX) shMaxX = fb.bbox[2];
               if (fb.bbox[3] > shMaxY) shMaxY = fb.bbox[3];
+            }
+            if (fb.fillKind === 4 && fb.bmpId > 0) {
+              if (!bmpIds) bmpIds = [fb.bmpId];
+              else if (!bmpIds.includes(fb.bmpId)) bmpIds.push(fb.bmpId);
             }
           }
           for (const sb of ly.strokes) {
@@ -1979,7 +2394,7 @@ export class WebGL2FlashRenderer {
             }
           }
         }
-        this.shapes.set(cid, { cid, flags, layers, minX: shMinX, minY: shMinY, maxX: shMaxX, maxY: shMaxY });
+        this.shapes.set(cid, { cid, flags, layers, minX: shMinX, minY: shMinY, maxX: shMaxX, maxY: shMaxY, bmpIds, ver: ++this.resourceVer });
       } else if (op === 6) {
         // CMD_EVICT_SHAPE
         const cid = u16();
@@ -1991,6 +2406,7 @@ export class WebGL2FlashRenderer {
             for (const sb of ly.strokes) { gl.deleteBuffer(sb.vb); gl.deleteVertexArray(sb.vao); }
           }
           this.shapes.delete(cid);
+          this.resourceVer++;
         }
       } else if (op === 7) {
         // CMD_DRAW_SHAPE
@@ -2009,9 +2425,12 @@ export class WebGL2FlashRenderer {
           if (!top.stencilInit && clipLvl > 0) {
             top.stencilInit = true;
             top.parentClipLvl = clipLvl;
+            const stVal = clipLvl << 1;
+            this.filterMsaa[top.slot].stencilVal = stVal;
             gl.viewport(0, 0, cw, ch);
+            gl.disable(gl.SCISSOR_TEST);
             this.setStencilMask(0xFF);
-            gl.clearStencil(clipLvl << 1);
+            gl.clearStencil(stVal);
             gl.clear(gl.STENCIL_BUFFER_BIT);
             gl.viewport(vpX, vpY, vpW, vpH);
           } else {
@@ -2098,6 +2517,18 @@ export class WebGL2FlashRenderer {
               if (!coverCxSent) {
                 gl.uniform4fv(this.uCover.cxm, cxm);
                 gl.uniform4fv(this.uCover.cxa, cxa);
+                if (directCmMat) {
+                  gl.uniform1i(this.uCover.cmOn, 1);
+                  gl.uniform4f(this.uCover.cm0, directCmMat[0], directCmMat[1], directCmMat[2], directCmMat[3]);
+                  gl.uniform4f(this.uCover.cm1, directCmMat[5], directCmMat[6], directCmMat[7], directCmMat[8]);
+                  gl.uniform4f(this.uCover.cm2, directCmMat[10], directCmMat[11], directCmMat[12], directCmMat[13]);
+                  gl.uniform4f(this.uCover.cm3, directCmMat[15], directCmMat[16], directCmMat[17], directCmMat[18]);
+                  gl.uniform4f(this.uCover.cmOff, directCmMat[4] / 255, directCmMat[9] / 255, directCmMat[14] / 255, directCmMat[19] / 255);
+                  this.coverCmState = 1;
+                } else if (this.coverCmState !== 0) {
+                  gl.uniform1i(this.uCover.cmOn, 0);
+                  this.coverCmState = 0;
+                }
                 coverCxSent = true;
               }
               gl.uniform4fv(this.uCover.col, fb.solid);
@@ -2145,6 +2576,18 @@ export class WebGL2FlashRenderer {
                 gl.uniform4f(this.uStroke.m1, mb, md, mty, 0);
                 gl.uniform4fv(this.uStroke.cxm, cxm);
                 gl.uniform4fv(this.uStroke.cxa, cxa);
+                if (directCmMat) {
+                  gl.uniform1i(this.uStroke.cmOn, 1);
+                  gl.uniform4f(this.uStroke.cm0, directCmMat[0], directCmMat[1], directCmMat[2], directCmMat[3]);
+                  gl.uniform4f(this.uStroke.cm1, directCmMat[5], directCmMat[6], directCmMat[7], directCmMat[8]);
+                  gl.uniform4f(this.uStroke.cm2, directCmMat[10], directCmMat[11], directCmMat[12], directCmMat[13]);
+                  gl.uniform4f(this.uStroke.cm3, directCmMat[15], directCmMat[16], directCmMat[17], directCmMat[18]);
+                  gl.uniform4f(this.uStroke.cmOff, directCmMat[4] / 255, directCmMat[9] / 255, directCmMat[14] / 255, directCmMat[19] / 255);
+                  this.strokeCmState = 1;
+                } else if (this.strokeCmState !== 0) {
+                  gl.uniform1i(this.uStroke.cmOn, 0);
+                  this.strokeCmState = 0;
+                }
                 strokeMatSent = true;
               }
               if (srStrokeDirty) {
@@ -2190,6 +2633,37 @@ export class WebGL2FlashRenderer {
       } else if (op === 10) {
         // CMD_FILTER_BEGIN
         u8(); // filterCount hint (1..8)
+        // Fast pre-scan: viewport cull, direct shader ColorMatrix fast-path, or cross-frame GPU texture cache!
+        let cacheKey = null;
+        if (!directCmMat) {
+          const scan = this.scanFilterGroup(cmdBytes, dv, pos, activeBlend, filterStack.length > 0, minX, minY, sc, cw, ch, vpX, vpY, vpW, vpH);
+          if (scan) {
+            if (scan.offscreen) {
+              activeBlend = scan.lastBlend;
+              pos = scan.endAfterFilterEnd;
+              continue;
+            }
+            if (scan.canDirectCm) {
+              directCmMat = scan.outerSingleCm;
+              directCmEnd = scan.endFilterStart;
+              continue;
+            }
+            if (filterStack.length === 0 && scan.cacheKey) {
+              const cached = this.filterCache.get(scan.cacheKey);
+              if (cached) {
+                // Re-insert at Map tail for O(1) LRU ordering
+                this.filterCache.delete(scan.cacheKey);
+                this.filterCache.set(scan.cacheKey, cached);
+                this.drawCachedFilterEntry(cached, currentFbo, cw, ch, vpX, vpY, vpW, vpH);
+                activeBlend = scan.lastBlend;
+                this.enableBlendMode(activeBlend, true);
+                pos = scan.endAfterFilterEnd;
+                continue;
+              }
+              cacheKey = scan.cacheKey;
+            }
+          }
+        }
         if (filterStack.length < MAX_FILTER_DEPTH && this.ensureFilterPool(cw, ch)) {
           let parentEffectiveBlend = activeBlend;
           if (filterStack.length > 0) {
@@ -2217,10 +2691,20 @@ export class WebGL2FlashRenderer {
             minY: Infinity,
             maxX: -Infinity,
             maxY: -Infinity,
+            cacheKey,
           });
           const slotObj = this.filterMsaa[slot];
           currentFbo = slotObj.fbo;
           gl.bindFramebuffer(gl.FRAMEBUFFER, currentFbo);
+          // Fix stale non-zero stencil from prior clipLvl > 0 filtered draws!
+          if (slotObj.stencilVal !== 0) {
+            gl.viewport(0, 0, cw, ch);
+            gl.disable(gl.SCISSOR_TEST);
+            this.setStencilMask(0xFF);
+            gl.clearStencil(0);
+            gl.clear(gl.STENCIL_BUFFER_BIT);
+            slotObj.stencilVal = 0;
+          }
           if (slotObj.dirtyRect) {
             const dr = slotObj.dirtyRect;
             gl.viewport(0, 0, cw, ch);
@@ -2240,6 +2724,21 @@ export class WebGL2FlashRenderer {
         }
       } else if (op === 11) {
         // CMD_FILTER_END (`CFGR` v2 + v3 filter payloads)
+        if (directCmMat && (pos - 1) === directCmEnd) {
+          // Skip ColorMatrixFilter payload (already folded into FS_COVER / FS_STROKE!)
+          const cnt = u8();
+          for (let fi = 0; fi < cnt; fi++) {
+            const kind = u8();
+            pos += 26;
+            if (kind === 4) pos += 80;
+            else if (kind === 5) { const mx = cmdBytes[pos], my = cmdBytes[pos + 1]; pos += 10 + mx * my * 4; }
+            else if (kind === 6) pos += 26;
+            else if (kind === 7 || kind === 8) { const scnt = cmdBytes[pos]; pos += 1 + scnt * 5; }
+          }
+          directCmMat = null;
+          directCmEnd = -1;
+          continue;
+        }
         const cnt = u8();
         const filters = new Array(cnt);
         for (let fi = 0; fi < cnt; fi++) {
@@ -2329,6 +2828,18 @@ export class WebGL2FlashRenderer {
         this.executeStage3d(s3dSlice, currentFbo, activeBlend, vpX, vpY, vpW, vpH);
       } else {
         break;
+      }
+    }
+
+    // Periodically expire stale filter cache entries unused for > FILTER_CACHE_TTL_FRAMES
+    if ((this.frameNo & 31) === 0 && this.filterCache.size > 0) {
+      const cutoff = this.frameNo - FILTER_CACHE_TTL_FRAMES;
+      for (const [k, entry] of this.filterCache) {
+        if (entry.lastFrame < cutoff) {
+          if (entry.tex) gl.deleteTexture(entry.tex);
+          this.filterCacheBytes -= entry.bytes;
+          this.filterCache.delete(k);
+        }
       }
     }
 
