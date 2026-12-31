@@ -126,11 +126,10 @@ class ExtensionCfioEngine extends BrowserCfioEngine {
     }
     return raw;
   }
-  _handleHttp(req) {
+  handleHttp(req) {
     const gen = this.sessionGen;
     const resolved = this._resolveUrl(req.url);
     this.inFlightHttp++;
-    this.totalHandled++;
     fetchBinaryWithExtensionFallback(resolved, {
       method: req.method === 1 ? "POST" : "GET",
       contentType: req.contentType,
@@ -278,17 +277,15 @@ async function bootExtensionPlayer() {
 
   function clientToStage(clientX, clientY) {
     const rect = canvas.getBoundingClientRect();
-    const dpr = canvas.width / Math.max(1, rect.width);
-    const px = (clientX - rect.left) * dpr;
-    const py = (clientY - rect.top) * dpr;
-    const sw = Math.max(1, renderer.stageW || 800);
-    const sh = Math.max(1, renderer.stageH || 500);
-    const sc = Math.min(canvas.width / sw, canvas.height / sh);
-    const ox = (canvas.width - sw * sc) * 0.5;
-    const oy = (canvas.height - sh * sc) * 0.5;
+    const dprX = canvas.width / Math.max(1, rect.width);
+    const dprY = canvas.height / Math.max(1, rect.height);
+    const px = (clientX - rect.left) * dprX;
+    const py = (clientY - rect.top) * dprY;
+    const vp = renderer.vp || { x: 0, y: 0, w: canvas.width, h: canvas.height };
+    const sr = renderer.stageRect || { minX: 0, minY: 0, w: 800, h: 500 };
     return [
-      (renderer.stageMinX || 0) + (px - ox) / Math.max(0.001, sc),
-      (renderer.stageMinY || 0) + (py - oy) / Math.max(0.001, sc),
+      sr.minX + ((px - vp.x) / Math.max(1, vp.w)) * sr.w,
+      sr.minY + ((py - vp.y) / Math.max(1, vp.h)) * sr.h,
     ];
   }
 

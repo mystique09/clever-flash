@@ -145,6 +145,10 @@ try {
       "-Wl,--no-entry" "-Wl,--gc-sections" "-Wl,--strip-all" `
       build\clever_flash_wasm.c -o dist\clever_flash.wasm
     if ($LASTEXITCODE -ne 0) { throw "zig cc wasm32 build failed" }
+
+    if (Test-Path tools\package_extension.ps1) {
+      & (Join-Path $Root "tools\package_extension.ps1") -Root $Root
+    }
   }
 
   $exeKb = if (Test-Path dist\CleverFlash.exe) { [Math]::Round((Get-Item dist\CleverFlash.exe).Length / 1024, 1) } else { 0 }
