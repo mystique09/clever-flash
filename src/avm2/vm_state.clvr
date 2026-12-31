@@ -275,7 +275,7 @@ data Avm2Vm(
   val abcState: Buf<U8>, // 0 = lazy unparsed, 1 = parsed, 2 = parsed + un-run scripts indexed
   val abcInBank: Buf<Bool>, // true if `abcSpans[i].offset` is already relative to `childBankRef[0]`
   val parentBodyBuf: Buf<Bytes>,
-  val nextChildSlotIdx: U8,
+  val nextChildSlotIdx: U16,
   val scenes: Buf<SwfSceneDef>,
   val rootLabels: Buf<SwfFrameLabel>,
   val focusObj: U32,
@@ -331,7 +331,22 @@ data Avm2Vm(
   val spriteTls: Buf<Avm2CachedSpriteTl>,
   val swfFonts: Buf<Avm2SwfFontSpan>,
   val swfParsedFonts: Buf<TfEmbeddedFont>,
-  val swfFontsBuiltCount: Buf<U32>
+  val swfFontsBuiltCount: Buf<U32>,
+  val drawSwfCaches: Buf<Avm2DrawSwfCache>,
+  // O(1) hash indices for SWF sprites / buttons / textfields / editTexts / symbols & pending-f0 queue
+  val swfSpriteHead: Buf<I32>,
+  val swfSpriteNext: Buf<I32>,
+  val swfBtnHead: Buf<I32>,
+  val swfBtnNext: Buf<I32>,
+  val swfTfHead: Buf<I32>,
+  val swfTfNext: Buf<I32>,
+  val swfEtHead: Buf<I32>,
+  val swfEtNext: Buf<I32>,
+  val swfSymHashMeta: Buf<U32>,
+  val swfSymHead: Buf<I32>,
+  val swfSymNext: Buf<I32>,
+  val pendingF0Objs: Buf<U32>,
+  val childBodyHashes: Buf<U64>
 )
 
 fun avm2VmNew(): Avm2Vm {
@@ -359,12 +374,16 @@ fun avm2VmNew(): Avm2Vm {
   classHashMeta.push(0u32)
   var nativeClassMap = Buf<I32>.withCapacity(256u64)
   for (ni in 0u64 until 256u64) { nativeClassMap.push(-1i32) }
-  var swfDictBuilt = Buf<U8>.withCapacity(251u64)
-  for (di in 0u64 until 251u64) { swfDictBuilt.push(0u8) }
-  var spriteTlHead = Buf<I32>.withCapacity(256u64)
-  for (si in 0u64 until 256u64) { spriteTlHead.push(-1i32) }
+  var swfDictBuilt = Buf<U8>.withCapacity(256u64)
+  for (di in 0u64 until 256u64) { swfDictBuilt.push(0u8) }
+  var spriteTlHead = Buf<I32>.withCapacity(1024u64)
+  for (si in 0u64 until 1024u64) { spriteTlHead.push(-1i32) }
   var swfFontsBuiltCount = Buf<U32>()
   swfFontsBuiltCount.push(0u32)
+  swfFontsBuiltCount.push(0xFFFFFFFFu32)
+  var swfSymHashMeta = Buf<U32>()
+  swfSymHashMeta.push(0u32)
+  swfSymHashMeta.push(0u32)
 
   var vm = Avm2Vm(
     heap,
@@ -419,7 +438,7 @@ fun avm2VmNew(): Avm2Vm {
     Buf<U8>(),
     Buf<Bool>(),
     Buf<Bytes>(),
-    0u8,
+    0u16,
     Buf<SwfSceneDef>(),
     Buf<SwfFrameLabel>(),
     NO_OBJ,
@@ -474,7 +493,21 @@ fun avm2VmNew(): Avm2Vm {
     Buf<Avm2CachedSpriteTl>(),
     Buf<Avm2SwfFontSpan>(),
     Buf<TfEmbeddedFont>(),
-    swfFontsBuiltCount
+    swfFontsBuiltCount,
+    Buf<Avm2DrawSwfCache>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    swfSymHashMeta,
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<U32>(),
+    Buf<U64>()
   )
   avm2InitBuiltins(vm)
   vm

@@ -46,12 +46,15 @@ cbuffer FilterCB : register(b1) {
   float4 u_conv_w[7];       // Up to 25 convolution weights packed 4 per float4
   float4 u_fgrad_colors[8]; // Up to 8 gradient glow/bevel stop RGBA colors
   float4 u_fgrad_ratios[2]; // Up to 8 gradient stop ratios packed 4 per float4
+  float4 u_filt_rect_uv;    // (u0, v0, u1, v1) quad bounds in 0..1 RT UV space
+  float4 u_filt_uv_bounds;  // (minU, minV, maxU, maxV) valid texel center clamp; outside -> 0
 };
 
-Texture2D    g_tex        : register(t0);
-Texture2D    g_tex1       : register(t1);
-SamplerState g_samp       : register(s0);
-SamplerState g_samp_clamp : register(s1);
+Texture2D           g_tex        : register(t0);
+Texture2D           g_tex1       : register(t1);
+Texture2DMS<float4> g_tex_ms     : register(t2);
+SamplerState        g_samp       : register(s0);
+SamplerState        g_samp_clamp : register(s1);
 
 float2 stageToNdc(float2 localPx) {
   float sx = u_mat_row0.x * localPx.x + u_mat_row0.y * localPx.y + u_mat_row0.z;
@@ -244,29 +247,69 @@ PSFullIn VS_Fullscreen(uint vid : SV_VertexID) {
   return vs_fullscreen(vid);
 }
 
+PSFullIn VS_FilterRect(uint vid : SV_VertexID) {
+  float2 uv;
+  if (vid == 0u)      uv = float2(u_filt_rect_uv.x, u_filt_rect_uv.y);
+  else if (vid == 1u) uv = float2(u_filt_rect_uv.z, u_filt_rect_uv.y);
+  else if (vid == 2u) uv = float2(u_filt_rect_uv.z, u_filt_rect_uv.w);
+  else if (vid == 3u) uv = float2(u_filt_rect_uv.x, u_filt_rect_uv.y);
+  else if (vid == 4u) uv = float2(u_filt_rect_uv.z, u_filt_rect_uv.w);
+  else                uv = float2(u_filt_rect_uv.x, u_filt_rect_uv.w);
+  PSFullIn o;
+  o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+  o.uv = uv;
+  return o;
+}
+
 float4 ps_noop(PSFullIn inp) : SV_TARGET {
   return float4(0.0, 0.0, 0.0, 0.0);
 }
 
+float4 PS_FilterClear(PSFullIn inp) : SV_TARGET {
+  return float4(0.0, 0.0, 0.0, 0.0);
+}
+
+float4 PS_FilterResolveMS(PSFullIn inp) : SV_TARGET {
+  int2 p = int2(inp.pos.xy);
+  uint sc = clamp((uint)(u_filt_texel.w + 0.5), 1u, 8u);
+  float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+  for (uint s = 0u; s < sc; s++) {
+    acc += g_tex_ms.Load(p, (int)s);
+  }
+  return acc / (float)sc;
+}
+
+float4 PS_FilterResolve1x(PSFullIn inp) : SV_TARGET {
+  return g_tex.Load(int3(int2(inp.pos.xy), 0));
+}
+
 // ---- 5. Pooled Offscreen GPU Pixel Filters (Premultiplied RGBA8) -----------
+
+float4 sampleFiltTex(Texture2D tex, float2 uv) {
+  if (uv.x < u_filt_uv_bounds.x || uv.x > u_filt_uv_bounds.z ||
+      uv.y < u_filt_uv_bounds.y || uv.y > u_filt_uv_bounds.w) {
+    return float4(0.0, 0.0, 0.0, 0.0);
+  }
+  return tex.Sample(g_samp_clamp, uv);
+}
 
 float4 PS_FilterBlur(PSFullIn inp) : SV_TARGET {
   if (u_filt_texel.z <= 0.01) {
-    return g_tex.Sample(g_samp_clamp, inp.uv);
+    return sampleFiltTex(g_tex, inp.uv);
   }
   float2 st = u_filt_texel.xy;
-  float4 sum = g_tex.Sample(g_samp_clamp, inp.uv) * 0.22702703;
-  sum += (g_tex.Sample(g_samp_clamp, inp.uv + st * 1.0) + g_tex.Sample(g_samp_clamp, inp.uv - st * 1.0)) * 0.19459459;
-  sum += (g_tex.Sample(g_samp_clamp, inp.uv + st * 2.0) + g_tex.Sample(g_samp_clamp, inp.uv - st * 2.0)) * 0.12162162;
-  sum += (g_tex.Sample(g_samp_clamp, inp.uv + st * 3.0) + g_tex.Sample(g_samp_clamp, inp.uv - st * 3.0)) * 0.05405405;
-  sum += (g_tex.Sample(g_samp_clamp, inp.uv + st * 4.0) + g_tex.Sample(g_samp_clamp, inp.uv - st * 4.0)) * 0.01621622;
+  float4 sum = sampleFiltTex(g_tex, inp.uv) * 0.22702703;
+  sum += (sampleFiltTex(g_tex, inp.uv + st * 1.0) + sampleFiltTex(g_tex, inp.uv - st * 1.0)) * 0.19459459;
+  sum += (sampleFiltTex(g_tex, inp.uv + st * 2.0) + sampleFiltTex(g_tex, inp.uv - st * 2.0)) * 0.12162162;
+  sum += (sampleFiltTex(g_tex, inp.uv + st * 3.0) + sampleFiltTex(g_tex, inp.uv - st * 3.0)) * 0.05405405;
+  sum += (sampleFiltTex(g_tex, inp.uv + st * 4.0) + sampleFiltTex(g_tex, inp.uv - st * 4.0)) * 0.01621622;
   return sum;
 }
 
 float4 PS_FilterGlowShadow(PSFullIn inp) : SV_TARGET {
-  float4 src = g_tex.Sample(g_samp_clamp, inp.uv);
+  float4 src = sampleFiltTex(g_tex, inp.uv);
   float2 shUv = inp.uv - u_filt_offset.xy;
-  float blurA = g_tex1.Sample(g_samp_clamp, shUv).a;
+  float blurA = sampleFiltTex(g_tex1, shUv).a;
   float strength = max(u_filt_texel.w, 0.0);
   uint flags = (uint)(u_filt_offset.z + 0.5);
   uint kind  = (uint)(u_filt_offset.w + 0.5);
@@ -282,7 +325,7 @@ float4 PS_FilterGlowShadow(PSFullIn inp) : SV_TARGET {
 
   if (kind == 3u) {
     // Bevel: add subtle opposite-direction highlight ridge inside source
-    float hiBlur = g_tex1.Sample(g_samp_clamp, inp.uv + u_filt_offset.xy).a;
+    float hiBlur = sampleFiltTex(g_tex1, inp.uv + u_filt_offset.xy).a;
     float hiA = saturate((1.0 - hiBlur) * strength * 0.55) * src.a;
     float4 hi = float4(hiA, hiA, hiA, hiA);
     fx = saturate(fx * src.a + hi);
@@ -339,7 +382,7 @@ float4 PS_FilterConvolution(PSFullIn inp) : SV_TARGET {
   bool preserveAlpha = (flags & 1u) != 0u;
   bool doClamp       = (flags & 2u) != 0u;
 
-  float4 src = g_tex.Sample(g_samp_clamp, inp.uv);
+  float4 src = sampleFiltTex(g_tex, inp.uv);
   int halfX = (int)(mx >> 1u);
   int halfY = (int)(my >> 1u);
   float4 defPremul = float4(u_filt_color.rgb * u_filt_color.a, u_filt_color.a);
@@ -358,7 +401,7 @@ float4 PS_FilterConvolution(PSFullIn inp) : SV_TARGET {
       if (!doClamp && (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0)) {
         s = defPremul;
       } else {
-        s = g_tex.Sample(g_samp_clamp, saturate(suv));
+        s = sampleFiltTex(g_tex, saturate(suv));
       }
       acc += s * w;
     }
@@ -449,7 +492,7 @@ float4 evalFiltGradient(float t) {
 }
 
 float4 PS_FilterGradientGlow(PSFullIn inp) : SV_TARGET {
-  float4 src = g_tex.Sample(g_samp_clamp, inp.uv);
+  float4 src = sampleFiltTex(g_tex, inp.uv);
   float strength = max(u_filt_texel.w, 0.0);
   uint flags = (uint)(u_filt_offset.z + 0.5);
   uint kind  = (uint)(u_filt_offset.w + 0.5);
@@ -461,8 +504,8 @@ float4 PS_FilterGradientGlow(PSFullIn inp) : SV_TARGET {
   float4 fx;
   if (kind == 8u) {
     // GradientBevel: directional ridge mapped through 8-stop RGBA LUT
-    float a1 = g_tex1.Sample(g_samp_clamp, inp.uv - u_filt_offset.xy).a;
-    float a2 = g_tex1.Sample(g_samp_clamp, inp.uv + u_filt_offset.xy).a;
+    float a1 = sampleFiltTex(g_tex1, inp.uv - u_filt_offset.xy).a;
+    float a2 = sampleFiltTex(g_tex1, inp.uv + u_filt_offset.xy).a;
     float t = saturate(0.5 + (a1 - a2) * 0.5 * strength);
     float4 gc = evalFiltGradient(t);
     float cov = saturate((a1 + a2) * 2.0);
@@ -470,7 +513,7 @@ float4 PS_FilterGradientGlow(PSFullIn inp) : SV_TARGET {
     fx = float4(gc.rgb * effA, effA);
   } else {
     // GradientGlow: blurred silhouette alpha mapped through 8-stop RGBA LUT
-    float blurA = g_tex1.Sample(g_samp_clamp, inp.uv - u_filt_offset.xy).a;
+    float blurA = sampleFiltTex(g_tex1, inp.uv - u_filt_offset.xy).a;
     float t = inner
       ? saturate((1.0 - blurA) * strength)
       : saturate(blurA * strength);

@@ -468,9 +468,27 @@ fun avm2CallNativeMethodNet3d(
     if (avm2StrEqLit(methodName, b"close")) { return Avm2PropResult(true, valUndefined()) }
   }
   if (avm2ClassInheritsNative(vm, clsIdx, NCLS_SOCKET)) {
+    // Ensure internal buffers exist even for user subclasses that skipped `super()`
+    if (valTag(vmGetPropByName(vm.heap, oid, "__sockOutBa", false)) != VAL_TAG_OBJ) {
+      val baCls = avm2FindClassByNativeId(vm, NCLS_BYTEARRAY).truncU32()
+      val outBa = avm2AllocInstanceRaw(vm, baCls)
+      vmSetPropStr(vm.heap, oid, "__sockOutBa", valObj(outBa), false)
+    }
+    if (valTag(vmGetPropByName(vm.heap, oid, "__sockInBa", false)) != VAL_TAG_OBJ) {
+      val baCls = avm2FindClassByNativeId(vm, NCLS_BYTEARRAY).truncU32()
+      val inBa = avm2AllocInstanceRaw(vm, baCls)
+      vmSetPropStr(vm.heap, oid, "__sockInBa", valObj(inBa), false)
+    }
     if (avm2StrEqLit(methodName, b"connect") && args.len >= 2u64) {
       val host = vmToString(vm.heap, args[0u64], VM_MODE_AS3)
       val port = avm2ArgU32(vm.heap, args, 1u64, 0u32).truncU16()
+      val outV = vmGetPropByName(vm.heap, oid, "__sockOutBa", false)
+      if (valTag(outV) == VAL_TAG_OBJ) {
+        vmBaClear(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(outV)))
+      }
+      avm2SetPropStrVal(vm, oid, "remoteAddress", host)
+      vmSetPropStr(vm.heap, oid, "remotePort", valInt32(port.toI32()), false)
+      vmSetPropStr(vm.heap, oid, "connected", valBool(false), false)
       val rid = avm2NextIoReqId(vm)
       avm2PushIoReq(vm, hostIoReqSockConnect(rid, 0u8, oid, host, port))
       return Avm2PropResult(true, valUndefined())
@@ -493,10 +511,15 @@ fun avm2CallNativeMethodNet3d(
       val rid = avm2NextIoReqId(vm)
       avm2PushIoReq(vm, hostIoReqSockClose(rid, 0u8, oid))
       vmSetPropStr(vm.heap, oid, "connected", valBool(false), false)
+      val outV = vmGetPropByName(vm.heap, oid, "__sockOutBa", false)
+      if (valTag(outV) == VAL_TAG_OBJ) {
+        vmBaClear(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(outV)))
+      }
       return Avm2PropResult(true, valUndefined())
     }
     // Delegate binary write*/read* methods to internal ByteArray buffers!
     if (avm2StrEqLit(methodName, b"writeUTFBytes") || avm2StrEqLit(methodName, b"writeUTF") ||
+        avm2StrEqLit(methodName, b"writeMultiByte") ||
         avm2StrEqLit(methodName, b"writeByte") || avm2StrEqLit(methodName, b"writeShort") ||
         avm2StrEqLit(methodName, b"writeInt") || avm2StrEqLit(methodName, b"writeUnsignedInt") ||
         avm2StrEqLit(methodName, b"writeFloat") || avm2StrEqLit(methodName, b"writeDouble") ||
@@ -508,6 +531,7 @@ fun avm2CallNativeMethodNet3d(
       }
     }
     if (avm2StrEqLit(methodName, b"readUTFBytes") || avm2StrEqLit(methodName, b"readUTF") ||
+        avm2StrEqLit(methodName, b"readMultiByte") ||
         avm2StrEqLit(methodName, b"readByte") || avm2StrEqLit(methodName, b"readUnsignedByte") ||
         avm2StrEqLit(methodName, b"readShort") || avm2StrEqLit(methodName, b"readUnsignedShort") ||
         avm2StrEqLit(methodName, b"readInt") || avm2StrEqLit(methodName, b"readUnsignedInt") ||
@@ -689,7 +713,9 @@ fun avm2CallNativeMethodNet3d(
         avm2StrEqLit(methodName, b"getMonth") || avm2StrEqLit(methodName, b"getUTCMonth") ||
         avm2StrEqLit(methodName, b"getDate") || avm2StrEqLit(methodName, b"getUTCDate") ||
         avm2StrEqLit(methodName, b"toDateString") || avm2StrEqLit(methodName, b"toTimeString") ||
-        avm2StrEqLit(methodName, b"toUTCString") || avm2StrEqLit(methodName, b"toString")) {
+        avm2StrEqLit(methodName, b"toLocaleDateString") || avm2StrEqLit(methodName, b"toLocaleTimeString") ||
+        avm2StrEqLit(methodName, b"toLocaleString") || avm2StrEqLit(methodName, b"toUTCString") ||
+        avm2StrEqLit(methodName, b"toString")) {
       // Civil-from-days (Howard Hinnant algorithm, deterministic UTC)
       val z = days.truncI64() + 719468i64
       val era = (if (z >= 0i64) { z } else { z - 146096i64 }) / 146097i64
@@ -788,17 +814,45 @@ fun avm2CallNativeMethodNet3d(
       if (avm2StrEqLit(methodName, b"getDate") || avm2StrEqLit(methodName, b"getUTCDate")) {
         return Avm2PropResult(true, valInt32(d))
       }
+      if (avm2StrEqLit(methodName, b"toTimeString") || avm2StrEqLit(methodName, b"toLocaleTimeString")) {
+        var tsb = stringBuilder()
+        if (hrPart < 10i32) { tsb.add("0") }
+        tsb.addU64(hrPart.truncU32().toU64())
+        tsb.add(":")
+        if (minPart < 10i32) { tsb.add("0") }
+        tsb.addU64(minPart.truncU32().toU64())
+        tsb.add(":")
+        if (secPart < 10i32) { tsb.add("0") }
+        tsb.addU64(secPart.truncU32().toU64())
+        return Avm2PropResult(true, avm2InternVal(vm, tsb.build()))
+      }
+      if (avm2StrEqLit(methodName, b"toDateString") || avm2StrEqLit(methodName, b"toLocaleDateString")) {
+        var dsb = stringBuilder()
+        dsb.addU64(yr.truncU32().toU64())
+        dsb.add("-")
+        if (m1 < 10i32) { dsb.add("0") }
+        dsb.addU64(m1.truncU32().toU64())
+        dsb.add("-")
+        if (d < 10i32) { dsb.add("0") }
+        dsb.addU64(d.truncU32().toU64())
+        return Avm2PropResult(true, avm2InternVal(vm, dsb.build()))
+      }
       var dsb = stringBuilder()
       dsb.addU64(yr.truncU32().toU64())
       dsb.add("-")
+      if (m1 < 10i32) { dsb.add("0") }
       dsb.addU64(m1.truncU32().toU64())
       dsb.add("-")
+      if (d < 10i32) { dsb.add("0") }
       dsb.addU64(d.truncU32().toU64())
       dsb.add(" ")
+      if (hrPart < 10i32) { dsb.add("0") }
       dsb.addU64(hrPart.truncU32().toU64())
       dsb.add(":")
+      if (minPart < 10i32) { dsb.add("0") }
       dsb.addU64(minPart.truncU32().toU64())
       dsb.add(":")
+      if (secPart < 10i32) { dsb.add("0") }
       dsb.addU64(secPart.truncU32().toU64())
       return Avm2PropResult(true, avm2InternVal(vm, dsb.build()))
     }

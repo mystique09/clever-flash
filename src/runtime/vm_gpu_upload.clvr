@@ -215,6 +215,7 @@ fun ensureVmBitmapTexUploaded(
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
   cmd: &mut Buf<U8>
 ): U16 {
   val bu = bmpId.toU64()
@@ -224,8 +225,8 @@ fun ensureVmBitmapTexUploaded(
   val w = heap.bitmapDatas[bu].width
   val h = heap.bitmapDatas[bu].height
   if (w == 0u32 || h == 0u32) { return 0u16 }
-  val texId = (DYN_CHAR_TEX_BMP_BASE + (bmpId & 0x03FFu32)).truncU16()
-  val idx = findResourceIdx(resources, RES_KIND_TEXTURE, texId)
+  val srcKey = dynSourceKey(DYN_SRC_BMP_TEX, bmpId)
+  var idx = findResourceIdxBySourceKey(resources, childMap, RES_KIND_TEXTURE, srcKey)
   val needUpload = idx >= resources.len || heap.bitmapDatas[bu].dirty
   if (needUpload) {
     val expected = w.toU64() * h.toU64() * 4u64
@@ -237,24 +238,38 @@ fun ensureVmBitmapTexUploaded(
     }
     val px = heap.bitmapDatas[bu].pixels.share()
     if (px.len >= expected) {
+      val texId = if (idx < resources.len) {
+        resources[idx].charId
+      } else {
+        allocDynVmGpuId(frameTick, lruBudget, resources, childMap, RES_KIND_TEXTURE, cmd)
+      }
+      idx = findResourceIdx(resources, RES_KIND_TEXTURE, texId)
       var rgba = Bytes.withCapacity(expected)
       rgba.append(px.sub(0u64, expected))
       cmdUploadTexRgba(cmd, texId, w.truncU16(), h.truncU16(), rgba)
       val rec = CachedResource(
         RES_KIND_TEXTURE, texId, 1u16, expected.truncU32(), frameTick,
-        0u32, 0u32, 0.0f32, 0.0f32, w.toF32(), h.toF32(), 0u32
+        0u32, 0u32, 0.0f32, 0.0f32, w.toF32(), h.toF32(), srcKey
       )
       if (idx < resources.len) {
+        val adjusted = satSubU64(lruBudget.usedBytes, resources[idx].byteSize.toU64()) + expected
+        val nextPeak = if (adjusted > lruBudget.peakBytes) { adjusted } else { lruBudget.peakBytes }
+        lruBudget = LruBudget(adjusted, lruBudget.limitBytes, nextPeak, lruBudget.evictions)
         resources[idx] = rec
       } else {
         admitResource(frameTick, lruBudget, resources, rec, cmd)
+        childResMapInsert(childMap, RES_KIND_TEXTURE, srcKey, texId)
       }
       { val _u = heap.bitmapDatas[bu].share().copy(dirty = false, gpuTexId = texId); heap.bitmapDatas[bu] = _u }
+      return texId
     }
-  } else if (resources[idx].lastFrame != frameTick) {
-    resources[idx] = resources[idx].copy(lastFrame = frameTick)
+    return if (idx < resources.len) { resources[idx].charId } else { 0u16 }
   }
-  texId
+  val cur = resources[idx]
+  if (cur.lastFrame != frameTick) {
+    resources[idx] = cur.copy(lastFrame = frameTick)
+  }
+  cur.charId
 }
 
 fun ensureVmBitmapQuadUploaded(
@@ -265,22 +280,29 @@ fun ensureVmBitmapQuadUploaded(
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
   cmd: &mut Buf<U8>
 ): CachedResource? {
-  val texId = ensureVmBitmapTexUploaded(heap, bmpId, vmBytesIn, bmpCarry, frameTick, lruBudget, resources, cmd)
+  val texId = ensureVmBitmapTexUploaded(heap, bmpId, vmBytesIn, bmpCarry, frameTick, lruBudget, resources, childMap, cmd)
   if (texId == 0u16) { return null }
   val bu = bmpId.toU64()
   val wF = heap.bitmapDatas[bu].width.toF32()
   val hF = heap.bitmapDatas[bu].height.toF32()
-  val shapeId = (DYN_CHAR_BMP_SHAPE_BASE + (bmpId & 0x03FFu32)).truncU16()
-  val sIdx = findResourceIdx(resources, RES_KIND_SHAPE, shapeId)
+  val srcKey = dynSourceKey(DYN_SRC_BMP_QUAD, bmpId)
+  var sIdx = findResourceIdxBySourceKey(resources, childMap, RES_KIND_SHAPE, srcKey)
   if (sIdx < resources.len) {
     val cur = resources[sIdx]
-    if (cur.maxX == wF && cur.maxY == hF) {
+    if (cur.ratio == texId && cur.maxX == wF && cur.maxY == hF) {
       if (cur.lastFrame != frameTick) { resources[sIdx] = cur.copy(lastFrame = frameTick) }
       return cur
     }
   }
+  val shapeId = if (sIdx < resources.len) {
+    resources[sIdx].charId
+  } else {
+    allocDynVmGpuId(frameTick, lruBudget, resources, childMap, RES_KIND_SHAPE, cmd)
+  }
+  sIdx = findResourceIdx(resources, RES_KIND_SHAPE, shapeId)
   val fill = SwfFillStyle(
     FILL_BITMAP, SPREAD_PAD, SwfRgba(255u8, 255u8, 255u8, 255u8),
     affineIdentity(), Buf<SwfGradStop>(), 0.0f32, texId, true
@@ -298,13 +320,52 @@ fun ensureVmBitmapQuadUploaded(
   layers.push(CompiledLayer(fills, Buf<CompiledStrokeBatch>()))
   val compiled = CompiledShape(shapeId, 0.0f32, 0.0f32, wF, hF, false, 2u32, 0u32, 256u64, layers)
   cmdUploadShape(cmd, compiled)
-  val rec = CachedResource(RES_KIND_SHAPE, shapeId, 1u16, 256u32, frameTick, 2u32, 0u32, 0.0f32, 0.0f32, wF, hF, 0u32)
+  val rec = CachedResource(RES_KIND_SHAPE, shapeId, texId, 256u32, frameTick, 2u32, 0u32, 0.0f32, 0.0f32, wF, hF, srcKey)
   if (sIdx < resources.len) {
     resources[sIdx] = rec
   } else {
     admitResource(frameTick, lruBudget, resources, rec, cmd)
+    childResMapInsert(childMap, RES_KIND_SHAPE, srcKey, shapeId)
   }
   rec
+}
+
+fun ensureUnitQuadUploaded(
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
+  cmd: &mut Buf<U8>
+): U16 {
+  val srcKey = dynSourceKey(DYN_SRC_UNIT_QUAD, 1u32)
+  val idx = findResourceIdxBySourceKey(resources, childMap, RES_KIND_SHAPE, srcKey)
+  if (idx < resources.len) {
+    val cur = resources[idx]
+    if (cur.lastFrame != frameTick) { resources[idx] = cur.copy(lastFrame = frameTick) }
+    return cur.charId
+  }
+  val shapeId = allocDynVmGpuId(frameTick, lruBudget, resources, childMap, RES_KIND_SHAPE, cmd)
+  val fill = SwfFillStyle(
+    FILL_SOLID, SPREAD_PAD, SwfRgba(255u8, 255u8, 255u8, 255u8),
+    affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false
+  )
+  var verts = Buf<F32>.withCapacity(24u64)
+  verts.push(0.0f32); verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(1.0f32); verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(1.0f32); verts.push(1.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(0.0f32); verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(1.0f32); verts.push(1.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(0.0f32); verts.push(1.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  var fills = Buf<CompiledFillBatch>()
+  fills.push(CompiledFillBatch(fill, affineIdentity(), 0.0f32, 0.0f32, 1.0f32, 1.0f32, 2u32, 0u32, verts))
+  var layers = Buf<CompiledLayer>()
+  layers.push(CompiledLayer(fills, Buf<CompiledStrokeBatch>()))
+  val compiled = CompiledShape(shapeId, 0.0f32, 0.0f32, 1.0f32, 1.0f32, false, 2u32, 0u32, 128u64, layers)
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(RES_KIND_SHAPE, shapeId, 1u16, 128u32, frameTick, 2u32, 0u32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, srcKey)
+  admitResource(frameTick, lruBudget, resources, rec, cmd)
+  childResMapInsert(childMap, RES_KIND_SHAPE, srcKey, shapeId)
+  shapeId
 }
 
 fun ensureVmTextFieldUploadedWithFonts(
@@ -317,20 +378,26 @@ fun ensureVmTextFieldUploadedWithFonts(
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
   cmd: &mut Buf<U8>
 ): CachedResource? {
   val tu = tfId.toU64()
   if (tfId == NO_HANDLE || tu >= heap.textFields.len || !heap.textFields[tu].alive) { return null }
   val tf = heap.textFields[tu].share()
-  val dynId = (DYN_CHAR_TF_BASE + (tfId & 0x03FFu32)).truncU16()
+  val srcKey = dynSourceKey(DYN_SRC_TF, tfId)
   val showCaret = tf.focused && tf.isInput && ((frameTick / 20u32) & 1u32) == 0u32
   val caretTag = if (showCaret) { 2u16 } else { 1u16 }
-  val idx = findResourceIdx(resources, RES_KIND_SHAPE, dynId)
+  var idx = findResourceIdxBySourceKey(resources, childMap, RES_KIND_SHAPE, srcKey)
   val needCompile = idx >= resources.len || tf.dirty || resources[idx].ratio != caretTag
   if (!needCompile) {
     val cur = resources[idx]
     if (cur.lastFrame != frameTick) { resources[idx] = cur.copy(lastFrame = frameTick) }
     return cur
+  }
+  val dynId = if (idx < resources.len) {
+    resources[idx].charId
+  } else {
+    allocDynVmGpuId(frameTick, lruBudget, resources, childMap, RES_KIND_SHAPE, cmd)
   }
   val ss = if (tf.styleSheetIdx != NO_HANDLE && tf.styleSheetIdx.toU64() < heap.styleSheets.len) {
     heap.styleSheets[tf.styleSheetIdx.toU64()].share()
@@ -341,17 +408,29 @@ fun ensureVmTextFieldUploadedWithFonts(
   if (tf.dirty) {
     { val _u = heap.textFields[tu].share().copy(dirty = false); heap.textFields[tu] = _u }
   }
-  if (compiled.totalTris == 0u32) { return null }
+  if (compiled.totalTris == 0u32) {
+    idx = findResourceIdx(resources, RES_KIND_SHAPE, dynId)
+    if (idx < resources.len && resources[idx].sourceKey == srcKey) {
+      resources[idx] = resources[idx].copy(ratio = 0u16, tris = 0u32, curves = 0u32, lastFrame = frameTick)
+    }
+    return null
+  }
   cmdUploadShape(cmd, compiled)
+  val newBytes = compiled.memBytes.truncU32()
   val rec = CachedResource(
-    RES_KIND_SHAPE, dynId, caretTag, compiled.memBytes.truncU32(), frameTick,
+    RES_KIND_SHAPE, dynId, caretTag, newBytes, frameTick,
     compiled.totalTris, compiled.totalCurves,
-    compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, 0u32
+    compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, srcKey
   )
+  idx = findResourceIdx(resources, RES_KIND_SHAPE, dynId)
   if (idx < resources.len) {
+    val adjusted = satSubU64(lruBudget.usedBytes, resources[idx].byteSize.toU64()) + newBytes.toU64()
+    val nextPeak = if (adjusted > lruBudget.peakBytes) { adjusted } else { lruBudget.peakBytes }
+    lruBudget = LruBudget(adjusted, lruBudget.limitBytes, nextPeak, lruBudget.evictions)
     resources[idx] = rec
   } else {
     admitResource(frameTick, lruBudget, resources, rec, cmd)
+    childResMapInsert(childMap, RES_KIND_SHAPE, srcKey, dynId)
   }
   rec
 }
@@ -362,11 +441,12 @@ fun ensureVmTextFieldUploaded(
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
   cmd: &mut Buf<U8>
 ): CachedResource? =
   ensureVmTextFieldUploadedWithFonts(
     heap, tfId, Buf<TfEmbeddedFont>(), -1i32, Bytes(), Buf<Bytes>(),
-    frameTick, lruBudget, resources, cmd
+    frameTick, lruBudget, resources, childMap, cmd
   )
 
 // ---- Trace Delta Extraction (NEW traces emitted during this frame, <= 16KB) -

@@ -1,0 +1,298 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag name (e.g. v1.0.0)
+        required: false
+        default: ''
+      draft:
+        description: Publish as draft release
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  CLEVER_VERSION: "0.5.0"
+  ZIG_VERSION: "0.14.0"
+
+jobs:
+  verify:
+    name: Verify, Prove & Generate Portable Core C
+    runs-on: ubicloud-standard-4
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-clever
+        with:
+          version: ${{ env.CLEVER_VERSION }}
+          cache-scope: release-verify
+
+      - name: Verify purity (0 unsafe, 0 extern)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          comment_or_str = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
+          forbidden = re.compile(r'\b(unsafe|extern)\b')
+          hits = []
+          for path in sorted(pathlib.Path("src").rglob("*.clvr")):
+              cleaned = comment_or_str.sub(lambda m: "\n" * m.group(0).count("\n"), path.read_text(encoding="utf-8"))
+              for lineno, line in enumerate(cleaned.splitlines(), 1):
+                  m = forbidden.search(line)
+                  if m:
+                      hits.append(f"{path}:{lineno}: forbidden '{m.group(1)}'")
+          if hits:
+              print("\n".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print("Purity OK: 0 unsafe, 0 extern")
+          PY
+
+      - name: Typecheck, prove all BV laws, and run property tests
+        env:
+          CLEVER_ENGINE: lean
+        run: |
+          mkdir -p build
+          clever check src/clever_flash.clvr
+          clever check src/proofs/laws.clvr
+          clever prove src/proofs/laws.clvr --strict -o build/clever_flash.proofs.json
+          clever prove src/proofs/laws.clvr --verify build/clever_flash.proofs.json
+          clever test src/proofs/laws.clvr --n 200
+          clever test src/clever_flash.clvr --n 200
+
+      - name: Generate portable C11 core + persistent session shim
+        env:
+          CLEVER_ENGINE: lean
+        run: |
+          clever c src/clever_flash.clvr -o build/clever_flash.c
+          python3 - <<'PY'
+          import pathlib, re, sys
+          c_path = pathlib.Path("build/clever_flash.c")
+          hdr = "\n".join(c_path.read_text(encoding="utf-8", errors="replace").splitlines()[:6000])
+          m_alloc = re.search(r"static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionAllocBuf)\s*\(", hdr)
+          m_op    = re.search(r"static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionMetaOpBuf)\s*\(", hdr)
+          m_step  = re.search(r"static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionStepBuf)\s*\(", hdr)
+          if not (m_alloc and m_op and m_step):
+              sys.exit("Failed to locate cfSession*Buf symbols in build/clever_flash.c")
+          defs = f"""
+          /* ---- Auto-injected CleverFlash Persistent Session Shim ---- */
+          #define CF_FN_ALLOC      {m_alloc.group(1)}
+          #define CF_FN_OP         {m_op.group(1)}
+          #define CF_FN_STEP       {m_step.group(1)}
+          #define CF_FN_BYTES_NEW  clv_bytes_new
+          #define CF_FN_BYTES_DATA clv_bytes_data
+          #define CF_FN_BYTES_LEN  clv_bytes_len
+          #define CF_FN_DROP       clv_drop
+
+          """
+          shim = pathlib.Path("host/src/cf_session_shim.inc").read_text(encoding="utf-8")
+          with c_path.open("a", encoding="utf-8") as f:
+              f.write(defs + shim)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clever-flash-core-c
+          path: build/clever_flash.c
+          retention-days: 1
+
+  build-wasm-and-extension:
+    name: Build WASM + Chrome Extension + Web Bundle
+    needs: verify
+    runs-on: ubicloud-standard-4
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-clever
+        with:
+          version: ${{ env.CLEVER_VERSION }}
+          cache-scope: release-wasm
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Compile pure-CleverLang WASM module
+        env:
+          CLEVER_ENGINE: lean
+        run: |
+          mkdir -p build dist
+          clever wasm-c src/clever_flash.clvr -o build/clever_flash_wasm.c --no-opt
+          python3 - <<'PY'
+          import pathlib, re, sys
+          c_path = pathlib.Path("build/clever_flash_wasm.c")
+          hdr = "\n".join(c_path.read_text(encoding="utf-8", errors="replace").splitlines()[:6000])
+          m_alloc = re.search(r"static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionAllocBuf)\s*\(", hdr)
+          m_op    = re.search(r"static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionMetaOpBuf)\s*\(", hdr)
+          m_step  = re.search(r"static\s+uint8_t\s*\*\s*(clv_f\d+_[A-Za-z0-9_]*cfSessionStepBuf)\s*\(", hdr)
+          m_new   = re.search(r'export_name\("clv_bytes_new"\)\)\)\s+uint8_t\s*\*\s*(clv_f\d+_clv_abi_bytes_new)\s*\(', hdr)
+          m_data  = re.search(r'export_name\("clv_bytes_data"\)\)\)\s+uint8_t\s*\*\s*(clv_f\d+_clv_abi_bytes_data)\s*\(', hdr)
+          m_len   = re.search(r'export_name\("clv_bytes_len"\)\)\)\s+uint64_t\s+(clv_f\d+_clv_abi_bytes_len)\s*\(', hdr)
+          m_drop  = re.search(r'export_name\("clv_drop"\)\)\)\s+void\s+(clv_f\d+_clv_abi_drop)\s*\(', hdr)
+          if not all([m_alloc, m_op, m_step, m_new, m_data, m_len, m_drop]):
+              sys.exit("Failed to locate WASM session shim symbols")
+          defs = f"""
+          /* ---- Auto-injected CleverFlash Persistent Session Shim ---- */
+          #define CF_FN_ALLOC      {m_alloc.group(1)}
+          #define CF_FN_OP         {m_op.group(1)}
+          #define CF_FN_STEP       {m_step.group(1)}
+          #define CF_FN_BYTES_NEW  {m_new.group(1)}
+          #define CF_FN_BYTES_DATA {m_data.group(1)}
+          #define CF_FN_BYTES_LEN  {m_len.group(1)}
+          #define CF_FN_DROP       {m_drop.group(1)}
+
+          """
+          shim = pathlib.Path("host/src/cf_session_shim.inc").read_text(encoding="utf-8")
+          with c_path.open("a", encoding="utf-8") as f:
+              f.write(defs + shim)
+          PY
+          zig cc --target=wasm32-freestanding -g0 -Os -nostdlib -Wno-everything \
+            -ffunction-sections -fdata-sections \
+            -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all \
+            build/clever_flash_wasm.c -o dist/clever_flash.wasm
+
+      - name: Package Chrome Extension (MV3) & Web WASM Bundle
+        run: |
+          python3 tools/package_extension.py --out-zip dist/CleverFlash-chrome-extension.zip
+          mkdir -p build/web-bundle/web build/web-bundle/dist
+          cp web/index.html web/app.mjs web/webgl2_renderer.mjs web/favicon.svg build/web-bundle/web/
+          cp dist/clever_flash.wasm build/web-bundle/dist/
+          cp LICENSE README.md build/web-bundle/
+          (cd build/web-bundle && zip -9 -r ../../dist/CleverFlash-web-wasm.zip .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-web-extension
+          path: |
+            dist/CleverFlash-chrome-extension.zip
+            dist/CleverFlash-web-wasm.zip
+
+  build-linux:
+    name: Build Linux x64 Desktop (OpenGL 3.3)
+    needs: verify
+    runs-on: ubicloud-standard-4
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: clever-flash-core-c
+          path: build
+
+      - name: Install X11, OpenGL, libcurl, ALSA & libjpeg dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libx11-dev libgl-dev libcurl4-openssl-dev libasound2-dev libjpeg-dev
+
+      - name: Build Linux Desktop Player & TCP Bridge
+        run: |
+          chmod +x tools/build_desktop_posix.sh
+          CF_REBUILD_CORE=0 ./tools/build_desktop_posix.sh
+          mkdir -p build/pkg-linux
+          cp dist/CleverFlash dist/cf_tcp_bridge LICENSE README.md build/pkg-linux/
+          tar -czf dist/CleverFlash-linux-x64.tar.gz -C build/pkg-linux .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: dist/CleverFlash-linux-x64.tar.gz
+
+  build-windows:
+    name: Build Windows x64 Desktop (Direct3D 11 + WARP)
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: clever-flash-core-c
+          path: build
+
+      - name: Setup LLVM-MinGW UCRT64 Clang toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: false
+          install: mingw-w64-clang-x86_64-clang
+
+      - name: Build Windows Desktop Player & TCP Bridge
+        shell: pwsh
+        run: |
+          $env:Path = "C:\msys64\clang64\bin;" + $env:Path
+          clang --version
+          .\build.ps1 -SkipProofs -SkipWasm -UsePrebuiltC
+          New-Item -ItemType Directory -Force build\pkg-win\host\shaders | Out-Null
+          Copy-Item dist\CleverFlash.exe, dist\cf_tcp_bridge.exe, LICENSE, README.md build\pkg-win\
+          Copy-Item host\shaders\flash.hlsl build\pkg-win\host\shaders\
+          Compress-Archive -Path build\pkg-win\* -DestinationPath dist\CleverFlash-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/CleverFlash-windows-x64.zip
+
+  build-macos:
+    name: Build macOS arm64 Desktop (Cocoa + OpenGL 3.3)
+    needs: verify
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: clever-flash-core-c
+          path: build
+
+      - name: Build macOS App Bundle & TCP Bridge
+        run: |
+          chmod +x tools/build_desktop_posix.sh
+          CF_REBUILD_CORE=0 ./tools/build_desktop_posix.sh
+          mkdir -p build/pkg-macos
+          cp -R dist/CleverFlash.app build/pkg-macos/
+          cp dist/CleverFlash dist/cf_tcp_bridge LICENSE README.md build/pkg-macos/
+          tar -czf dist/CleverFlash-macos-arm64.tar.gz -C build/pkg-macos .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/CleverFlash-macos-arm64.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-wasm-and-extension, build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubicloud-standard-4
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd release-assets && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: CleverFlash ${{ inputs.tag || github.ref_name }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          generate_release_notes: true
+          files: release-assets/*

@@ -2570,14 +2570,14 @@ fun testBitmapDataDrawRecursiveCode(): U32 {
 fun testBitmapDataDrawRecursive(): Bool =
   testBitmapDataDrawRecursiveCode() == 0u32
 
-// Focused regression test covering all 6 RedRealm live-test fixes:
-//   - Fix 2a: BitmapData.draw blend modes (ADD/SCREEN black preserves backdrop & transparency)
-//   - Fix 2c: DisplayObject.width/height sets scaleX/scaleY on Bitmap
-//   - Fix 3a/3b/3c: Transform.colorTransform setter + alpha sync, per-MovieClip labels & gotoAndStop
-//   - Fix 4: describeType(Keyboard) emits native static constants
-//   - Fix 5: Deferred frame-0 script flush on stage attachment
-//   - Fix 6: Date.setDate/setHours/setMinutes/setSeconds/setMilliseconds
-fun testRedRealmSixFixesCode(): U32 {
+// Focused regression test covering Z-order, blend modes, transform/alpha sync, and super.gotoAndStop:
+//   - BitmapData.draw blend modes (ADD/SCREEN black preserves backdrop & transparency)
+//   - DisplayObject.width/height sets scaleX/scaleY on Bitmap
+//   - Transform.colorTransform setter + alpha sync, per-MovieClip labels & gotoAndStop
+//   - describeType(Keyboard) emits native static constants
+//   - Deferred frame-0 script flush on stage attachment
+//   - Date.setDate/setHours/setMinutes/setSeconds/setMilliseconds
+fun testZOrderBlendAndSuperGotoCode(): U32 {
   var vm = avm2VmNew()
   val bmdCls = avm2FindClassByNativeId(vm, NCLS_BITMAP_DATA).truncU32()
   val bmpCls = avm2FindClassByNativeId(vm, NCLS_BITMAP).truncU32()
@@ -2754,8 +2754,8 @@ fun testRedRealmSixFixesCode(): U32 {
   0u32
 }
 
-fun testRedRealmSixFixes(): Bool =
-  testRedRealmSixFixesCode() == 0u32
+fun testZOrderBlendAndSuperGoto(): Bool =
+  testZOrderBlendAndSuperGotoCode() == 0u32
 
 private fun buildBankTestParentSwf(): Bytes {
   var strs = Buf<String>()
@@ -2902,18 +2902,18 @@ fun testChildBankAndLazyAbcCode(): U32 {
   val metaB = encodeSwfMovieMeta(bB.movie)
 
   var slotsA = Buf<ChildSwfSlot>()
-  slotsA.push(ChildSwfSlot(0u8, "a.swf", Bytes(), metaA.share(), bA.body.share()))
+  slotsA.push(ChildSwfSlot(0u16, "a.swf", Bytes(), metaA.share(), bA.body.share()))
   val deltaA = encodeChildBankSlice(slotsA, 0u64, false)
   val bank1 = mergeChildBank(Bytes(), deltaA)
   val idx1 = indexChildBank(bank1)
-  if (idx1.len != 1u64 || idx1[0u64].slotIdx != 0u8) { return 3u32 }
+  if (idx1.len != 1u64 || idx1[0u64].slotIdx != 0u16) { return 3u32 }
 
   var slotsB = Buf<ChildSwfSlot>()
-  slotsB.push(ChildSwfSlot(1u8, "b.swf", Bytes(), metaB.share(), bB.body.share()))
+  slotsB.push(ChildSwfSlot(1u16, "b.swf", Bytes(), metaB.share(), bB.body.share()))
   val deltaB = encodeChildBankSlice(slotsB, 0u64, false)
   val bank2 = mergeChildBank(bank1, deltaB)
   val idx2 = indexChildBank(bank2)
-  if (idx2.len != 2u64 || idx2[0u64].slotIdx != 0u8 || idx2[1u64].slotIdx != 1u8) { return 4u32 }
+  if (idx2.len != 2u64 || idx2[0u64].slotIdx != 0u16 || idx2[1u64].slotIdx != 1u16) { return 4u32 }
 
   // Verify zero-copy rebased `decodeSwfMovieMetaAt` offsets match `bodyStart + origOffset`
   val origMovA = decodeSwfMovieMeta(metaA)
@@ -3356,7 +3356,7 @@ fun testBankedFrameSyncCode(): U32 {
   var d0 = Bytes.withCapacity(ncbl0); d0.append(env0.sub(offCb0, ncbl0))
   curBank = mergeChildBank(curBank, d0)
   val bSpans = indexChildBank(curBank)
-  if (bSpans.len != 2u64 || bSpans[1u64].slotIdx != 1u8 || bSpans[1u64].bodyStart == 0u64) { return 5u32 }
+  if (bSpans.len != 2u64 || bSpans[1u64].slotIdx != 1u16 || bSpans[1u64].bodyStart == 0u64) { return 5u32 }
 
   // Frame 1: advances slot 1 (`BankedChildDoc`) from frame 1 -> frame 2 inside `avm2SyncMovieClipFrameWithBody`!
   // Both `Frame2Clip.iinit` and `BankedChildDoc.frame2` are lazily decoded from `curBank` at non-zero `bodyStart`.
@@ -3682,31 +3682,33 @@ private fun buildLazyBlobTestSwf(): Bytes {
   finalizeFwsSwf(10u8, 100i32, 100i32, 30u16, 1u16, tags)
 }
 
-// Focused regression test verifying all 3+1 live-test RedRealm fixes:
+// Focused regression test verifying collision-free GPU ID pool, TextField autoSize, and split ByteArray state:
 //  1a. Collision-free dense child GPU IDs across 16+ child SWF slots & high charIds (410 vs 2458, slot 5 vs 13, slot 6 vs 14)
-//  1b. DefineText transformed glyph bounds (prevents PlaceObject3 filter clipping on textMat-shifted GameMenu labels)
+//  1b. DefineText transformed glyph bounds (prevents PlaceObject3 filter clipping on textMat-shifted text)
 //  2.  TextField.autoSize ("left"/"right") + real multiline wrapped textWidth/textHeight/numLines + parent mc.height
 //  3.  Split carry-forward ByteArray section (`CFVM_COMP_FROZEN_SPLIT_BA`) + lazy blob skip + `lazyBlobMiss` retry
-fun testRedRealmGpuIdTextAndFastStateCode(): U32 {
+fun testGpuIdPoolTextAutoSizeAndStateCode(): U32 {
   // ---- 1a. Zero-collision dense U16 GPU ID allocation across 16+ slots & high charIds ----
   var lru = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
   var resources = Buf<CachedResource>()
   var cmd = Buf<U8>()
   var cmap = childResMapBuild(resources)
-  var testSlots = Buf<U8>()
+  var testSlots = Buf<U16>()
   var testCids = Buf<U16>()
-  // Exact RedRealm collision pairs + 16+ slots
-  testSlots.push(2u8);  testCids.push(410u16)
-  testSlots.push(2u8);  testCids.push(2458u16)
-  testSlots.push(4u8);  testCids.push(100u16)
-  testSlots.push(4u8);  testCids.push(7195u16)
-  testSlots.push(5u8);  testCids.push(50u16)
-  testSlots.push(13u8); testCids.push(50u16)
-  testSlots.push(6u8);  testCids.push(34u16)
-  testSlots.push(14u8); testCids.push(34u16)
-  testSlots.push(0u8);  testCids.push(1u16)
-  testSlots.push(15u8); testCids.push(65000u16)
-  testSlots.push(22u8); testCids.push(34u16)
+  // High-density multi-slot collision pairs (16+ slots, high charIds, and >255 slots!)
+  testSlots.push(2u16);   testCids.push(410u16)
+  testSlots.push(2u16);   testCids.push(2458u16)
+  testSlots.push(4u16);   testCids.push(100u16)
+  testSlots.push(4u16);   testCids.push(7195u16)
+  testSlots.push(5u16);   testCids.push(50u16)
+  testSlots.push(13u16);  testCids.push(50u16)
+  testSlots.push(6u16);   testCids.push(34u16)
+  testSlots.push(14u16);  testCids.push(34u16)
+  testSlots.push(0u16);   testCids.push(1u16)
+  testSlots.push(15u16);  testCids.push(65000u16)
+  testSlots.push(22u16);  testCids.push(34u16)
+  testSlots.push(260u16); testCids.push(34u16)
+  testSlots.push(900u16); testCids.push(2458u16)
 
   var assignedIds = Buf<U16>()
   for (i in 0u64 until testSlots.len) {
@@ -3766,7 +3768,7 @@ fun testRedRealmGpuIdTextAndFastStateCode(): U32 {
   val _s3 = avm2SetNativeProp(vm, valObj(tfObj), "width", valFromF64(120.0f64))
   val vLeft = avm2InternVal(vm, "left")
   val _s4 = avm2SetNativeProp(vm, valObj(tfObj), "autoSize", vLeft)
-  val vHtml = avm2InternVal(vm, "<font color='#FFFFFF' size='14'>Welcome to RedRealm Battleon Town square where heroes gather every day!</font>")
+  val vHtml = avm2InternVal(vm, "<font color='#FFFFFF' size='14'>Welcome to the central plaza where players gather every day!</font>")
   val _s5 = avm2SetNativeProp(vm, valObj(tfObj), "htmlText", vHtml)
 
   val asRes = avm2GetNativeProp(vm, Bytes(), valObj(tfObj), "autoSize")
@@ -3851,10 +3853,10 @@ fun testRedRealmGpuIdTextAndFastStateCode(): U32 {
   0u32
 }
 
-fun testRedRealmGpuIdTextAndFastState(): Bool =
-  testRedRealmGpuIdTextAndFastStateCode() == 0u32
+fun testGpuIdPoolTextAutoSizeAndState(): Bool =
+  testGpuIdPoolTextAutoSizeAndStateCode() == 0u32
 
-// ---- Regression Suite: RedRealm Multi-Map Isolation, Empty-Frame Hitbox, ----
+// ---- Regression Suite: Multi-SWF Class Isolation, Empty-Frame Hitbox, Masks & Date ----
 // ---- DisplayObject.mask Stencil Clipping, Multi-Arg Date & Child SWF Dedup --
 
 // Builds a child SWF defining `town_fla.MainTimeline` + `town_fla.Setup` (with custom
@@ -4356,10 +4358,10 @@ private fun inspectCfgrMaskCmds(
   true
 }
 
-fun testRedRealmMultiMapMaskDateCode(): U32 {
+fun testSlotClassIsolationMaskAndDateCode(): U32 {
   // ---- 1. Slot-isolated cross-SWF same-name classes (`town_fla.*`) ----
-  val mapA = buildMapTownFlaSwf("faroff", 5u16)
-  val mapB = buildMapTownFlaSwf("newbie", 9u16)
+  val mapA = buildMapTownFlaSwf("scene_a", 5u16)
+  val mapB = buildMapTownFlaSwf("scene_b", 9u16)
   var vm1 = avm2VmNew()
   val ldrCls1 = avm2FindClassByNativeId(vm1, NCLS_LOADER).truncU32()
   val ldrClsVal1 = valObj(vm1.classes[ldrCls1.toU64()].classObjId)
@@ -4369,8 +4371,8 @@ fun testRedRealmMultiMapMaskDateCode(): U32 {
   val ldrA = valPayloadU32(ldrAV); val ldrB = valPayloadU32(ldrBV)
   val _a1 = avm2DisplayAddChildAt(vm1, vm1.stageObj, ldrA, 0i32)
   val _a2 = avm2DisplayAddChildAt(vm1, vm1.stageObj, ldrB, 1i32)
-  if (!avm2LoadChildSwfBytes(vm1, Bytes(), ldrA, "faroff.swf", mapA, AVM2_MAX_CALL_DEPTH)) { return 10u32 }
-  if (!avm2LoadChildSwfBytes(vm1, Bytes(), ldrB, "newbie.swf", mapB, AVM2_MAX_CALL_DEPTH)) { return 11u32 }
+  if (!avm2LoadChildSwfBytes(vm1, Bytes(), ldrA, "scene_a.swf", mapA, AVM2_MAX_CALL_DEPTH)) { return 10u32 }
+  if (!avm2LoadChildSwfBytes(vm1, Bytes(), ldrB, "scene_b.swf", mapB, AVM2_MAX_CALL_DEPTH)) { return 11u32 }
 
   val contA = vmGetPropByName(vm1.heap, ldrA, "content", false)
   val contB = vmGetPropByName(vm1.heap, ldrB, "content", false)
@@ -4393,10 +4395,10 @@ fun testRedRealmMultiMapMaskDateCode(): U32 {
   var sawMainA = false; var sawSetupA = false; var sawMainB = false; var sawSetupB = false
   for (ti in 0u64 until vm1.heap.traces.len) {
     val line = vm1.heap.traces[ti].share()
-    if (avm2StrEqLit(line, b"main:faroff")) { sawMainA = true }
-    if (avm2StrEqLit(line, b"setup:faroff")) { sawSetupA = true }
-    if (avm2StrEqLit(line, b"main:newbie")) { sawMainB = true }
-    if (avm2StrEqLit(line, b"setup:newbie")) { sawSetupB = true }
+    if (avm2StrEqLit(line, b"main:scene_a")) { sawMainA = true }
+    if (avm2StrEqLit(line, b"setup:scene_a")) { sawSetupA = true }
+    if (avm2StrEqLit(line, b"main:scene_b")) { sawMainB = true }
+    if (avm2StrEqLit(line, b"setup:scene_b")) { sawSetupB = true }
   }
   if (!sawMainA || !sawSetupA || !sawMainB || !sawSetupB) { return 20u32 }
 
@@ -4574,10 +4576,10 @@ fun testRedRealmMultiMapMaskDateCode(): U32 {
   0u32
 }
 
-fun testRedRealmMultiMapMaskDate(): Bool =
-  testRedRealmMultiMapMaskDateCode() == 0u32
+fun testSlotClassIsolationMaskAndDate(): Bool =
+  testSlotClassIsolationMaskAndDateCode() == 0u32
 
-// ---- Part A (Persistent Session) + Part B (5 Verified ReForged Fixes) ------
+// ---- Persistent Session + Timeline Transform/Mask/Font Regression Suite ------
 
 private fun buildSolidRectShape3Tag(charId: U16, wPx: I32, hPx: I32, r: U8, g: U8, b: U8, a: U8): Bytes {
   val wTw = wPx * 20i32
@@ -4847,7 +4849,7 @@ private fun buildEmbeddedFont3Swf(): Bytes {
   finalizeFwsSwf(10u8, 200i32, 100i32, 30u16, 1u16, tags)
 }
 
-fun testReforgedPartBAndSessionCode(): U32 {
+fun testPersistentSessionAndMasksCode(): U32 {
   // ---- A. Persistent Session (`CfLiveSession`) lifecycle + zero-state wire frame ----
   val sRaw = generateShowcaseSwf(3u32)
   var box = cfSessionAllocBuf(sRaw)
@@ -4949,12 +4951,13 @@ fun testReforgedPartBAndSessionCode(): U32 {
   if (pd3.childSlotIdx != -1i32 || pd3.symbolCharId != 0u16 || pd3.isChildSwfRoot) { return 64u32 }
   var lru3 = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
   var res3 = Buf<CachedResource>()
+  var cmap3 = childResMapBuild(res3)
   var cmd3 = Buf<U8>()
   var draws3 = Buf<VmDynDrawCmd>()
   val mask3 = avm2BuildMaskObjSet(vm3)
   avm2CollectDisplayRec(
     vm3, Bytes(), vm3.stageObj, -1i32, false, affineIdentity(), cxformIdentity(), mask3, false, false,
-    Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru3, res3, cmd3, draws3, 32u32
+    Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru3, res3, cmap3, cmd3, draws3, 32u32
   )
   if (draws3.len != 0u64) { return 65u32 }
 
@@ -5048,10 +5051,10 @@ fun testReforgedPartBAndSessionCode(): U32 {
   0u32
 }
 
-fun testReforgedPartBAndSession(): Bool =
-  testReforgedPartBAndSessionCode() == 0u32
+fun testPersistentSessionAndMasks(): Bool =
+  testPersistentSessionAndMasksCode() == 0u32
 
-// ---- Regression Tests for the 8 ReForged Live-Playtest Fixes ---------------
+// ---- Regression Tests: Timeline Masks, Placeholder Removal, KeyUp & JPEG3 ----
 
 private fun buildUnnamedMaskAndPlaceholderSwf(): Bytes {
   var tags = Bytes.withCapacity(1024u64)
@@ -5239,7 +5242,7 @@ private fun buildEditTextOffsetAndBtnHitSwf(): Bytes {
   finalizeFwsSwf(10u8, 300i32, 200i32, 24u16, 1u16, tags)
 }
 
-fun testReforgedEightFixesCode(): U32 {
+fun testTimelineMasksKeyboardAndJpegCode(): U32 {
   // ---- Issue #1 & #2: Unnamed timeline mask + removeChildAt(0) on unnamed placeholder ----
   val maskSwf = buildUnnamedMaskAndPlaceholderSwf()
   var vm1 = avm2VmNew()
@@ -5264,12 +5267,13 @@ fun testReforgedEightFixesCode(): U32 {
   // Collect draws for `mcPortrait` -> MUST emit CLIP_PUSH, mask draw, CLIP_END_MASK, mcHead draw, CLIP_POP!
   var lru1 = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
   var res1 = Buf<CachedResource>()
+  var cmap1 = childResMapBuild(res1)
   var cmd1 = Buf<U8>()
   var draws1 = Buf<VmDynDrawCmd>()
   val mset1 = avm2BuildMaskObjSet(vm1)
   avm2CollectDisplayRec(
     vm1, Bytes(), portObj, 0i32, false, affineIdentity(), cxformIdentity(), mset1, false, false,
-    Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru1, res1, cmd1, draws1, 32u32
+    Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru1, res1, cmap1, cmd1, draws1, 32u32
   )
   var sawPush = false; var sawEnd = false; var sawPop = false
   for (di in 0u64 until draws1.len) {
@@ -5353,7 +5357,7 @@ fun testReforgedEightFixesCode(): U32 {
   var cmd4 = Buf<U8>()
   var cb4 = 0u8; var fp4 = 0u32; var an4 = 0u32; var dc4 = 0u32; var vt4 = 0u32; var vc4 = 0u32
   renderChildSwfDrawWithBody(
-    deepB.movie, deepB.body, 0u8, 0u16, 1u32, 0u16, 65535u16, Buf<String>(),
+    deepB.movie, deepB.body, 0u16, 0u16, 1u32, 0u16, 65535u16, Buf<String>(),
     affineIdentity(), cxformIdentity(), 0u8, false, -10.0f32, -10.0f32, false, 1u32,
     lru4, res4, cmap4, scache4, cmd4, cb4, fp4, an4, dc4, vt4, vc4
   )
@@ -5431,5 +5435,1417 @@ fun testReforgedEightFixesCode(): U32 {
   0u32
 }
 
-fun testReforgedEightFixes(): Bool =
-  testReforgedEightFixesCode() == 0u32
+fun testTimelineMasksKeyboardAndJpeg(): Bool =
+  testTimelineMasksKeyboardAndJpegCode() == 0u32
+
+// ---- TCP Bridge & XMLSocket / Socket Subclass Hardening Tests ---------------
+
+private fun d4EmitS24Patch(b: &mut Buf<U8>, op: U8): U64 {
+  b.push(op)
+  val patchOff = b.len
+  b.push(0u8); b.push(0u8); b.push(0u8)
+  patchOff
+}
+
+private fun d4ResolveS24Patch(b: &mut Buf<U8>, patchOff: U64) {
+  val delta = (b.len - (patchOff + 3u64)).truncU32()
+  b[patchOff]        = (delta & 0xFFu32).truncU8()
+  b[patchOff + 1u64] = ((delta >> 8u32) & 0xFFu32).truncU8()
+  b[patchOff + 2u64] = ((delta >> 16u32) & 0xFFu32).truncU8()
+}
+
+// Pure-CleverLang AVM2 Socket + XMLSocket E2E SWF:
+//   - Connects a `flash.net.Socket` + `flash.net.XMLSocket` to `host:port`
+//   - Exchanges null-terminated XML/framed messages and closes cleanly
+//   - Sends `"XML_HELLO"` over `XMLSocket` and traces every received `\0`-framed `DataEvent.DATA`
+//   - Also defines `class CustomSock extends flash.net.Socket` to verify subclass inheritance
+fun buildSocketE2eSwf(host: &String, port: U16): Bytes {
+  var strs = Buf<String>()
+  val sEmpty       = d4AddStr(strs, "")
+  val sFD          = d4AddStr(strs, "flash.display")
+  val sFN          = d4AddStr(strs, "flash.net")
+  val sMC          = d4AddStr(strs, "MovieClip")
+  val sSocket      = d4AddStr(strs, "Socket")
+  val sXmlSocket   = d4AddStr(strs, "XMLSocket")
+  val sDoc         = d4AddStr(strs, "SocketE2eDoc")
+  val sCustomSock  = d4AddStr(strs, "CustomSock")
+  val sTrace       = d4AddStr(strs, "trace")
+  val sAddEvt      = d4AddStr(strs, "addEventListener")
+  val sConnect     = d4AddStr(strs, "connect")
+  val sSockData    = d4AddStr(strs, "socketData")
+  val sClose       = d4AddStr(strs, "close")
+  val sData        = d4AddStr(strs, "data")
+  val sSock        = d4AddStr(strs, "sock")
+  val sXs          = d4AddStr(strs, "xs")
+  val sBuf         = d4AddStr(strs, "buf")
+  val sStep        = d4AddStr(strs, "step")
+  val sEndian      = d4AddStr(strs, "endian")
+  val sBigEndian   = d4AddStr(strs, "bigEndian")
+  val sRemAddr     = d4AddStr(strs, "remoteAddress")
+  val sRemPort     = d4AddStr(strs, "remotePort")
+  val sBytesAvail  = d4AddStr(strs, "bytesAvailable")
+  val sReadUTFB    = d4AddStr(strs, "readUTFBytes")
+  val sWriteUTFB   = d4AddStr(strs, "writeUTFBytes")
+  val sWriteByte   = d4AddStr(strs, "writeByte")
+  val sFlush       = d4AddStr(strs, "flush")
+  val sSend        = d4AddStr(strs, "send")
+  val sIndexOf     = d4AddStr(strs, "indexOf")
+  val sOnConnect   = d4AddStr(strs, "onConnect")
+  val sOnData      = d4AddStr(strs, "onData")
+  val sOnClose     = d4AddStr(strs, "onClose")
+  val sOnXmlConn   = d4AddStr(strs, "onXmlConnect")
+  val sOnXmlData   = d4AddStr(strs, "onXmlData")
+  val sHost        = d4AddStr(strs, host)
+  val sColon       = d4AddStr(strs, ":")
+  val sSfsConnPfx  = d4AddStr(strs, "SFS:CONNECTED:")
+  val sVerChk      = d4AddStr(strs, "<msg t='sys'><body action='verChk' r='0'><ver v='166' /></body></msg>")
+  val sApiOkKey    = d4AddStr(strs, "apiOK")
+  val sSfsApiOk    = d4AddStr(strs, "SFS:API_OK")
+  val sXtPing      = d4AddStr(strs, "%xt%sfsTest%ping%1%hello%")
+  val sPongKey     = d4AddStr(strs, "pong")
+  val sSfsPongOk   = d4AddStr(strs, "SFS:PONG_OK")
+  val sSfsClosed   = d4AddStr(strs, "SFS:CLOSED")
+  val sXmlConn     = d4AddStr(strs, "XML:CONNECTED")
+  val sXmlHello    = d4AddStr(strs, "XML_HELLO")
+  val sXmlDataPfx  = d4AddStr(strs, "XML:DATA:")
+
+  // Multinames (ns1="", ns2="flash.display", ns3="flash.net")
+  var mnBuf = Buf<U8>(); var mnCnt = 0u32
+  val mnMC         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 2u32, sMC)
+  val mnSocket     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 3u32, sSocket)
+  val mnXmlSocket  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 3u32, sXmlSocket)
+  val mnDoc        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sDoc)
+  val mnCustomSock = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sCustomSock)
+  val mnTrace      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sTrace)
+  val mnAddEvt     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sAddEvt)
+  val mnConnect    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sConnect)
+  val mnClose      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sClose)
+  val mnData       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sData)
+  val mnSock       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sSock)
+  val mnXs         = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sXs)
+  val mnBufProp    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sBuf)
+  val mnStep       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sStep)
+  val mnEndian     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sEndian)
+  val mnRemAddr    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sRemAddr)
+  val mnRemPort    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sRemPort)
+  val mnBytesAvail = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sBytesAvail)
+  val mnReadUTFB   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sReadUTFB)
+  val mnWriteUTFB  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sWriteUTFB)
+  val mnWriteByte  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sWriteByte)
+  val mnFlush      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sFlush)
+  val mnSend       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sSend)
+  val mnIndexOf    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sIndexOf)
+  val mnOnConnect  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sOnConnect)
+  val mnOnData     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sOnData)
+  val mnOnClose    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sOnClose)
+  val mnOnXmlConn  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sOnXmlConn)
+  val mnOnXmlData  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sOnXmlData)
+
+  var abc = Bytes.withCapacity(2048u64)
+  binPushU16(abc, 16u16); binPushU16(abc, 46u16)
+  // Int pool: 1 entry (index 1 = port)
+  d4EmitU30(abc, 2u32); d4EmitU30(abc, port.toU32())
+  // UInt pool, Double pool: empty
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // String pool
+  d4EmitU30(abc, strs.len.truncU32() + 1u32)
+  for (si in 0u64 until strs.len) {
+    val sb = strs[si].share().utf8
+    d4EmitU30(abc, sb.len.truncU32()); abc.append(sb)
+  }
+  // Namespace pool (3 entries: 1="", 2="flash.display", 3="flash.net")
+  d4EmitU30(abc, 4u32)
+  abc.push(0x16u8); d4EmitU30(abc, sEmpty)
+  abc.push(0x16u8); d4EmitU30(abc, sFD)
+  abc.push(0x16u8); d4EmitU30(abc, sFN)
+  d4EmitU30(abc, 0u32) // ns_sets
+  d4EmitU30(abc, mnCnt + 1u32); for (i in 0u64 until mnBuf.len) { abc.push(mnBuf[i]) }
+
+  // 10 methods:
+  //   0: script_init, 1: Doc.cinit, 2: Doc.iinit, 3: onConnect(e), 4: onData(e),
+  //   5: onClose(e), 6: onXmlConnect(e), 7: onXmlData(e), 8: CustomSock.cinit, 9: CustomSock.iinit
+  d4EmitU30(abc, 10u32)
+  for (mi in 0u32 until 10u32) {
+    val pCnt = if (mi >= 3u32 && mi <= 7u32) { 1u32 } else { 0u32 }
+    d4EmitU30(abc, pCnt)
+    d4EmitU30(abc, 0u32)
+    if (pCnt == 1u32) { d4EmitU30(abc, 0u32) }
+    d4EmitU30(abc, 0u32)
+    abc.push(0u8)
+  }
+  d4EmitU30(abc, 0u32) // metadata
+
+  // 2 classes: class 0 = SocketE2eDoc (extends MovieClip), class 1 = CustomSock (extends Socket)
+  d4EmitU30(abc, 2u32)
+  // Instance 0: SocketE2eDoc (dynamic, 5 method traits)
+  d4EmitU30(abc, mnDoc); d4EmitU30(abc, mnMC); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 2u32)
+  d4EmitU30(abc, 5u32)
+  d4EmitU30(abc, mnOnConnect); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, mnOnData);    abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 4u32)
+  d4EmitU30(abc, mnOnClose);   abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 5u32)
+  d4EmitU30(abc, mnOnXmlConn); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 6u32)
+  d4EmitU30(abc, mnOnXmlData); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 7u32)
+  // Instance 1: CustomSock (extends flash.net.Socket, 0 traits)
+  d4EmitU30(abc, mnCustomSock); d4EmitU30(abc, mnSocket); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 9u32); d4EmitU30(abc, 0u32)
+  // Class static info 0 & 1
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 8u32); d4EmitU30(abc, 0u32)
+
+  // 1 script defining both classes
+  d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 2u32)
+  d4EmitU30(abc, mnDoc);        abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, mnCustomSock); abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32)
+
+  // Method bodies (10)
+  d4EmitU30(abc, 10u32)
+
+  // Body 0: script_init
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMC); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMC); b0.push(0x58u8); d4EmitU30(b0, 0u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnDoc)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnSocket); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnSocket); b0.push(0x58u8); d4EmitU30(b0, 1u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnCustomSock)
+  b0.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b0.len.truncU32()); for (i in 0u64 until b0.len) { abc.push(b0[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 1: Doc.cinit
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 2: Doc.iinit
+  var b2 = Buf<U8>()
+  b2.push(0xD0u8); b2.push(0x30u8); b2.push(0xD0u8); b2.push(0x49u8); b2.push(0u8)
+  // this.buf = ""; this.step = 0
+  b2.push(0xD0u8); b2.push(0x2Cu8); d4EmitU30(b2, sEmpty); b2.push(0x61u8); d4EmitU30(b2, mnBufProp)
+  b2.push(0xD0u8); b2.push(0x24u8); b2.push(0u8); b2.push(0x61u8); d4EmitU30(b2, mnStep)
+  // local1 = new Socket(); local1.endian = "bigEndian"; this.sock = local1
+  b2.push(0x5Du8); d4EmitU30(b2, mnSocket); b2.push(0x4Au8); d4EmitU30(b2, mnSocket); d4EmitU30(b2, 0u32); b2.push(0xD5u8)
+  b2.push(0xD1u8); b2.push(0x2Cu8); d4EmitU30(b2, sBigEndian); b2.push(0x61u8); d4EmitU30(b2, mnEndian)
+  b2.push(0xD0u8); b2.push(0xD1u8); b2.push(0x61u8); d4EmitU30(b2, mnSock)
+  // local1.addEventListener("connect", this.onConnect)
+  b2.push(0xD1u8); b2.push(0x2Cu8); d4EmitU30(b2, sConnect); b2.push(0xD0u8); b2.push(0x66u8); d4EmitU30(b2, mnOnConnect)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnAddEvt); d4EmitU30(b2, 2u32)
+  // local1.addEventListener("socketData", this.onData)
+  b2.push(0xD1u8); b2.push(0x2Cu8); d4EmitU30(b2, sSockData); b2.push(0xD0u8); b2.push(0x66u8); d4EmitU30(b2, mnOnData)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnAddEvt); d4EmitU30(b2, 2u32)
+  // local1.addEventListener("close", this.onClose)
+  b2.push(0xD1u8); b2.push(0x2Cu8); d4EmitU30(b2, sClose); b2.push(0xD0u8); b2.push(0x66u8); d4EmitU30(b2, mnOnClose)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnAddEvt); d4EmitU30(b2, 2u32)
+  // local1.connect(host, port)
+  b2.push(0xD1u8); b2.push(0x2Cu8); d4EmitU30(b2, sHost); b2.push(0x2Du8); d4EmitU30(b2, 1u32)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnConnect); d4EmitU30(b2, 2u32)
+  // local2 = new XMLSocket(); this.xs = local2
+  b2.push(0x5Du8); d4EmitU30(b2, mnXmlSocket); b2.push(0x4Au8); d4EmitU30(b2, mnXmlSocket); d4EmitU30(b2, 0u32); b2.push(0xD6u8)
+  b2.push(0xD0u8); b2.push(0xD2u8); b2.push(0x61u8); d4EmitU30(b2, mnXs)
+  b2.push(0xD2u8); b2.push(0x2Cu8); d4EmitU30(b2, sConnect); b2.push(0xD0u8); b2.push(0x66u8); d4EmitU30(b2, mnOnXmlConn)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnAddEvt); d4EmitU30(b2, 2u32)
+  b2.push(0xD2u8); b2.push(0x2Cu8); d4EmitU30(b2, sData); b2.push(0xD0u8); b2.push(0x66u8); d4EmitU30(b2, mnOnXmlData)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnAddEvt); d4EmitU30(b2, 2u32)
+  b2.push(0xD2u8); b2.push(0x2Cu8); d4EmitU30(b2, sHost); b2.push(0x2Du8); d4EmitU30(b2, 1u32)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnConnect); d4EmitU30(b2, 2u32)
+  b2.push(0x47u8)
+  d4EmitU30(abc, 2u32); d4EmitU30(abc, 6u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 4u32)
+  d4EmitU30(abc, b2.len.truncU32()); for (i in 0u64 until b2.len) { abc.push(b2[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 3: onConnect(e) -> trace("SFS:CONNECTED:" + sock.remoteAddress + ":" + sock.remotePort); send verChk + \0 + flush
+  var b3 = Buf<U8>()
+  b3.push(0xD0u8); b3.push(0x30u8)
+  b3.push(0x5Du8); d4EmitU30(b3, mnTrace)
+  b3.push(0x2Cu8); d4EmitU30(b3, sSfsConnPfx)
+  b3.push(0xD0u8); b3.push(0x66u8); d4EmitU30(b3, mnSock); b3.push(0x66u8); d4EmitU30(b3, mnRemAddr); b3.push(0xA0u8)
+  b3.push(0x2Cu8); d4EmitU30(b3, sColon); b3.push(0xA0u8)
+  b3.push(0xD0u8); b3.push(0x66u8); d4EmitU30(b3, mnSock); b3.push(0x66u8); d4EmitU30(b3, mnRemPort); b3.push(0xA0u8)
+  b3.push(0x4Fu8); d4EmitU30(b3, mnTrace); d4EmitU30(b3, 1u32)
+  b3.push(0xD0u8); b3.push(0x66u8); d4EmitU30(b3, mnSock); b3.push(0x2Cu8); d4EmitU30(b3, sVerChk)
+  b3.push(0x4Fu8); d4EmitU30(b3, mnWriteUTFB); d4EmitU30(b3, 1u32)
+  b3.push(0xD0u8); b3.push(0x66u8); d4EmitU30(b3, mnSock); b3.push(0x24u8); b3.push(0u8)
+  b3.push(0x4Fu8); d4EmitU30(b3, mnWriteByte); d4EmitU30(b3, 1u32)
+  b3.push(0xD0u8); b3.push(0x66u8); d4EmitU30(b3, mnSock)
+  b3.push(0x4Fu8); d4EmitU30(b3, mnFlush); d4EmitU30(b3, 0u32)
+  b3.push(0x47u8)
+  d4EmitU30(abc, 3u32); d4EmitU30(abc, 6u32); d4EmitU30(abc, 3u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 4u32)
+  d4EmitU30(abc, b3.len.truncU32()); for (i in 0u64 until b3.len) { abc.push(b3[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 4: onData(e)
+  var b4 = Buf<U8>()
+  b4.push(0xD0u8); b4.push(0x30u8)
+  // local2 = this.sock.bytesAvailable; if (local2 <= 0) return
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnSock); b4.push(0x66u8); d4EmitU30(b4, mnBytesAvail); b4.push(0xD6u8)
+  b4.push(0xD2u8); b4.push(0x24u8); b4.push(0u8)
+  val pNoBytes = d4EmitS24Patch(b4, 0x16u8) // ifle -> return
+  // this.buf = this.buf + this.sock.readUTFBytes(local2)
+  b4.push(0xD0u8)
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnBufProp)
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnSock); b4.push(0xD2u8)
+  b4.push(0x46u8); d4EmitU30(b4, mnReadUTFB); d4EmitU30(b4, 1u32)
+  b4.push(0xA0u8)
+  b4.push(0x61u8); d4EmitU30(b4, mnBufProp)
+  // if (this.step == 0 && this.buf.indexOf("apiOK") >= 0)
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnStep); b4.push(0x24u8); b4.push(0u8)
+  val pNotStep0 = d4EmitS24Patch(b4, 0x14u8) // ifne -> checkStep1
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnBufProp); b4.push(0x2Cu8); d4EmitU30(b4, sApiOkKey)
+  b4.push(0x46u8); d4EmitU30(b4, mnIndexOf); d4EmitU30(b4, 1u32)
+  b4.push(0x24u8); b4.push(0u8)
+  val pNoApiOk = d4EmitS24Patch(b4, 0x15u8) // iflt -> end
+  b4.push(0xD0u8); b4.push(0x24u8); b4.push(1u8); b4.push(0x61u8); d4EmitU30(b4, mnStep)
+  b4.push(0xD0u8); b4.push(0x2Cu8); d4EmitU30(b4, sEmpty); b4.push(0x61u8); d4EmitU30(b4, mnBufProp)
+  b4.push(0x5Du8); d4EmitU30(b4, mnTrace); b4.push(0x2Cu8); d4EmitU30(b4, sSfsApiOk)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnTrace); d4EmitU30(b4, 1u32)
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnSock); b4.push(0x2Cu8); d4EmitU30(b4, sXtPing)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnWriteUTFB); d4EmitU30(b4, 1u32)
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnSock); b4.push(0x24u8); b4.push(0u8)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnWriteByte); d4EmitU30(b4, 1u32)
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnSock)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnFlush); d4EmitU30(b4, 0u32)
+  val pDone0 = d4EmitS24Patch(b4, 0x10u8) // jump -> end
+  d4ResolveS24Patch(b4, pNotStep0)
+  // if (this.step == 1 && this.buf.indexOf("pong") >= 0)
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnStep); b4.push(0x24u8); b4.push(1u8)
+  val pNotStep1 = d4EmitS24Patch(b4, 0x14u8) // ifne -> end
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnBufProp); b4.push(0x2Cu8); d4EmitU30(b4, sPongKey)
+  b4.push(0x46u8); d4EmitU30(b4, mnIndexOf); d4EmitU30(b4, 1u32)
+  b4.push(0x24u8); b4.push(0u8)
+  val pNoPong = d4EmitS24Patch(b4, 0x15u8) // iflt -> end
+  b4.push(0xD0u8); b4.push(0x24u8); b4.push(2u8); b4.push(0x61u8); d4EmitU30(b4, mnStep)
+  b4.push(0xD0u8); b4.push(0x2Cu8); d4EmitU30(b4, sEmpty); b4.push(0x61u8); d4EmitU30(b4, mnBufProp)
+  b4.push(0x5Du8); d4EmitU30(b4, mnTrace); b4.push(0x2Cu8); d4EmitU30(b4, sSfsPongOk)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnTrace); d4EmitU30(b4, 1u32)
+  b4.push(0xD0u8); b4.push(0x66u8); d4EmitU30(b4, mnSock)
+  b4.push(0x4Fu8); d4EmitU30(b4, mnClose); d4EmitU30(b4, 0u32)
+  d4ResolveS24Patch(b4, pNoBytes)
+  d4ResolveS24Patch(b4, pNoApiOk)
+  d4ResolveS24Patch(b4, pDone0)
+  d4ResolveS24Patch(b4, pNotStep1)
+  d4ResolveS24Patch(b4, pNoPong)
+  b4.push(0x47u8)
+  d4EmitU30(abc, 4u32); d4EmitU30(abc, 6u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 4u32)
+  d4EmitU30(abc, b4.len.truncU32()); for (i in 0u64 until b4.len) { abc.push(b4[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 5: onClose(e) -> trace("SFS:CLOSED")
+  var b5 = Buf<U8>()
+  b5.push(0xD0u8); b5.push(0x30u8)
+  b5.push(0x5Du8); d4EmitU30(b5, mnTrace); b5.push(0x2Cu8); d4EmitU30(b5, sSfsClosed)
+  b5.push(0x4Fu8); d4EmitU30(b5, mnTrace); d4EmitU30(b5, 1u32)
+  b5.push(0x47u8)
+  d4EmitU30(abc, 5u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 4u32)
+  d4EmitU30(abc, b5.len.truncU32()); for (i in 0u64 until b5.len) { abc.push(b5[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 6: onXmlConnect(e) -> trace("XML:CONNECTED"); this.xs.send("XML_HELLO")
+  var b6 = Buf<U8>()
+  b6.push(0xD0u8); b6.push(0x30u8)
+  b6.push(0x5Du8); d4EmitU30(b6, mnTrace); b6.push(0x2Cu8); d4EmitU30(b6, sXmlConn)
+  b6.push(0x4Fu8); d4EmitU30(b6, mnTrace); d4EmitU30(b6, 1u32)
+  b6.push(0xD0u8); b6.push(0x66u8); d4EmitU30(b6, mnXs); b6.push(0x2Cu8); d4EmitU30(b6, sXmlHello)
+  b6.push(0x4Fu8); d4EmitU30(b6, mnSend); d4EmitU30(b6, 1u32)
+  b6.push(0x47u8)
+  d4EmitU30(abc, 6u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 4u32)
+  d4EmitU30(abc, b6.len.truncU32()); for (i in 0u64 until b6.len) { abc.push(b6[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 7: onXmlData(e) -> trace("XML:DATA:" + e.data)
+  var b7 = Buf<U8>()
+  b7.push(0xD0u8); b7.push(0x30u8)
+  b7.push(0x5Du8); d4EmitU30(b7, mnTrace)
+  b7.push(0x2Cu8); d4EmitU30(b7, sXmlDataPfx)
+  b7.push(0xD1u8); b7.push(0x66u8); d4EmitU30(b7, mnData); b7.push(0xA0u8)
+  b7.push(0x4Fu8); d4EmitU30(b7, mnTrace); d4EmitU30(b7, 1u32)
+  b7.push(0x47u8)
+  d4EmitU30(abc, 7u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 4u32)
+  d4EmitU30(abc, b7.len.truncU32()); for (i in 0u64 until b7.len) { abc.push(b7[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 8: CustomSock.cinit
+  d4EmitU30(abc, 8u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  // Body 9: CustomSock.iinit -> super()
+  d4EmitU30(abc, 9u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 6u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0xD0u8); abc.push(0x49u8); abc.push(0u8); abc.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  var tags = Bytes.withCapacity(2048u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  var bg = Bytes.withCapacity(3u64); bg.push(14u8); bg.push(20u8); bg.push(34u8)
+  writeSwfTag(tags, 9u16, bg)
+  var abcTag = Bytes.withCapacity(32u64 + abc.len)
+  binPushU32(abcTag, 1u32); abcTag.append("SocketE2eDoc".utf8); abcTag.push(0u8); abcTag.append(abc)
+  writeSwfTag(tags, 82u16, abcTag)
+  var symTag = Bytes.withCapacity(32u64)
+  binPushU16(symTag, 1u16); binPushU16(symTag, 0u16); symTag.append("SocketE2eDoc".utf8); symTag.push(0u8)
+  writeSwfTag(tags, 76u16, symTag)
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 480i32, 300i32, 30u16, 1u16, tags)
+}
+
+fun testTcpBridgeAndXmlSocketCode(): U32 {
+  var vm = avm2VmNew()
+  val sockCls = avm2FindClassByNativeId(vm, NCLS_SOCKET).truncU32()
+  val sockClsVal = valObj(vm.classes[sockCls.toU64()].classObjId)
+  val sockVal = avm2Construct(vm, Bytes(), sockClsVal, Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (valTag(sockVal) != VAL_TAG_OBJ) { return 1u32 }
+  val sockObj = valPayloadU32(sockVal)
+
+  // 1. Default Socket metadata + endian/objectEncoding/timeout forwarding
+  val defTo = avm2GetNativeProp(vm, Bytes(), sockVal, "timeout")
+  if (!defTo.found || vmToUint32(vm.heap, defTo.value) != 20000u32) { return 2u32 }
+  val _st = avm2SetNativeProp(vm, sockVal, "timeout", avm2ValUint(5000u32))
+  val chkTo = avm2GetNativeProp(vm, Bytes(), sockVal, "timeout")
+  if (!chkTo.found || vmToUint32(vm.heap, chkTo.value) != 5000u32) { return 3u32 }
+
+  val leStr = avm2InternVal(vm, "littleEndian")
+  val _sle = avm2SetNativeProp(vm, sockVal, "endian", leStr)
+  val gEnd = avm2GetNativeProp(vm, Bytes(), sockVal, "endian")
+  if (!gEnd.found || vmToString(vm.heap, gEnd.value, VM_MODE_AS3) != "littleEndian") { return 4u32 }
+
+  val _soe0 = avm2SetNativeProp(vm, sockVal, "objectEncoding", avm2ValUint(0u32))
+  val gOe0 = avm2GetNativeProp(vm, Bytes(), sockVal, "objectEncoding")
+  if (!gOe0.found || vmToUint32(vm.heap, gOe0.value) != 0u32) { return 5u32 }
+  val _soe3 = avm2SetNativeProp(vm, sockVal, "objectEncoding", avm2ValUint(3u32))
+  val gOe3 = avm2GetNativeProp(vm, Bytes(), sockVal, "objectEncoding")
+  if (!gOe3.found || vmToUint32(vm.heap, gOe3.value) != 3u32) { return 6u32 }
+
+  // connect("127.0.0.1", 9339) sets remoteAddress/remotePort and emits IO_REQ_SOCK_CONNECT
+  var cArgs = Buf<U64>()
+  cArgs.push(avm2InternVal(vm, "127.0.0.1")); cArgs.push(valInt32(9339i32))
+  val _cRes = avm2CallNativeMethod(vm, Bytes(), sockVal, "connect", cArgs, AVM2_MAX_CALL_DEPTH)
+  val rAddr = avm2GetNativeProp(vm, Bytes(), sockVal, "remoteAddress")
+  val rPort = avm2GetNativeProp(vm, Bytes(), sockVal, "remotePort")
+  if (!rAddr.found || vmToString(vm.heap, rAddr.value, VM_MODE_AS3) != "127.0.0.1") { return 7u32 }
+  if (!rPort.found || vmToInt32(vm.heap, rPort.value) != 9339i32) { return 8u32 }
+  val _d0 = avm2DrainIoReqs(vm)
+
+  // Verify littleEndian writeInt + flush produces LE bytes [0x04, 0x03, 0x02, 0x01]
+  var wiArgs = Buf<U64>(); wiArgs.push(valInt32(0x01020304i32))
+  val _wi = avm2CallNativeMethod(vm, Bytes(), sockVal, "writeInt", wiArgs, AVM2_MAX_CALL_DEPTH)
+  val _fl1 = avm2CallNativeMethod(vm, Bytes(), sockVal, "flush", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  val reqsLe = avm2DrainIoReqs(vm)
+  if (reqsLe.len != 1u64 || reqsLe[0u64].kind != IO_REQ_SOCK_SEND || reqsLe[0u64].payload.len != 4u64) { return 9u32 }
+  if (reqsLe[0u64].payload[0u64] != 0x04u8 || reqsLe[0u64].payload[3u64] != 0x01u8) { return 10u32 }
+
+  // Switch back to bigEndian -> writeInt produces BE bytes [0x01, 0x02, 0x03, 0x04]
+  val beStr = avm2InternVal(vm, "bigEndian")
+  val _sbe = avm2SetNativeProp(vm, sockVal, "endian", beStr)
+  val _wi2 = avm2CallNativeMethod(vm, Bytes(), sockVal, "writeInt", wiArgs, AVM2_MAX_CALL_DEPTH)
+  val _fl2 = avm2CallNativeMethod(vm, Bytes(), sockVal, "flush", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  val reqsBe = avm2DrainIoReqs(vm)
+  if (reqsBe.len != 1u64 || reqsBe[0u64].payload[0u64] != 0x01u8 || reqsBe[0u64].payload[3u64] != 0x04u8) { return 11u32 }
+
+  // Verify writeMultiByte + readMultiByte forwarding
+  var wmbArgs = Buf<U64>()
+  wmbArgs.push(avm2InternVal(vm, "SFS_MB")); wmbArgs.push(avm2InternVal(vm, "utf-8"))
+  val _wmb = avm2CallNativeMethod(vm, Bytes(), sockVal, "writeMultiByte", wmbArgs, AVM2_MAX_CALL_DEPTH)
+  val _fl3 = avm2CallNativeMethod(vm, Bytes(), sockVal, "flush", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  val reqsMb = avm2DrainIoReqs(vm)
+  if (reqsMb.len != 1u64 || fromUtf8Lossy(reqsMb[0u64].payload) != "SFS_MB") { return 12u32 }
+
+  var mbResp = Buf<HostIoResp>()
+  var mbPay = Bytes(); mbPay.append("WORLD!".utf8)
+  mbResp.push(hostIoRespSockEvent(1u32, 0u8, sockObj, IO_SOCK_EV_DATA, mbPay))
+  avm2DeliverIoResps(vm, Bytes(), mbResp)
+  var rmbArgs = Buf<U64>(); rmbArgs.push(avm2ValUint(6u32)); rmbArgs.push(avm2InternVal(vm, "utf-8"))
+  val rmbRes = avm2CallNativeMethod(vm, Bytes(), sockVal, "readMultiByte", rmbArgs, AVM2_MAX_CALL_DEPTH)
+  if (!rmbRes.found || vmToString(vm.heap, rmbRes.value, VM_MODE_AS3) != "WORLD!") { return 13u32 }
+
+  // 2. Partial-consume compaction + 10,000-cycle SOCKET_DATA read/consume compaction test!
+  var p1 = Bytes(); p1.append("<msg t='sys'>".utf8)
+  var p2 = Bytes(); p2.append("<body/></msg>".utf8); p2.push(0u8)
+  var rPart1 = Buf<HostIoResp>(); rPart1.push(hostIoRespSockEvent(2u32, 0u8, sockObj, IO_SOCK_EV_DATA, p1))
+  avm2DeliverIoResps(vm, Bytes(), rPart1)
+  var r5Args = Buf<U64>(); r5Args.push(avm2ValUint(5u32))
+  val head5 = avm2CallNativeMethod(vm, Bytes(), sockVal, "readUTFBytes", r5Args, AVM2_MAX_CALL_DEPTH)
+  if (!head5.found || vmToString(vm.heap, head5.value, VM_MODE_AS3) != "<msg ") { return 14u32 }
+  var rPart2 = Buf<HostIoResp>(); rPart2.push(hostIoRespSockEvent(3u32, 0u8, sockObj, IO_SOCK_EV_DATA, p2))
+  avm2DeliverIoResps(vm, Bytes(), rPart2)
+  val inBaObj = valPayloadU32(vmGetPropByName(vm.heap, sockObj, "__sockInBa", false))
+  val inBaId = vmObjNativeHandle(vm.heap, inBaObj)
+  // 8 unread bytes + 14 new bytes = 22 bytes total (5 consumed prefix bytes were compacted!)
+  if (vmBaLength(vm.heap, inBaId) != 22u32 || vmBaPosition(vm.heap, inBaId) != 0u32) { return 15u32 }
+  var r22Args = Buf<U64>(); r22Args.push(avm2ValUint(21u32))
+  val tail21 = avm2CallNativeMethod(vm, Bytes(), sockVal, "readUTFBytes", r22Args, AVM2_MAX_CALL_DEPTH)
+  val nulB = avm2CallNativeMethod(vm, Bytes(), sockVal, "readByte", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (!tail21.found || vmToString(vm.heap, tail21.value, VM_MODE_AS3) != "t='sys'><body/></msg>") { return 16u32 }
+  if (!nulB.found || vmToInt32(vm.heap, nulB.value) != 0i32) { return 17u32 }
+
+  // 10,000 consecutive 32-byte SOCKET_DATA read/consume cycles -> buffer MUST stay <= 32 bytes!
+  var chunk32 = Bytes.withCapacity(32u64)
+  chunk32.append("0123456789ABCDEF0123456789ABCDEF".utf8)
+  var r32Args = Buf<U64>(); r32Args.push(avm2ValUint(32u32))
+  for (cyc in 0u32 until 10000u32) {
+    vmBaCompactAndAppend(vm.heap, inBaId, chunk32)
+    val _rd = avm2CallNativeMethod(vm, Bytes(), sockVal, "readUTFBytes", r32Args, AVM2_MAX_CALL_DEPTH)
+  }
+  if (vmBaLength(vm.heap, inBaId) != 32u32 || vmBaBytesAvailable(vm.heap, inBaId) != 0u32) { return 18u32 }
+
+  // 3. close() and IO_SOCK_EV_ERROR / IO_SOCK_EV_CLOSE clear __sockOutBa & connected=false
+  val outBaObj = valPayloadU32(vmGetPropByName(vm.heap, sockObj, "__sockOutBa", false))
+  val outBaId = vmObjNativeHandle(vm.heap, outBaObj)
+  vmSetPropStr(vm.heap, sockObj, "connected", valBool(true), false)
+  val _wi3 = avm2CallNativeMethod(vm, Bytes(), sockVal, "writeInt", wiArgs, AVM2_MAX_CALL_DEPTH)
+  if (vmBaLength(vm.heap, outBaId) != 4u32) { return 19u32 }
+  val _cl = avm2CallNativeMethod(vm, Bytes(), sockVal, "close", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (vmBaLength(vm.heap, outBaId) != 0u32 || vmToBool(vm.heap, vmGetPropByName(vm.heap, sockObj, "connected", false))) { return 20u32 }
+
+  vmSetPropStr(vm.heap, sockObj, "connected", valBool(true), false)
+  val _wi4 = avm2CallNativeMethod(vm, Bytes(), sockVal, "writeInt", wiArgs, AVM2_MAX_CALL_DEPTH)
+  var errResp = Buf<HostIoResp>(); errResp.push(hostIoRespSockEvent(4u32, 0u8, sockObj, IO_SOCK_EV_ERROR, Bytes()))
+  avm2DeliverIoResps(vm, Bytes(), errResp)
+  if (vmBaLength(vm.heap, outBaId) != 0u32 || vmToBool(vm.heap, vmGetPropByName(vm.heap, sockObj, "connected", false))) { return 21u32 }
+
+  // 4. SecureSocket inherits NCLS_SOCKET -> bytesAvailable, endian, readInt work!
+  val secCls = avm2FindClassByNativeId(vm, NCLS_SECURE_SOCKET).truncU32()
+  val secVal = avm2Construct(vm, Bytes(), valObj(vm.classes[secCls.toU64()].classObjId), Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (valTag(secVal) != VAL_TAG_OBJ) { return 25u32 }
+  val secObj = valPayloadU32(secVal)
+  val _ssLe = avm2SetNativeProp(vm, secVal, "endian", leStr)
+  var secPay = Bytes(); secPay.push(0x78u8); secPay.push(0x56u8); secPay.push(0x34u8); secPay.push(0x12u8)
+  var secResp = Buf<HostIoResp>(); secResp.push(hostIoRespSockEvent(5u32, 0u8, secObj, IO_SOCK_EV_DATA, secPay))
+  avm2DeliverIoResps(vm, Bytes(), secResp)
+  val secAv = avm2GetNativeProp(vm, Bytes(), secVal, "bytesAvailable")
+  if (!secAv.found || vmToUint32(vm.heap, secAv.value) != 4u32) { return 26u32 }
+  val secInt = avm2CallNativeMethod(vm, Bytes(), secVal, "readInt", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (!secInt.found || vmToInt32(vm.heap, secInt.value) != 0x12345678i32) { return 27u32 }
+  val secAv2 = avm2GetNativeProp(vm, Bytes(), secVal, "bytesAvailable")
+  if (!secAv2.found || vmToUint32(vm.heap, secAv2.value) != 0u32) { return 28u32 }
+
+  // 5. Full SocketE2eSwf in-process CFIO v1 handshake + framed protocol + XMLSocket + CustomSock subclass!
+  val sfsSwf = buildSocketE2eSwf("127.0.0.1", 9339u16)
+  var box = cfSessionAllocBuf(sfsSwf)
+  val vOk = cfSessionMetaOpBuf(box, 0u32)
+  if (vOk.len != 1u64 || vOk[0u64] != 1u8) { return 30u32 }
+
+  // Frame 0: SocketE2eDoc connects Socket + XMLSocket -> emits 2 IO_REQ_SOCK_CONNECT requests!
+  val f0 = cfSessionStepBuf(box, 16.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (f0.len < 28u64 || u32LeAt(f0, 0u64) != CFFR_MAGIC) { return 31u32 }
+  val io0Off = 28u64 + u32LeAt(f0, 4u64).toU64() + u32LeAt(f0, 8u64).toU64() + u32LeAt(f0, 12u64).toU64() + u32LeAt(f0, 16u64).toU64() + u32LeAt(f0, 20u64).toU64()
+  val io0Len = u32LeAt(f0, 24u64).toU64()
+  var io0B = Bytes.withCapacity(io0Len); io0B.append(f0.sub(io0Off, io0Len))
+  val ioReqs0 = cfioDecodeReqs(io0B)
+  if (ioReqs0.len != 2u64) { return 32u32 }
+  val rawSockOid = ioReqs0[0u64].ownerObjId
+  val xmlSockOid = ioReqs0[1u64].ownerObjId
+  if (ioReqs0[0u64].kind != IO_REQ_SOCK_CONNECT || ioReqs0[0u64].flags != 0u8 || ioReqs0[0u64].port != 9339u16) { return 33u32 }
+  if (ioReqs0[1u64].kind != IO_REQ_SOCK_CONNECT || ioReqs0[1u64].flags != 1u8 || ioReqs0[1u64].port != 9339u16) { return 34u32 }
+
+  // Verify CustomSock subclass in a loaded VM inherits Socket.bytesAvailable & endian!
+  var vmSub = avm2VmNew()
+  val ldrSub = avm2AllocInstanceRaw(vmSub, avm2FindClassByNativeId(vmSub, NCLS_LOADER).truncU32())
+  val _lAddSub = avm2DisplayAddChildAt(vmSub, vmSub.stageObj, ldrSub, 0i32)
+  if (!avm2LoadChildSwfBytes(vmSub, Bytes(), ldrSub, "sfs_sub.swf", sfsSwf, AVM2_MAX_CALL_DEPTH)) { return 35u32 }
+  val csClsIdx = avm2FindClass(vmSub, "CustomSock")
+  if (csClsIdx < 0i32) { return 36u32 }
+  val csVal = avm2Construct(vmSub, Bytes(), valObj(vmSub.classes[csClsIdx.truncU32().toU64()].classObjId), Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (valTag(csVal) != VAL_TAG_OBJ) { return 37u32 }
+  var csPay = Bytes(); csPay.append("AB".utf8)
+  var csR = Buf<HostIoResp>(); csR.push(hostIoRespSockEvent(99u32, 0u8, valPayloadU32(csVal), IO_SOCK_EV_DATA, csPay))
+  avm2DeliverIoResps(vmSub, Bytes(), csR)
+  val csAv = avm2GetNativeProp(vmSub, Bytes(), csVal, "bytesAvailable")
+  if (!csAv.found || vmToUint32(vmSub.heap, csAv.value) != 2u32) { return 44u32 }
+
+  // Frame 1: Deliver CONNECT to both sockets -> SWF sends verChk\0 and XML_HELLO\0
+  var resp1 = Buf<HostIoResp>()
+  resp1.push(hostIoRespSockEvent(ioReqs0[0u64].reqId, 0u8, rawSockOid, IO_SOCK_EV_CONNECT, Bytes()))
+  resp1.push(hostIoRespSockEvent(ioReqs0[1u64].reqId, 1u8, xmlSockOid, IO_SOCK_EV_CONNECT, Bytes()))
+  val f1 = cfSessionStepBuf(box, 16.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, cfioEncodeResps(resp1), 0u8)
+  val tr1Off = 28u64 + u32LeAt(f1, 4u64).toU64() + u32LeAt(f1, 8u64).toU64() + u32LeAt(f1, 12u64).toU64()
+  val tr1Len = u32LeAt(f1, 16u64).toU64()
+  var tr1B = Bytes.withCapacity(tr1Len); tr1B.append(f1.sub(tr1Off, tr1Len))
+  val tr1 = fromUtf8Lossy(tr1B)
+  if (strIndexOf(tr1, "SFS:CONNECTED:127.0.0.1:9339", 0i32) < 0i32 || strIndexOf(tr1, "XML:CONNECTED", 0i32) < 0i32) { return 38u32 }
+  val io1Off = tr1Off + tr1Len + u32LeAt(f1, 20u64).toU64()
+  val io1Len = u32LeAt(f1, 24u64).toU64()
+  var io1B = Bytes.withCapacity(io1Len); io1B.append(f1.sub(io1Off, io1Len))
+  val ioReqs1 = cfioDecodeReqs(io1B)
+  if (ioReqs1.len != 2u64 || strIndexOf(fromUtf8Lossy(ioReqs1[0u64].payload), "verChk", 0i32) < 0i32) { return 39u32 }
+
+  // Frame 2: Deliver split apiOK response in 2 chunks + XMLSocket data -> SWF traces SFS:API_OK & sends %xt%ping%
+  var apiA = Bytes(); apiA.append("<msg t='sys'><body act".utf8)
+  var apiB = Bytes(); apiB.append("ion='apiOK' r='0'></body></msg>".utf8); apiB.push(0u8)
+  var xmlM = Bytes(); xmlM.append("alpha".utf8)
+  var resp2 = Buf<HostIoResp>()
+  resp2.push(hostIoRespSockEvent(10u32, 0u8, rawSockOid, IO_SOCK_EV_DATA, apiA))
+  resp2.push(hostIoRespSockEvent(11u32, 0u8, rawSockOid, IO_SOCK_EV_DATA, apiB))
+  resp2.push(hostIoRespSockEvent(12u32, 1u8, xmlSockOid, IO_SOCK_EV_DATA, xmlM))
+  val f2 = cfSessionStepBuf(box, 16.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, cfioEncodeResps(resp2), 0u8)
+  val tr2Off = 28u64 + u32LeAt(f2, 4u64).toU64() + u32LeAt(f2, 8u64).toU64() + u32LeAt(f2, 12u64).toU64()
+  val tr2Len = u32LeAt(f2, 16u64).toU64()
+  var tr2B = Bytes.withCapacity(tr2Len); tr2B.append(f2.sub(tr2Off, tr2Len))
+  val tr2 = fromUtf8Lossy(tr2B)
+  if (strIndexOf(tr2, "SFS:API_OK", 0i32) < 0i32 || strIndexOf(tr2, "XML:DATA:alpha", 0i32) < 0i32) { return 40u32 }
+  val io2Off = tr2Off + tr2Len + u32LeAt(f2, 20u64).toU64()
+  val io2Len = u32LeAt(f2, 24u64).toU64()
+  var io2B = Bytes.withCapacity(io2Len); io2B.append(f2.sub(io2Off, io2Len))
+  val ioReqs2 = cfioDecodeReqs(io2B)
+  if (ioReqs2.len != 1u64 || strIndexOf(fromUtf8Lossy(ioReqs2[0u64].payload), "%xt%sfsTest%ping%1%hello%", 0i32) < 0i32) { return 41u32 }
+
+  // Frame 3: Deliver %xt%pong% -> SWF traces SFS:PONG_OK & closes socket!
+  var pongPay = Bytes(); pongPay.append("%xt%sfsTest%pong%1%ok%".utf8); pongPay.push(0u8)
+  var resp3 = Buf<HostIoResp>()
+  resp3.push(hostIoRespSockEvent(13u32, 0u8, rawSockOid, IO_SOCK_EV_DATA, pongPay))
+  val f3 = cfSessionStepBuf(box, 16.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, cfioEncodeResps(resp3), 0u8)
+  val tr3Off = 28u64 + u32LeAt(f3, 4u64).toU64() + u32LeAt(f3, 8u64).toU64() + u32LeAt(f3, 12u64).toU64()
+  val tr3Len = u32LeAt(f3, 16u64).toU64()
+  var tr3B = Bytes.withCapacity(tr3Len); tr3B.append(f3.sub(tr3Off, tr3Len))
+  val tr3 = fromUtf8Lossy(tr3B)
+  if (strIndexOf(tr3, "SFS:PONG_OK", 0i32) < 0i32) { return 42u32 }
+  val io3Off = tr3Off + tr3Len + u32LeAt(f3, 20u64).toU64()
+  val io3Len = u32LeAt(f3, 24u64).toU64()
+  var io3B = Bytes.withCapacity(io3Len); io3B.append(f3.sub(io3Off, io3Len))
+  val ioReqs3 = cfioDecodeReqs(io3B)
+  if (ioReqs3.len != 1u64 || ioReqs3[0u64].kind != IO_REQ_SOCK_CLOSE) { return 43u32 }
+
+  0u32
+}
+
+fun testTcpBridgeAndXmlSocket(): Bool =
+  testTcpBridgeAndXmlSocketCode() == 0u32
+
+// Regression test for sealed Loader subclasses, sparse Arrays, E4X String forwarding, and FRAME_CONSTRUCTED:
+//   1. `Loader.uncaughtErrorEvents` / `LoaderInfo.uncaughtErrorEvents` on sealed `Loader` subclass inside `try`
+//      + named property/class diagnostics in `#1069` / `#1056` ReferenceErrors
+//   2. Sparse `Array` enumeration skipping `undefined` holes,
+//      sparse `in` operator, and huge index `>= VM_MAX_ARRAY_LEN` fallback
+//   3. ECMA-357 simple-content `XML` / `XMLList` String method forwarding (`indexOf`, `split`, `toLowerCase`)
+//      and complex-content non-forwarding
+//   4. `ApplicationDomain.hasDefinition` checking SymbolClass + lazily-parsed ABCs
+fun testMultiSwfTimelineAndDictCode(): U32 {
+  var vm = avm2VmNew()
+
+  // --- 1. Sealed `Loader` subclass `.uncaughtErrorEvents` inside `try` + `#1069`/`#1056` messages ---
+  var strs = Buf<String>()
+  val sEmpty = d4AddStr(strs, "")
+  val sFlashDisp = d4AddStr(strs, "flash.display")
+  val sLoader = d4AddStr(strs, "Loader")
+  val sAirLoader = d4AddStr(strs, "SealedAirLoader")
+  val nsRoot = 1u32
+  val nsFlashDisp = 2u32
+  var mnBuf = Buf<U8>(); var mnCnt = 0u32
+  val mnLoader = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsFlashDisp, sLoader)
+  val mnAirLoader = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAirLoader)
+
+  var abcBytes = Bytes.withCapacity(256u64)
+  binPushU16(abcBytes, 16u16); binPushU16(abcBytes, 46u16)
+  d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 0u32)
+  d4EmitU30(abcBytes, strs.len.truncU32() + 1u32)
+  for (si in 0u64 until strs.len) {
+    val sb = strs[si].share().utf8
+    d4EmitU30(abcBytes, sb.len.truncU32())
+    abcBytes.append(sb)
+  }
+  d4EmitU30(abcBytes, 3u32)
+  abcBytes.push(0x16u8); d4EmitU30(abcBytes, sEmpty)
+  abcBytes.push(0x16u8); d4EmitU30(abcBytes, sFlashDisp)
+  d4EmitU30(abcBytes, 0u32)
+  d4EmitU30(abcBytes, mnCnt + 1u32); for (i in 0u64 until mnBuf.len) { abcBytes.push(mnBuf[i]) }
+  // 3 methods: 0=sinit, 1=cinit, 2=iinit
+  d4EmitU30(abcBytes, 3u32)
+  for (mi in 0u32 until 3u32) {
+    d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 0u32); abcBytes.push(0u8)
+  }
+  d4EmitU30(abcBytes, 0u32) // metadata
+  d4EmitU30(abcBytes, 1u32) // 1 instance (SEALED = 0x01!)
+  d4EmitU30(abcBytes, mnAirLoader); d4EmitU30(abcBytes, mnLoader); abcBytes.push(ABC_CLASS_SEALED)
+  d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 2u32); d4EmitU30(abcBytes, 0u32)
+  d4EmitU30(abcBytes, 1u32); d4EmitU30(abcBytes, 0u32) // class
+  d4EmitU30(abcBytes, 1u32) // script
+  d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 1u32)
+  d4EmitU30(abcBytes, mnAirLoader); abcBytes.push(ABC_TRAIT_CLASS); d4EmitU30(abcBytes, 1u32); d4EmitU30(abcBytes, 0u32)
+  // 3 bodies
+  d4EmitU30(abcBytes, 3u32)
+  var bs0 = Buf<U8>()
+  bs0.push(0xD0u8); bs0.push(0x30u8)
+  bs0.push(0x65u8); bs0.push(0u8); bs0.push(0x60u8); d4EmitU30(bs0, mnLoader); bs0.push(0x30u8)
+  bs0.push(0x60u8); d4EmitU30(bs0, mnLoader); bs0.push(0x58u8); d4EmitU30(bs0, 0u32); bs0.push(0x1Du8)
+  bs0.push(0x68u8); d4EmitU30(bs0, mnAirLoader); bs0.push(0x47u8)
+  d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 4u32); d4EmitU30(abcBytes, 1u32); d4EmitU30(abcBytes, 1u32); d4EmitU30(abcBytes, 3u32)
+  d4EmitU30(abcBytes, bs0.len.truncU32()); for (i in 0u64 until bs0.len) { abcBytes.push(bs0[i]) }
+  d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 0u32)
+  d4EmitU30(abcBytes, 1u32); d4EmitU30(abcBytes, 2u32); d4EmitU30(abcBytes, 1u32); d4EmitU30(abcBytes, 2u32); d4EmitU30(abcBytes, 3u32)
+  d4EmitU30(abcBytes, 3u32); abcBytes.push(0xD0u8); abcBytes.push(0x30u8); abcBytes.push(0x47u8)
+  d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 0u32)
+  d4EmitU30(abcBytes, 2u32); d4EmitU30(abcBytes, 2u32); d4EmitU30(abcBytes, 1u32); d4EmitU30(abcBytes, 2u32); d4EmitU30(abcBytes, 3u32)
+  d4EmitU30(abcBytes, 6u32); abcBytes.push(0xD0u8); abcBytes.push(0x30u8); abcBytes.push(0xD0u8); abcBytes.push(0x49u8); abcBytes.push(0u8); abcBytes.push(0x47u8)
+  d4EmitU30(abcBytes, 0u32); d4EmitU30(abcBytes, 0u32)
+
+  val pRes = abcParseSpan(abcBytes, SwfAvm2Span(0u32, "SealedAirLoader", 0u64, abcBytes.len))
+  val abc = when (pRes) { is Ok -> pRes.value.share(); is Err -> { return 1u32 } }
+  val ai = avm2LoadAbc(vm, abc, -1i32).truncU32()
+  avm2RunScript(vm, abcBytes, ai, 0u32, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException) { return 2u32 }
+  val airClsIdx = avm2FindClass(vm, "SealedAirLoader")
+  if (airClsIdx < 0i32 || !avm2IsSealedAbcInstance(vm, airClsIdx)) { return 3u32 }
+  val airObjV = avm2Construct(vm, abcBytes, valObj(vm.classes[airClsIdx.truncU32().toU64()].classObjId), Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (valTag(airObjV) != VAL_TAG_OBJ) { return 4u32 }
+
+  // Enter simulated `try` block (`budgetBuf[3] = 1`)
+  vm.budgetBuf[3u64] = 1u64
+  val rmnUnc = Avm2ResolvedMn("", "uncaughtErrorEvents", false, valUndefined(), 0u32, false)
+  val uncV = avm2GetProp(vm, abcBytes, airObjV, ai, rmnUnc, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException || valTag(uncV) != VAL_TAG_OBJ) { return 5u32 }
+  val rmnCli = Avm2ResolvedMn("", "contentLoaderInfo", false, valUndefined(), 0u32, false)
+  val cliV = avm2GetProp(vm, abcBytes, airObjV, ai, rmnCli, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException || valTag(cliV) != VAL_TAG_OBJ) { return 6u32 }
+  val cliUncV = avm2GetProp(vm, abcBytes, cliV, ai, rmnUnc, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException || cliUncV != uncV) { return 7u32 }
+
+  // Verify genuine missing property throws `#1069` naming property + class
+  val rmnBad = Avm2ResolvedMn("", "noSuchProp", false, valUndefined(), 0u32, false)
+  val _badG = avm2GetProp(vm, abcBytes, airObjV, ai, rmnBad, AVM2_MAX_CALL_DEPTH)
+  if (!vm.hasException) { return 8u32 }
+  val errGStr = avm2ValToStrAvm2(vm, vm.lastException)
+  if (strIndexOf(errGStr, "Error #1069", 0i32) < 0i32 || strIndexOf(errGStr, "noSuchProp", 0i32) < 0i32 ||
+      strIndexOf(errGStr, "SealedAirLoader", 0i32) < 0i32) { return 9u32 }
+  vm = vm.copy(heap = vm.heap.share(), hasException = false)
+
+  // Verify genuine write to missing property throws `#1056` naming property + class
+  avm2SetProp(vm, abcBytes, airObjV, ai, rmnBad, valInt32(1i32), false, AVM2_MAX_CALL_DEPTH)
+  if (!vm.hasException) { return 10u32 }
+  val errSStr = avm2ValToStrAvm2(vm, vm.lastException)
+  if (strIndexOf(errSStr, "Error #1056", 0i32) < 0i32 || strIndexOf(errSStr, "noSuchProp", 0i32) < 0i32 ||
+      strIndexOf(errSStr, "SealedAirLoader", 0i32) < 0i32) { return 11u32 }
+  vm = vm.copy(heap = vm.heap.share(), hasException = false)
+  vm.budgetBuf[3u64] = 0u64
+
+  // --- 2. Sparse Array enumeration skipping holes + `in` + huge index >= VM_MAX_ARRAY_LEN ---
+  val arrCls = avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32()
+  val arrObj = avm2AllocInstanceRaw(vm, arrCls)
+  val arrV = valObj(arrObj)
+  val rmn13514 = Avm2ResolvedMn("", "13514", true, valInt32(13514i32), 0u32, false)
+  val rmn20000 = Avm2ResolvedMn("", "20000", true, valInt32(20000i32), 0u32, false)
+  val rmnHuge = Avm2ResolvedMn("", "2000000", true, valInt32(2000000i32), 0u32, false)
+  val vBat = avm2InternVal(vm, "zone_alpha")
+  val vYul = avm2InternVal(vm, "zone_beta")
+  val vHuge = avm2InternVal(vm, "hugeItem")
+  val kHugeStr = avm2InternVal(vm, "2000000")
+  avm2SetProp(vm, Bytes(), arrV, 0u32, rmn13514, vBat, false, AVM2_MAX_CALL_DEPTH)
+  avm2SetProp(vm, Bytes(), arrV, 0u32, rmn20000, vYul, false, AVM2_MAX_CALL_DEPTH)
+  avm2SetProp(vm, Bytes(), arrV, 0u32, rmnHuge, vHuge, false, AVM2_MAX_CALL_DEPTH)
+  if (avm2ObjectHasProperty(vm, arrV, valInt32(0i32))) { return 20u32 }
+  if (!avm2ObjectHasProperty(vm, arrV, valInt32(13514i32))) { return 21u32 }
+  if (!avm2ObjectHasProperty(vm, arrV, kHugeStr)) { return 22u32 }
+  val hugeRead = avm2GetProp(vm, Bytes(), arrV, 0u32, rmnHuge, AVM2_MAX_CALL_DEPTH)
+  if (!avm2StrEqLit(avm2ValToStrAvm2(vm, hugeRead), b"hugeItem")) { return 23u32 }
+  var enumCount = 0u32
+  var sawZoneA = false
+  var sawZoneB = false
+  var sawHuge = false
+  var curE = 0i32
+  var guard = 16u32
+  while (guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    curE = avm2NextEnumIdx(vm.heap, arrV, curE)
+    if (curE <= 0i32) { break }
+    enumCount = enumCount + 1u32
+    val ev = avm2EnumValueAt(vm, arrV, curE)
+    if (valTag(ev) == VAL_TAG_UNDEF) { return 24u32 }
+    val es = avm2ValToStrAvm2(vm, ev)
+    if (avm2StrEqLit(es, b"zone_alpha")) { sawZoneA = true }
+    if (avm2StrEqLit(es, b"zone_beta")) { sawZoneB = true }
+    if (avm2StrEqLit(es, b"hugeItem")) { sawHuge = true }
+  }
+  if (enumCount != 3u32 || !sawZoneA || !sawZoneB || !sawHuge) { return 25u32 }
+
+  // --- 3. ECMA-357 XML / XMLList simple-content String method forwarding ---
+  val xmlCls = avm2FindClassByNativeId(vm, NCLS_XML).truncU32()
+  var xArgs = Buf<U64>()
+  xArgs.push(avm2InternVal(vm, "<root><constant name=\"NUMBER_1\"/><constant name=\"SPACE\"/></root>"))
+  val rootXml = avm2Construct(vm, Bytes(), valObj(vm.classes[xmlCls.toU64()].classObjId), xArgs, AVM2_MAX_CALL_DEPTH)
+  val rmnConst = Avm2ResolvedMn("", "constant", false, valUndefined(), 0u32, false)
+  val rmnAttrName = Avm2ResolvedMn("", "name", false, valUndefined(), 0u32, true)
+  val constList = avm2GetProp(vm, Bytes(), rootXml, 0u32, rmnConst, AVM2_MAX_CALL_DEPTH)
+  val nameList = avm2GetProp(vm, Bytes(), constList, 0u32, rmnAttrName, AVM2_MAX_CALL_DEPTH)
+  val rmnIdx0 = Avm2ResolvedMn("", "0", true, valInt32(0i32), 0u32, false)
+  val name0 = avm2GetProp(vm, Bytes(), nameList, 0u32, rmnIdx0, AVM2_MAX_CALL_DEPTH)
+  var idxArgs = Buf<U64>(); idxArgs.push(avm2InternVal(vm, "NUMBER_"))
+  val idxRes = avm2CallNativeMethod(vm, Bytes(), name0, "indexOf", idxArgs, AVM2_MAX_CALL_DEPTH)
+  if (!idxRes.found || vmToInt32(vm.heap, idxRes.value) != 0i32) { return 30u32 }
+  var spArgs = Buf<U64>(); spArgs.push(avm2InternVal(vm, "_"))
+  val spRes = avm2CallNativeMethod(vm, Bytes(), name0, "split", spArgs, AVM2_MAX_CALL_DEPTH)
+  if (!spRes.found || valTag(spRes.value) != VAL_TAG_OBJ) { return 31u32 }
+  val sp1 = vmGetElem(vm.heap, valPayloadU32(spRes.value), 1u32)
+  if (!avm2StrEqLit(avm2ValToStrAvm2(vm, sp1), b"1")) { return 32u32 }
+  val lowRes = avm2CallNativeMethod(vm, Bytes(), name0, "toLowerCase", Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (!lowRes.found || !avm2StrEqLit(avm2ValToStrAvm2(vm, lowRes.value), b"number_1")) { return 33u32 }
+  // Complex XML (`<root><constant.../></root>`) must NOT forward String.prototype.indexOf!
+  val cplxRes = avm2CallNativeMethod(vm, Bytes(), rootXml, "indexOf", idxArgs, AVM2_MAX_CALL_DEPTH)
+  if (cplxRes.found) { return 34u32 }
+
+  // --- 4. ApplicationDomain.hasDefinition finds SymbolClass-registered assets ---
+  vm.symbols.push(Avm2SymbolLink(0i32, 77u16, "ClickBig", 0u64, 0u64))
+  var hdArgs = Buf<U64>(); hdArgs.push(avm2InternVal(vm, "ClickBig"))
+  val hdRes = avm2CallNativeMethod(vm, Bytes(), valObj(vm.appDomainObj), "hasDefinition", hdArgs, AVM2_MAX_CALL_DEPTH)
+  if (!hdRes.found || !vmToBool(vm.heap, hdRes.value)) { return 40u32 }
+
+  // --- 5. Flash CS6/Animate `Event.FRAME_CONSTRUCTED` (`__setProp_handler`) & `Event.EXIT_FRAME` ---
+  // Verifies Flash IDE component property initialization ordering:
+  //   - `FcMapDoc` jumps to Frame 2, placing `__id5_` (`FcNpcClip`) & `__id6_` (`FcSetupClip`)
+  //   - `Event.FRAME_CONSTRUCTED` MUST fire AFTER placing children and BEFORE `FcNpcClip.frame1`
+  //     so `__id5_.npcLinkage` ("SampleClip_Full") is already populated when `FcNpcClip.frame1` runs,
+  //     and `__id6_.intScale` (1) is populated when `FcSetupClip.frame2` runs on the next tick!
+  val fcSwf = buildFrameConstructedTestSwf()
+  var fcBox = cfSessionAllocBuf(fcSwf)
+  val fcF0 = cfSessionStepBuf(fcBox, 34.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (fcF0.len < 28u64 || u32LeAt(fcF0, 0u64) != CFFR_MAGIC) { return 50u32 }
+  val fcTr0Off = 28u64 + u32LeAt(fcF0, 4u64).toU64() + u32LeAt(fcF0, 8u64).toU64() + u32LeAt(fcF0, 12u64).toU64()
+  val fcTr0Len = u32LeAt(fcF0, 16u64).toU64()
+  var fcTr0B = Bytes.withCapacity(fcTr0Len); fcTr0B.append(fcF0.sub(fcTr0Off, fcTr0Len))
+  val fcTr0 = fromUtf8Lossy(fcTr0B)
+  val fcF1 = cfSessionStepBuf(fcBox, 34.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (fcF1.len < 28u64 || u32LeAt(fcF1, 0u64) != CFFR_MAGIC) { return 51u32 }
+  val fcTr1Off = 28u64 + u32LeAt(fcF1, 4u64).toU64() + u32LeAt(fcF1, 8u64).toU64() + u32LeAt(fcF1, 12u64).toU64()
+  val fcTr1Len = u32LeAt(fcF1, 16u64).toU64()
+  var fcTr1B = Bytes.withCapacity(fcTr1Len); fcTr1B.append(fcF1.sub(fcTr1Off, fcTr1Len))
+  val fcTr1 = fromUtf8Lossy(fcTr1B)
+  var fcAllSb = stringBuilder()
+  fcAllSb.add(fcTr0); fcAllSb.add("\n"); fcAllSb.add(fcTr1)
+  val fcAll = fcAllSb.build()
+  if (strIndexOf(fcAll, "NPC:SampleClip_Full", 0i32) < 0i32) { return 52u32 }
+  if (strIndexOf(fcAll, "SCALE:1", 0i32) < 0i32) { return 53u32 }
+  if (strIndexOf(fcAll, "EXIT_OK", 0i32) < 0i32) { return 54u32 }
+
+  // --- 6. Loader raw PNG image decoding (`avm2LoadImageBytes`) ---
+  val srcBmp = vmAllocBitmapData(vm.heap, 4u32, 3u32, true, 0xFF336699u32)
+  val pngBytes = ph7EncodeRgbaPng(vm.heap, srcBmp, 0i32, 0i32, 4u32, 3u32)
+  val imgLdr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_LOADER).truncU32())
+  avm2InitNativeInstance(vm, Bytes(), imgLdr, avm2FindClassByNativeId(vm, NCLS_LOADER).truncU32(), NCLS_LOADER, Buf<U64>())
+  if (!avm2LoadChildSwfBytes(vm, Bytes(), imgLdr, "https://example.com/banner.png", pngBytes, AVM2_MAX_CALL_DEPTH)) { return 60u32 }
+  val imgContent = vmGetPropByName(vm.heap, imgLdr, "content", false)
+  if (valTag(imgContent) != VAL_TAG_OBJ) { return 61u32 }
+  val imgDi = avm2GetObjDisplayIdx(vm, valPayloadU32(imgContent))
+  if (imgDi < 0i32 || vm.displays[imgDi.truncU32().toU64()].bitmapDataId == NO_HANDLE) { return 62u32 }
+  val imgBid = vm.displays[imgDi.truncU32().toU64()].bitmapDataId
+  if (vmBmpWidth(vm.heap, imgBid) != 4u32 || vmBmpHeight(vm.heap, imgBid) != 3u32) { return 63u32 }
+  if (vmBmpGetPixel32(vm.heap, imgBid, 1i32, 1i32) != 0xFF336699u32) { return 64u32 }
+
+  0u32
+}
+
+private fun buildFrameConstructedTestSwf(): Bytes {
+  var strs = Buf<String>()
+  val sEmpty        = d4AddStr(strs, "")
+  val sFlashDisplay = d4AddStr(strs, "flash.display")
+  val sFlashEvents  = d4AddStr(strs, "flash.events")
+  val sMovieClip    = d4AddStr(strs, "MovieClip")
+  val sEvent        = d4AddStr(strs, "Event")
+  val sDoc          = d4AddStr(strs, "FcMapDoc")
+  val sSetup        = d4AddStr(strs, "FcSetupClip")
+  val sNpc          = d4AddStr(strs, "FcNpcClip")
+  val sAddFS        = d4AddStr(strs, "addFrameScript")
+  val sAddEL        = d4AddStr(strs, "addEventListener")
+  val sFC           = d4AddStr(strs, "FRAME_CONSTRUCTED")
+  val sEF           = d4AddStr(strs, "EXIT_FRAME")
+  val sSetPropH     = d4AddStr(strs, "__setProp_handler")
+  val sOnExit       = d4AddStr(strs, "onExit")
+  val sFrame1       = d4AddStr(strs, "frame1")
+  val sFrame2       = d4AddStr(strs, "frame2")
+  val sGotoStop     = d4AddStr(strs, "gotoAndStop")
+  val sStop         = d4AddStr(strs, "stop")
+  val sCurFrame     = d4AddStr(strs, "currentFrame")
+  val sId5          = d4AddStr(strs, "__id5_")
+  val sId6          = d4AddStr(strs, "__id6_")
+  val sIntScale     = d4AddStr(strs, "intScale")
+  val sNpcLink      = d4AddStr(strs, "npcLinkage")
+  val sTrace        = d4AddStr(strs, "trace")
+  val sSampleClip   = d4AddStr(strs, "SampleClip_Full")
+  val sNpcPref      = d4AddStr(strs, "NPC:")
+  val sScalePref    = d4AddStr(strs, "SCALE:")
+  val sExitOk       = d4AddStr(strs, "EXIT_OK")
+
+  val nsRoot = 1u32; val nsDisp = 2u32; val nsEv = 3u32
+  var mnBuf = Buf<U8>(); var mnCnt = 0u32
+  val mnMovieClip = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsDisp, sMovieClip)
+  val mnEvent     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsEv, sEvent)
+  val mnDoc       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sDoc)
+  val mnSetup     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetup)
+  val mnNpc       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sNpc)
+  val mnAddFS     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAddFS)
+  val mnAddEL     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sAddEL)
+  val mnFC        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFC)
+  val mnEF        = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sEF)
+  val mnSetPropH  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sSetPropH)
+  val mnOnExit    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sOnExit)
+  val mnFrame1    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFrame1)
+  val mnFrame2    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sFrame2)
+  val mnGotoStop  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sGotoStop)
+  val mnStop      = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sStop)
+  val mnCurFrame  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sCurFrame)
+  val mnId5       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sId5)
+  val mnId6       = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sId6)
+  val mnIntScale  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sIntScale)
+  val mnNpcLink   = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sNpcLink)
+  val mnTrace     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, nsRoot, sTrace)
+
+  var abc = Bytes.withCapacity(1024u64)
+  binPushU16(abc, 16u16); binPushU16(abc, 46u16)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, strs.len.truncU32() + 1u32)
+  for (si in 0u64 until strs.len) {
+    val sb = strs[si].share().utf8
+    d4EmitU30(abc, sb.len.truncU32())
+    abc.append(sb)
+  }
+  d4EmitU30(abc, 4u32)
+  abc.push(0x16u8); d4EmitU30(abc, sEmpty)
+  abc.push(0x16u8); d4EmitU30(abc, sFlashDisplay)
+  abc.push(0x16u8); d4EmitU30(abc, sFlashEvents)
+  d4EmitU30(abc, 0u32) // ns_sets
+  d4EmitU30(abc, mnCnt + 1u32); for (i in 0u64 until mnBuf.len) { abc.push(mnBuf[i]) }
+
+  // Methods (12):
+  // 0=sinit
+  // 1=Setup.cinit, 2=Setup.iinit, 3=Setup.frame2
+  // 4=Npc.cinit, 5=Npc.iinit, 6=Npc.frame1
+  // 7=Doc.cinit, 8=Doc.iinit, 9=Doc.frame1, 10=Doc.__setProp_handler(e), 11=Doc.onExit(e)
+  d4EmitU30(abc, 12u32)
+  for (mi in 0u32 until 12u32) {
+    val pc = if (mi == 10u32 || mi == 11u32) { 1u32 } else { 0u32 }
+    d4EmitU30(abc, pc); d4EmitU30(abc, 0u32)
+    if (pc == 1u32) { d4EmitU30(abc, 0u32) }
+    d4EmitU30(abc, 0u32); abc.push(0u8)
+  }
+  d4EmitU30(abc, 0u32) // metadata
+
+  // Instances (3): 0=FcSetupClip, 1=FcNpcClip, 2=FcMapDoc
+  d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, mnSetup); d4EmitU30(abc, mnMovieClip); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnFrame2); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 3u32)
+
+  d4EmitU30(abc, mnNpc); d4EmitU30(abc, mnMovieClip); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnFrame1); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 6u32)
+
+  d4EmitU30(abc, mnDoc); d4EmitU30(abc, mnMovieClip); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 8u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, mnFrame1);   abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 9u32)
+  d4EmitU30(abc, mnSetPropH); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 10u32)
+  d4EmitU30(abc, mnOnExit);   abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 11u32)
+
+  // Classes (3)
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 4u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 7u32); d4EmitU30(abc, 0u32)
+
+  // Scripts (1)
+  d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, mnSetup); abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, mnNpc);   abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnDoc);   abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 3u32); d4EmitU30(abc, 2u32)
+
+  // Method Bodies (12)
+  d4EmitU30(abc, 12u32)
+  // Body 0: sinit
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x58u8); d4EmitU30(b0, 0u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnSetup)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x58u8); d4EmitU30(b0, 1u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnNpc)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMovieClip); b0.push(0x58u8); d4EmitU30(b0, 2u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnDoc)
+  b0.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b0.len.truncU32()); for (i in 0u64 until b0.len) { abc.push(b0[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 1: Setup.cinit
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 2: Setup.iinit -> super(); this.addFrameScript(1, this.frame2);
+  var b2 = Buf<U8>()
+  b2.push(0xD0u8); b2.push(0x30u8); b2.push(0xD0u8); b2.push(0x49u8); d4EmitU30(b2, 0u32)
+  b2.push(0xD0u8); b2.push(0x24u8); b2.push(1u8); b2.push(0xD0u8); b2.push(0x66u8); d4EmitU30(b2, mnFrame2)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnAddFS); d4EmitU30(b2, 2u32); b2.push(0x47u8)
+  d4EmitU30(abc, 2u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b2.len.truncU32()); for (i in 0u64 until b2.len) { abc.push(b2[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 3: Setup.frame2 -> this.stop(); trace("SCALE:" + this.intScale);
+  var b3 = Buf<U8>()
+  b3.push(0xD0u8); b3.push(0x30u8)
+  b3.push(0xD0u8); b3.push(0x4Fu8); d4EmitU30(b3, mnStop); d4EmitU30(b3, 0u32)
+  b3.push(0x5Du8); d4EmitU30(b3, mnTrace); b3.push(0x2Cu8); d4EmitU30(b3, sScalePref)
+  b3.push(0xD0u8); b3.push(0x66u8); d4EmitU30(b3, mnIntScale); b3.push(0xA0u8)
+  b3.push(0x4Fu8); d4EmitU30(b3, mnTrace); d4EmitU30(b3, 1u32); b3.push(0x47u8)
+  d4EmitU30(abc, 3u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b3.len.truncU32()); for (i in 0u64 until b3.len) { abc.push(b3[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 4: Npc.cinit
+  d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 5: Npc.iinit -> super(); this.addFrameScript(0, this.frame1);
+  var b5 = Buf<U8>()
+  b5.push(0xD0u8); b5.push(0x30u8); b5.push(0xD0u8); b5.push(0x49u8); d4EmitU30(b5, 0u32)
+  b5.push(0xD0u8); b5.push(0x24u8); b5.push(0u8); b5.push(0xD0u8); b5.push(0x66u8); d4EmitU30(b5, mnFrame1)
+  b5.push(0x4Fu8); d4EmitU30(b5, mnAddFS); d4EmitU30(b5, 2u32); b5.push(0x47u8)
+  d4EmitU30(abc, 5u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b5.len.truncU32()); for (i in 0u64 until b5.len) { abc.push(b5[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 6: Npc.frame1 -> trace("NPC:" + this.npcLinkage);
+  var b6 = Buf<U8>()
+  b6.push(0xD0u8); b6.push(0x30u8)
+  b6.push(0x5Du8); d4EmitU30(b6, mnTrace); b6.push(0x2Cu8); d4EmitU30(b6, sNpcPref)
+  b6.push(0xD0u8); b6.push(0x66u8); d4EmitU30(b6, mnNpcLink); b6.push(0xA0u8)
+  b6.push(0x4Fu8); d4EmitU30(b6, mnTrace); d4EmitU30(b6, 1u32); b6.push(0x47u8)
+  d4EmitU30(abc, 6u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b6.len.truncU32()); for (i in 0u64 until b6.len) { abc.push(b6[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 7: Doc.cinit
+  d4EmitU30(abc, 7u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 8: Doc.iinit -> super(); addFrameScript(0, frame1); addEventListener(Event.FRAME_CONSTRUCTED, __setProp_handler); addEventListener(Event.EXIT_FRAME, onExit);
+  var b8 = Buf<U8>()
+  b8.push(0xD0u8); b8.push(0x30u8); b8.push(0xD0u8); b8.push(0x49u8); d4EmitU30(b8, 0u32)
+  b8.push(0xD0u8); b8.push(0x24u8); b8.push(0u8); b8.push(0xD0u8); b8.push(0x66u8); d4EmitU30(b8, mnFrame1)
+  b8.push(0x4Fu8); d4EmitU30(b8, mnAddFS); d4EmitU30(b8, 2u32)
+  b8.push(0xD0u8); b8.push(0x60u8); d4EmitU30(b8, mnEvent); b8.push(0x66u8); d4EmitU30(b8, mnFC)
+  b8.push(0xD0u8); b8.push(0x66u8); d4EmitU30(b8, mnSetPropH)
+  b8.push(0x4Fu8); d4EmitU30(b8, mnAddEL); d4EmitU30(b8, 2u32)
+  b8.push(0xD0u8); b8.push(0x60u8); d4EmitU30(b8, mnEvent); b8.push(0x66u8); d4EmitU30(b8, mnEF)
+  b8.push(0xD0u8); b8.push(0x66u8); d4EmitU30(b8, mnOnExit)
+  b8.push(0x4Fu8); d4EmitU30(b8, mnAddEL); d4EmitU30(b8, 2u32)
+  b8.push(0x47u8)
+  d4EmitU30(abc, 8u32); d4EmitU30(abc, 6u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b8.len.truncU32()); for (i in 0u64 until b8.len) { abc.push(b8[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 9: Doc.frame1 -> this.gotoAndStop(2);
+  var b9 = Buf<U8>()
+  b9.push(0xD0u8); b9.push(0x30u8)
+  b9.push(0xD0u8); b9.push(0x24u8); b9.push(2u8); b9.push(0x4Fu8); d4EmitU30(b9, mnGotoStop); d4EmitU30(b9, 1u32)
+  b9.push(0x47u8)
+  d4EmitU30(abc, 9u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b9.len.truncU32()); for (i in 0u64 until b9.len) { abc.push(b9[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 10: Doc.__setProp_handler(e) -> if (this.currentFrame == 2) { this.__id6_.intScale = 1; this.__id5_.npcLinkage = "SampleClip_Full"; }
+  var b10 = Buf<U8>()
+  b10.push(0xD0u8); b10.push(0x30u8)
+  b10.push(0xD0u8); b10.push(0x66u8); d4EmitU30(b10, mnCurFrame); b10.push(0x24u8); b10.push(2u8)
+  var bodyTrue = Buf<U8>()
+  bodyTrue.push(0xD0u8); bodyTrue.push(0x66u8); d4EmitU30(bodyTrue, mnId6)
+  bodyTrue.push(0x24u8); bodyTrue.push(1u8); bodyTrue.push(0x61u8); d4EmitU30(bodyTrue, mnIntScale)
+  bodyTrue.push(0xD0u8); bodyTrue.push(0x66u8); d4EmitU30(bodyTrue, mnId5)
+  bodyTrue.push(0x2Cu8); d4EmitU30(bodyTrue, sSampleClip); bodyTrue.push(0x61u8); d4EmitU30(bodyTrue, mnNpcLink)
+  b10.push(0x14u8) // ifne -> skip bodyTrue
+  val skipLen = bodyTrue.len.truncU32()
+  b10.push((skipLen & 0xFFu32).truncU8())
+  b10.push(((skipLen >> 8u32) & 0xFFu32).truncU8())
+  b10.push(((skipLen >> 16u32) & 0xFFu32).truncU8())
+  for (i in 0u64 until bodyTrue.len) { b10.push(bodyTrue[i]) }
+  b10.push(0x47u8)
+  d4EmitU30(abc, 10u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b10.len.truncU32()); for (i in 0u64 until b10.len) { abc.push(b10[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 11: Doc.onExit(e) -> trace("EXIT_OK");
+  var b11 = Buf<U8>()
+  b11.push(0xD0u8); b11.push(0x30u8)
+  b11.push(0x5Du8); d4EmitU30(b11, mnTrace); b11.push(0x2Cu8); d4EmitU30(b11, sExitOk)
+  b11.push(0x4Fu8); d4EmitU30(b11, mnTrace); d4EmitU30(b11, 1u32); b11.push(0x47u8)
+  d4EmitU30(abc, 11u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b11.len.truncU32()); for (i in 0u64 until b11.len) { abc.push(b11[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+
+  var tags = Bytes.withCapacity(1536u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  var bg = Bytes.withCapacity(3u64); bg.push(10u8); bg.push(10u8); bg.push(10u8)
+  writeSwfTag(tags, 9u16, bg)
+  // Char 5: DefineSprite (2 frames) bound to FcSetupClip
+  var sp5 = Bytes.withCapacity(24u64)
+  binPushU16(sp5, 5u16); binPushU16(sp5, 2u16)
+  writeSwfTag(sp5, 1u16, Bytes()); writeSwfTag(sp5, 1u16, Bytes()); writeSwfTag(sp5, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp5)
+  // Char 6: DefineSprite (1 frame) bound to FcNpcClip
+  var sp6 = Bytes.withCapacity(20u64)
+  binPushU16(sp6, 6u16); binPushU16(sp6, 1u16)
+  writeSwfTag(sp6, 1u16, Bytes()); writeSwfTag(sp6, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp6)
+
+  var abcTag = Bytes.withCapacity(24u64 + abc.len)
+  binPushU32(abcTag, 1u32); abcTag.append("FcMapDoc".utf8); abcTag.push(0u8); abcTag.append(abc)
+  writeSwfTag(tags, 82u16, abcTag)
+  var symTag = Bytes.withCapacity(64u64)
+  binPushU16(symTag, 3u16)
+  binPushU16(symTag, 0u16); symTag.append("FcMapDoc".utf8); symTag.push(0u8)
+  binPushU16(symTag, 5u16); symTag.append("FcSetupClip".utf8); symTag.push(0u8)
+  binPushU16(symTag, 6u16); symTag.append("FcNpcClip".utf8); symTag.push(0u8)
+  writeSwfTag(tags, 76u16, symTag)
+
+  // Frame 1: empty
+  writeSwfTag(tags, 1u16, Bytes())
+  // Frame 2: PlaceObject2 depth=1 ch=6 name="__id5_" and depth=2 ch=5 name="__id6_"
+  var p5 = Bytes.withCapacity(24u64)
+  p5.push(0x22u8); binPushU16(p5, 1u16); binPushU16(p5, 6u16); p5.append("__id5_".utf8); p5.push(0u8)
+  writeSwfTag(tags, 26u16, p5)
+  var p6 = Bytes.withCapacity(24u64)
+  p6.push(0x22u8); binPushU16(p6, 2u16); binPushU16(p6, 5u16); p6.append("__id6_".utf8); p6.push(0u8)
+  writeSwfTag(tags, 26u16, p6)
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 200i32, 200i32, 30u16, 2u16, tags)
+}
+
+fun testMultiSwfTimelineAndDict(): Bool =
+  testMultiSwfTimelineAndDictCode() == 0u32
+
+// Regression test covering dynamic GPU ID pool, scrollRect, container filters, TextField `<br>`, and Date locale:
+//   1. Collision-free TextField GPU IDs for `tfId >= 1024`
+//   2. Unlimited Graphics display mirror index `du >= 1024`
+//   3. DisplayObject.scrollRect getter/setter, bounds, stencil clip push/pop, child shift, and hit-test
+//   4. Container-level DisplayObject.filters (`DYN_DRAW_FILTER_PUSH`/`POP`) + empty filter skip
+//   5. Trailing `<br>` single-line TextField height + `Date.toLocaleTimeString`/`toLocaleDateString`/`toLocaleString`
+fun testScrollRectFiltersTextDateCode(): U32 {
+  // ---- 1. Collision-free TextField GPU IDs across mod-1024 boundary ----
+  var vm = avm2VmNew()
+  val tfCls = avm2FindClassByNativeId(vm, NCLS_TEXTFIELD).truncU32()
+  var tf1Id = NO_HANDLE
+  var tf1025Id = NO_HANDLE
+  for (k in 0u32 until 1030u32) {
+    val o = avm2AllocInstanceRaw(vm, tfCls)
+    val di = avm2GetObjDisplayIdx(vm, o)
+    if (di >= 0i32 && di.truncU32().toU64() < vm.displays.len) {
+      val tid = vm.displays[di.truncU32().toU64()].tfId
+      if (tid == 1u32) {
+        tf1Id = tid
+        val s1 = avm2InternVal(vm, "Skill1")
+        val _st1 = avm2SetNativeProp(vm, valObj(o), "text", s1)
+      } else if (tid == 1025u32) {
+        tf1025Id = tid
+        val s2 = avm2InternVal(vm, "Soul Breach!")
+        val _st2 = avm2SetNativeProp(vm, valObj(o), "text", s2)
+      }
+    }
+  }
+  if (tf1Id != 1u32 || tf1025Id != 1025u32) { return 1u32 }
+  var lru = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
+  var res = Buf<CachedResource>()
+  var cmap = childResMapBuild(res)
+  var cmd = Buf<U8>()
+  val r1a = ensureVmTextFieldUploaded(vm.heap, tf1Id, 1u32, lru, res, cmap, cmd)
+  if (r1a == null || r1a.charId < 0xE800u16 || r1a.charId >= 0xFC00u16) { return 2u32 }
+  val r2 = ensureVmTextFieldUploaded(vm.heap, tf1025Id, 1u32, lru, res, cmap, cmd)
+  if (r2 == null || r2.charId < 0xE800u16 || r2.charId >= 0xFC00u16) { return 3u32 }
+  if (r1a.charId == r2.charId) { return 4u32 } // MUST NOT collide mod 1024!
+  val r1b = ensureVmTextFieldUploaded(vm.heap, tf1Id, 2u32, lru, res, cmap, cmd)
+  if (r1b == null || r1b.charId != r1a.charId) { return 5u32 }
+
+  // ---- 2. Graphics at display index `du >= 1024` renders cleanly (no DYN_CHAR_MAX_SLOTS drop) ----
+  val spCls = avm2FindClassByNativeId(vm, NCLS_SPRITE).truncU32()
+  val hiSp = avm2AllocInstanceRaw(vm, spCls)
+  val hiDi = avm2GetObjDisplayIdx(vm, hiSp)
+  if (hiDi < 1024i32) { return 10u32 }
+  val _addHi = avm2DisplayAddChildAt(vm, vm.stageObj, hiSp, 0i32)
+  val gfxProp = avm2GetNativeProp(vm, Bytes(), valObj(hiSp), "graphics")
+  if (!gfxProp.found || valTag(gfxProp.value) != VAL_TAG_OBJ) { return 11u32 }
+  var bfArgs = Buf<U64>(); bfArgs.push(valInt32(0x0A0A0Ai32)); bfArgs.push(valFromF64(1.0f64))
+  val _bf = avm2CallNativeMethod(vm, Bytes(), gfxProp.value, "beginFill", bfArgs, 8u32)
+  var drArgs = Buf<U64>()
+  drArgs.push(valFromF64(0.0f64)); drArgs.push(valFromF64(0.0f64))
+  drArgs.push(valFromF64(200.0f64)); drArgs.push(valFromF64(150.0f64))
+  val _dr = avm2CallNativeMethod(vm, Bytes(), gfxProp.value, "drawRect", drArgs, 8u32)
+  val _ef = avm2CallNativeMethod(vm, Bytes(), gfxProp.value, "endFill", Buf<U64>(), 8u32)
+  var drawsHi = Buf<VmDynDrawCmd>()
+  val msetHi = avm2BuildMaskObjSet(vm)
+  avm2CollectDisplayRec(
+    vm, Bytes(), hiSp, -1i32, false, affineIdentity(), cxformIdentity(), msetHi, false, false,
+    Bytes(), Buf<VmBmpCarryEntry>(), 3u32, lru, res, cmap, cmd, drawsHi, 32u32
+  )
+  if (drawsHi.len != 1u64 || drawsHi[0u64].kind != DYN_DRAW_SHAPE || drawsHi[0u64].tris == 0u32) { return 12u32 }
+
+  // ---- 3. DisplayObject.scrollRect: getter/setter, bounds, clip push/pop, shift, and hit-test ----
+  var vm2 = avm2VmNew()
+  val spCls2 = avm2FindClassByNativeId(vm2, NCLS_SPRITE).truncU32()
+  val rectCls2 = avm2FindClassByNativeId(vm2, NCLS_RECTANGLE).truncU32()
+  val cont = avm2AllocInstanceRaw(vm2, spCls2)
+  val child = avm2AllocInstanceRaw(vm2, spCls2)
+  val _a1 = avm2DisplayAddChildAt(vm2, vm2.stageObj, cont, 0i32)
+  val _a2 = avm2DisplayAddChildAt(vm2, cont, child, 0i32)
+  val _cx = avm2SetNativeProp(vm2, valObj(cont), "x", valFromF64(100.0f64))
+  val _cy = avm2SetNativeProp(vm2, valObj(cont), "y", valFromF64(50.0f64))
+  val _ky = avm2SetNativeProp(vm2, valObj(child), "y", valFromF64(120.0f64))
+  val cg = avm2GetNativeProp(vm2, Bytes(), valObj(child), "graphics")
+  var bf2 = Buf<U64>(); bf2.push(valInt32(0xFFCC00i32)); bf2.push(valFromF64(1.0f64))
+  val _cbf = avm2CallNativeMethod(vm2, Bytes(), cg.value, "beginFill", bf2, 8u32)
+  var dr2 = Buf<U64>()
+  dr2.push(valFromF64(0.0f64)); dr2.push(valFromF64(0.0f64))
+  dr2.push(valFromF64(80.0f64)); dr2.push(valFromF64(20.0f64))
+  val _cdr = avm2CallNativeMethod(vm2, Bytes(), cg.value, "drawRect", dr2, 8u32)
+  val _cef = avm2CallNativeMethod(vm2, Bytes(), cg.value, "endFill", Buf<U64>(), 8u32)
+  val rObj = avm2AllocInstanceRaw(vm2, rectCls2)
+  vmRectWrite(vm2.heap, rObj, VmRect(0.0f64, 100.0f64, 80.0f64, 40.0f64))
+  val _ssr = avm2SetNativeProp(vm2, valObj(cont), "scrollRect", valObj(rObj))
+  val gotSr = avm2GetNativeProp(vm2, Bytes(), valObj(cont), "scrollRect")
+  if (!gotSr.found || valTag(gotSr.value) != VAL_TAG_OBJ) { return 20u32 }
+  val srRead = vmRectRead(vm2.heap, valPayloadU32(gotSr.value))
+  if (srRead.y < 99.5f64 || srRead.y > 100.5f64 || srRead.width < 79.5f64 || srRead.height < 39.5f64) { return 21u32 }
+  val cwP = avm2GetNativeProp(vm2, Bytes(), valObj(cont), "width")
+  val chP = avm2GetNativeProp(vm2, Bytes(), valObj(cont), "height")
+  val cwF = vmToF64(vm2.heap, cwP.value, VM_MODE_AS3)
+  val chF = vmToF64(vm2.heap, chP.value, VM_MODE_AS3)
+  if (cwF < 79.5f64 || cwF > 80.5f64 || chF < 39.5f64 || chF > 40.5f64) { return 22u32 }
+  var lru2 = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
+  var res2 = Buf<CachedResource>()
+  var cmap2 = childResMapBuild(res2)
+  var cmd2 = Buf<U8>()
+  var draws2 = Buf<VmDynDrawCmd>()
+  val mset2 = avm2BuildMaskObjSet(vm2)
+  avm2CollectDisplayRec(
+    vm2, Bytes(), vm2.stageObj, -1i32, false, affineIdentity(), cxformIdentity(), mset2, false, false,
+    Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru2, res2, cmap2, cmd2, draws2, 32u32
+  )
+  // Expect: CLIP_PUSH, unit-quad(100,50 scaled 80x40), CLIP_END_MASK, child shape(ty=70), CLIP_POP
+  if (draws2.len != 5u64) { return 23u32 }
+  if (draws2[0u64].kind != DYN_DRAW_CLIP_PUSH || draws2[2u64].kind != DYN_DRAW_CLIP_END_MASK || draws2[4u64].kind != DYN_DRAW_CLIP_POP) {
+    return 24u32
+  }
+  val childDrawTy = draws2[3u64].worldMat.ty
+  if (childDrawTy < 69.5f32 || childDrawTy > 70.5f32) { return 25u32 }
+  // Hit-testing respects scrollRect window [100..180, 50..90] & shift (-0, -100)
+  val hitIn = avm2HitTestPointRec(vm2, Bytes(), vm2.stageObj, 120.0f32, 75.0f32, affineIdentity(), true, 16u32)
+  if (!hitIn.hit || hitIn.targetObj != child) { return 26u32 }
+  val hitOut = avm2HitTestPointRec(vm2, Bytes(), vm2.stageObj, 120.0f32, 175.0f32, affineIdentity(), true, 16u32)
+  if (hitOut.hit) { return 27u32 }
+
+  // ---- 4. Container-level DisplayObject.filters wraps children & truncates empty containers ----
+  val glowCls = avm2FindClassByNativeId(vm2, NCLS_GLOW_FILTER).truncU32()
+  val glowClsVal = valObj(vm2.classes[glowCls.toU64()].classObjId)
+  val arrCls = avm2FindClassByNativeId(vm2, NCLS_ARRAY).truncU32()
+  var gfArgs = Buf<U64>()
+  gfArgs.push(valInt32(0x000000i32))
+  gfArgs.push(valFromF64(1.0f64))
+  gfArgs.push(valFromF64(4.0f64))
+  gfArgs.push(valFromF64(4.0f64))
+  gfArgs.push(valFromF64(2.0f64))
+  val gfVal = avm2Construct(vm2, Bytes(), glowClsVal, gfArgs, AVM2_MAX_CALL_DEPTH)
+  val fArr = avm2AllocInstanceRaw(vm2, arrCls)
+  vmSetElem(vm2.heap, fArr, 0u32, gfVal)
+  val _sft = avm2SetNativeProp(vm2, valObj(cont), "filters", valObj(fArr))
+  var drawsF = Buf<VmDynDrawCmd>()
+  avm2CollectDisplayRec(
+    vm2, Bytes(), cont, -1i32, false, affineIdentity(), cxformIdentity(), mset2, false, false,
+    Bytes(), Buf<VmBmpCarryEntry>(), 2u32, lru2, res2, cmap2, cmd2, drawsF, 32u32
+  )
+  var sawFPush = false; var sawFPop = false
+  for (fi in 0u64 until drawsF.len) {
+    if (drawsF[fi].kind == DYN_DRAW_FILTER_PUSH) { sawFPush = true }
+    if (drawsF[fi].kind == DYN_DRAW_FILTER_POP) { sawFPop = true }
+  }
+  if (!sawFPush || !sawFPop) { return 30u32 }
+  val emptyFiltCont = avm2AllocInstanceRaw(vm2, spCls2)
+  val _sef = avm2SetNativeProp(vm2, valObj(emptyFiltCont), "filters", valObj(fArr))
+  var drawsEmptyF = Buf<VmDynDrawCmd>()
+  avm2CollectDisplayRec(
+    vm2, Bytes(), emptyFiltCont, -1i32, false, affineIdentity(), cxformIdentity(), mset2, false, false,
+    Bytes(), Buf<VmBmpCarryEntry>(), 2u32, lru2, res2, cmap2, cmd2, drawsEmptyF, 32u32
+  )
+  if (drawsEmptyF.len != 0u64) { return 31u32 }
+
+  // ---- 5. Chat trailing `<br>` single-line height & Date.toLocale*String ----
+  val tfCls2 = avm2FindClassByNativeId(vm2, NCLS_TEXTFIELD).truncU32()
+  val chatTf = avm2AllocInstanceRaw(vm2, tfCls2)
+  val _c1 = avm2SetNativeProp(vm2, valObj(chatTf), "multiline", valBool(true))
+  val _c2 = avm2SetNativeProp(vm2, valObj(chatTf), "wordWrap", valBool(true))
+  val _c3 = avm2SetNativeProp(vm2, valObj(chatTf), "width", valFromF64(300.0f64))
+  val vLeftChat = avm2InternVal(vm2, "left")
+  val _c4 = avm2SetNativeProp(vm2, valObj(chatTf), "autoSize", vLeftChat)
+  val vHtmlChat = avm2InternVal(vm2, "<font color='#FF0000'>Action is on cooldown.</font><br>")
+  val _c5 = avm2SetNativeProp(vm2, valObj(chatTf), "htmlText", vHtmlChat)
+  val nlProp = avm2GetNativeProp(vm2, Bytes(), valObj(chatTf), "numLines")
+  val nlChat = vmToInt32(vm2.heap, nlProp.value)
+  val thProp = avm2GetNativeProp(vm2, Bytes(), valObj(chatTf), "textHeight")
+  val thChat = vmToF64(vm2.heap, thProp.value, VM_MODE_AS3)
+  if (nlChat != 1i32 || thChat >= 24.0f64) { return 40u32 }
+
+  val dateCls = avm2FindClassByNativeId(vm2, NCLS_DATE).truncU32()
+  val dateClsVal = valObj(vm2.classes[dateCls.toU64()].classObjId)
+  var dArgs = Buf<U64>()
+  dArgs.push(valInt32(2026i32)); dArgs.push(valInt32(11i32)); dArgs.push(valInt32(31i32))
+  dArgs.push(valInt32(9i32)); dArgs.push(valInt32(5i32)); dArgs.push(valInt32(7i32))
+  val dVal = avm2Construct(vm2, Bytes(), dateClsVal, dArgs, AVM2_MAX_CALL_DEPTH)
+  val ltRes = avm2CallNativeMethod(vm2, Bytes(), dVal, "toLocaleTimeString", Buf<U64>(), 8u32)
+  if (!ltRes.found || !avm2StrEqLit(avm2ValToStrAvm2(vm2, ltRes.value), b"09:05:07")) { return 41u32 }
+  val ldRes = avm2CallNativeMethod(vm2, Bytes(), dVal, "toLocaleDateString", Buf<U64>(), 8u32)
+  if (!ldRes.found || !avm2StrEqLit(avm2ValToStrAvm2(vm2, ldRes.value), b"2026-12-31")) { return 42u32 }
+  val lsRes = avm2CallNativeMethod(vm2, Bytes(), dVal, "toLocaleString", Buf<U64>(), 8u32)
+  if (!lsRes.found || !avm2StrEqLit(avm2ValToStrAvm2(vm2, lsRes.value), b"2026-12-31 09:05:07")) { return 43u32 }
+
+  0u32
+}
+
+fun testScrollRectFiltersTextDate(): Bool =
+  testScrollRectFiltersTextDateCode() == 0u32
+
+// Regression test for container hitboxes, exact vector hitTestPoint(shapeFlag),
+// Transform.concatenatedMatrix/concatenatedColorTransform, Capabilities.touchscreenType,
+// DisplayObjectContainer.getObjectsUnderPoint, and persistent vm.drawSwfCaches.
+fun testHitboxTransformAndDrawCacheCode(): U32 {
+  var vm = avm2VmNew()
+  val spCls = avm2FindClassByNativeId(vm, NCLS_SPRITE).truncU32()
+  val ptCls = avm2FindClassByNativeId(vm, NCLS_POINT).truncU32()
+
+  // ---- 1. Prebound container (`__cf_tl_has_self_hit == false`) never self-hits stale AABB & reports scaled bounds ----
+  val avMc = avm2AllocInstanceRaw(vm, spCls)
+  val childClip = avm2AllocInstanceRaw(vm, spCls)
+  val _a1 = avm2DisplayAddChildAt(vm, vm.stageObj, avMc, 0i32)
+  val _a2 = avm2DisplayAddChildAt(vm, avMc, childClip, 0i32)
+  val _ax = avm2SetNativeProp(vm, valObj(avMc), "x", valFromF64(200.0f64))
+  val _ay = avm2SetNativeProp(vm, valObj(avMc), "y", valFromF64(200.0f64))
+  // Simulate stale frame-1 400x380 bounds on avMc with __cf_tl_has_self_hit = false
+  val avDi = avm2GetObjDisplayIdx(vm, avMc).truncU32().toU64()
+  val avUpd = vm.displays[avDi].share().copy(width = 400.0f32, height = 380.0f32)
+  vm.displays[avDi] = avUpd
+  val kBx = vmIntern(vm.heap, "__cf_bminx")
+  val kBy = vmIntern(vm.heap, "__cf_bminy")
+  val kSh = vmIntern(vm.heap, "__cf_tl_has_self_hit")
+  vmSetPropForce(vm.heap, avMc, kBx, valFromF64(-200.0f64), PROP_DONT_ENUM, false)
+  vmSetPropForce(vm.heap, avMc, kBy, valFromF64(-200.0f64), PROP_DONT_ENUM, false)
+  vmSetPropForce(vm.heap, avMc, kSh, valBool(false), PROP_DONT_ENUM, false)
+  // Scale childClip to 0.4 and draw an alpha-0 60x80 hit area
+  val _sx = avm2SetNativeProp(vm, valObj(childClip), "scaleX", valFromF64(0.4f64))
+  val _sy = avm2SetNativeProp(vm, valObj(childClip), "scaleY", valFromF64(0.4f64))
+  val chDi = avm2GetObjDisplayIdx(vm, childClip).truncU32().toU64()
+  vmGfxBeginFill(vm.heap, vm.displays[chDi].gfxId, 0x000000u32, 0.0f32)
+  vmGfxDrawRect(vm.heap, vm.displays[chDi].gfxId, -30.0f32, -80.0f32, 60.0f32, 80.0f32)
+  vmGfxEndFill(vm.heap, vm.displays[chDi].gfxId)
+  // Scaled hit area covers stage X=[188..212], Y=[168..200]. Point (50, 50) is inside stale 400x380 box -> MUST MISS!
+  val missOuter = avm2HitTestPointRec(vm, Bytes(), vm.stageObj, 50.0f32, 50.0f32, affineIdentity(), true, 16u32)
+  if (missOuter.hit) { return 1u32 }
+  // Point (200, 185) is inside alpha-0 scaled hit area -> MUST HIT childClip!
+  val hitTorso = avm2HitTestPointRec(vm, Bytes(), vm.stageObj, 200.0f32, 185.0f32, affineIdentity(), true, 16u32)
+  if (!hitTorso.hit || hitTorso.targetObj != childClip) { return 2u32 }
+  // avMc.getBounds(stage) must reflect scaled 24x32 child bounds, NOT stale 400x380!
+  var gbArgs = Buf<U64>(); gbArgs.push(valObj(vm.stageObj))
+  val gbRes = avm2CallNativeMethod(vm, Bytes(), valObj(avMc), "getBounds", gbArgs, 8u32)
+  if (!gbRes.found || valTag(gbRes.value) != VAL_TAG_OBJ) { return 3u32 }
+  val gbr = vmRectRead(vm.heap, valPayloadU32(gbRes.value))
+  if (gbr.width < 23.0f64 || gbr.width > 25.0f64 || gbr.height < 31.0f64 || gbr.height > 33.0f64) { return 4u32 }
+
+  // ---- 2. Exact vector L-shape Graphics hit-test & invisible `hitTestPoint(..., shapeFlag=true)` ----
+  val blk = avm2AllocInstanceRaw(vm, spCls)
+  val _a3 = avm2DisplayAddChildAt(vm, vm.stageObj, blk, 1i32)
+  val blkDi = avm2GetObjDisplayIdx(vm, blk).truncU32().toU64()
+  val bgfx = vm.displays[blkDi].gfxId
+  vmGfxBeginFill(vm.heap, bgfx, 0xFF0000u32, 1.0f32)
+  vmGfxMoveTo(vm.heap, bgfx, 0.0f32, 0.0f32)
+  vmGfxLineTo(vm.heap, bgfx, 100.0f32, 0.0f32)
+  vmGfxLineTo(vm.heap, bgfx, 100.0f32, 20.0f32)
+  vmGfxLineTo(vm.heap, bgfx, 20.0f32, 20.0f32)
+  vmGfxLineTo(vm.heap, bgfx, 20.0f32, 100.0f32)
+  vmGfxLineTo(vm.heap, bgfx, 0.0f32, 100.0f32)
+  vmGfxLineTo(vm.heap, bgfx, 0.0f32, 0.0f32)
+  vmGfxEndFill(vm.heap, bgfx)
+  // Mouse hit at empty AABB corner (80, 80) MUST MISS; inside arm (10, 80) MUST HIT!
+  val cornerMiss = avm2HitTestPointRec(vm, Bytes(), vm.stageObj, 80.0f32, 80.0f32, affineIdentity(), true, 16u32)
+  if (cornerMiss.hit) { return 10u32 }
+  val armHit = avm2HitTestPointRec(vm, Bytes(), vm.stageObj, 10.0f32, 80.0f32, affineIdentity(), true, 16u32)
+  if (!armHit.hit || armHit.targetObj != blk) { return 11u32 }
+  // `stage.getObjectsUnderPoint(new Point(10, 80))` finds `blk`
+  val qPt = avm2AllocInstanceRaw(vm, ptCls)
+  vmPointWrite(vm.heap, qPt, VmPoint(10.0f64, 80.0f64))
+  var uopArgs = Buf<U64>(); uopArgs.push(valObj(qPt))
+  val uopRes = avm2CallNativeMethod(vm, Bytes(), valObj(vm.stageObj), "getObjectsUnderPoint", uopArgs, 8u32)
+  if (!uopRes.found || valTag(uopRes.value) != VAL_TAG_OBJ) { return 12u32 }
+  val uopArr = valPayloadU32(uopRes.value)
+  if (vmArrayLen(vm.heap, uopArr) != 1u32 || valPayloadU32(vmGetElem(vm.heap, uopArr, 0u32)) != blk) { return 13u32 }
+  // Make `blk` invisible (like collision boundary shapes): mouse click misses, but `hitTestPoint(..., true)` STILL works!
+  val _bv = avm2SetNativeProp(vm, valObj(blk), "visible", valBool(false))
+  var htAabb = Buf<U64>(); htAabb.push(valFromF64(80.0f64)); htAabb.push(valFromF64(80.0f64)); htAabb.push(valBool(false))
+  val rAabb = avm2CallNativeMethod(vm, Bytes(), valObj(blk), "hitTestPoint", htAabb, 8u32)
+  if (!rAabb.found || !vmToBool(vm.heap, rAabb.value)) { return 14u32 }
+  var htCorner = Buf<U64>(); htCorner.push(valFromF64(80.0f64)); htCorner.push(valFromF64(80.0f64)); htCorner.push(valBool(true))
+  val rCorner = avm2CallNativeMethod(vm, Bytes(), valObj(blk), "hitTestPoint", htCorner, 8u32)
+  if (!rCorner.found || vmToBool(vm.heap, rCorner.value)) { return 15u32 }
+  var htArm = Buf<U64>(); htArm.push(valFromF64(10.0f64)); htArm.push(valFromF64(80.0f64)); htArm.push(valBool(true))
+  val rArm = avm2CallNativeMethod(vm, Bytes(), valObj(blk), "hitTestPoint", htArm, 8u32)
+  if (!rArm.found || !vmToBool(vm.heap, rArm.value)) { return 16u32 }
+
+  // ---- 3. Transform.concatenatedMatrix & concatenatedColorTransform live accumulation ----
+  val _aa = avm2SetNativeProp(vm, valObj(avMc), "alpha", valFromF64(0.5f64))
+  val _ca = avm2SetNativeProp(vm, valObj(childClip), "alpha", valFromF64(0.5f64))
+  val xfP = avm2GetNativeProp(vm, Bytes(), valObj(childClip), "transform")
+  if (!xfP.found || valTag(xfP.value) != VAL_TAG_OBJ) { return 20u32 }
+  val cmP = avm2GetNativeProp(vm, Bytes(), xfP.value, "concatenatedMatrix")
+  if (!cmP.found || valTag(cmP.value) != VAL_TAG_OBJ) { return 21u32 }
+  val cm = vmMatrixRead(vm.heap, valPayloadU32(cmP.value))
+  if (cm.a < 0.39f64 || cm.a > 0.41f64 || cm.tx < 199.5f64 || cm.tx > 200.5f64) { return 22u32 }
+  val ccxP = avm2GetNativeProp(vm, Bytes(), xfP.value, "concatenatedColorTransform")
+  if (!ccxP.found || valTag(ccxP.value) != VAL_TAG_OBJ) { return 23u32 }
+  val ccx = vmCxRead(vm.heap, valPayloadU32(ccxP.value))
+  if (ccx.alphaMultiplier < 0.24f64 || ccx.alphaMultiplier > 0.26f64) { return 24u32 }
+
+  // ---- 4. Capabilities.touchscreenType == "none" ----
+  val capCls = avm2FindClassByNativeId(vm, NCLS_CAPABILITIES)
+  if (capCls < 0i32) { return 30u32 }
+  val tsV = vmGetPropByName(vm.heap, vm.classes[capCls.truncU32().toU64()].classObjId, "touchscreenType", false)
+  if (valTag(tsV) != VAL_TAG_STR || !avm2StrEqLit(vmGetStr(vm.heap, valPayloadU32(tsV)), b"none")) { return 31u32 }
+
+  0u32
+}
+
+fun testHitboxTransformAndDrawCache(): Bool =
+  testHitboxTransformAndDrawCacheCode() == 0u32
+
+// Regression test for >250 child SWFs (U16 slot cap up to 4096), O(1) SWF dict/symbol hashes,
+// and single-pass O(N) batch LRU eviction without per-victim vector cloning.
+fun testHighSlotAndBatchLruCode(): U32 {
+  // 1. Verify child SWF loading succeeds past the old 250-slot cap (e.g. slotIdx = 260)
+  val childRaw = buildDemo5ChildSwf()
+  var vm = avm2VmNew()
+  vm = vm.copy(heap = vm.heap.share(), nextChildSlotIdx = 260u16)
+  val ldrCls = avm2FindClassByNativeId(vm, NCLS_LOADER).truncU32()
+  val ldr = avm2AllocInstanceRaw(vm, ldrCls)
+  val _a = avm2DisplayAddChildAt(vm, vm.stageObj, ldr, 0i32)
+  if (!avm2LoadChildSwfBytes(vm, Bytes(), ldr, "highslot.swf", childRaw, AVM2_MAX_CALL_DEPTH)) { return 1u32 }
+  if (vm.nextChildSlotIdx != 261u16) { return 2u32 }
+  if (vm.childSwfLoads.len != 1u64 || vm.childSwfLoads[0u64].slotIdx != 260u16) { return 3u32 }
+  // Duplicate body must reuse slot 260 via O(1) body hash match!
+  val ldr2 = avm2AllocInstanceRaw(vm, ldrCls)
+  if (!avm2LoadChildSwfBytes(vm, Bytes(), ldr2, "highslot_dup.swf", childRaw, AVM2_MAX_CALL_DEPTH)) { return 4u32 }
+  if (vm.nextChildSlotIdx != 261u16) { return 5u32 }
+
+  // 2. Verify CFCB v2 child-bank round-trip for U16 slotIdx > 255
+  val ld = vm.childSwfLoads[0u64].share()
+  var slots = Buf<ChildSwfSlot>()
+  slots.push(ChildSwfSlot(ld.slotIdx, ld.url.share(), Bytes(), ld.metaBytes.share(), ld.body.share()))
+  val bank = mergeChildBank(Bytes(), encodeChildBankSlice(slots, 0u64, false))
+  val spans = indexChildBank(bank)
+  if (spans.len != 1u64 || spans[0u64].slotIdx != 260u16) { return 6u32 }
+
+  // 3. Verify childSourceKey(260..4095) never collides with DYN_SRC_* namespaces (bit 31 = 1)
+  val ck260 = childSourceKey(260u16, 42u16)
+  val ck4095 = childSourceKey(4095u16, 65535u16)
+  if ((ck260 & 0x80000000u32) != 0u32 || (ck4095 & 0x80000000u32) != 0u32) { return 7u32 }
+  if (ck260 == ck4095 || ck260 == dynSourceKey(DYN_SRC_GFX, 42u32)) { return 8u32 }
+
+  // 4. Verify O(1) batch LRU eviction reclaims stale entries down to budget & keeps active frame entries sorted
+  var lru = lruBudgetNew(1000u64)
+  var res = Buf<CachedResource>()
+  var cmd = Buf<U8>()
+  for (i in 0u32 until 10u32) {
+    admitResource(1u32 + (i % 3u32), lru, res, CachedResource(
+      RES_KIND_SHAPE, (100u32 + i).truncU16(), 0u16, 100u32, 1u32 + (i % 3u32), 2u32, 0u32,
+      0.0f32, 0.0f32, 10.0f32, 10.0f32, 0u32
+    ), cmd)
+  }
+  if (res.len != 10u64 || lru.usedBytes != 1000u64) { return 9u32 }
+  // Frame 10 adds a 300-byte shape -> must evict stale entries from frames 1..3 down to <= 850 bytes!
+  admitResource(10u32, lru, res, CachedResource(
+    RES_KIND_SHAPE, 500u16, 0u16, 300u32, 10u32, 4u32, 0u32,
+    0.0f32, 0.0f32, 10.0f32, 10.0f32, 0u32
+  ), cmd)
+  if (lru.usedBytes > 1000u64 || lru.evictions < 3u32) { return 10u32 }
+  if (findResourceIdx(res, RES_KIND_SHAPE, 500u16) >= res.len) { return 11u32 }
+  for (i in 1u64 until res.len) {
+    if (resSortKey(res[i - 1u64].kind, res[i - 1u64].charId) >= resSortKey(res[i].kind, res[i].charId)) {
+      return 12u32
+    }
+  }
+  0u32
+}
+
+fun testHighSlotAndBatchLru(): Bool =
+  testHighSlotAndBatchLruCode() == 0u32

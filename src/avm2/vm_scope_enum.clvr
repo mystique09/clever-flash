@@ -160,7 +160,7 @@ fun avm2ScopeHasNativeOrOwnPublicName(vm: &Avm2Vm, oid: U32, clsIdx: I32, name: 
         avm2StrEqLit(name, b"filters") || avm2StrEqLit(name, b"mask") || avm2StrEqLit(name, b"blendMode") ||
         avm2StrEqLit(name, b"buttonMode") || avm2StrEqLit(name, b"mouseEnabled") || avm2StrEqLit(name, b"mouseChildren") ||
         avm2StrEqLit(name, b"useHandCursor") || avm2StrEqLit(name, b"tabEnabled") ||
-        avm2StrEqLit(name, b"cacheAsBitmap") || avm2StrEqLit(name, b"scale9Grid") ||
+        avm2StrEqLit(name, b"cacheAsBitmap") || avm2StrEqLit(name, b"scale9Grid") || avm2StrEqLit(name, b"scrollRect") ||
         avm2StrEqLit(name, b"bitmapData") || avm2StrEqLit(name, b"content") || avm2StrEqLit(name, b"contentLoaderInfo") ||
         avm2StrEqLit(name, b"load") || avm2StrEqLit(name, b"loadBytes") || avm2StrEqLit(name, b"unload") || avm2StrEqLit(name, b"unloadAndStop") ||
         avm2StrEqLit(name, b"stageWidth") || avm2StrEqLit(name, b"stageHeight") || avm2StrEqLit(name, b"frameRate") ||
@@ -409,7 +409,11 @@ fun avm2ObjectHasProperty(vm: &mut Avm2Vm, obj: U64, nameVal: U64): Bool {
   val propStr = vmToString(vm.heap, nameVal, VM_MODE_AS3)
   if (kind == OBJ_ARRAY || kind == OBJ_VECTOR) {
     val idx = tryParseArrayIdx(propStr)
-    if (idx >= 0i32 && idx.truncU32() < vmArrayLen(vm.heap, oid)) { return true }
+    if (idx >= 0i32 && idx.truncU32() < vmArrayLen(vm.heap, oid)) {
+      if (kind == OBJ_VECTOR || valTag(vmGetElem(vm.heap, oid, idx.truncU32())) != VAL_TAG_UNDEF) {
+        return true
+      }
+    }
   }
   if (kind == OBJ_BYTEARRAY) {
     val idx = tryParseArrayIdx(propStr)
@@ -563,7 +567,8 @@ fun avm2HasNativeBoundMethod(vm: &Avm2Vm, kind: U8, clsIdx: I32, name: &String):
            avm2StrEqLit(name, b"setMilliseconds") || avm2StrEqLit(name, b"setUTCMilliseconds") ||
            avm2StrEqLit(name, b"getTimezoneOffset") ||
            avm2StrEqLit(name, b"toDateString") || avm2StrEqLit(name, b"toTimeString") ||
-           avm2StrEqLit(name, b"toUTCString")
+           avm2StrEqLit(name, b"toLocaleDateString") || avm2StrEqLit(name, b"toLocaleTimeString") ||
+           avm2StrEqLit(name, b"toLocaleString") || avm2StrEqLit(name, b"toUTCString")
   }
   if (kind == OBJ_EVENT) {
     return avm2StrEqLit(name, b"clone") || avm2StrEqLit(name, b"stopPropagation") ||
@@ -633,7 +638,23 @@ fun avm2NextEnumIdx(heap: &VmHeap, objVal: U64, curIdx: I32): I32 {
   val arrN = if (kind == OBJ_ARRAY) { heap.objs[ou].elems.len.truncI32() } else { 0i32 }
   val nextRaw = curIdx + 1i32
   if (nextRaw < 1i32) { return 0i32 }
-  if (nextRaw <= arrN) { return nextRaw }
+  if (kind == OBJ_ARRAY && nextRaw <= arrN) {
+    var ai = (nextRaw - 1i32).truncU32().toU64()
+    val aLen = heap.objs[ou].elems.len
+    while (ai < aLen) decreases (aLen - ai) {
+      if (valTag(heap.objs[ou].elems[ai]) != VAL_TAG_UNDEF) {
+        return ai.truncI32() + 1i32
+      }
+      ai = ai + 1u64
+    }
+    val pLenA = heap.objs[ou].props.len
+    for (i in 0u64 until pLenA) {
+      if ((heap.objs[ou].props[i].flags & PROP_DONT_ENUM) == 0u8) {
+        return arrN + i.truncI32() + 1i32
+      }
+    }
+    return 0i32
+  }
   val startProp = (nextRaw - 1i32 - arrN).truncU32().toU64()
   val pLen = heap.objs[ou].props.len
   for (i in startProp until pLen) {

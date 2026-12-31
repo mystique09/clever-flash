@@ -7,7 +7,7 @@
   - **`0` `[CF:ERR:*]` Runtime Errors** (`171 / 171` catalog SWFs and `33 / 33` valid `Downloads` SWFs run with `ERR = 0`)
   - **`0` Unsupported Video or Audio Codec Warnings** (H.263 / On2 VP6 / ScreenVideo v2 / Nellymoser / Speex / HE-AAC implemented natively in `src/media/`)
   - **`142` Formal Bit-Vector Safety Laws + `220` Property Tests Verified** (`clever check`: `3,050` functions / `84` laws + `595` functions / `220` laws; `clever prove --verify` + `clever test --n 200`, `0` failed)
-  - **Purity Preserved:** `0 unsafe`, `0 extern`, `caps = []`, `0` external DLLs (`dist/clever_flash.exe` `6,961.5 KB`), `0` external WASM imports (`dist/clever_flash.wasm` `4,067.9 KB`, synced to `F:\Dev\reforged\crates\web\assets\clever_flash.wasm`)
+  - **Purity Preserved:** `0 unsafe`, `0 extern`, `caps = []`, `0` external DLLs (`dist/clever_flash.exe` `6,961.5 KB`), `0` external WASM imports (`dist/clever_flash.wasm` `4,067.9 KB`, zero external WASM imports)
 
 ---
 
@@ -71,7 +71,7 @@ Exercised `_______________________chaos_faction_2.swf` end-to-end across `1,100+
 
 | Metric | 171-SWF Catalog (v1.0.0) | Downloads (33 Valid SWFs) |
 | :--- | ---: | ---: |
-| **Total Valid SWFs** | `171` (`97` AVM1, `74` AVM2) | `33` (`7` AVM1, `26` AVM2; `12` are AQW asset-only symbol libraries with `0` timeline draws by design) |
+| **Total Valid SWFs** | `171` (`97` AVM1, `74` AVM2) | `33` (`7` AVM1, `26` AVM2; `12` are complex SWF assets-only symbol libraries with `0` timeline draws by design) |
 | **Crashes / Load Fails** | **`0`** | **`0`** |
 | **`[CF:ERR:*]` Runtime Errors** | **`0`** | **`0`** |
 | **Unsupported Video/Audio Codec Warnings** | **`0`** | **`0`** |

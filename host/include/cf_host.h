@@ -65,6 +65,14 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present);
 bool cf_d3d11_save_bmp(const char *path);
 void cf_d3d11_shutdown(void);
 
+/* Cross-Platform OpenGL 3.3 Core Renderer (`CFGR` v1..3, Linux + macOS) */
+bool cf_gl_init(uint32_t width, uint32_t height);
+bool cf_gl_resize(uint32_t width, uint32_t height);
+void cf_gl_clear_resources(void);
+bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present);
+bool cf_gl_save_bmp(const char *path);
+void cf_gl_shutdown(void);
+
 /* Native Windows winmm Audio Ring (44100 Hz, 2ch, 16-bit PCM) */
 bool cf_audio_init(void);
 void cf_audio_submit_pcm(const uint8_t *pcm_i16_stereo, size_t byte_len);
@@ -74,6 +82,8 @@ void cf_audio_shutdown(void);
 /* Live Native Windows CFIO v1 Host I/O Engine (WinHTTP + WinSock2 + File + .sol LSO) */
 bool cf_io_init(const char *base_dir, bool offline, bool headless);
 void cf_io_set_base_dir(const char *base_dir);
+bool cf_io_fetch_url(const char *url, uint8_t **out_data, size_t *out_len, uint16_t *out_status);
+void cf_io_queue_host_env_init(const char *swf_url, const char *flashvars_qs);
 void cf_io_process_requests(const uint8_t *cfio_reqs, size_t len);
 const uint8_t *cf_io_poll_responses(size_t *out_len);
 void cf_io_get_stats(CfIoStats *out);

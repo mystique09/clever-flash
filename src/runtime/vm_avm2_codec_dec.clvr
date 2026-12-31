@@ -159,10 +159,12 @@ fun decodeAvm2VmDeltaFromBody(
         "", 0u32, Buf<Avm2FrameScript>(), NO_SPRITE, NO_OBJ, "normal",
         false, false, false, false, false, false, false,
         -1i32, 0u16, NO_HANDLE, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        0u8, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0u16, false
+        0u8, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0u16, false,
+        false, 0.0f32, 0.0f32, 0.0f32, 0.0f32
       ))
     } else {
       val dfl2 = curReadU8(src, cur)
+      val dfl3 = curReadU8(src, cur)
       val oid = curReadU32(src, cur)
       val par = curReadU32(src, cur)
       val chCnt = curReadCntU32(src, cur, 4u64, 65536u64)
@@ -205,6 +207,12 @@ fun decodeAvm2VmDeltaFromBody(
       }
       val tlClip = if ((dfl2 & 0x40u8) != 0u8) { curReadU16(src, cur) } else { 0u16 }
       val isRootC = (dfl2 & 0x20u8) != 0u8
+      val hasSr = (dfl3 & 0x01u8) != 0u8
+      var srX = 0.0f32; var srY = 0.0f32; var srW = 0.0f32; var srH = 0.0f32
+      if (hasSr) {
+        srX = curReadF32(src, cur); srY = curReadF32(src, cur)
+        srW = curReadF32(src, cur); srH = curReadF32(src, cur)
+      }
       displays.push(Avm2DisplayMirror(
         true, oid, par, children, nm, x, y, sx, sy, rot, al,
         (dfl & 0x02u8) != 0u8, w, h, cf, tf, (dfl & 0x04u8) != 0u8,
@@ -213,7 +221,8 @@ fun decodeAvm2VmDeltaFromBody(
         (dfl & 0x20u8) != 0u8, (dfl & 0x40u8) != 0u8,
         (dfl2 & 1u8) != 0u8, (dfl2 & 2u8) != 0u8, (dfl & 0x80u8) != 0u8,
         cSlotIdx, symCid, tfId, (dfl2 & 4u8) != 0u8, hasS9, s9x0, s9y0, s9x1, s9y1,
-        sFlags, hasTlM, tlA, tlB, tlC, tlD, tlClip, isRootC
+        sFlags, hasTlM, tlA, tlB, tlC, tlD, tlClip, isRootC,
+        hasSr, srX, srY, srW, srH
       ))
     }
   }
@@ -359,13 +368,13 @@ fun decodeAvm2VmDeltaFromBody(
   if (s3dActive) { s3dBufOut.push(s3dCtx) }
 
   var nextIoReqId = 1u32
-  var nextChildSlot = 0u8
+  var nextChildSlot = 0u16
   var focusObj = NO_OBJ
   var scenes = Buf<SwfSceneDef>()
   var rootLabels = Buf<SwfFrameLabel>()
-  if (cur.pos + 9u64 <= src.len) {
+  if (cur.pos + 10u64 <= src.len) {
     nextIoReqId = curReadU32(src, cur)
-    nextChildSlot = curReadU8(src, cur)
+    nextChildSlot = curReadU16(src, cur)
     focusObj = curReadU32(src, cur)
     if (cur.pos + 2u64 <= src.len) {
       val scCnt = curReadU16(src, cur).toU64()
@@ -392,6 +401,19 @@ fun decodeAvm2VmDeltaFromBody(
     if (u.utf8.len > 0u64) { persistedSwfUrl = u }
   }
 
+  var pendingF0 = Buf<U32>()
+  val pfDecKey = vmFindStr(hp, "__cf_pending_f0")
+  if (pfDecKey != NO_STR) {
+    for (di in 0u64 until displays.len) {
+      if (displays[di].alive && vmObjValid(hp, displays[di].objId)) {
+        val pv = vmGetPropOwn(hp, displays[di].objId, pfDecKey, false)
+        if (valTag(pv) == VAL_TAG_BOOL && valPayloadU32(pv) != 0u32) {
+          pendingF0.push(displays[di].objId)
+        }
+      }
+    }
+  }
+
   vm = vm.copy(
     heap = hp,
     scriptsRun = scriptsRun,
@@ -412,7 +434,8 @@ fun decodeAvm2VmDeltaFromBody(
     focusObj = focusObj,
     scenes = scenes,
     rootLabels = rootLabels,
-    swfUrl = persistedSwfUrl
+    swfUrl = persistedSwfUrl,
+    pendingF0Objs = pendingF0
   )
 }
 

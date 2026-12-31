@@ -37,36 +37,69 @@ fun evictLruForRoom(
   cmd: &mut Buf<U8>
 ) {
   if (addBytes > lruBudget.limitBytes) { return }
-  var guard = resources.len + 1u64
-  while (lruBudget.usedBytes + addBytes > lruBudget.limitBytes && resources.len > 0u64 && guard > 0u64) decreases (guard) {
-    guard = guard - 1u64
-    var victimIdx = resources.len
-    var oldestFrame = 0xFFFFFFFFu32
+  if (lruBudget.usedBytes + addBytes <= lruBudget.limitBytes || resources.len == 0u64) { return }
+
+  // Fast O(N) batch eviction: reclaim down to 85% watermark in a single compaction pass
+  // instead of O(N^2) per-victim vector cloning!
+  val targetBytes = satSubU64((lruBudget.limitBytes * 85u64) / 100u64, addBytes)
+  var curUsed = lruBudget.usedBytes
+  var evCnt = lruBudget.evictions
+
+  // Find oldest stale frameTick and max stale age in one O(N) scan
+  var minStale = 0xFFFFFFFFu32
+  var maxStale = 0u32
+  for (i in 0u64 until resources.len) {
+    val lf = resources[i].lastFrame
+    if (lf < frameTick) {
+      if (lf < minStale) { minStale = lf }
+      if (lf > maxStale) { maxStale = lf }
+    }
+  }
+  if (minStale == 0xFFFFFFFFu32) { return }
+
+  // Evict stale resources in widening age-window passes (at most 4 linear passes, 1 in-place compaction!)
+  var evictedMask = Buf<U8>.withCapacity(resources.len)
+  for (i in 0u64 until resources.len) { evictedMask.push(0u8) }
+  val span = maxStale - minStale
+  for (pass in 0u32 until 4u32) {
+    if (curUsed <= targetBytes) { break }
+    val cutoff = if (pass == 0u32) {
+      minStale + (span >> 3u32)
+    } else if (pass == 1u32) {
+      minStale + (span >> 2u32)
+    } else if (pass == 2u32) {
+      minStale + (span >> 1u32)
+    } else {
+      maxStale
+    }
     for (i in 0u64 until resources.len) {
-      val r = resources[i]
-      if (r.lastFrame < frameTick && r.lastFrame <= oldestFrame) {
-        oldestFrame = r.lastFrame
-        victimIdx = i
+      if (curUsed <= targetBytes) { break }
+      if (evictedMask[i] == 0u8) {
+        val r = resources[i]
+        if (r.lastFrame < frameTick && r.lastFrame <= cutoff) {
+          evictedMask[i] = 1u8
+          if (r.kind == RES_KIND_SHAPE) {
+            cmdEvictShape(cmd, r.charId)
+          } else {
+            cmdEvictTex(cmd, r.charId)
+          }
+          curUsed = satSubU64(curUsed, r.byteSize.toU64())
+          evCnt = evCnt + 1u32
+        }
       }
     }
-    if (victimIdx >= resources.len) { break }
-    val victim = resources[victimIdx]
-    if (victim.kind == RES_KIND_SHAPE) {
-      cmdEvictShape(cmd, victim.charId)
-    } else {
-      cmdEvictTex(cmd, victim.charId)
+  }
+
+  if (evCnt != lruBudget.evictions) {
+    var w = 0u64
+    for (i in 0u64 until resources.len) {
+      if (evictedMask[i] == 0u8) {
+        if (w != i) { resources[w] = resources[i] }
+        w = w + 1u64
+      }
     }
-    lruBudget = LruBudget(
-      satSubU64(lruBudget.usedBytes, victim.byteSize.toU64()),
-      lruBudget.limitBytes,
-      lruBudget.peakBytes,
-      lruBudget.evictions + 1u32
-    )
-    var nextRes = Buf<CachedResource>()
-    for (k in 0u64 until resources.len) {
-      if (k != victimIdx) { nextRes.push(resources[k]) }
-    }
-    resources = nextRes
+    resources.truncate(w)
+    lruBudget = LruBudget(curUsed, lruBudget.limitBytes, lruBudget.peakBytes, evCnt)
   }
 }
 
@@ -588,7 +621,7 @@ fun ensureVmGfxUploaded(
   frameTick: U32,
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
-  dynCharId: U16,
+  childMap: &mut ChildResMap,
   heap: &VmHeap,
   gfxId: U32,
   cmd: &mut Buf<U8>
@@ -596,16 +629,18 @@ fun ensureVmGfxUploaded(
   val ver32 = vmGfxVersion(heap, gfxId)
   val raw16 = (ver32 & 0xFFFFu32).truncU16()
   val verKey = if (raw16 == 0u16) { 1u16 } else { raw16 }
-  val idx = findResourceIdx(resources, RES_KIND_SHAPE, dynCharId)
+  val srcKey = dynSourceKey(DYN_SRC_GFX, gfxId)
+  val idx = findResourceIdxBySourceKey(resources, childMap, RES_KIND_SHAPE, srcKey)
   if (idx < resources.len) {
     val cur = resources[idx]
+    val dynId = cur.charId
     if (cur.ratio == verKey) {
       if (cur.lastFrame != frameTick) {
         resources[idx] = cur.copy(lastFrame = frameTick)
       }
       return cur
     }
-    val compiled = vmGfxCompile(heap, gfxId, dynCharId)
+    val compiled = vmGfxCompile(heap, gfxId, dynId)
     if (compiled.totalTris > 0u32) {
       cmdUploadShape(cmd, compiled)
     }
@@ -614,22 +649,24 @@ fun ensureVmGfxUploaded(
     val nextPeak = if (adjusted > lruBudget.peakBytes) { adjusted } else { lruBudget.peakBytes }
     lruBudget = LruBudget(adjusted, lruBudget.limitBytes, nextPeak, lruBudget.evictions)
     val updated = CachedResource(
-      RES_KIND_SHAPE, dynCharId, verKey, newBytes, frameTick,
+      RES_KIND_SHAPE, dynId, verKey, newBytes, frameTick,
       compiled.totalTris, compiled.totalCurves,
-      compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, 0u32
+      compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, srcKey
     )
     resources[idx] = updated
     return updated
   }
-  val compiled = vmGfxCompile(heap, gfxId, dynCharId)
+  val dynId = allocDynVmGpuId(frameTick, lruBudget, resources, childMap, RES_KIND_SHAPE, cmd)
+  val compiled = vmGfxCompile(heap, gfxId, dynId)
   if (compiled.totalTris == 0u32) { return null }
   cmdUploadShape(cmd, compiled)
   val rec = CachedResource(
-    RES_KIND_SHAPE, dynCharId, verKey, compiled.memBytes.truncU32(), frameTick,
+    RES_KIND_SHAPE, dynId, verKey, compiled.memBytes.truncU32(), frameTick,
     compiled.totalTris, compiled.totalCurves,
-    compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, 0u32
+    compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, srcKey
   )
   admitResource(frameTick, lruBudget, resources, rec, cmd)
+  childResMapInsert(childMap, RES_KIND_SHAPE, srcKey, dynId)
   rec
 }
 
@@ -642,7 +679,7 @@ fun evictDynamicVmShapes(
   var freed = 0u64
   for (i in 0u64 until resources.len) {
     val r = resources[i]
-    if ((r.kind == RES_KIND_SHAPE && r.charId >= 0xF000u16) || r.sourceKey != 0u32) {
+    if ((r.kind == RES_KIND_SHAPE && r.charId >= 0xE800u16) || r.sourceKey != 0u32) {
       if (r.kind == RES_KIND_SHAPE) { cmdEvictShape(cmd, r.charId) } else { cmdEvictTex(cmd, r.charId) }
       freed = freed + r.byteSize.toU64()
     } else {

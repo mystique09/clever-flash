@@ -273,10 +273,10 @@ function resolveExternalCallable(path) {
   return typeof cur === "function" ? { fn: cur, thisArg: parent } : null;
 }
 
-function tryPredecodeEmbeddedRfasInSwfBody(swfBodyBytes) {
-  const bridge = typeof window !== "undefined" ? window.RFASCodecBridge : null;
+function tryPredecodeEmbeddedHostPayload(swfBodyBytes) {
+  const bridge = typeof window !== "undefined" ? window.CleverFlashHostBridge : null;
   if (!bridge || typeof bridge.isAvailable !== "function" || !bridge.isAvailable() ||
-      typeof bridge.isLikelyRfasPayload !== "function" || typeof bridge.decodeRfasBytes !== "function") {
+      typeof bridge.canDecodePayload !== "function" || typeof bridge.decodePayloadBytes !== "function") {
     return "";
   }
   if (!swfBodyBytes || swfBodyBytes.byteLength < 32) return "";
@@ -302,9 +302,9 @@ function tryPredecodeEmbeddedRfasInSwfBody(swfBodyBytes) {
     if (tagCode === 0 || pos + tagLen > swfBodyBytes.byteLength) break;
     if (tagCode === 87 && tagLen > 16) {
       const binSlice = swfBodyBytes.subarray(pos + 6, pos + tagLen);
-      if (bridge.isLikelyRfasPayload(binSlice)) {
+      if (bridge.canDecodePayload(binSlice)) {
         try {
-          const res = bridge.decodeRfasBytes(binSlice);
+          const res = bridge.decodePayloadBytes(binSlice);
           if (res && res.output && res.output.byteLength > 0) {
             return bytesToBase64(res.output);
           }
@@ -316,8 +316,206 @@ function tryPredecodeEmbeddedRfasInSwfBody(swfBodyBytes) {
   return "";
 }
 
+export function parseSocketProxySpec(spec) {
+  if (!spec) return [];
+  const normalizeList = (arr) => {
+    const out = [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const proxyUrl = String(item.proxyUrl || item.url || "").trim();
+      if (!proxyUrl) continue;
+      const host = String(item.host || "*").trim() || "*";
+      const rawPort = item.port;
+      const port = (rawPort === undefined || rawPort === null || rawPort === "" || rawPort === "*")
+        ? 0
+        : (Number(rawPort) & 0xFFFF);
+      out.push({ host, port, proxyUrl });
+    }
+    return out;
+  };
+  if (Array.isArray(spec)) return normalizeList(spec);
+  if (typeof spec === "object") return normalizeList([spec]);
+  if (typeof spec !== "string") return [];
+  const trimmed = spec.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return normalizeList(Array.isArray(parsed) ? parsed : [parsed]);
+    } catch {
+      return [];
+    }
+  }
+  const out = [];
+  for (const rawPart of trimmed.split(/[;,]/)) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    if (eq <= 0) {
+      if (/^wss?:\/\//i.test(part)) {
+        out.push({ host: "*", port: 0, proxyUrl: part });
+      }
+      continue;
+    }
+    const lhs = part.slice(0, eq).trim();
+    const proxyUrl = part.slice(eq + 1).trim();
+    if (!proxyUrl) continue;
+    let host = lhs || "*";
+    let port = 0;
+    if (lhs.startsWith("[")) {
+      const rb = lhs.indexOf("]");
+      if (rb > 0) {
+        host = lhs.slice(1, rb);
+        if (lhs[rb + 1] === ":") port = Number(lhs.slice(rb + 2)) & 0xFFFF;
+      }
+    } else {
+      const colon = lhs.lastIndexOf(":");
+      if (colon > 0) {
+        const portStr = lhs.slice(colon + 1).trim();
+        host = lhs.slice(0, colon).trim() || "*";
+        port = (portStr === "*" || portStr === "") ? 0 : (Number(portStr) & 0xFFFF);
+      }
+    }
+    out.push({ host, port, proxyUrl });
+  }
+  return out;
+}
+
+export function resolveSocketProxyUrl(rules, host, port) {
+  if (!Array.isArray(rules) || rules.length === 0) return null;
+  const reqHost = String(host || "").trim().toLowerCase();
+  const reqPort = Number(port || 0) & 0xFFFF;
+  for (const rule of rules) {
+    if (!rule || !rule.proxyUrl) continue;
+    const rHost = String(rule.host || "*").trim().toLowerCase();
+    const rPort = Number(rule.port || 0) & 0xFFFF;
+    const hostOk =
+      rHost === "*" ||
+      rHost === reqHost ||
+      (rHost.startsWith("*.") && reqHost.endsWith(rHost.slice(1)) && reqHost.length > rHost.length - 1);
+    const portOk = rPort === 0 || rPort === reqPort;
+    if (hostOk && portOk) {
+      return String(rule.proxyUrl)
+        .replace(/\{host\}/gi, encodeURIComponent(String(host || "").trim()))
+        .replace(/\{port\}/gi, String(reqPort));
+    }
+  }
+  return null;
+}
+
+export function createWebSocketTransport(getProxyRules) {
+  return {
+    connect(req, callbacks) {
+      const host = String(req.host || "").trim();
+      const port = Number(req.port || 0) & 0xFFFF;
+      const rules = typeof getProxyRules === "function" ? getProxyRules() : (getProxyRules || []);
+      let wsUrl = resolveSocketProxyUrl(rules, host, port);
+      if (!wsUrl) {
+        wsUrl = host;
+        if (!/^wss?:\/\//i.test(wsUrl)) {
+          const useTls =
+            !!req.useTls ||
+            (typeof window !== "undefined" && window.location && window.location.protocol === "https:") ||
+            port === 443;
+          const proto = useTls ? "wss://" : "ws://";
+          wsUrl = port > 0 ? `${proto}${host}:${port}` : `${proto}${host}`;
+        }
+      }
+
+      let closed = false;
+      let errored = false;
+      let sendQueue = [];
+      let ws;
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.binaryType = "arraybuffer";
+      } catch (err) {
+        closed = true;
+        errored = true;
+        if (callbacks && typeof callbacks.onError === "function") {
+          callbacks.onError(err ? String(err.message || err) : "WebSocket constructor failed");
+        }
+        return { url: wsUrl, send() {}, close() {} };
+      }
+
+      ws.onopen = () => {
+        if (closed) return;
+        const queued = sendQueue;
+        sendQueue = [];
+        for (const chunk of queued) {
+          try { ws.send(chunk); } catch {}
+        }
+        if (callbacks && typeof callbacks.onConnect === "function") {
+          callbacks.onConnect();
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        if (closed) return;
+        const deliver = (bytes) => {
+          if (closed) return;
+          if (callbacks && typeof callbacks.onData === "function") {
+            callbacks.onData(bytes);
+          }
+        };
+        if (ev.data instanceof ArrayBuffer) {
+          deliver(new Uint8Array(ev.data));
+        } else if (typeof ev.data === "string") {
+          deliver(textEnc.encode(ev.data));
+        } else if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
+          ev.data.arrayBuffer().then((ab) => deliver(new Uint8Array(ab))).catch(() => {});
+        }
+      };
+
+      ws.onerror = () => {
+        if (closed || errored) return;
+        errored = true;
+        if (callbacks && typeof callbacks.onError === "function") {
+          callbacks.onError("WebSocket error");
+        }
+      };
+
+      ws.onclose = () => {
+        if (closed) return;
+        closed = true;
+        sendQueue = [];
+        if (callbacks && typeof callbacks.onClose === "function") {
+          callbacks.onClose();
+        }
+      };
+
+      return {
+        url: wsUrl,
+        send(bytes) {
+          if (closed) return;
+          const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(0);
+          if (ws.readyState === WebSocket.OPEN) {
+            try { ws.send(payload); } catch {}
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            sendQueue.push(payload);
+          }
+        },
+        close() {
+          if (closed) return;
+          closed = true;
+          sendQueue = [];
+          try {
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+              ws.close();
+            }
+          } catch {}
+        },
+      };
+    },
+  };
+}
+
 export class BrowserCfioEngine {
-  constructor(logFn, targetEl) {
+  constructor(logFn, targetEl, options = {}) {
     this.log = logFn || (() => {});
     this.targetEl = targetEl || null;
     this.pendingIoResps = [];
@@ -327,6 +525,60 @@ export class BrowserCfioEngine {
     this.sessionGen = 0;
     this.inFlightHttp = 0;
     this.totalHandled = 0;
+    this.socketProxy = parseSocketProxySpec(options && options.socketProxy);
+    this.socketTransport = (options && options.socketTransport)
+      ? options.socketTransport
+      : createWebSocketTransport(() => this.socketProxy);
+  }
+
+  setSocketProxy(spec) {
+    this.socketProxy = parseSocketProxySpec(spec);
+    return this.socketProxy;
+  }
+
+  setSocketTransport(transport) {
+    this.socketTransport = transport || createWebSocketTransport(() => this.socketProxy);
+  }
+
+  _teardownSocketEntry(entry) {
+    if (!entry) return;
+    entry.closed = true;
+    entry.connected = false;
+    entry.sendQueue = [];
+    entry.xmlRxBuf = new Uint8Array(0);
+    if (entry.handle && typeof entry.handle.close === "function") {
+      try { entry.handle.close(); } catch {}
+    }
+    entry.handle = null;
+  }
+
+  _flushXmlSocketData(entry, chunk) {
+    if (!chunk || chunk.byteLength === 0) return;
+    const prev = entry.xmlRxBuf;
+    let combined;
+    if (prev && prev.byteLength > 0) {
+      combined = new Uint8Array(prev.byteLength + chunk.byteLength);
+      combined.set(prev, 0);
+      combined.set(chunk, prev.byteLength);
+    } else {
+      combined = chunk;
+    }
+    let start = 0;
+    for (let i = 0; i < combined.byteLength; i++) {
+      if (combined[i] === 0) {
+        const msg = combined.slice(start, i);
+        this.pendingIoResps.push({
+          kind: IO_RESP_SOCK_EVENT,
+          reqId: entry.reqId,
+          isXml: 1,
+          ownerObjId: entry.ownerObjId,
+          evKind: IO_SOCK_EV_DATA,
+          payload: msg,
+        });
+        start = i + 1;
+      }
+    }
+    entry.xmlRxBuf = start < combined.byteLength ? combined.slice(start) : new Uint8Array(0);
   }
 
   get inFlightCount() {
@@ -343,13 +595,7 @@ export class BrowserCfioEngine {
     }
     this.httpAborts.clear();
     for (const entry of this.sockets.values()) {
-      try {
-        entry.ws.onopen = null;
-        entry.ws.onmessage = null;
-        entry.ws.onerror = null;
-        entry.ws.onclose = null;
-        entry.ws.close();
-      } catch {}
+      this._teardownSocketEntry(entry);
     }
     this.sockets.clear();
     for (const cbName of this.extCallbacks) {
@@ -503,34 +749,40 @@ export class BrowserCfioEngine {
     this.handleSockClose(req);
 
     const host = (req.host || "").trim();
-    let wsUrl = host;
-    if (!/^wss?:\/\//i.test(wsUrl)) {
-      const useTls =
-        (typeof window !== "undefined" && window.location && window.location.protocol === "https:") ||
-        req.port === 443;
-      const proto = useTls ? "wss://" : "ws://";
-      wsUrl = req.port > 0 ? `${proto}${host}:${req.port}` : `${proto}${host}`;
-    }
+    const port = (req.port || 0) & 0xFFFF;
+    const isXml = req.isXml ? 1 : 0;
+    const entry = {
+      handle: null,
+      reqId: req.reqId,
+      isXml,
+      ownerObjId: req.ownerObjId,
+      host,
+      port,
+      connected: false,
+      closed: false,
+      errored: false,
+      sendQueue: [],
+      xmlRxBuf: new Uint8Array(0),
+    };
+    this.sockets.set(req.ownerObjId, entry);
 
-    try {
-      const ws = new WebSocket(wsUrl);
-      ws.binaryType = "arraybuffer";
-      const entry = {
-        ws,
-        reqId: req.reqId,
-        isXml: req.isXml,
-        ownerObjId: req.ownerObjId,
-        sendQueue: [],
-        errored: false,
-      };
-      this.sockets.set(req.ownerObjId, entry);
+    const isCurrent = () =>
+      gen === this.sessionGen && !entry.closed && this.sockets.get(entry.ownerObjId) === entry;
 
-      ws.onopen = () => {
-        if (gen !== this.sessionGen) return;
-        for (const chunk of entry.sendQueue) {
-          try { ws.send(chunk); } catch {}
-        }
-        entry.sendQueue = [];
+    const flushQueuedSends = () => {
+      if (!entry.handle || typeof entry.handle.send !== "function" || entry.sendQueue.length === 0) return;
+      const queued = entry.sendQueue;
+      entry.sendQueue = [];
+      for (const chunk of queued) {
+        try { entry.handle.send(chunk); } catch {}
+      }
+    };
+
+    const callbacks = {
+      onConnect: () => {
+        if (!isCurrent() || entry.connected) return;
+        entry.connected = true;
+        flushQueuedSends();
         this.pendingIoResps.push({
           kind: IO_RESP_SOCK_EVENT,
           reqId: entry.reqId,
@@ -539,31 +791,36 @@ export class BrowserCfioEngine {
           evKind: IO_SOCK_EV_CONNECT,
           payload: new Uint8Array(0),
         });
-      };
-
-      ws.onmessage = (ev) => {
-        if (gen !== this.sessionGen) return;
+      },
+      onData: (bytes) => {
+        if (!isCurrent()) return;
         let payload;
-        if (ev.data instanceof ArrayBuffer) {
-          payload = new Uint8Array(ev.data);
-        } else if (typeof ev.data === "string") {
-          payload = textEnc.encode(ev.data);
+        if (bytes instanceof Uint8Array) {
+          payload = bytes;
+        } else if (bytes instanceof ArrayBuffer) {
+          payload = new Uint8Array(bytes);
+        } else if (typeof bytes === "string") {
+          payload = textEnc.encode(bytes);
         } else {
           return;
         }
-        this.pendingIoResps.push({
-          kind: IO_RESP_SOCK_EVENT,
-          reqId: entry.reqId,
-          isXml: entry.isXml,
-          ownerObjId: entry.ownerObjId,
-          evKind: IO_SOCK_EV_DATA,
-          payload,
-        });
-      };
-
-      ws.onerror = () => {
-        if (gen !== this.sessionGen || entry.errored) return;
+        if (entry.isXml) {
+          this._flushXmlSocketData(entry, payload);
+        } else {
+          this.pendingIoResps.push({
+            kind: IO_RESP_SOCK_EVENT,
+            reqId: entry.reqId,
+            isXml: 0,
+            ownerObjId: entry.ownerObjId,
+            evKind: IO_SOCK_EV_DATA,
+            payload,
+          });
+        }
+      },
+      onError: (reason) => {
+        if (!isCurrent() || entry.errored) return;
         entry.errored = true;
+        if (reason) this.log(`[CFIO Socket error ${host}:${port}] ${reason}`);
         this.pendingIoResps.push({
           kind: IO_RESP_SOCK_EVENT,
           reqId: entry.reqId,
@@ -572,13 +829,14 @@ export class BrowserCfioEngine {
           evKind: IO_SOCK_EV_ERROR,
           payload: new Uint8Array(0),
         });
-      };
-
-      ws.onclose = () => {
-        if (gen !== this.sessionGen) return;
-        if (this.sockets.get(entry.ownerObjId) === entry) {
-          this.sockets.delete(entry.ownerObjId);
-        }
+      },
+      onClose: () => {
+        if (!isCurrent()) return;
+        entry.closed = true;
+        entry.connected = false;
+        entry.sendQueue = [];
+        entry.xmlRxBuf = new Uint8Array(0);
+        this.sockets.delete(entry.ownerObjId);
         this.pendingIoResps.push({
           kind: IO_RESP_SOCK_EVENT,
           reqId: entry.reqId,
@@ -587,26 +845,57 @@ export class BrowserCfioEngine {
           evKind: IO_SOCK_EV_CLOSE,
           payload: new Uint8Array(0),
         });
-      };
-    } catch {
-      this.pendingIoResps.push({
-        kind: IO_RESP_SOCK_EVENT,
-        reqId: req.reqId,
-        isXml: req.isXml,
-        ownerObjId: req.ownerObjId,
-        evKind: IO_SOCK_EV_ERROR,
-        payload: new Uint8Array(0),
-      });
+      },
+    };
+
+    try {
+      const transport = this.socketTransport || createWebSocketTransport(() => this.socketProxy);
+      const handle = transport.connect(
+        {
+          reqId: req.reqId,
+          ownerObjId: req.ownerObjId,
+          host,
+          port,
+          isXml: Boolean(isXml),
+          useTls: Boolean(req.useTls),
+        },
+        callbacks
+      );
+      entry.handle = handle || null;
+      if (entry.closed) {
+        if (entry.handle && typeof entry.handle.close === "function") {
+          try { entry.handle.close(); } catch {}
+        }
+        entry.handle = null;
+      } else if (entry.connected) {
+        flushQueuedSends();
+      }
+    } catch (err) {
+      if (isCurrent()) {
+        entry.closed = true;
+        entry.errored = true;
+        this.sockets.delete(entry.ownerObjId);
+        this.log(`[CFIO Socket connect failed ${host}:${port}] ${err ? (err.message || err) : "error"}`);
+        this.pendingIoResps.push({
+          kind: IO_RESP_SOCK_EVENT,
+          reqId: req.reqId,
+          isXml: entry.isXml,
+          ownerObjId: req.ownerObjId,
+          evKind: IO_SOCK_EV_ERROR,
+          payload: new Uint8Array(0),
+        });
+      }
     }
   }
 
   handleSockSend(req) {
     const entry = this.sockets.get(req.ownerObjId);
-    if (!entry) return;
+    if (!entry || entry.closed) return;
     const data = req.payload instanceof Uint8Array ? req.payload : new Uint8Array(0);
-    if (entry.ws.readyState === WebSocket.OPEN) {
-      try { entry.ws.send(data); } catch {}
-    } else if (entry.ws.readyState === WebSocket.CONNECTING) {
+    if (data.byteLength === 0) return;
+    if (entry.connected && entry.handle && typeof entry.handle.send === "function") {
+      try { entry.handle.send(data); } catch {}
+    } else {
       entry.sendQueue.push(data);
     }
   }
@@ -615,13 +904,7 @@ export class BrowserCfioEngine {
     const entry = this.sockets.get(req.ownerObjId);
     if (!entry) return;
     this.sockets.delete(req.ownerObjId);
-    try {
-      entry.ws.onopen = null;
-      entry.ws.onmessage = null;
-      entry.ws.onerror = null;
-      entry.ws.onclose = null;
-      entry.ws.close();
-    } catch {}
+    this._teardownSocketEntry(entry);
   }
 
   handleLsoLoad(req) {
@@ -1273,7 +1556,49 @@ async function boot() {
     }
   }
 
-  const ioEngine = new BrowserCfioEngine(appendTraceText, canvas);
+  const bootCfg = (typeof window !== "undefined" && window.CLEVER_FLASH_CONFIG) ? window.CLEVER_FLASH_CONFIG : {};
+  const bootParams = (typeof window !== "undefined" && window.location && window.location.search)
+    ? new URLSearchParams(window.location.search)
+    : new URLSearchParams();
+  const queryProxySpec = bootParams.get("socketProxy") || "";
+  const initialProxySpec = queryProxySpec || bootCfg.socketProxy || "";
+  const ioEngine = new BrowserCfioEngine(appendTraceText, canvas, {
+    socketProxy: initialProxySpec,
+    socketTransport: bootCfg.socketTransport || null,
+  });
+
+  const inputSocketProxy = document.getElementById("input-socket-proxy");
+  const btnApplyProxy = document.getElementById("btn-apply-proxy");
+  const badgeProxyStatus = document.getElementById("badge-proxy-status");
+  function refreshProxyHud() {
+    if (!badgeProxyStatus) return;
+    const n = ioEngine.socketProxy.length;
+    badgeProxyStatus.textContent = n > 0 ? `Proxy: ${n} rule${n === 1 ? "" : "s"}` : "Proxy: Direct WS";
+    badgeProxyStatus.classList.toggle("pill-ok", n > 0);
+  }
+  if (inputSocketProxy) {
+    if (typeof initialProxySpec === "string") {
+      inputSocketProxy.value = initialProxySpec;
+    } else if (ioEngine.socketProxy.length > 0) {
+      inputSocketProxy.value = ioEngine.socketProxy
+        .map((r) => `${r.host}${r.port ? `:${r.port}` : ""}=${r.proxyUrl}`)
+        .join(", ");
+    }
+    const applyFromInput = () => {
+      const rules = ioEngine.setSocketProxy(inputSocketProxy.value);
+      refreshProxyHud();
+      appendTraceText(`[CFIO] Socket proxy updated (${rules.length} rule${rules.length === 1 ? "" : "s"})`);
+    };
+    if (btnApplyProxy) btnApplyProxy.onclick = applyFromInput;
+    inputSocketProxy.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyFromInput();
+        if (typeof canvas.focus === "function") canvas.focus();
+      }
+    });
+  }
+  refreshProxyHud();
 
   const resp = await fetch("../dist/clever_flash.wasm");
   if (!resp.ok) throw new Error(`Failed to load dist/clever_flash.wasm (${resp.status})`);
@@ -1377,6 +1702,8 @@ async function boot() {
     clearTraces();
   }
 
+  const welcomeEl = document.getElementById("stage-welcome");
+
   function loadSwfBytes(rawU8, label) {
     freeSession();
     const t0 = performance.now();
@@ -1437,13 +1764,14 @@ async function boot() {
     }
 
     currentLabel = label;
+    if (welcomeEl) welcomeEl.classList.add("hidden");
     currentSymbols = inspectLoadedSymbols();
     const pageParams = {};
     if (typeof window !== "undefined" && window.location && window.location.search) {
       const usp = new URLSearchParams(window.location.search);
       for (const [k, v] of usp.entries()) pageParams[k] = v;
     }
-    const bootCoreBase64 = bodyCopy ? tryPredecodeEmbeddedRfasInSwfBody(bodyCopy) : "";
+    const hostBootBase64 = bodyCopy ? tryPredecodeEmbeddedHostPayload(bodyCopy) : "";
     const swfUrl = (typeof window !== "undefined" && window.location)
       ? new URL(encodeURIComponent(label || "movie.swf"), window.location.href).href
       : "http://localhost/movie.swf";
@@ -1451,8 +1779,8 @@ async function boot() {
       playerType: "PlugIn",
       sandboxType: "remote",
       url: swfUrl,
-      aqwCodecReady: Boolean(bootCoreBase64) || Boolean(typeof window !== "undefined" && window.AQWCodecBridge && typeof window.AQWCodecBridge.isAvailable === "function" && window.AQWCodecBridge.isAvailable()),
-      bootCoreBase64,
+      hostCodecReady: Boolean(hostBootBase64) || Boolean(typeof window !== "undefined" && window.CleverFlashHostBridge && typeof window.CleverFlashHostBridge.isAvailable === "function" && window.CleverFlashHostBridge.isAvailable()),
+      hostBootBase64,
       parameters: pageParams,
     });
     const dt = (performance.now() - t0).toFixed(2);
@@ -1891,7 +2219,40 @@ async function boot() {
     if (typeof canvas.focus === "function") canvas.focus();
   });
 
-  loadDemo(0);
+  const initialSwfUrl = bootParams.get("swf") || bootCfg.swfUrl || "";
+  const initialDemoParam = bootParams.get("demo");
+  if (initialSwfUrl) {
+    try {
+      const swfRes = await fetch(initialSwfUrl);
+      if (!swfRes.ok) throw new Error(`HTTP ${swfRes.status}`);
+      const swfAb = await swfRes.arrayBuffer();
+      const swfName = initialSwfUrl.split(/[/?#]/).filter(Boolean).pop() || "movie.swf";
+      loadSwfBytes(new Uint8Array(swfAb), swfName);
+    } catch (err) {
+      appendTraceText(`[CF:ERR:IO] Failed to load ?swf=${initialSwfUrl}: ${err.message}`);
+      statusEl.textContent = `Load error (${initialSwfUrl}): ${err.message}`;
+    }
+  } else if (initialDemoParam !== null && initialDemoParam !== "") {
+    loadDemo(Number(initialDemoParam) || 0);
+  } else {
+    const modeTag = hasSession ? " · Session" : (hasStepBank ? " · Bank" : "");
+    statusEl.textContent = `CleverFlash ${verStr} (${(wasmBuf.byteLength / 1024).toFixed(1)} KB WASM${modeTag}) · Ready`;
+    statsEl.textContent = "No SWF loaded — open or drop a .swf file, or choose a demo above.";
+  }
+
+  if (typeof window !== "undefined") {
+    window.cleverFlashApp = {
+      ioEngine,
+      loadSwfBytes,
+      loadDemo,
+      setSocketProxy: (spec) => {
+        const rules = ioEngine.setSocketProxy(spec);
+        refreshProxyHud();
+        return rules;
+      },
+      setSocketTransport: (transport) => ioEngine.setSocketTransport(transport),
+    };
+  }
 
   let lastTs = performance.now();
   let hudTs = lastTs, frames = 0;
@@ -2088,7 +2449,7 @@ async function boot() {
   requestAnimationFrame(tick);
 }
 
-if (typeof document !== "undefined" && document.getElementById("stage")) {
+if (typeof document !== "undefined" && document.getElementById("stage") && !globalThis.__CLEVERFLASH_EXTENSION_PLAYER__) {
   boot().catch((err) => {
     const statusEl = document.getElementById("status");
     if (statusEl) statusEl.textContent = `Error: ${err.message}`;

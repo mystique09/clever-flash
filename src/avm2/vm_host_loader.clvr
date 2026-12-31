@@ -59,13 +59,31 @@ fun avm2BodySliceEquals(
   true
 }
 
+fun avm2HashBodyFast(b: &Bytes): U64 {
+  val n = b.len
+  var h = 14695981039346656037u64 ^ n
+  if (n == 0u64) { return h }
+  val step = if (n > 256u64) { n >> 6u64 } else { 1u64 }
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    h = (h ^ b[i].toU64()) *% 1099511628211u64
+    i = i + step
+  }
+  h = (h ^ b[n - 1u64].toU64()) *% 1099511628211u64
+  if (h == 0u64) { 1u64 } else { h }
+}
+
 fun avm2FindDuplicateChildSlot(
-  vm: &Avm2Vm,
+  vm: &mut Avm2Vm,
   parentSwfBody: &Bytes,
-  candBody: &Bytes
+  candBody: &Bytes,
+  candHash: U64
 ): I32 {
   val nSlots = vm.nextChildSlotIdx.toU64()
   for (s in 0u64 until nSlots) {
+    if (s < vm.childBodyHashes.len && vm.childBodyHashes[s] != 0u64 && vm.childBodyHashes[s] != candHash) {
+      continue
+    }
     if (s < vm.childBodies.len && vm.childBodies[s].len == candBody.len && candBody.len > 0u64) {
       if (avm2BodySliceEquals(vm.childBodies[s], 0u64, candBody.len, candBody)) {
         return s.truncI32()
@@ -77,6 +95,112 @@ fun avm2FindDuplicateChildSlot(
     }
   }
   -1i32
+}
+
+fun avm2LoadImageBytes(
+  vm: &mut Avm2Vm,
+  parentSwfBody: &Bytes,
+  loaderObj: U32,
+  liObj: U32,
+  url: &String,
+  rawBytes: &Bytes,
+  isPng: Bool,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32) { return false }
+  var imgCopy = Bytes.withCapacity(rawBytes.len)
+  imgCopy.append(rawBytes)
+  val dec = decodeSwfBitmapToRgba(DecodedSwfBitmap(0u16, true, BMP_KIND_JPEG, 0u32, 0u32, imgCopy, Bytes()))
+  if (!dec.valid || dec.kind != BMP_KIND_RGBA8 || dec.width == 0u32 || dec.height == 0u32 ||
+      dec.width > VM_MAX_BITMAP_DIM || dec.height > VM_MAX_BITMAP_DIM) {
+    if (vmDiagEnabled(vm.heap)) {
+      var sb = stringBuilder()
+      sb.add("avm2LoadImageBytes decode failed: url=")
+      sb.add(url)
+      sb.add(" bytes=")
+      sb.addU64(rawBytes.len)
+      val msg = sb.build()
+      vmDiagWarn(vm.heap, "IO", msg)
+    }
+    if (liObj != NO_OBJ) {
+      val evCls = avm2FindClassByNativeId(vm, NCLS_IO_ERROR_EVENT).truncU32()
+      val evObj = avm2AllocInstanceRaw(vm, evCls)
+      avm2SetPropStrVal(vm, evObj, "type", "ioError")
+      avm2SetPropStrVal(vm, evObj, "text", "Unsupported image format")
+      val _d = avm2DispatchEvent(vm, parentSwfBody, liObj, valObj(evObj), depth - 1u32)
+      avm2ClearAndLogException(vm, "avm2LoadImageBytes.ioError")
+    }
+    return false
+  }
+  val needBytes = dec.width.toU64() * dec.height.toU64() * 4u64
+  if (dec.pixels.len < needBytes || needBytes > 16777216u64) { return false }
+  val bid = vmAllocBitmapData(vm.heap, 1u32, 1u32, true, 0u32)
+  val bu = bid.toU64()
+  if (bu < vm.heap.bitmapDatas.len) {
+    val px = if (dec.pixels.len == needBytes) {
+      dec.pixels.share()
+    } else {
+      var sub = Buf<U8>.withCapacity(needBytes)
+      sub.append(dec.pixels.sub(0u64, needBytes))
+      sub
+    }
+    val upd = vm.heap.bitmapDatas[bu].share().copy(
+      width = dec.width, height = dec.height, transparent = isPng, pixels = px, dirty = true
+    )
+    vm.heap.bitmapDatas[bu] = upd
+  }
+  val bdCls = avm2FindClassByNativeId(vm, NCLS_BITMAP_DATA).truncU32()
+  val bdObj = avm2AllocInstanceRaw(vm, bdCls)
+  val oldBdH = vmObjNativeHandle(vm.heap, bdObj)
+  if (oldBdH != NO_HANDLE) { vmBmpDispose(vm.heap, oldBdH) }
+  vmObjSetNativeHandle(vm.heap, bdObj, bid)
+
+  val bmpCls = avm2FindClassByNativeId(vm, NCLS_BITMAP).truncU32()
+  val bmpObj = avm2AllocInstanceRaw(vm, bmpCls)
+  vmSetPropStr(vm.heap, bmpObj, "bitmapData", valObj(bdObj), false)
+  var bdi = avm2GetObjDisplayIdx(vm, bmpObj)
+  if (bdi < 0i32) {
+    bdi = avm2AllocDisplayMirror(vm, bmpObj, bmpCls).truncI32()
+  }
+  if (bdi >= 0i32 && bdi.truncU32().toU64() < vm.displays.len) {
+    val bdu = bdi.truncU32().toU64()
+    val upd = vm.displays[bdu].share().copy(
+      bitmapDataId = bid, width = dec.width.toF32(), height = dec.height.toF32(), dirty = true
+    )
+    vm.displays[bdu] = upd
+  }
+  val effLoaderUrl = avm2EffectiveSwfUrl(vm)
+  val effUrl = if (url.utf8.len > 0u64 && !avm2StrEqLit(url, b"bytes://child")) {
+    url.share()
+  } else {
+    effLoaderUrl.share()
+  }
+  if (liObj != NO_OBJ) {
+    avm2SetPropStrVal(vm, liObj, "url", effUrl)
+    avm2SetPropStrVal(vm, liObj, "loaderURL", effLoaderUrl)
+    vmSetPropStr(vm.heap, liObj, "content", valObj(bmpObj), false)
+    vmSetPropStr(vm.heap, liObj, "loader", valObj(loaderObj), false)
+    vmSetPropStr(vm.heap, liObj, "width", valInt32(dec.width.truncI32()), false)
+    vmSetPropStr(vm.heap, liObj, "height", valInt32(dec.height.truncI32()), false)
+    vmSetPropStr(vm.heap, liObj, "bytesLoaded", avm2ValUint(rawBytes.len.truncU32()), false)
+    vmSetPropStr(vm.heap, liObj, "bytesTotal", avm2ValUint(rawBytes.len.truncU32()), false)
+    vmSetPropStr(vm.heap, bmpObj, "__loaderInfo", valObj(liObj), false)
+  }
+  val _ac = avm2DisplayAddChildAt(vm, loaderObj, bmpObj, 0i32)
+  vmSetPropStr(vm.heap, loaderObj, "content", valObj(bmpObj), false)
+  avm2EmitBubblingEvent(vm, parentSwfBody, bmpObj, "added", depth - 1u32)
+  avm2ClearAndLogException(vm, "avm2LoadImageBytes.added")
+  if (avm2DisplayIsOnStage(vm, loaderObj)) {
+    avm2EmitAddedToStageRec(vm, parentSwfBody, bmpObj, depth - 1u32)
+    avm2ClearAndLogException(vm, "avm2LoadImageBytes.addedToStage")
+  }
+  if (liObj != NO_OBJ) {
+    avm2EmitSimpleEvent(vm, parentSwfBody, liObj, "init", depth - 1u32)
+    avm2ClearAndLogException(vm, "avm2LoadImageBytes.init")
+    avm2EmitSimpleEvent(vm, parentSwfBody, liObj, "complete", depth - 1u32)
+    avm2ClearAndLogException(vm, "avm2LoadImageBytes.complete")
+  }
+  true
 }
 
 fun avm2LoadChildSwfBytes(
@@ -99,6 +223,13 @@ fun avm2LoadChildSwfBytes(
   }
   val liVal = vmGetPropByName(vm.heap, loaderObj, "contentLoaderInfo", false)
   val liObj = if (valTag(liVal) == VAL_TAG_OBJ) { valPayloadU32(liVal) } else { NO_OBJ }
+
+  val isPng = rawBytes.len >= 8u64 && rawBytes[0u64] == 0x89u8 && rawBytes[1u64] == 0x50u8 &&
+              rawBytes[2u64] == 0x4Eu8 && rawBytes[3u64] == 0x47u8
+  val isJpeg = rawBytes.len >= 4u64 && rawBytes[0u64] == 0xFFu8 && rawBytes[1u64] == 0xD8u8
+  if (isPng || isJpeg) {
+    return avm2LoadImageBytes(vm, parentSwfBody, loaderObj, liObj, url, rawBytes, isPng, depth - 1u32)
+  }
 
   val parsed = parseSwfMovie(rawBytes)
   val bundle = when (parsed) {
@@ -127,18 +258,27 @@ fun avm2LoadChildSwfBytes(
     }
   }
 
-  val dupSlot = avm2FindDuplicateChildSlot(vm, parentSwfBody, bundle.body)
+  val candHash = avm2HashBodyFast(bundle.body)
+  val dupSlot = avm2FindDuplicateChildSlot(vm, parentSwfBody, bundle.body, candHash)
   val reusedSlot = dupSlot >= 0i32
-  val slotIdx = if (reusedSlot) { dupSlot.truncU32().truncU8() } else { vm.nextChildSlotIdx }
-  if (!reusedSlot && slotIdx >= 250u8) {
+  val slotIdx = if (reusedSlot) { dupSlot.truncU32().truncU16() } else { vm.nextChildSlotIdx }
+  if (!reusedSlot && slotIdx >= 4096u16) {
     if (vmDiagEnabled(vm.heap)) {
       var sb = stringBuilder()
-      sb.add("avm2LoadChildSwfBytes rejected (slotIdx>=250): slotIdx=")
+      sb.add("avm2LoadChildSwfBytes rejected (slotIdx>=4096): slotIdx=")
       sb.addU64(slotIdx.toU64())
       sb.add(" url=")
       sb.add(url)
       val msg = sb.build()
       vmDiagWarn(vm.heap, "IO", msg)
+    }
+    if (liObj != NO_OBJ) {
+      val evCls = avm2FindClassByNativeId(vm, NCLS_IO_ERROR_EVENT).truncU32()
+      val evObj = avm2AllocInstanceRaw(vm, evCls)
+      avm2SetPropStrVal(vm, evObj, "type", "ioError")
+      avm2SetPropStrVal(vm, evObj, "text", "Child SWF slot limit exceeded")
+      val _d = avm2DispatchEvent(vm, parentSwfBody, liObj, valObj(evObj), depth - 1u32)
+      avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.slotLimit")
     }
     return false
   }
@@ -148,13 +288,19 @@ fun avm2LoadChildSwfBytes(
     vm.parentBodyBuf.push(pCopy)
   }
   if (!reusedSlot) {
-    vm = vm.copy(heap = vm.heap.share(), nextChildSlotIdx = slotIdx + 1u8)
+    vm = vm.copy(heap = vm.heap.share(), nextChildSlotIdx = slotIdx + 1u16)
   }
   while (vm.childBodies.len <= slotIdx.toU64()) decreases (slotIdx.toU64() + 1u64 - vm.childBodies.len) {
     vm.childBodies.push(Bytes())
   }
+  while (vm.childBodyHashes.len <= slotIdx.toU64()) decreases (slotIdx.toU64() + 1u64 - vm.childBodyHashes.len) {
+    vm.childBodyHashes.push(0u64)
+  }
   if (vm.childBodies[slotIdx.toU64()].len == 0u64) {
     vm.childBodies[slotIdx.toU64()] = bundle.body.share()
+  }
+  if (vm.childBodyHashes[slotIdx.toU64()] == 0u64) {
+    vm.childBodyHashes[slotIdx.toU64()] = candHash
   }
 
   if (!reusedSlot) {
@@ -336,10 +482,12 @@ fun avm2LoadChildSwfBytes(
     }
     avm2EmitBubblingEvent(vm, parentSwfBody, contentObj, "added", depth - 1u32)
     avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.added")
-    if (avm2DisplayIsOnStage(vm, loaderObj)) {
+    val loaderOnStage = avm2DisplayIsOnStage(vm, loaderObj)
+    if (loaderOnStage) {
       avm2EmitAddedToStageRec(vm, parentSwfBody, contentObj, depth - 1u32)
       avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.addedToStage")
     }
+    avm2EmitFrameConstructedRec(vm, parentSwfBody, contentObj, depth - 1u32)
     if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
       if (vm.displays[cdi.truncU32().toU64()].curFrame == 1u32) {
         val scripts = vm.displays[cdi.truncU32().toU64()].frameScripts.share()
@@ -348,6 +496,9 @@ fun avm2LoadChildSwfBytes(
             val _fr = avm2CallValue(vm, parentSwfBody, scripts[fi].callbackVal, valObj(contentObj), Buf<U64>(), depth - 1u32)
             avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.frame0Script")
           }
+        }
+        if (loaderOnStage) {
+          avm2FlushPendingFrame0Rec(vm, parentSwfBody, contentObj, depth - 1u32)
         }
       }
       val cdiAfter = avm2GetObjDisplayIdx(vm, contentObj)
@@ -362,9 +513,14 @@ fun avm2LoadChildSwfBytes(
     avm2PrebindRootTimelineFrame0(vm, parentSwfBody, bundle.body, bundle.movie, contentObj, slotIdx.toI32(), depth - 1u32)
     avm2EmitBubblingEvent(vm, parentSwfBody, contentObj, "added", depth - 1u32)
     avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.added")
-    if (avm2DisplayIsOnStage(vm, loaderObj)) {
+    val loaderOnStage2 = avm2DisplayIsOnStage(vm, loaderObj)
+    if (loaderOnStage2) {
       avm2EmitAddedToStageRec(vm, parentSwfBody, contentObj, depth - 1u32)
       avm2ClearAndLogException(vm, "avm2LoadChildSwfBytes.addedToStage")
+    }
+    avm2EmitFrameConstructedRec(vm, parentSwfBody, contentObj, depth - 1u32)
+    if (loaderOnStage2) {
+      avm2FlushPendingFrame0Rec(vm, parentSwfBody, contentObj, depth - 1u32)
     }
   }
 
@@ -440,7 +596,163 @@ fun avm2GfxHitTest(heap: &VmHeap, gfxId: U32, lx: F32, ly: F32): Bool {
       }
     }
   }
-  hasDraw && hasPt && lx >= mnX && lx <= mxX && ly >= mnY && ly <= mxY
+  if (!(hasDraw && hasPt && lx >= mnX - 2.0f32 && lx <= mxX + 2.0f32 && ly >= mnY - 2.0f32 && ly <= mxY + 2.0f32)) {
+    return false
+  }
+  val sh = vmGfxCompileState(g, 0u16)
+  compiledShapeHitTest(sh, lx, ly)
+}
+
+// Exact vector-geometry hit-test for an SWF character (`DefineShape*`, `DefineSprite`,
+// `DefineButton*`, bitmaps, text) using the persistent `vm.drawSwfCaches` shape cache.
+// When `skipDepths`/`skipCids` are non-empty, skips timeline nodes already mirrored in `d.children`!
+fun avm2TestSwfCharExactHitCache(
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  body: &Bytes,
+  slotIdx: I32,
+  charId: U16,
+  frame0: U32,
+  lx: F32,
+  ly: F32,
+  skipDepths: &Buf<I32>,
+  skipCids: &Buf<I32>,
+  depthLimit: U32
+): Bool decreases (depthLimit) {
+  if (depthLimit == 0u32 || charId == 0u16 || body.len < 8u64) { return false }
+  val cIdx = avm2DrawFindOrBuildCache(caches, body, slotIdx)
+  val ti = avm2DrawFindTagSpan(caches[cIdx], charId)
+  if (ti >= caches[cIdx].tags.len) { return false }
+  val sp = caches[cIdx].tags[ti]
+  if (sp.tagType == 2u8 || sp.tagType == 22u8 || sp.tagType == 32u8 || sp.tagType == 83u8) {
+    var cache = caches[cIdx].share()
+    val sIdx = avm2DrawEnsureShapeEx(cache, body, charId, sp.tagType, sp.start, sp.len, false)
+    caches[cIdx] = cache
+    if (sIdx < caches[cIdx].shapes.len) {
+      return compiledShapeHitTest(caches[cIdx].shapes[sIdx], lx, ly)
+    }
+    return false
+  }
+  if (sp.tagType == 39u8) {
+    val sfc = if (sp.extraU16 > 0u16) { sp.extraU16.toU32() } else { 1u32 }
+    val targetF = frame0 % sfc
+    val ops = if (targetF == 0u32) {
+      parseSpriteFrameOps(body, sp.start, sp.start + sp.len, 0u32)
+    } else {
+      parseSpriteTimeline(body, sp.start, sp.start + sp.len, charId, sp.extraU16).ops.share()
+    }
+    val nodes = avm2DrawEvalTimelineOps(ops, targetF)
+    val emptyI = Buf<I32>()
+    var ni = nodes.len
+    while (ni > 0u64) decreases (ni) {
+      ni = ni - 1u64
+      val nd = nodes[ni].share()
+      if (!nd.visible || nd.clipDepth > 0u16 || nd.charId == 0u16) { continue }
+      var isMirrored = false
+      for (si in 0u64 until skipDepths.len) {
+        if (skipDepths[si] == nd.depth.toI32() && skipCids[si] == nd.charId.toI32()) {
+          isMirrored = true
+          break
+        }
+      }
+      if (isMirrored) { continue }
+      val m = nd.matrix
+      val det = m.a * m.d - m.b * m.c
+      if (det > -0.0000001f32 && det < 0.0000001f32) { continue }
+      val inv = affineInvert(m)
+      val sx = inv.a * lx + inv.c * ly + inv.tx
+      val sy = inv.b * lx + inv.d * ly + inv.ty
+      if (avm2TestSwfCharExactHitCache(caches, body, slotIdx, nd.charId, 0u32, sx, sy, emptyI, emptyI, depthLimit - 1u32)) {
+        return true
+      }
+    }
+    return false
+  }
+  if (sp.tagType == 7u8 || sp.tagType == 34u8) {
+    val btn = parseDefineButton(body, sp.start, sp.len, sp.tagType == 34u8)
+    var hasHit = false
+    for (ri in 0u64 until btn.records.len) {
+      if ((btn.records[ri].stateMask & BTN_STATE_HIT) != 0u8) { hasHit = true; break }
+    }
+    val testMask = if (hasHit) { BTN_STATE_HIT } else { BTN_STATE_UP }
+    val emptyI = Buf<I32>()
+    for (ri in 0u64 until btn.records.len) {
+      val rec = btn.records[ri]
+      if ((rec.stateMask & testMask) != 0u8 && rec.charId > 0u16) {
+        val m = rec.matrix
+        val det = m.a * m.d - m.b * m.c
+        if (det < -0.0000001f32 || det > 0.0000001f32) {
+          val inv = affineInvert(m)
+          val sx = inv.a * lx + inv.c * ly + inv.tx
+          val sy = inv.b * lx + inv.d * ly + inv.ty
+          if (avm2TestSwfCharExactHitCache(caches, body, slotIdx, rec.charId, 0u32, sx, sy, emptyI, emptyI, depthLimit - 1u32)) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
+  // Morph shapes, bitmaps, static/edit text: caller already passed AABB check (or verify rect)
+  true
+}
+
+fun avm2TestSwfCharExactHitWithBody(
+  vm: &mut Avm2Vm,
+  body: &Bytes,
+  slotIdx: I32,
+  charId: U16,
+  frame0: U32,
+  lx: F32,
+  ly: F32,
+  skipDepths: &Buf<I32>,
+  skipCids: &Buf<I32>
+): Bool {
+  var caches = vm.drawSwfCaches.share()
+  vm = vm.copy(heap = vm.heap.share(), drawSwfCaches = Buf<Avm2DrawSwfCache>())
+  val hit = avm2TestSwfCharExactHitCache(caches, body, slotIdx, charId, frame0, lx, ly, skipDepths, skipCids, 10u32)
+  vm = vm.copy(heap = vm.heap.share(), drawSwfCaches = caches)
+  hit
+}
+
+fun avm2TestSwfCharExactHit(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  slotIdx: I32,
+  charId: U16,
+  frame0: U32,
+  lx: F32,
+  ly: F32,
+  parentChildren: &Buf<U32>
+): Bool {
+  var skipDepths = Buf<I32>()
+  var skipCids = Buf<I32>()
+  if (parentChildren.len > 0u64) {
+    val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
+    val kTlCid = vmFindStr(vm.heap, "__cf_tl_cid")
+    if (kTlDepth != NO_STR && kTlCid != NO_STR) {
+      for (ci in 0u64 until parentChildren.len) {
+        val cObj = parentChildren[ci]
+        if (vmObjValid(vm.heap, cObj)) {
+          val dv = vmGetPropOwn(vm.heap, cObj, kTlDepth, false)
+          val cv = vmGetPropOwn(vm.heap, cObj, kTlCid, false)
+          if (valTag(dv) == VAL_TAG_INT32 && valTag(cv) == VAL_TAG_INT32) {
+            skipDepths.push(valPayloadI32(dv))
+            skipCids.push(valPayloadI32(cv))
+          }
+        }
+      }
+    }
+  }
+  if (slotIdx >= 0i32 && avm2EnsureChildBody(vm, swfBody, slotIdx) &&
+      vm.childBodies[slotIdx.truncU32().toU64()].len >= 8u64) {
+    val cb = vm.childBodies[slotIdx.truncU32().toU64()].share()
+    return avm2TestSwfCharExactHitWithBody(vm, cb, slotIdx, charId, frame0, lx, ly, skipDepths, skipCids)
+  }
+  if (slotIdx < 0i32 && vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len >= 8u64) {
+    val pb = vm.parentBodyBuf[0u64].share()
+    return avm2TestSwfCharExactHitWithBody(vm, pb, slotIdx, charId, frame0, lx, ly, skipDepths, skipCids)
+  }
+  avm2TestSwfCharExactHitWithBody(vm, swfBody, slotIdx, charId, frame0, lx, ly, skipDepths, skipCids)
 }
 
 fun avm2TestSwfButtonHitWithBody(
@@ -458,6 +770,7 @@ fun avm2TestSwfButtonHitWithBody(
     if ((btn.records[ri].stateMask & BTN_STATE_HIT) != 0u8) { hasHit = true; break }
   }
   val testMask = if (hasHit) { BTN_STATE_HIT } else { BTN_STATE_UP }
+  val emptyI = Buf<I32>()
   for (ri in 0u64 until btn.records.len) {
     val rec = btn.records[ri]
     if ((rec.stateMask & testMask) != 0u8 && rec.charId > 0u16) {
@@ -471,8 +784,11 @@ fun avm2TestSwfButtonHitWithBody(
             val inv = affineInvert(m)
             val sx = inv.a * lx + inv.c * ly + inv.tx
             val sy = inv.b * lx + inv.d * ly + inv.ty
-            if (sx >= cb.minX && sx <= cb.maxX && sy >= cb.minY && sy <= cb.maxY) {
-              return true
+            if (sx >= cb.minX - 1.5f32 && sx <= cb.maxX + 1.5f32 &&
+                sy >= cb.minY - 1.5f32 && sy <= cb.maxY + 1.5f32) {
+              if (avm2TestSwfCharExactHitWithBody(vm, body, slotIdx, rec.charId, 0u32, sx, sy, emptyI, emptyI)) {
+                return true
+              }
             }
           }
         }
@@ -555,7 +871,14 @@ fun avm2TestDisplaySelfHit(
         val sy0 = vmToF64(vm.heap, sy0V, VM_MODE_AS3).toF32()
         val sx1 = vmToF64(vm.heap, sx1V, VM_MODE_AS3).toF32()
         val sy1 = vmToF64(vm.heap, sy1V, VM_MODE_AS3).toF32()
-        return sx1 > sx0 && sy1 > sy0 && lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1
+        if (!(sx1 > sx0 && sy1 > sy0 && lx >= sx0 - 1.5f32 && lx <= sx1 + 1.5f32 && ly >= sy0 - 1.5f32 && ly <= sy1 + 1.5f32)) {
+          return false
+        }
+        if (d.symbolCharId > 0u16) {
+          val f0 = if (d.curFrame > 0u32) { d.curFrame - 1u32 } else { 0u32 }
+          return avm2TestSwfCharExactHit(vm, swfBody, d.childSlotIdx, d.symbolCharId, f0, lx, ly, d.children)
+        }
+        return true
       }
       return false
     }
@@ -565,7 +888,11 @@ fun avm2TestDisplaySelfHit(
     val bminyV = vmGetPropByName(vm.heap, d.objId, "__cf_bminy", false)
     val bx = if (vmValIsNumeric(bminxV)) { vmToF64(vm.heap, bminxV, VM_MODE_AS3).toF32() } else { 0.0f32 }
     val by = if (vmValIsNumeric(bminyV)) { vmToF64(vm.heap, bminyV, VM_MODE_AS3).toF32() } else { 0.0f32 }
-    if (lx >= bx && lx <= bx + d.width && ly >= by && ly <= by + d.height) {
+    if (lx >= bx - 1.5f32 && lx <= bx + d.width + 1.5f32 && ly >= by - 1.5f32 && ly <= by + d.height + 1.5f32) {
+      if (d.symbolCharId > 0u16) {
+        val f0 = if (d.curFrame > 0u32) { d.curFrame - 1u32 } else { 0u32 }
+        return avm2TestSwfCharExactHit(vm, swfBody, d.childSlotIdx, d.symbolCharId, f0, lx, ly, d.children)
+      }
       return true
     }
   } else if (d.symbolCharId > 0u16 && d.curFrame <= 1u32) {
@@ -573,8 +900,8 @@ fun avm2TestDisplaySelfHit(
     if (bi >= 0i32 && bi.truncU32().toU64() < vm.swfBounds.len) {
       val rec = vm.swfBounds[bi.truncU32().toU64()]
       if (rec.maxX > rec.minX && rec.maxY > rec.minY &&
-          lx >= rec.minX && lx <= rec.maxX && ly >= rec.minY && ly <= rec.maxY) {
-        return true
+          lx >= rec.minX - 1.5f32 && lx <= rec.maxX + 1.5f32 && ly >= rec.minY - 1.5f32 && ly <= rec.maxY + 1.5f32) {
+        return avm2TestSwfCharExactHit(vm, swfBody, d.childSlotIdx, d.symbolCharId, 0u32, lx, ly, d.children)
       }
     }
   }
@@ -626,7 +953,7 @@ fun avm2HasMouseInterestInChain(vm: &Avm2Vm, objId: U32): Bool {
   false
 }
 
-fun avm2HitTestPointRec(
+fun avm2HitTestPointRecEx(
   vm: &mut Avm2Vm,
   swfBody: &Bytes,
   objId: U32,
@@ -634,6 +961,7 @@ fun avm2HitTestPointRec(
   stageY: F32,
   parentMat: &Affine2D,
   allowTarget: Bool,
+  ignoreVis: Bool,
   depthLimit: U32
 ): Avm2HitResult decreases (depthLimit) {
   val noHit = Avm2HitResult(false, NO_OBJ, 0.0f32, 0.0f32)
@@ -643,16 +971,24 @@ fun avm2HitTestPointRec(
   val d = vm.displays[di.truncU32().toU64()].share()
   // Note: in Flash Player, `alpha == 0` interactive buttons/hitboxes DO hit-test,
   // while passive `alpha == 0` faded-out splash/overlay containers without mouse listeners pass through!
-  if (!d.alive || !d.visible || d.tlClipDepth > 0u16) { return noHit }
-  if (avm2IsActiveMaskObj(vm, objId)) { return noHit }
+  // `hitTestPoint(..., shapeFlag=true)` passes `ignoreVis = true` because Flash tests invisible shapes/blocks!
+  if (!d.alive || (!ignoreVis && !d.visible) || d.tlClipDepth > 0u16) { return noHit }
+  if (!ignoreVis && avm2IsActiveMaskObj(vm, objId)) { return noHit }
 
   val localMat = avm2DisplayToAffine2D(d)
   val worldMat = affineMul(parentMat, localMat)
   val det = worldMat.a * worldMat.d - worldMat.b * worldMat.c
   if (det > -0.0000001f32 && det < 0.0000001f32) { return noHit }
   val inv = affineInvert(worldMat)
-  val lx = inv.a * stageX + inv.c * stageY + inv.tx
-  val ly = inv.b * stageX + inv.d * stageY + inv.ty
+  var lx = inv.a * stageX + inv.c * stageY + inv.tx
+  var ly = inv.b * stageX + inv.d * stageY + inv.ty
+  var childWorldMat = worldMat
+  if (d.hasScrollRect) {
+    if (lx < 0.0f32 || ly < 0.0f32 || lx > d.srW || ly > d.srH) { return noHit }
+    childWorldMat = affineMul(worldMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32 - d.srX, 0.0f32 - d.srY))
+    lx = lx + d.srX
+    ly = ly + d.srY
+  }
 
   val isInteractive = avm2IsInteractiveObj(vm, objId)
   val isPassiveZeroAlpha = allowTarget && d.alpha <= 0.001f32 && !avm2HasMouseInterestInChain(vm, objId)
@@ -662,11 +998,11 @@ fun avm2HitTestPointRec(
   val chList = d.children.share()
   var hasNonInteractiveChildHit = false
   if (!allowTarget) {
-    // Pure geometry probe (inside SimpleButton hitTestState/upState or `mouseChildren == false` ancestor)
+    // Pure geometry probe (inside SimpleButton hitTestState/upState, `mouseChildren == false`, or `hitTestPoint(..., true)`)
     var ci = chList.len
     while (ci > 0u64) decreases (ci) {
       ci = ci - 1u64
-      val cRes = avm2HitTestPointRec(vm, swfBody, chList[ci], stageX, stageY, worldMat, false, depthLimit - 1u32)
+      val cRes = avm2HitTestPointRecEx(vm, swfBody, chList[ci], stageX, stageY, childWorldMat, false, ignoreVis, depthLimit - 1u32)
       if (cRes.hit) {
         return Avm2HitResult(true, NO_OBJ, lx, ly)
       }
@@ -677,7 +1013,7 @@ fun avm2HitTestPointRec(
       var ci = chList.len
       while (ci > 0u64) decreases (ci) {
         ci = ci - 1u64
-        val cRes = avm2HitTestPointRec(vm, swfBody, chList[ci], stageX, stageY, worldMat, false, depthLimit - 1u32)
+        val cRes = avm2HitTestPointRecEx(vm, swfBody, chList[ci], stageX, stageY, childWorldMat, false, false, depthLimit - 1u32)
         if (cRes.hit) {
           return Avm2HitResult(true, objId, lx, ly)
         }
@@ -690,7 +1026,7 @@ fun avm2HitTestPointRec(
     while (ci > 0u64) decreases (ci) {
       ci = ci - 1u64
       val chObj = chList[ci]
-      val cRes = avm2HitTestPointRec(vm, swfBody, chObj, stageX, stageY, worldMat, true, depthLimit - 1u32)
+      val cRes = avm2HitTestPointRecEx(vm, swfBody, chObj, stageX, stageY, childWorldMat, true, false, depthLimit - 1u32)
       if (cRes.hit) {
         if (cRes.targetObj != NO_OBJ) { return cRes }
         if (!avm2IsInteractiveObj(vm, chObj)) {
@@ -709,7 +1045,7 @@ fun avm2HitTestPointRec(
                    else if (valTag(upV) == VAL_TAG_OBJ) { valPayloadU32(upV) }
                    else { NO_OBJ }
     if (stateObj != NO_OBJ && stateObj != objId) {
-      val sRes = avm2HitTestPointRec(vm, swfBody, stateObj, stageX, stageY, worldMat, false, depthLimit - 1u32)
+      val sRes = avm2HitTestPointRecEx(vm, swfBody, stateObj, stageX, stageY, childWorldMat, false, ignoreVis, depthLimit - 1u32)
       if (sRes.hit) {
         if (!allowTarget) { return Avm2HitResult(true, NO_OBJ, lx, ly) }
         if (canSelfTarget) { return Avm2HitResult(true, objId, lx, ly) }
@@ -725,7 +1061,7 @@ fun avm2HitTestPointRec(
     return noHit
   }
 
-  // 2. Test self hit (Graphics / TextField / Bitmap / SWF symbol bounds)
+  // 2. Test self hit (Graphics / TextField / Bitmap / SWF symbol exact shape)
   if (objId != vm.stageObj && avm2TestDisplaySelfHit(vm, swfBody, d, lx, ly)) {
     if (!allowTarget) { return Avm2HitResult(true, NO_OBJ, lx, ly) }
     if (canSelfTarget) { return Avm2HitResult(true, objId, lx, ly) }
@@ -733,6 +1069,59 @@ fun avm2HitTestPointRec(
     return noHit
   }
   noHit
+}
+
+fun avm2HitTestPointRec(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  objId: U32,
+  stageX: F32,
+  stageY: F32,
+  parentMat: &Affine2D,
+  allowTarget: Bool,
+  depthLimit: U32
+): Avm2HitResult =
+  avm2HitTestPointRecEx(vm, swfBody, objId, stageX, stageY, parentMat, allowTarget, false, depthLimit)
+
+fun avm2CollectObjectsUnderPointRec(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  objId: U32,
+  stageX: F32,
+  stageY: F32,
+  parentMat: &Affine2D,
+  outArr: U32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return }
+  val di = avm2GetObjDisplayIdx(vm, objId)
+  if (di < 0i32 || di.truncU32().toU64() >= vm.displays.len) { return }
+  val d = vm.displays[di.truncU32().toU64()].share()
+  if (!d.alive || !d.visible || d.tlClipDepth > 0u16) { return }
+  if (avm2IsActiveMaskObj(vm, objId)) { return }
+
+  val localMat = avm2DisplayToAffine2D(d)
+  val worldMat = affineMul(parentMat, localMat)
+  val det = worldMat.a * worldMat.d - worldMat.b * worldMat.c
+  if (det > -0.0000001f32 && det < 0.0000001f32) { return }
+  val inv = affineInvert(worldMat)
+  var lx = inv.a * stageX + inv.c * stageY + inv.tx
+  var ly = inv.b * stageX + inv.d * stageY + inv.ty
+  var childWorldMat = worldMat
+  if (d.hasScrollRect) {
+    if (lx < 0.0f32 || ly < 0.0f32 || lx > d.srW || ly > d.srH) { return }
+    childWorldMat = affineMul(worldMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32 - d.srX, 0.0f32 - d.srY))
+    lx = lx + d.srX
+    ly = ly + d.srY
+  }
+
+  if (objId != vm.stageObj && avm2TestDisplaySelfHit(vm, swfBody, d, lx, ly)) {
+    val _l = vmArrayPush(vm.heap, outArr, valObj(objId))
+  }
+  val chList = d.children.share()
+  for (ci in 0u64 until chList.len) {
+    avm2CollectObjectsUnderPointRec(vm, swfBody, chList[ci], stageX, stageY, childWorldMat, outArr, depthLimit - 1u32)
+  }
 }
 
 fun avm2EmitMouseHoverEvt(

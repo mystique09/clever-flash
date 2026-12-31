@@ -1,18 +1,18 @@
 /*
- * CleverFlash v0.4.0 — Native Desktop Win32 + D3D11 Player, CFIO v1, Audio & JIT CLI
+ * CleverFlash v1.0.0 — Native Desktop Win32 + D3D11 Player, CFIO v1, Audio & JIT CLI
  * (host/src/cf_main.c)
  *
  * Usage:
- *   clever_flash.exe [file.swf | --swf file.swf]             Interactive player (default: Showcase 0)
- *   clever_flash.exe --demo <0..5>                           Run built-in SWF showcase (5=Phase 6 Full)
- *   clever_flash.exe [src] --preview-symbols [--fit-stage]   Auto-instantiate SymbolClass & center on stage
- *   clever_flash.exe [src] --list-symbols                    Print exported SymbolClass `charId:Name` list
- *   clever_flash.exe [src] --capture out.bmp [--frames 30] [--width 960] [--height 600]
- *                    [--play] [--click F,X,Y] [--key-at F,MASK]
- *                    [--no-diag] [--trace-verbose]
- *                    [--mouse X Y BTN] [--keys MASK] [--type TEXT]
- *                    [--base-dir DIR] [--offline]            Headless 4x MSAA GPU render + telemetry report
- *   clever_flash.exe [src] --jit-bench [--frames N]          ABC->WASM 1.0 JIT compiler & real-SWF scan report
+ *   CleverFlash.exe [file.swf | https://... | --swf src]     Interactive player (default: Welcome screen)
+ *   CleverFlash.exe --demo <0..5>                            Run built-in SWF showcase (5=Phase 6 Full)
+ *   CleverFlash.exe [src] --preview-symbols [--fit-stage]    Auto-instantiate SymbolClass & center on stage
+ *   CleverFlash.exe [src] --list-symbols                     Print exported SymbolClass `charId:Name` list
+ *   CleverFlash.exe [src] --capture out.bmp [--frames 30] [--width 960] [--height 600]
+ *                   [--play] [--click F,X,Y] [--key-at F,MASK]
+ *                   [--no-diag] [--trace-verbose]
+ *                   [--mouse X Y BTN] [--keys MASK] [--type TEXT]
+ *                   [--base-dir DIR] [--offline]             Headless 4x MSAA GPU render + telemetry report
+ *   CleverFlash.exe [src] --jit-bench [--frames N]           ABC->WASM 1.0 JIT compiler & real-SWF scan report
  */
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -23,6 +23,8 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <commdlg.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +62,13 @@ static uint32_t f32_to_bits(float v) {
 static uint32_t read_u32_le(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
          ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static float read_f32_le(const uint8_t *p) {
+  uint32_t u = read_u32_le(p);
+  float f = 0.0f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
 }
 
 static uint64_t read_u64_le(const uint8_t *p) {
@@ -209,8 +218,11 @@ static void session_free(CfSession *s) {
   s->body_len = 0u;
 }
 
+static void gui_reset_stage_input(void);
+
 static bool session_load_bytes(CfSession *s, const uint8_t *raw, size_t raw_len, const char *label) {
   session_free(s);
+  gui_reset_stage_input();
   cf_d3d11_clear_resources();
   cf_audio_reset();
   cf_io_reset_sockets();
@@ -270,24 +282,74 @@ static void derive_parent_dir(const char *file_path, char *out, size_t out_cap) 
   out[len] = '\0';
 }
 
+static const char *g_override_swf_url = NULL;
+static const char *g_override_flashvars = NULL;
+
+static bool path_is_http_url(const char *s) {
+  if (!s) return false;
+  return (_strnicmp(s, "http://", 7) == 0 || _strnicmp(s, "https://", 8) == 0);
+}
+
 static bool session_load_file(CfSession *s, const char *path, bool has_explicit_base_dir) {
-  FILE *f = fopen(path, "rb");
-  if (!f) { fprintf(stderr, "CleverFlash: cannot open '%s'\n", path); return false; }
-  fseek(f, 0, SEEK_END);
-  long sz = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  if (sz <= 0) { fclose(f); fprintf(stderr, "CleverFlash: empty file '%s'\n", path); return false; }
-  uint8_t *raw = (uint8_t *)malloc((size_t)sz);
-  if (!raw) { fclose(f); return false; }
-  size_t nr = fread(raw, 1, (size_t)sz, f);
-  fclose(f);
-  if (!has_explicit_base_dir) {
-    char pdir[MAX_PATH];
-    derive_parent_dir(path, pdir, sizeof(pdir));
-    cf_io_set_base_dir(pdir);
+  uint8_t *raw = NULL;
+  size_t nr = 0u;
+  bool is_url = path_is_http_url(path);
+
+  if (is_url) {
+    uint16_t status = 0u;
+    if (!cf_io_fetch_url(path, &raw, &nr, &status) || !raw || nr == 0u) {
+      fprintf(stderr, "CleverFlash: failed to download '%s' (HTTP %u)\n", path, (unsigned)status);
+      free(raw);
+      return false;
+    }
+    if (!has_explicit_base_dir) {
+      const char *q = strchr(path, '?');
+      size_t plen = q ? (size_t)(q - path) : strlen(path);
+      const char *last_fs = NULL;
+      for (size_t i = 0u; i < plen; i++) {
+        if (path[i] == '/') last_fs = path + i;
+      }
+      if (last_fs) {
+        char base_u[1024];
+        size_t bl = (size_t)(last_fs - path) + 1u;
+        if (bl >= sizeof(base_u)) bl = sizeof(base_u) - 1u;
+        memcpy(base_u, path, bl);
+        base_u[bl] = '\0';
+        cf_io_set_base_dir(base_u);
+      }
+    }
+  } else {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "CleverFlash: cannot open '%s'\n", path); return false; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); fprintf(stderr, "CleverFlash: empty file '%s'\n", path); return false; }
+    raw = (uint8_t *)malloc((size_t)sz);
+    if (!raw) { fclose(f); return false; }
+    nr = fread(raw, 1, (size_t)sz, f);
+    fclose(f);
+    if (!has_explicit_base_dir) {
+      char pdir[MAX_PATH];
+      derive_parent_dir(path, pdir, sizeof(pdir));
+      cf_io_set_base_dir(pdir);
+    }
   }
+
   bool ok = session_load_bytes(s, raw, nr, path);
   free(raw);
+  if (ok) {
+    const char *env_url = (g_override_swf_url && g_override_swf_url[0]) ? g_override_swf_url
+                        : (is_url ? path : NULL);
+    const char *env_fv = g_override_flashvars;
+    if (!env_fv && env_url) {
+      const char *q = strchr(env_url, '?');
+      if (q && q[1]) env_fv = q + 1;
+    }
+    if (env_url || env_fv) {
+      cf_io_queue_host_env_init(env_url, env_fv);
+    }
+  }
   return ok;
 }
 
@@ -308,6 +370,8 @@ static void session_print_symbols(const CfSession *s) {
   clv_drop(res);
 }
 
+static void gui_append_console_line(const char *prefix, const char *line, uint32_t line_len);
+
 static void print_trace_lines(const uint8_t *buf, uint32_t len) {
   if (!buf || len == 0u) return;
   uint32_t start = 0u;
@@ -319,8 +383,10 @@ static void print_trace_lines(const uint8_t *buf, uint32_t len) {
         const char *line = (const char *)(buf + start);
         if (line_len >= 4u && memcmp(line, "[CF:", 4u) == 0) {
           printf("%.*s\n", (int)line_len, line);
+          gui_append_console_line("", line, line_len);
         } else {
           printf("[trace] %.*s\n", (int)line_len, line);
+          gui_append_console_line("[trace] ", line, line_len);
         }
       }
       start = i + 1u;
@@ -328,6 +394,8 @@ static void print_trace_lines(const uint8_t *buf, uint32_t len) {
   }
   fflush(stdout);
 }
+
+static void gui_update_stage_rect(float min_x, float min_y, float w, float h);
 
 static bool session_step(
     CfSession *s, float dt_ms, float mx, float my, uint8_t mbtns, uint8_t ctrl,
@@ -374,6 +442,16 @@ static bool session_step(
   const uint8_t *trace_ptr = tel_ptr + tlen;
   const uint8_t *audio_ptr = trace_ptr + trlen;
   const uint8_t *io_ptr    = audio_ptr + alen;
+
+  if (clen >= 24u && read_u32_le(cmd_ptr) == 0x52474643u) {
+    float s_min_x = read_f32_le(cmd_ptr + 8u);
+    float s_min_y = read_f32_le(cmd_ptr + 12u);
+    float s_w     = read_f32_le(cmd_ptr + 16u);
+    float s_h     = read_f32_le(cmd_ptr + 20u);
+    if (s_w >= 1.0f && s_h >= 1.0f) {
+      gui_update_stage_rect(s_min_x, s_min_y, s_w, s_h);
+    }
+  }
 
   if (tel_out) cf_decode_telemetry(tel_ptr, tlen, tel_out);
   if (audio_len_out) *audio_len_out = alen;
@@ -512,9 +590,29 @@ static bool run_jit_bench(const CfSession *sess_or_null) {
   return all_ok;
 }
 
-/* ---- Interactive Win32 Window & TextField Input Queue ---- */
+/* ---- Interactive Win32 Desktop GUI, Toolbar, HUD & Input Queue ---- */
 
-#define CF_KEY_Q_CAP 32u
+#define CF_KEY_Q_CAP      32u
+#define CF_MOUSE_Q_CAP    32u
+#define CF_TOOLBAR_H      38
+#define CF_HUD_H          44
+#define CF_CONSOLE_H      128
+#define CF_CONSOLE_CAP    16384u
+
+#define IDI_CF_APP_ICON   101
+#define ID_EDIT_URL       1001
+#define ID_BTN_LOAD       1002
+#define ID_BTN_OPEN       1003
+#define ID_COMBO_DEMO     1004
+#define ID_BTN_PLAY       1005
+#define ID_BTN_STEP       1006
+#define ID_BTN_RESET      1007
+#define ID_BTN_MUTE       1008
+#define ID_BTN_CONSOLE    1009
+#define ID_BTN_CLEAR_LOG  1010
+#define ID_LBL_STATUS1    1011
+#define ID_LBL_STATUS2    1012
+#define ID_EDIT_CONSOLE   1013
 
 typedef struct {
   uint16_t key_code;
@@ -522,13 +620,55 @@ typedef struct {
   uint8_t  is_up;
 } CfKeyEv;
 
+typedef struct {
+  float   x;
+  float   y;
+  uint8_t btns;
+} CfMouseEv;
+
 static struct {
   bool     running;
+  HWND     main_hwnd;
+  HWND     vp_hwnd;
+  HWND     welcome_hwnd;
+  HWND     url_hwnd;
+  HWND     btn_load_hwnd;
+  HWND     btn_open_hwnd;
+  HWND     combo_demo_hwnd;
+  HWND     btn_play_hwnd;
+  HWND     btn_step_hwnd;
+  HWND     btn_reset_hwnd;
+  HWND     btn_mute_hwnd;
+  HWND     btn_console_hwnd;
+  HWND     btn_clear_log_hwnd;
+  HWND     hud1_hwnd;
+  HWND     hud2_hwnd;
+  HWND     console_hwnd;
+  WNDPROC  orig_url_proc;
+  HFONT    ui_font;
+  HFONT    mono_font;
+  HFONT    title_font;
+  HFONT    hint_font;
+  HBRUSH   br_bar;
+  HBRUSH   br_hud;
+  HBRUSH   br_edit;
+  HBRUSH   br_stage;
+  bool     has_movie;
   uint32_t win_w;
   uint32_t win_h;
+  uint32_t vp_w;
+  uint32_t vp_h;
   float    mouse_x;
   float    mouse_y;
   uint8_t  mouse_btns;
+  CfMouseEv mouse_q[CF_MOUSE_Q_CAP];
+  uint32_t mouse_q_head;
+  uint32_t mouse_q_tail;
+  bool     has_stage_rect;
+  float    stage_min_x;
+  float    stage_min_y;
+  float    stage_w;
+  float    stage_h;
   uint8_t  pending_ctrl;
   uint32_t keys_mask;
   uint16_t last_down_vk;
@@ -537,9 +677,303 @@ static struct {
   uint32_t key_q_head;
   uint32_t key_q_tail;
   int      switch_demo;
+  bool     has_pending_load;
+  char     pending_load_path[2048];
   uint8_t  preview_flags;
   bool     run_jit;
+  bool     muted;
+  bool     show_console;
+  char     status_override[384];
+  char     console_buf[CF_CONSOLE_CAP];
+  size_t   console_len;
+  bool     console_dirty;
 } g_win;
+
+static void gui_sync_console_widget(void) {
+  if (!g_win.console_hwnd || !g_win.show_console || !g_win.console_dirty) return;
+  g_win.console_dirty = false;
+  SetWindowTextA(g_win.console_hwnd, g_win.console_len > 0u ? g_win.console_buf : "(no trace output yet)");
+  int len = GetWindowTextLengthA(g_win.console_hwnd);
+  SendMessageA(g_win.console_hwnd, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+  SendMessageA(g_win.console_hwnd, EM_SCROLLCARET, 0, 0);
+}
+
+static void gui_clear_console(void) {
+  g_win.console_len = 0u;
+  g_win.console_buf[0] = '\0';
+  g_win.console_dirty = true;
+  gui_sync_console_widget();
+}
+
+static void gui_append_console_line(const char *prefix, const char *line, uint32_t line_len) {
+  if (!g_win.main_hwnd) return;
+  size_t plen = prefix ? strlen(prefix) : 0u;
+  size_t add = plen + (size_t)line_len + 2u; /* \r\n */
+  if (add >= CF_CONSOLE_CAP - 1u) return;
+  if (g_win.console_len + add >= CF_CONSOLE_CAP - 1u) {
+    /* Drop oldest ~half at a newline boundary */
+    size_t cut = g_win.console_len / 2u;
+    while (cut < g_win.console_len && g_win.console_buf[cut] != '\n') cut++;
+    if (cut < g_win.console_len) cut++;
+    size_t rem = g_win.console_len - cut;
+    if (rem > 0u) memmove(g_win.console_buf, g_win.console_buf + cut, rem);
+    g_win.console_len = rem;
+    g_win.console_buf[rem] = '\0';
+  }
+  if (plen > 0u) {
+    memcpy(g_win.console_buf + g_win.console_len, prefix, plen);
+    g_win.console_len += plen;
+  }
+  if (line_len > 0u) {
+    memcpy(g_win.console_buf + g_win.console_len, line, line_len);
+    g_win.console_len += line_len;
+  }
+  g_win.console_buf[g_win.console_len++] = '\r';
+  g_win.console_buf[g_win.console_len++] = '\n';
+  g_win.console_buf[g_win.console_len] = '\0';
+  g_win.console_dirty = true;
+}
+
+static void gui_queue_load_path(const char *raw_path) {
+  if (!raw_path) return;
+  while (*raw_path == ' ' || *raw_path == '\t') raw_path++;
+  size_t len = strlen(raw_path);
+  while (len > 0u && (raw_path[len - 1u] == ' ' || raw_path[len - 1u] == '\t' ||
+                      raw_path[len - 1u] == '\r' || raw_path[len - 1u] == '\n')) {
+    len--;
+  }
+  /* Strip surrounding quotes if pasted from Explorer "Copy as path" */
+  if (len >= 2u && raw_path[0] == '"' && raw_path[len - 1u] == '"') {
+    raw_path++;
+    len -= 2u;
+  }
+  if (len == 0u) return;
+  if (len >= sizeof(g_win.pending_load_path)) len = sizeof(g_win.pending_load_path) - 1u;
+  memcpy(g_win.pending_load_path, raw_path, len);
+  g_win.pending_load_path[len] = '\0';
+  g_win.has_pending_load = true;
+}
+
+static void gui_open_file_dialog(HWND owner) {
+  char path_buf[1024];
+  path_buf[0] = '\0';
+  OPENFILENAMEA ofn;
+  memset(&ofn, 0, sizeof(ofn));
+  ofn.lStructSize = (DWORD)sizeof(ofn);
+  ofn.hwndOwner = owner;
+  ofn.lpstrFilter = "Shockwave Flash (*.swf)\0*.swf\0All Files (*.*)\0*.*\0";
+  ofn.lpstrFile = path_buf;
+  ofn.nMaxFile = (DWORD)sizeof(path_buf);
+  ofn.lpstrTitle = "Open SWF File";
+  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+  if (GetOpenFileNameA(&ofn) && path_buf[0]) {
+    if (g_win.url_hwnd) SetWindowTextA(g_win.url_hwnd, path_buf);
+    gui_queue_load_path(path_buf);
+  }
+}
+
+static void gui_layout(void) {
+  if (!g_win.main_hwnd) return;
+  RECT cr;
+  GetClientRect(g_win.main_hwnd, &cr);
+  int cw = cr.right - cr.left;
+  int ch = cr.bottom - cr.top;
+  if (cw < 320) cw = 320;
+  if (ch < 200) ch = 200;
+  g_win.win_w = (uint32_t)cw;
+  g_win.win_h = (uint32_t)ch;
+
+  /* Top toolbar row */
+  const int pad = 6;
+  const int bh = 26;
+  const int ty = (CF_TOOLBAR_H - bh) / 2;
+  const int w_load = 50, w_open = 76, w_demo = 96, w_play = 70, w_step = 46, w_reset = 48, w_mute = 74, w_con = 62;
+  int right_total = w_load + w_open + w_demo + w_play + w_step + w_reset + w_mute + w_con + pad * 9;
+  int url_w = cw - right_total - pad;
+  if (url_w < 120) url_w = 120;
+
+  int x = pad;
+  if (g_win.url_hwnd)        MoveWindow(g_win.url_hwnd, x, ty, url_w, bh, TRUE);
+  x += url_w + pad;
+  if (g_win.btn_load_hwnd)   MoveWindow(g_win.btn_load_hwnd, x, ty, w_load, bh, TRUE);
+  x += w_load + pad;
+  if (g_win.btn_open_hwnd)   MoveWindow(g_win.btn_open_hwnd, x, ty, w_open, bh, TRUE);
+  x += w_open + pad;
+  if (g_win.combo_demo_hwnd) MoveWindow(g_win.combo_demo_hwnd, x, ty, w_demo, 180, TRUE);
+  x += w_demo + pad;
+  if (g_win.btn_play_hwnd)   MoveWindow(g_win.btn_play_hwnd, x, ty, w_play, bh, TRUE);
+  x += w_play + pad;
+  if (g_win.btn_step_hwnd)   MoveWindow(g_win.btn_step_hwnd, x, ty, w_step, bh, TRUE);
+  x += w_step + pad;
+  if (g_win.btn_reset_hwnd)  MoveWindow(g_win.btn_reset_hwnd, x, ty, w_reset, bh, TRUE);
+  x += w_reset + pad;
+  if (g_win.btn_mute_hwnd)   MoveWindow(g_win.btn_mute_hwnd, x, ty, w_mute, bh, TRUE);
+  x += w_mute + pad;
+  if (g_win.btn_console_hwnd) MoveWindow(g_win.btn_console_hwnd, x, ty, w_con, bh, TRUE);
+
+  /* Bottom HUD + optional collapsible Console drawer */
+  int con_h = g_win.show_console ? CF_CONSOLE_H : 0;
+  int vp_h = ch - CF_TOOLBAR_H - CF_HUD_H - con_h;
+  if (vp_h < 64) vp_h = 64;
+  int hud_y = CF_TOOLBAR_H + vp_h;
+
+  if (g_win.vp_hwnd) {
+    MoveWindow(g_win.vp_hwnd, 0, CF_TOOLBAR_H, cw, vp_h, TRUE);
+    ShowWindow(g_win.vp_hwnd, g_win.has_movie ? SW_SHOW : SW_HIDE);
+    g_win.vp_w = (uint32_t)cw;
+    g_win.vp_h = (uint32_t)vp_h;
+    cf_d3d11_resize(g_win.vp_w, g_win.vp_h);
+  }
+  if (g_win.welcome_hwnd) {
+    MoveWindow(g_win.welcome_hwnd, 0, CF_TOOLBAR_H, cw, vp_h, TRUE);
+    ShowWindow(g_win.welcome_hwnd, g_win.has_movie ? SW_HIDE : SW_SHOW);
+    if (!g_win.has_movie) InvalidateRect(g_win.welcome_hwnd, NULL, TRUE);
+  }
+  int clr_w = g_win.show_console ? 52 : 0;
+  if (g_win.hud1_hwnd) MoveWindow(g_win.hud1_hwnd, 8, hud_y + 4, cw - 16 - clr_w, 17, TRUE);
+  if (g_win.hud2_hwnd) MoveWindow(g_win.hud2_hwnd, 8, hud_y + 23, cw - 16 - clr_w, 17, TRUE);
+  if (g_win.btn_clear_log_hwnd) {
+    ShowWindow(g_win.btn_clear_log_hwnd, g_win.show_console ? SW_SHOW : SW_HIDE);
+    if (g_win.show_console) {
+      MoveWindow(g_win.btn_clear_log_hwnd, cw - clr_w - 4, hud_y + 10, 48, 24, TRUE);
+    }
+  }
+  if (g_win.console_hwnd) {
+    ShowWindow(g_win.console_hwnd, g_win.show_console ? SW_SHOW : SW_HIDE);
+    if (g_win.show_console) {
+      MoveWindow(g_win.console_hwnd, 0, hud_y + CF_HUD_H, cw, con_h, TRUE);
+      gui_sync_console_widget();
+    }
+  }
+  InvalidateRect(g_win.main_hwnd, NULL, TRUE);
+}
+
+static void gui_set_movie_loaded(bool loaded) {
+  g_win.has_movie = loaded;
+  if (g_win.welcome_hwnd) {
+    ShowWindow(g_win.welcome_hwnd, loaded ? SW_HIDE : SW_SHOW);
+    if (!loaded) InvalidateRect(g_win.welcome_hwnd, NULL, TRUE);
+  }
+  if (g_win.vp_hwnd) {
+    ShowWindow(g_win.vp_hwnd, loaded ? SW_SHOW : SW_HIDE);
+  }
+}
+
+static LRESULT CALLBACK cf_welcome_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_LBUTTONDOWN:
+      SetFocus(hwnd);
+      return 0;
+    case WM_KEYDOWN: {
+      bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+      if (wp >= VK_F1 && wp <= VK_F6) {
+        g_win.switch_demo = (int)(wp - VK_F1);
+        return 0;
+      }
+      if (ctrl_down) {
+        if (wp == 'L' && g_win.url_hwnd) {
+          SetFocus(g_win.url_hwnd);
+          SendMessageA(g_win.url_hwnd, EM_SETSEL, 0, -1);
+          return 0;
+        }
+        if (wp == 'O') {
+          gui_open_file_dialog(g_win.main_hwnd);
+          return 0;
+        }
+      }
+      return 0;
+    }
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC hdc = BeginPaint(hwnd, &ps);
+      RECT cr;
+      GetClientRect(hwnd, &cr);
+      FillRect(hdc, &cr, g_win.br_stage);
+      SetBkMode(hdc, TRANSPARENT);
+
+      HGDIOBJ old_font = SelectObject(hdc, g_win.title_font ? g_win.title_font : g_win.ui_font);
+      SetTextColor(hdc, RGB(230, 237, 247));
+      RECT tr = cr;
+      tr.bottom -= 20;
+      DrawTextA(hdc, "Clever Flash Emulator", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+      SelectObject(hdc, g_win.hint_font ? g_win.hint_font : g_win.ui_font);
+      SetTextColor(hdc, RGB(127, 151, 190));
+      RECT hr = { 16, cr.bottom - 38, cr.right - 16, cr.bottom - 14 };
+      DrawTextA(hdc, "Open a .swf file (Ctrl+O), drag & drop one here, enter a URL above, or choose a demo.",
+                -1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+      SelectObject(hdc, old_font);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    default:
+      return DefWindowProcA(hwnd, msg, wp, lp);
+  }
+}
+
+static void gui_focus_stage(void) {
+  HWND target = g_win.has_movie ? g_win.vp_hwnd : g_win.welcome_hwnd;
+  if (target) SetFocus(target);
+}
+
+static LRESULT CALLBACK cf_url_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+    char buf[2048];
+    GetWindowTextA(hwnd, buf, (int)sizeof(buf));
+    gui_queue_load_path(buf);
+    gui_focus_stage();
+    return 0;
+  }
+  if (msg == WM_CHAR && wp == '\r') {
+    return 0; /* suppress system beep on Enter */
+  }
+  if (msg == WM_KEYDOWN && wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+    SendMessageA(hwnd, EM_SETSEL, 0, -1);
+    return 0;
+  }
+  return CallWindowProcA(g_win.orig_url_proc, hwnd, msg, wp, lp);
+}
+
+static void gui_reset_stage_input(void) {
+  g_win.mouse_q_head = 0u;
+  g_win.mouse_q_tail = 0u;
+  g_win.has_stage_rect = false;
+  g_win.stage_min_x = 0.0f;
+  g_win.stage_min_y = 0.0f;
+  g_win.stage_w = 800.0f;
+  g_win.stage_h = 500.0f;
+}
+
+static void gui_update_stage_rect(float min_x, float min_y, float w, float h) {
+  g_win.stage_min_x = min_x;
+  g_win.stage_min_y = min_y;
+  g_win.stage_w = w;
+  g_win.stage_h = h;
+  g_win.has_stage_rect = true;
+}
+
+static void mouse_q_push(float x, float y, uint8_t btns) {
+  uint32_t next = (g_win.mouse_q_tail + 1u) % CF_MOUSE_Q_CAP;
+  if (next == g_win.mouse_q_head) {
+    g_win.mouse_q_head = (g_win.mouse_q_head + 1u) % CF_MOUSE_Q_CAP;
+  }
+  g_win.mouse_q[g_win.mouse_q_tail].x = x;
+  g_win.mouse_q[g_win.mouse_q_tail].y = y;
+  g_win.mouse_q[g_win.mouse_q_tail].btns = btns;
+  g_win.mouse_q_tail = next;
+}
+
+static bool mouse_q_pop(float *x, float *y, uint8_t *btns) {
+  if (g_win.mouse_q_head == g_win.mouse_q_tail) return false;
+  *x    = g_win.mouse_q[g_win.mouse_q_head].x;
+  *y    = g_win.mouse_q[g_win.mouse_q_head].y;
+  *btns = g_win.mouse_q[g_win.mouse_q_head].btns;
+  g_win.mouse_q_head = (g_win.mouse_q_head + 1u) % CF_MOUSE_Q_CAP;
+  return true;
+}
 
 static void key_q_push(uint16_t key_code, uint16_t char_code, uint8_t is_up) {
   uint32_t next = (g_win.key_q_tail + 1u) % CF_KEY_Q_CAP;
@@ -581,8 +1015,8 @@ static uint32_t vk_to_key_bit(WPARAM wp) {
   }
 }
 
-static uint32_t poll_async_keys_mask(HWND hwnd) {
-  if (GetForegroundWindow() != hwnd) return 0u;
+static uint32_t poll_async_keys_mask(HWND vp_hwnd) {
+  if (!vp_hwnd || GetFocus() != vp_hwnd) return 0u;
   uint32_t m = 0u;
   if (GetAsyncKeyState(VK_LEFT)    & 0x8000) m |= (1u << 0);
   if (GetAsyncKeyState(VK_RIGHT)   & 0x8000) m |= (1u << 1);
@@ -601,32 +1035,52 @@ static uint32_t poll_async_keys_mask(HWND hwnd) {
   return m;
 }
 
-static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+/* Dedicated D3D11 Viewport Child Window Proc (receives Flash mouse & keyboard input) */
+static LRESULT CALLBACK cf_vp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
-    case WM_CLOSE:
-    case WM_DESTROY:
-      g_win.running = false;
-      PostQuitMessage(0);
-      return 0;
+    case WM_ERASEBKGND:
+      return 1;
     case WM_KILLFOCUS:
       g_win.keys_mask = 0u;
-      return 0;
-    case WM_SIZE:
-      g_win.win_w = LOWORD(lp);
-      g_win.win_h = HIWORD(lp);
-      cf_d3d11_resize(g_win.win_w, g_win.win_h);
       return 0;
     case WM_MOUSEMOVE:
       g_win.mouse_x = (float)GET_X_LPARAM(lp);
       g_win.mouse_y = (float)GET_Y_LPARAM(lp);
       return 0;
     case WM_LBUTTONDOWN:
+      SetFocus(hwnd);
+      g_win.mouse_x = (float)GET_X_LPARAM(lp);
+      g_win.mouse_y = (float)GET_Y_LPARAM(lp);
       g_win.mouse_btns |= 1u;
+      mouse_q_push(g_win.mouse_x, g_win.mouse_y, g_win.mouse_btns);
       SetCapture(hwnd);
       return 0;
     case WM_LBUTTONUP:
+      g_win.mouse_x = (float)GET_X_LPARAM(lp);
+      g_win.mouse_y = (float)GET_Y_LPARAM(lp);
       g_win.mouse_btns &= (uint8_t)~1u;
+      mouse_q_push(g_win.mouse_x, g_win.mouse_y, g_win.mouse_btns);
       ReleaseCapture();
+      return 0;
+    case WM_RBUTTONDOWN:
+      SetFocus(hwnd);
+      g_win.mouse_x = (float)GET_X_LPARAM(lp);
+      g_win.mouse_y = (float)GET_Y_LPARAM(lp);
+      g_win.mouse_btns |= 2u;
+      mouse_q_push(g_win.mouse_x, g_win.mouse_y, g_win.mouse_btns);
+      return 0;
+    case WM_RBUTTONUP:
+      g_win.mouse_x = (float)GET_X_LPARAM(lp);
+      g_win.mouse_y = (float)GET_Y_LPARAM(lp);
+      g_win.mouse_btns &= (uint8_t)~2u;
+      mouse_q_push(g_win.mouse_x, g_win.mouse_y, g_win.mouse_btns);
+      return 0;
+    case WM_CANCELMODE:
+    case WM_CAPTURECHANGED:
+      if (g_win.mouse_btns != 0u) {
+        g_win.mouse_btns = 0u;
+        mouse_q_push(g_win.mouse_x, g_win.mouse_y, 0u);
+      }
       return 0;
     case WM_KEYDOWN: {
       uint32_t kb = vk_to_key_bit(wp);
@@ -635,11 +1089,9 @@ static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_win.last_down_vk = (uint16_t)(wp & 0xFFFFu);
 
       if (wp == VK_ESCAPE) {
-        g_win.running = false;
-        PostQuitMessage(0);
+        key_q_push(27u, 27u, 0u);
         return 0;
       }
-      /* Function keys F1-F6 switch Demos 0-5 (never collide with TextField typing!) */
       if (wp >= VK_F1 && wp <= VK_F6) {
         g_win.switch_demo = (int)(wp - VK_F1);
         return 0;
@@ -659,18 +1111,20 @@ static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == VK_F12) { g_win.pending_ctrl |= 0x02u; return 0; }
 
       if (ctrl_down) {
+        if (wp == 'L') {
+          if (g_win.url_hwnd) {
+            SetFocus(g_win.url_hwnd);
+            SendMessageA(g_win.url_hwnd, EM_SETSEL, 0, -1);
+          }
+          return 0;
+        }
+        if (wp == 'O') { gui_open_file_dialog(g_win.main_hwnd); return 0; }
         if (wp == 'P') { g_win.pending_ctrl |= 0x01u; return 0; }
         if (wp == 'R') { g_win.pending_ctrl |= 0x08u; return 0; }
         if (wp == 'J') { g_win.run_jit = true; return 0; }
-        if (wp >= '1' && wp <= '6') { g_win.switch_demo = (int)(wp - '1'); return 0; }
-        if (wp == 'A') {
-          /* Ctrl+A -> Select All in focused TextField */
-          key_q_push(65u, 0u, 0u);
-          return 0;
-        }
+        if (wp == 'A') { key_q_push(65u, 0u, 0u); return 0; }
       }
 
-      /* Navigation & editing keys forwarded directly to TextField / KeyboardEvent */
       if (wp == VK_BACK || wp == VK_DELETE || wp == VK_RETURN ||
           wp == VK_LEFT || wp == VK_RIGHT || wp == VK_HOME || wp == VK_END) {
         key_q_push((uint16_t)wp, 0u, 0u);
@@ -698,6 +1152,133 @@ static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     default:
       return DefWindowProcA(hwnd, msg, wp, lp);
   }
+}
+
+/* Main Frame Window Proc (toolbar, HUD, console, drag-and-drop, resize) */
+static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CLOSE:
+    case WM_DESTROY:
+      g_win.running = false;
+      PostQuitMessage(0);
+      return 0;
+    case WM_SIZE:
+      gui_layout();
+      return 0;
+    case WM_DROPFILES: {
+      HDROP hd = (HDROP)wp;
+      char path_buf[1024];
+      if (DragQueryFileA(hd, 0, path_buf, (UINT)sizeof(path_buf)) > 0) {
+        if (g_win.url_hwnd) SetWindowTextA(g_win.url_hwnd, path_buf);
+        gui_queue_load_path(path_buf);
+      }
+      DragFinish(hd);
+      return 0;
+    }
+    case WM_COMMAND: {
+      int cid = LOWORD(wp);
+      int code = HIWORD(wp);
+      if (cid == ID_BTN_LOAD && code == BN_CLICKED) {
+        char buf[2048];
+        if (g_win.url_hwnd) {
+          GetWindowTextA(g_win.url_hwnd, buf, (int)sizeof(buf));
+          gui_queue_load_path(buf);
+        }
+        gui_focus_stage();
+        return 0;
+      }
+      if (cid == ID_BTN_OPEN && code == BN_CLICKED) {
+        gui_open_file_dialog(hwnd);
+        gui_focus_stage();
+        return 0;
+      }
+      if (cid == ID_COMBO_DEMO && code == CBN_SELCHANGE) {
+        int sel = (int)SendMessageA(g_win.combo_demo_hwnd, CB_GETCURSEL, 0, 0);
+        if (sel >= 1 && sel <= 6) {
+          g_win.switch_demo = sel - 1;
+        }
+        gui_focus_stage();
+        return 0;
+      }
+      if (cid == ID_BTN_PLAY && code == BN_CLICKED) {
+        g_win.pending_ctrl |= 0x01u;
+        gui_focus_stage();
+        return 0;
+      }
+      if (cid == ID_BTN_STEP && code == BN_CLICKED) {
+        g_win.pending_ctrl |= 0x02u;
+        gui_focus_stage();
+        return 0;
+      }
+      if (cid == ID_BTN_RESET && code == BN_CLICKED) {
+        g_win.pending_ctrl |= 0x08u;
+        gui_focus_stage();
+        return 0;
+      }
+      if (cid == ID_BTN_MUTE && code == BN_CLICKED) {
+        g_win.muted = !g_win.muted;
+        if (g_win.muted) cf_audio_reset();
+        SetWindowTextA(g_win.btn_mute_hwnd, g_win.muted ? "Audio: Off" : "Audio: On");
+        gui_focus_stage();
+        return 0;
+      }
+      if (cid == ID_BTN_CONSOLE && code == BN_CLICKED) {
+        g_win.show_console = !g_win.show_console;
+        SetWindowTextA(g_win.btn_console_hwnd, g_win.show_console ? "Console-" : "Console");
+        gui_layout();
+        gui_focus_stage();
+        return 0;
+      }
+      if (cid == ID_BTN_CLEAR_LOG && code == BN_CLICKED) {
+        gui_clear_console();
+        gui_focus_stage();
+        return 0;
+      }
+      break;
+    }
+    case WM_CTLCOLORSTATIC: {
+      HDC hdc = (HDC)wp;
+      HWND ctl = (HWND)lp;
+      if (ctl == g_win.hud1_hwnd) {
+        SetTextColor(hdc, RGB(126, 231, 135));
+        SetBkColor(hdc, RGB(13, 18, 32));
+        return (LRESULT)g_win.br_hud;
+      }
+      if (ctl == g_win.hud2_hwnd) {
+        SetTextColor(hdc, RGB(154, 177, 212));
+        SetBkColor(hdc, RGB(13, 18, 32));
+        return (LRESULT)g_win.br_hud;
+      }
+      if (ctl == g_win.console_hwnd) {
+        SetTextColor(hdc, RGB(201, 216, 240));
+        SetBkColor(hdc, RGB(9, 13, 24));
+        return (LRESULT)g_win.br_edit;
+      }
+      break;
+    }
+    case WM_CTLCOLOREDIT: {
+      HDC hdc = (HDC)wp;
+      SetTextColor(hdc, RGB(230, 237, 247));
+      SetBkColor(hdc, RGB(9, 13, 24));
+      return (LRESULT)g_win.br_edit;
+    }
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC hdc = BeginPaint(hwnd, &ps);
+      RECT cr;
+      GetClientRect(hwnd, &cr);
+      RECT top_r = { 0, 0, cr.right, CF_TOOLBAR_H };
+      FillRect(hdc, &top_r, g_win.br_bar);
+      int con_h = g_win.show_console ? CF_CONSOLE_H : 0;
+      RECT hud_r = { 0, cr.bottom - CF_HUD_H - con_h, cr.right, cr.bottom - con_h };
+      FillRect(hdc, &hud_r, g_win.br_hud);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    default:
+      break;
+  }
+  return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
 static const char *vm_mode_label(uint8_t m) {
@@ -733,7 +1314,26 @@ static void headless_type_for_frame(const char *type_text, uint32_t frame_idx,
   }
 }
 
+static void cf_attach_parent_console_if_needed(void) {
+  HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+  DWORD outType = (hOut && hOut != INVALID_HANDLE_VALUE) ? GetFileType(hOut) : FILE_TYPE_UNKNOWN;
+  bool out_valid = (outType == FILE_TYPE_DISK || outType == FILE_TYPE_PIPE || outType == FILE_TYPE_CHAR);
+  if (!out_valid) {
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+      if (freopen("CONOUT$", "w", stdout) != NULL) {
+        setvbuf(stdout, NULL, _IONBF, 0);
+      }
+      if (freopen("CONOUT$", "w", stderr) != NULL) {
+        setvbuf(stderr, NULL, _IONBF, 0);
+      }
+    }
+  }
+}
+
 int main(int argc, char **argv) {
+  if (argc > 1) {
+    cf_attach_parent_console_if_needed();
+  }
   const char *swf_path = NULL;
   const char *capture_path = NULL;
   const char *shader_path = NULL;
@@ -775,6 +1375,10 @@ int main(int argc, char **argv) {
       shader_path = argv[++i];
     } else if (strcmp(argv[i], "--base-dir") == 0 && i + 1 < argc) {
       base_dir = argv[++i];
+    } else if (strcmp(argv[i], "--url") == 0 && i + 1 < argc) {
+      g_override_swf_url = argv[++i];
+    } else if (strcmp(argv[i], "--flashvars") == 0 && i + 1 < argc) {
+      g_override_flashvars = argv[++i];
     } else if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) {
       type_text = argv[++i];
     } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -1020,44 +1624,187 @@ int main(int argc, char **argv) {
     return jit_ok ? 0 : 1;
   }
 
-  /* Interactive Win32 Desktop Window (with native winmm 44100 Hz stereo PCM audio & CFIO v1) */
+  /* Interactive Win32 Desktop GUI (Toolbar + URL/File Picker + D3D11 Viewport + Telemetry HUD + Console) */
+  HINSTANCE hInst = GetModuleHandleA(NULL);
+  memset(&g_win, 0, sizeof(g_win));
+  g_win.running = true;
+  g_win.switch_demo = -1;
+  g_win.preview_flags = preview_flags;
+  g_win.ui_font = CreateFontA(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+  g_win.mono_font = CreateFontA(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                FIXED_PITCH | FF_MODERN, "Consolas");
+  g_win.title_font = CreateFontA(-34, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                 DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+  g_win.hint_font = CreateFontA(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+  g_win.br_bar   = CreateSolidBrush(RGB(18, 23, 38));
+  g_win.br_hud   = CreateSolidBrush(RGB(13, 18, 32));
+  g_win.br_edit  = CreateSolidBrush(RGB(9, 13, 24));
+  g_win.br_stage = CreateSolidBrush(RGB(10, 13, 22));
+
   WNDCLASSEXA wc;
   memset(&wc, 0, sizeof(wc));
   wc.cbSize = sizeof(wc);
   wc.style = CS_HREDRAW | CS_VREDRAW;
   wc.lpfnWndProc = cf_wndproc;
-  wc.hInstance = GetModuleHandleA(NULL);
+  wc.hInstance = hInst;
+  wc.hIcon = (HICON)LoadImageA(hInst, MAKEINTRESOURCEA(IDI_CF_APP_ICON), IMAGE_ICON,
+                               GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+  wc.hIconSm = (HICON)LoadImageA(hInst, MAKEINTRESOURCEA(IDI_CF_APP_ICON), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
   wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+  wc.hbrBackground = g_win.br_bar;
   wc.lpszClassName = "CleverFlashWindow";
   RegisterClassExA(&wc);
 
-  RECT rc = { 0, 0, (LONG)width, (LONG)height };
+  WNDCLASSEXA vp_wc;
+  memset(&vp_wc, 0, sizeof(vp_wc));
+  vp_wc.cbSize = sizeof(vp_wc);
+  vp_wc.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
+  vp_wc.lpfnWndProc = cf_vp_wndproc;
+  vp_wc.hInstance = hInst;
+  vp_wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+  vp_wc.lpszClassName = "CleverFlashViewport";
+  RegisterClassExA(&vp_wc);
+
+  WNDCLASSEXA wl_wc;
+  memset(&wl_wc, 0, sizeof(wl_wc));
+  wl_wc.cbSize = sizeof(wl_wc);
+  wl_wc.style = CS_HREDRAW | CS_VREDRAW;
+  wl_wc.lpfnWndProc = cf_welcome_wndproc;
+  wl_wc.hInstance = hInst;
+  wl_wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+  wl_wc.hbrBackground = g_win.br_stage;
+  wl_wc.lpszClassName = "CleverFlashWelcome";
+  RegisterClassExA(&wl_wc);
+
+  RECT rc = { 0, 0, (LONG)width, (LONG)(height + CF_TOOLBAR_H + CF_HUD_H) };
   AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-  HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "CleverFlash v0.4.0 (D3D11 + CFIO + Filters + Stage3D + Audio)",
-                              WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+  HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "CleverFlash v1.0 - Native Desktop Flash Player (D3D11 + Raw TCP)",
+                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                               CW_USEDEFAULT, CW_USEDEFAULT,
                               rc.right - rc.left, rc.bottom - rc.top,
-                              NULL, NULL, wc.hInstance, NULL);
+                              NULL, NULL, hInst, NULL);
   if (!hwnd) { cf_io_shutdown(); return 1; }
+  g_win.main_hwnd = hwnd;
 
-  memset(&g_win, 0, sizeof(g_win));
-  g_win.running = true;
-  g_win.win_w = width;
-  g_win.win_h = height;
-  g_win.switch_demo = -1;
-  g_win.preview_flags = preview_flags;
-  g_win.run_jit = false;
+  /* Enable Windows 10/11 dark title bar when available (no extra link lib required) */
+  HMODULE hDwm = LoadLibraryA("dwmapi.dll");
+  if (hDwm) {
+    typedef HRESULT (WINAPI *DwmSetAttrFn)(HWND, DWORD, LPCVOID, DWORD);
+    DwmSetAttrFn fn = NULL;
+    FARPROC p = GetProcAddress(hDwm, "DwmSetWindowAttribute");
+    memcpy(&fn, &p, sizeof(fn));
+    if (fn) {
+      BOOL dark = TRUE;
+      fn(hwnd, 20u, &dark, (DWORD)sizeof(dark));
+    }
+    FreeLibrary(hDwm);
+  }
+  DragAcceptFiles(hwnd, TRUE);
 
-  if (!cf_d3d11_init(hwnd, width, height, shader_path)) { cf_io_shutdown(); return 1; }
+  /* Top toolbar controls */
+  g_win.url_hwnd = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", swf_path ? swf_path : "",
+                                   WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                   0, 0, 300, 26, hwnd, (HMENU)(INT_PTR)ID_EDIT_URL, hInst, NULL);
+  SendMessageA(g_win.url_hwnd, WM_SETFONT, (WPARAM)g_win.ui_font, TRUE);
+  SendMessageA(g_win.url_hwnd, 0x1501u /* EM_SETCUEBANNER */, FALSE,
+               (LPARAM)L"Enter SWF URL (https://...) or local .swf path - press Enter to load");
+  g_win.orig_url_proc = (WNDPROC)SetWindowLongPtrA(g_win.url_hwnd, GWLP_WNDPROC, (LONG_PTR)cf_url_edit_proc);
+
+  g_win.btn_load_hwnd    = CreateWindowA("BUTTON", "Load",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 50, 26, hwnd, (HMENU)(INT_PTR)ID_BTN_LOAD, hInst, NULL);
+  g_win.btn_open_hwnd    = CreateWindowA("BUTTON", "Open .SWF",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 76, 26, hwnd, (HMENU)(INT_PTR)ID_BTN_OPEN, hInst, NULL);
+  g_win.combo_demo_hwnd  = CreateWindowA("COMBOBOX", "",         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 96, 180, hwnd, (HMENU)(INT_PTR)ID_COMBO_DEMO, hInst, NULL);
+  g_win.btn_play_hwnd    = CreateWindowA("BUTTON", "Play/Pause", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 70, 26, hwnd, (HMENU)(INT_PTR)ID_BTN_PLAY, hInst, NULL);
+  g_win.btn_step_hwnd    = CreateWindowA("BUTTON", "Step",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 46, 26, hwnd, (HMENU)(INT_PTR)ID_BTN_STEP, hInst, NULL);
+  g_win.btn_reset_hwnd   = CreateWindowA("BUTTON", "Reset",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 48, 26, hwnd, (HMENU)(INT_PTR)ID_BTN_RESET, hInst, NULL);
+  g_win.btn_mute_hwnd    = CreateWindowA("BUTTON", "Audio: On",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 74, 26, hwnd, (HMENU)(INT_PTR)ID_BTN_MUTE, hInst, NULL);
+  g_win.btn_console_hwnd = CreateWindowA("BUTTON", "Console",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 62, 26, hwnd, (HMENU)(INT_PTR)ID_BTN_CONSOLE, hInst, NULL);
+  g_win.btn_clear_log_hwnd = CreateWindowA("BUTTON", "Clear",    WS_CHILD | BS_PUSHBUTTON, 0, 0, 48, 24, hwnd, (HMENU)(INT_PTR)ID_BTN_CLEAR_LOG, hInst, NULL);
+
+  SendMessageA(g_win.combo_demo_hwnd, CB_ADDSTRING, 0, (LPARAM)"Demos...");
+  SendMessageA(g_win.combo_demo_hwnd, CB_ADDSTRING, 0, (LPARAM)"0: Showcase");
+  SendMessageA(g_win.combo_demo_hwnd, CB_ADDSTRING, 0, (LPARAM)"1: Curves");
+  SendMessageA(g_win.combo_demo_hwnd, CB_ADDSTRING, 0, (LPARAM)"2: AVM1");
+  SendMessageA(g_win.combo_demo_hwnd, CB_ADDSTRING, 0, (LPARAM)"3: AVM2");
+  SendMessageA(g_win.combo_demo_hwnd, CB_ADDSTRING, 0, (LPARAM)"4: Stage3D");
+  SendMessageA(g_win.combo_demo_hwnd, CB_ADDSTRING, 0, (LPARAM)"5: Phase 6");
+  SendMessageA(g_win.combo_demo_hwnd, CB_SETCURSEL, (WPARAM)(demo_explicit ? (int)(demo_id + 1u) : 0), 0);
+
+  HWND ui_ctls[] = {
+    g_win.btn_load_hwnd, g_win.btn_open_hwnd, g_win.combo_demo_hwnd,
+    g_win.btn_play_hwnd, g_win.btn_step_hwnd, g_win.btn_reset_hwnd,
+    g_win.btn_mute_hwnd, g_win.btn_console_hwnd, g_win.btn_clear_log_hwnd
+  };
+  for (size_t ci = 0u; ci < sizeof(ui_ctls) / sizeof(ui_ctls[0]); ci++) {
+    if (ui_ctls[ci]) SendMessageA(ui_ctls[ci], WM_SETFONT, (WPARAM)g_win.ui_font, TRUE);
+  }
+
+  /* Dedicated child viewport HWND for D3D11 SwapChain + empty-state welcome overlay */
+  g_win.vp_hwnd = CreateWindowExA(0, vp_wc.lpszClassName, "",
+                                  WS_CHILD | WS_TABSTOP,
+                                  0, CF_TOOLBAR_H, (int)width, (int)height,
+                                  hwnd, NULL, hInst, NULL);
+  g_win.welcome_hwnd = CreateWindowExA(0, wl_wc.lpszClassName, "",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                       0, CF_TOOLBAR_H, (int)width, (int)height,
+                                       hwnd, NULL, hInst, NULL);
+  g_win.vp_w = width;
+  g_win.vp_h = height;
+
+  /* Bottom 2-line Telemetry HUD + collapsible Trace Console */
+  g_win.hud1_hwnd = CreateWindowA("STATIC", "CleverFlash | Ready - no SWF loaded",
+                                  WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS,
+                                  8, (int)height + CF_TOOLBAR_H + 4, (int)width - 16, 17,
+                                  hwnd, (HMENU)(INT_PTR)ID_LBL_STATUS1, hInst, NULL);
+  g_win.hud2_hwnd = CreateWindowA("STATIC", "Open a .swf file, enter a URL, drag & drop, or choose a demo.",
+                                  WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS,
+                                  8, (int)height + CF_TOOLBAR_H + 23, (int)width - 16, 17,
+                                  hwnd, (HMENU)(INT_PTR)ID_LBL_STATUS2, hInst, NULL);
+  g_win.console_hwnd = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "(no trace output yet)",
+                                       WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+                                       0, 0, (int)width, CF_CONSOLE_H,
+                                       hwnd, (HMENU)(INT_PTR)ID_EDIT_CONSOLE, hInst, NULL);
+  SendMessageA(g_win.hud1_hwnd, WM_SETFONT, (WPARAM)g_win.mono_font, TRUE);
+  SendMessageA(g_win.hud2_hwnd, WM_SETFONT, (WPARAM)g_win.mono_font, TRUE);
+  SendMessageA(g_win.console_hwnd, WM_SETFONT, (WPARAM)g_win.mono_font, TRUE);
+
+  gui_layout();
+
+  if (!cf_d3d11_init(g_win.vp_hwnd, g_win.vp_w, g_win.vp_h, shader_path)) { cf_io_shutdown(); return 1; }
   cf_audio_init();
 
-  bool loaded = swf_path ? session_load_file(&sess, swf_path, base_dir != NULL)
-                         : session_load_demo(&sess, demo_id);
-  if (!loaded) { cf_audio_shutdown(); cf_d3d11_shutdown(); cf_io_shutdown(); return 1; }
+  if (swf_path) {
+    if (session_load_file(&sess, swf_path, base_dir != NULL)) {
+      gui_set_movie_loaded(true);
+    } else {
+      gui_set_movie_loaded(false);
+      snprintf(g_win.status_override, sizeof(g_win.status_override),
+               "Load failed: %s", swf_path);
+      gui_append_console_line("[CF:ERR:IO] ", g_win.status_override, (uint32_t)strlen(g_win.status_override));
+    }
+  } else if (demo_explicit) {
+    if (session_load_demo(&sess, demo_id)) {
+      gui_set_movie_loaded(true);
+    }
+  } else {
+    gui_set_movie_loaded(false);
+  }
+
+  ShowWindow(hwnd, SW_SHOW);
+  UpdateWindow(hwnd);
+  SetFocus(g_win.has_movie ? g_win.vp_hwnd : g_win.welcome_hwnd);
 
   double last_ms = cf_now_ms();
-  double hud_ms = last_ms;
+  double hud_ms = last_ms - 500.0;
   uint32_t fps_frames = 0;
+  double cpu_acc = 0.0, gpu_acc = 0.0;
+  uint32_t perf_n = 0u;
 
   while (g_win.running) {
     MSG msg;
@@ -1068,16 +1815,71 @@ int main(int argc, char **argv) {
     }
     if (!g_win.running) break;
 
-    if (g_win.switch_demo >= 0) {
-      session_load_demo(&sess, (uint32_t)g_win.switch_demo);
-      g_win.switch_demo = -1;
+    if (g_win.has_pending_load) {
+      g_win.has_pending_load = false;
+      g_override_swf_url = NULL;
+      g_override_flashvars = NULL;
+      g_win.status_override[0] = '\0';
+      gui_clear_console();
+      SetWindowTextA(g_win.hud1_hwnd, "Loading SWF...");
+      UpdateWindow(g_win.hud1_hwnd);
+      if (session_load_file(&sess, g_win.pending_load_path, false)) {
+        gui_set_movie_loaded(true);
+        SendMessageA(g_win.combo_demo_hwnd, CB_SETCURSEL, (WPARAM)0, 0);
+        SetWindowTextA(g_win.url_hwnd, g_win.pending_load_path);
+      } else {
+        snprintf(g_win.status_override, sizeof(g_win.status_override),
+                 "Failed to load: %s", g_win.pending_load_path);
+        gui_append_console_line("[CF:ERR:IO] ", g_win.status_override, (uint32_t)strlen(g_win.status_override));
+      }
+      SetFocus(g_win.has_movie ? g_win.vp_hwnd : g_win.welcome_hwnd);
     }
-    if (g_win.run_jit) {
+    if (g_win.switch_demo >= 0) {
+      g_win.status_override[0] = '\0';
+      gui_clear_console();
+      if (session_load_demo(&sess, (uint32_t)g_win.switch_demo)) {
+        gui_set_movie_loaded(true);
+      }
+      SendMessageA(g_win.combo_demo_hwnd, CB_SETCURSEL, (WPARAM)(g_win.switch_demo + 1), 0);
+      SetWindowTextA(g_win.url_hwnd, "");
+      g_win.switch_demo = -1;
+      if (g_win.has_movie && g_win.vp_hwnd) SetFocus(g_win.vp_hwnd);
+    }
+    if (g_win.run_jit && g_win.has_movie) {
       g_win.run_jit = false;
       run_jit_bench(&sess);
     }
 
     double now = cf_now_ms();
+    if (!g_win.has_movie) {
+      g_win.pending_ctrl = 0;
+      g_win.run_jit = false;
+      gui_sync_console_widget();
+      if (now - hud_ms >= 500.0) {
+        double ws_mb = 0.0, priv_mb = 0.0;
+        cf_query_memory_mb(&ws_mb, &priv_mb);
+        uint32_t ver = cfVersion();
+        char line1[420], line2[420], title[256];
+        if (g_win.status_override[0]) {
+          snprintf(line1, sizeof(line1), "%s", g_win.status_override);
+        } else {
+          snprintf(line1, sizeof(line1), "CleverFlash v%u.%u.%u | Ready - no SWF loaded",
+                   (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu);
+        }
+        snprintf(line2, sizeof(line2),
+                 "RAM %.1fM (P %.1fM) | Enter a SWF URL, open/drop a .swf file, or choose a demo",
+                 ws_mb, priv_mb);
+        SetWindowTextA(g_win.hud1_hwnd, line1);
+        SetWindowTextA(g_win.hud2_hwnd, line2);
+        snprintf(title, sizeof(title), "Clever Flash Emulator v%u.%u.%u",
+                 (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu);
+        SetWindowTextA(hwnd, title);
+        hud_ms = now;
+      }
+      last_ms = now;
+      Sleep(16);
+      continue;
+    }
     double dt_ms = now - last_ms;
     if (dt_ms < 0.0) dt_ms = 0.0;
     if (dt_ms > 200.0) dt_ms = 200.0;
@@ -1090,17 +1892,37 @@ int main(int argc, char **argv) {
       cf_audio_reset();
     }
 
-    /* Map window coordinates -> letterboxed stage coordinates */
+    /* Map viewport coordinates -> exact letterboxed stage coordinates (matching cf_d3d11.c) */
     CfTelemetry tel;
     memset(&tel, 0, sizeof(tel));
     static float last_sw = 800.0f, last_sh = 500.0f;
-    float sx = (float)g_win.win_w / last_sw;
-    float sy = (float)g_win.win_h / last_sh;
+    float cur_min_x = g_win.has_stage_rect ? g_win.stage_min_x : 0.0f;
+    float cur_min_y = g_win.has_stage_rect ? g_win.stage_min_y : 0.0f;
+    float cur_sw    = g_win.has_stage_rect ? g_win.stage_w : last_sw;
+    float cur_sh    = g_win.has_stage_rect ? g_win.stage_h : last_sh;
+    float vp_fw = (float)g_win.vp_w;
+    float vp_fh = (float)g_win.vp_h;
+    if (g_win.vp_hwnd) {
+      RECT vr;
+      if (GetClientRect(g_win.vp_hwnd, &vr)) {
+        int vw = vr.right - vr.left;
+        int vh = vr.bottom - vr.top;
+        if (vw > 0 && vh > 0) { vp_fw = (float)vw; vp_fh = (float)vh; }
+      }
+    }
+    float ev_mx = g_win.mouse_x;
+    float ev_my = g_win.mouse_y;
+    uint8_t ev_btns = g_win.mouse_btns;
+    mouse_q_pop(&ev_mx, &ev_my, &ev_btns);
+
+    float sx = vp_fw / cur_sw;
+    float sy = vp_fh / cur_sh;
     float sc = (sx < sy) ? sx : sy;
-    float ox = ((float)g_win.win_w - last_sw * sc) * 0.5f;
-    float oy = ((float)g_win.win_h - last_sh * sc) * 0.5f;
-    float st_mx = (g_win.mouse_x - ox) / (sc > 0.001f ? sc : 1.0f);
-    float st_my = (g_win.mouse_y - oy) / (sc > 0.001f ? sc : 1.0f);
+    float ox = (vp_fw - cur_sw * sc) * 0.5f;
+    float oy = (vp_fh - cur_sh * sc) * 0.5f;
+    float inv_sc = (sc > 0.001f) ? (1.0f / sc) : 1.0f;
+    float st_mx = cur_min_x + (ev_mx - ox) * inv_sc;
+    float st_my = cur_min_y + (ev_my - oy) * inv_sc;
 
     uint16_t step_key = 0u, step_char = 0u;
     uint8_t step_is_up = 0u;
@@ -1113,29 +1935,60 @@ int main(int argc, char **argv) {
 
     double cm = 0.0, gm = 0.0;
     uint32_t alen = 0u, iolen = 0u;
-    uint32_t live_keys = g_win.keys_mask | poll_async_keys_mask(hwnd);
-    session_step(&sess, dt, st_mx, st_my, g_win.mouse_btns, ctrl, live_keys,
+    uint32_t live_keys = g_win.keys_mask | poll_async_keys_mask(g_win.vp_hwnd);
+    session_step(&sess, dt, st_mx, st_my, ev_btns, ctrl, live_keys,
                  step_key, step_char, g_win.preview_flags,
-                 true, true, true, &tel, &alen, &iolen, &cm, &gm);
+                 true, true, !g_win.muted, &tel, &alen, &iolen, &cm, &gm);
     if (tel.stage_w > 1.0f) last_sw = tel.stage_w;
     if (tel.stage_h > 1.0f) last_sh = tel.stage_h;
+    cpu_acc += cm;
+    gpu_acc += gm;
+    perf_n++;
+    gui_sync_console_widget();
 
     fps_frames++;
-    if (now - hud_ms >= 350.0) {
+    if (now - hud_ms >= 250.0) {
       double fps = (double)fps_frames * 1000.0 / (now - hud_ms);
+      double avg_cm = perf_n > 0u ? (cpu_acc / (double)perf_n) : 0.0;
+      double avg_gm = perf_n > 0u ? (gpu_acc / (double)perf_n) : 0.0;
       double ws_mb = 0.0, priv_mb = 0.0;
       cf_query_memory_mb(&ws_mb, &priv_mb);
-      char title[360];
-      snprintf(title, sizeof(title),
-               "CleverFlash v0.4 | %s | v%u %s | F %u/%u | %.0f FPS | RAM %.1f MB | Draws %u | Filt %u | S3D %u | Child %u | IO %u | Aud %u | VM %s (%u ops)",
-               sess.label, tel.swf_version, tel.is_avm2 ? "AVM2" : "AVM1",
-               tel.cur_frame + 1u, tel.total_frames, fps,
-               ws_mb, tel.draw_calls, tel.filter_pass_count, tel.stage3d_draw_calls,
-               tel.child_swf_count, tel.pending_io_count,
+      CfIoStats iost;
+      cf_io_get_stats(&iost);
+      uint32_t total_io = iost.http_reqs + iost.file_reqs + iost.sock_events + iost.lso_loads + iost.lso_saves;
+
+      uint32_t ver = cfVersion();
+      char line1[420];
+      if (g_win.status_override[0]) {
+        snprintf(line1, sizeof(line1), "%s | %.0f FPS", g_win.status_override, fps);
+      } else {
+        snprintf(line1, sizeof(line1),
+                 "CleverFlash v%u.%u.%u | %s | SWF v%u %s | Frame %u/%u | %.0f FPS | CPU %.1f ms | GPU %.1f ms",
+                 (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu,
+                 sess.label, tel.swf_version, tel.is_avm2 ? "AVM2" : "AVM1",
+                 tel.cur_frame + 1u, tel.total_frames, fps, avg_cm, avg_gm);
+      }
+      char line2[420];
+      snprintf(line2, sizeof(line2),
+               "RAM %.1fM (P %.1fM) | LRU %.0fK | Draws %u | Tris %u | Curves %u | Filt %u | S3D %u | Child %u | IO %u(%u) | Sock %u | Aud %u | %s (%u ops)",
+               ws_mb, priv_mb, (double)tel.lru_used_bytes / 1024.0,
+               tel.draw_calls, tel.visible_tris, tel.visible_curves,
+               tel.filter_pass_count, tel.stage3d_draw_calls, tel.child_swf_count,
+               tel.pending_io_count, total_io, iost.active_sockets,
                tel.audio_active_channels, vm_mode_label(tel.vm_mode), tel.vm_ops_executed);
+      SetWindowTextA(g_win.hud1_hwnd, line1);
+      SetWindowTextA(g_win.hud2_hwnd, line2);
+
+      char title[256];
+      snprintf(title, sizeof(title), "CleverFlash v%u.%u.%u - %s (%.0f FPS)",
+               (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu, sess.label, fps);
       SetWindowTextA(hwnd, title);
+
       hud_ms = now;
       fps_frames = 0;
+      cpu_acc = 0.0;
+      gpu_acc = 0.0;
+      perf_n = 0u;
     }
   }
 
@@ -1144,5 +1997,13 @@ int main(int argc, char **argv) {
   cf_d3d11_shutdown();
   cf_io_shutdown();
   DestroyWindow(hwnd);
+  if (g_win.ui_font) DeleteObject(g_win.ui_font);
+  if (g_win.mono_font) DeleteObject(g_win.mono_font);
+  if (g_win.title_font) DeleteObject(g_win.title_font);
+  if (g_win.hint_font) DeleteObject(g_win.hint_font);
+  if (g_win.br_bar) DeleteObject(g_win.br_bar);
+  if (g_win.br_hud) DeleteObject(g_win.br_hud);
+  if (g_win.br_edit) DeleteObject(g_win.br_edit);
+  if (g_win.br_stage) DeleteObject(g_win.br_stage);
   return 0;
 }

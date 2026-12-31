@@ -592,13 +592,7 @@ fun avm2DeliverIoResps(
           val inV = vmGetPropByName(vm.heap, oid, "__sockInBa", false)
           if (valTag(inV) == VAL_TAG_OBJ) {
             val baId = vmObjNativeHandle(vm.heap, valPayloadU32(inV))
-            val curPos = vmBaPosition(vm.heap, baId)
-            val curLen = vmBaLength(vm.heap, baId)
-            vmBaSetPosition(vm.heap, baId, curLen)
-            for (bi in 0u64 until resp.payload.len) {
-              vmBaWriteByte(vm.heap, baId, resp.payload[bi].toI32())
-            }
-            vmBaSetPosition(vm.heap, baId, curPos)
+            vmBaCompactAndAppend(vm.heap, baId, resp.payload)
           }
           val evObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_PROGRESS_EVENT).truncU32())
           avm2SetPropStrVal(vm, evObj, "type", "socketData")
@@ -616,9 +610,17 @@ fun avm2DeliverIoResps(
         }
       } else if (resp.flag == IO_SOCK_EV_CLOSE) {
         vmSetPropStr(vm.heap, oid, "connected", valBool(false), false)
+        val outV = vmGetPropByName(vm.heap, oid, "__sockOutBa", false)
+        if (valTag(outV) == VAL_TAG_OBJ) {
+          vmBaClear(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(outV)))
+        }
         avm2EmitSimpleEvent(vm, swfBody, oid, "close", AVM2_MAX_CALL_DEPTH)
       } else if (resp.flag == IO_SOCK_EV_ERROR) {
         vmSetPropStr(vm.heap, oid, "connected", valBool(false), false)
+        val outV = vmGetPropByName(vm.heap, oid, "__sockOutBa", false)
+        if (valTag(outV) == VAL_TAG_OBJ) {
+          vmBaClear(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(outV)))
+        }
         val evObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_IO_ERROR_EVENT).truncU32())
         avm2SetPropStrVal(vm, evObj, "type", "ioError")
         val _d = avm2DispatchEvent(vm, swfBody, oid, valObj(evObj), AVM2_MAX_CALL_DEPTH)

@@ -13,33 +13,37 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Cache CleverLang toolchain
+    - name: Cache CleverLang toolchain & package store
       id: toolchain-cache
       uses: actions/cache@v4
       with:
         path: ~/.clever
-        key: ${{ runner.os }}-clever-toolchain-${{ inputs.version }}
+        key: ${{ runner.os }}-clever-toolchain-${{ inputs.version }}-deps-${{ hashFiles('clever.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-clever-toolchain-${{ inputs.version }}-
 
     - name: Install CleverLang ${{ inputs.version }}
-      if: steps.toolchain-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         CLEVER_VERSION: ${{ inputs.version }}
         CLEVER_MODIFY_PATH: "no"
-        CLEVER_INSTALL_PKG: "no"
+        CLEVER_INSTALL_PKG: "yes"
         CLEVER_INSTALL_LEAN: "no"
         CLEVER_INSTALL_PLAIN: "1"
       run: |
         set -euo pipefail
-        curl -fsSL https://pkg.cleverlang.org/install.sh | sh
+        if [ ! -x "$HOME/.clever/bin/clever" ] || [ ! -x "$HOME/.clever/bin/clever-pkg" ]; then
+          curl -fsSL https://pkg.cleverlang.org/install.sh | sh
+        fi
 
-    - name: Configure CleverLang PATH and cache
+    - name: Fetch CleverLang dependencies
       shell: bash
       run: |
         set -euo pipefail
-        mkdir -p "$HOME/.cache/clever"
-        echo "$HOME/.clever/bin" >> "$GITHUB_PATH"
-        echo "CLEVER_CACHE=$HOME/.cache/clever" >> "$GITHUB_ENV"
+        export PATH="$HOME/.clever/bin:$PATH"
+        if [ -f clever.toml ]; then
+          clever-pkg fetch
+        fi
 
     - name: Cache CleverLang check/proof cache
       uses: actions/cache@v4
@@ -49,6 +53,16 @@ runs:
         restore-keys: |
           ${{ runner.os }}-clever-cache-${{ inputs.version }}-${{ inputs.cache-scope }}-
           ${{ runner.os }}-clever-cache-${{ inputs.version }}-
+
+    - name: Configure CleverLang PATH and cache
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.clever/store" "$HOME/.cache/clever"
+        rm -rf "$HOME/.cache/clever/store"
+        ln -s "$HOME/.clever/store" "$HOME/.cache/clever/store"
+        echo "$HOME/.clever/bin" >> "$GITHUB_PATH"
+        echo "CLEVER_CACHE=$HOME/.cache/clever" >> "$GITHUB_ENV"
 
     - name: Verify CleverLang version
       shell: bash

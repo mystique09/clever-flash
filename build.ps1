@@ -2,21 +2,24 @@
 .SYNOPSIS
   Builds and verifies CleverFlash v1.0.0 (Desktop D3D11 + WebAssembly + Formal BV Proofs):
     1. clever check + 142 machine-checked BV proofs (`--verify` + property tests)
-    2. dist/clever_flash.exe   (Native Windows zero-DLL Direct3D 11 + Filters + Stage3D AGAL + WinHTTP/WinSock2/LSO + winmm audio)
+    2. dist/CleverFlash.exe    (Native Windows GUI Direct3D 11 + Filters + Stage3D AGAL + WinHTTP/WinSock2/LSO + winmm audio)
     3. dist/clever_flash.wasm  (Pure-CleverLang wasm32-freestanding module via zig cc)
 #>
 [CmdletBinding()]
 param(
   [switch]$SkipProofs,
   [switch]$SkipDesktop,
-  [switch]$SkipWasm
+  [switch]$SkipWasm,
+  [switch]$UsePrebuiltC
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $env:CLEVER_CACHE) { $env:CLEVER_CACHE = "F:\.clever" }
+if (-not $env:CLEVER_CACHE) {
+  $env:CLEVER_CACHE = if (Test-Path "F:\.clever") { "F:\.clever" } else { Join-Path $env:USERPROFILE ".clever" }
+}
 
 New-Item -ItemType Directory -Force (Join-Path $Root "build") | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $Root "dist") | Out-Null
@@ -24,20 +27,22 @@ New-Item -ItemType Directory -Force (Join-Path $Root "screenshots") | Out-Null
 
 Push-Location $Root
 try {
-  Write-Host "[1/4] Type-checking CleverFlash core & formal laws..." -ForegroundColor Cyan
-  clever check src\clever_flash.clvr
-  if ($LASTEXITCODE -ne 0) { throw "clever check clever_flash.clvr failed" }
-  clever check src\proofs\laws.clvr
-  if ($LASTEXITCODE -ne 0) { throw "clever check proofs/laws.clvr failed" }
+  if (-not $UsePrebuiltC) {
+    Write-Host "[1/4] Type-checking CleverFlash core & formal laws..." -ForegroundColor Cyan
+    clever check src\clever_flash.clvr
+    if ($LASTEXITCODE -ne 0) { throw "clever check clever_flash.clvr failed" }
+    clever check src\proofs\laws.clvr
+    if ($LASTEXITCODE -ne 0) { throw "clever check proofs/laws.clvr failed" }
 
-  if (-not $SkipProofs) {
-    Write-Host "[2/4] Proving, verifying & property-testing 142 BV formal safety laws..." -ForegroundColor Cyan
-    clever prove src\proofs\laws.clvr -o build\clever_flash.proofs.json
-    if ($LASTEXITCODE -ne 0) { throw "clever prove failed" }
-    clever prove src\proofs\laws.clvr --verify build\clever_flash.proofs.json
-    if ($LASTEXITCODE -ne 0) { throw "clever prove --verify failed" }
-    clever test src\proofs\laws.clvr --n 200
-    if ($LASTEXITCODE -ne 0) { throw "clever test failed" }
+    if (-not $SkipProofs) {
+      Write-Host "[2/4] Proving, verifying & property-testing 142 BV formal safety laws..." -ForegroundColor Cyan
+      clever prove src\proofs\laws.clvr -o build\clever_flash.proofs.json
+      if ($LASTEXITCODE -ne 0) { throw "clever prove failed" }
+      clever prove src\proofs\laws.clvr --verify build\clever_flash.proofs.json
+      if ($LASTEXITCODE -ne 0) { throw "clever prove --verify failed" }
+      clever test src\proofs\laws.clvr --n 200
+      if ($LASTEXITCODE -ne 0) { throw "clever test failed" }
+    }
   }
 
   function Append-SessionShim {
@@ -85,10 +90,14 @@ try {
   }
 
   if (-not $SkipDesktop) {
-    Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/clever_flash.exe..." -ForegroundColor Cyan
-    clever c src\clever_flash.clvr -o build\clever_flash.c
-    if ($LASTEXITCODE -ne 0) { throw "clever c failed" }
-    Append-SessionShim -CPath (Join-Path $Root "build\clever_flash.c") -IsWasm $false
+    Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/CleverFlash.exe..." -ForegroundColor Cyan
+    if (-not $UsePrebuiltC) {
+      clever c src\clever_flash.clvr -o build\clever_flash.c
+      if ($LASTEXITCODE -ne 0) { throw "clever c failed" }
+      Append-SessionShim -CPath (Join-Path $Root "build\clever_flash.c") -IsWasm $false
+    } elseif (-not (Test-Path build\clever_flash.c)) {
+      throw "UsePrebuiltC set but build\clever_flash.c does not exist"
+    }
 
     clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_d3d11.c -o build\cf_d3d11.o
     if ($LASTEXITCODE -ne 0) { throw "clang cf_d3d11.c failed" }
@@ -99,10 +108,31 @@ try {
     clang -std=c11 -O3 -DCLV_STACK_FOREIGN=8388608u -Wno-everything -c build\clever_flash.c -o build\clever_flash.o
     if ($LASTEXITCODE -ne 0) { throw "clang clever_flash.c failed" }
 
-    clang -O3 -Xlinker /STACK:16777216 build\cf_main.o build\cf_d3d11.o build\cf_io.o build\clever_flash.o `
-      -ld3d11 -ldxgi -luser32 -lgdi32 -lpsapi -lole32 -lwindowscodecs -lwinmm -lwinhttp -lws2_32 -lm `
-      -o dist\clever_flash.exe
-    if ($LASTEXITCODE -ne 0) { throw "link clever_flash.exe failed" }
+    $resInput = $null
+    if (Test-Path host\res\cleverflash.rc) {
+      if (Get-Command llvm-rc -ErrorAction SilentlyContinue) {
+        llvm-rc /I host\res /FO build\cleverflash.res host\res\cleverflash.rc
+        if ($LASTEXITCODE -ne 0) { throw "llvm-rc cleverflash.rc failed" }
+        $resInput = "build\cleverflash.res"
+      } elseif (Get-Command windres -ErrorAction SilentlyContinue) {
+        windres -I host\res host\res\cleverflash.rc -O coff -o build\cleverflash.res.o
+        if ($LASTEXITCODE -ne 0) { throw "windres cleverflash.rc failed" }
+        $resInput = "build\cleverflash.res.o"
+      }
+    }
+
+    $linkInputs = @("build\cf_main.o", "build\cf_d3d11.o", "build\cf_io.o", "build\clever_flash.o")
+    if ($resInput) { $linkInputs += $resInput }
+    clang -O3 -mwindows "-Wl,--stack,16777216" @linkInputs `
+      -ld3d11 -ldxgi -luser32 -lgdi32 -lcomdlg32 -lshell32 -lpsapi -lole32 -lwindowscodecs -lwinmm -lwinhttp -lws2_32 -lm `
+      -o dist\CleverFlash.exe
+    if ($LASTEXITCODE -ne 0) { throw "link CleverFlash.exe failed" }
+    if (Test-Path dist\clever_flash.exe) { Remove-Item -Force dist\clever_flash.exe }
+
+    if (Test-Path tools\cf_tcp_bridge.c) {
+      clang -std=c11 -O3 -Wall -Wextra -Werror tools\cf_tcp_bridge.c -lws2_32 -o dist\cf_tcp_bridge.exe
+      if ($LASTEXITCODE -ne 0) { throw "build cf_tcp_bridge.exe failed" }
+    }
   }
 
   if (-not $SkipWasm) {
@@ -115,9 +145,13 @@ try {
       "-Wl,--no-entry" "-Wl,--gc-sections" "-Wl,--strip-all" `
       build\clever_flash_wasm.c -o dist\clever_flash.wasm
     if ($LASTEXITCODE -ne 0) { throw "zig cc wasm32 build failed" }
+
+    if (Test-Path tools\package_extension.ps1) {
+      & (Join-Path $Root "tools\package_extension.ps1") -Root $Root
+    }
   }
 
-  $exeKb = if (Test-Path dist\clever_flash.exe) { [Math]::Round((Get-Item dist\clever_flash.exe).Length / 1024, 1) } else { 0 }
+  $exeKb = if (Test-Path dist\CleverFlash.exe) { [Math]::Round((Get-Item dist\CleverFlash.exe).Length / 1024, 1) } else { 0 }
   $wasmKb = if (Test-Path dist\clever_flash.wasm) { [Math]::Round((Get-Item dist\clever_flash.wasm).Length / 1024, 1) } else { 0 }
   Write-Host ("DONE! Desktop D3D11: {0} KB | WASM: {1} KB | 0 unsafe, 0 extern, 0 external DLLs" -f $exeKb, $wasmKb) -ForegroundColor Green
 }

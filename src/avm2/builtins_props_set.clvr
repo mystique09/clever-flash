@@ -124,6 +124,40 @@ fun avm2SetNativeProp(
     }
   }
 
+  // Socket / SecureSocket / Socket subclass setters (`endian`, `objectEncoding`, `timeout`)
+  if (scCls >= 0i32 && avm2ClassInheritsNative(vm, scCls, NCLS_SOCKET)) {
+    if (avm2StrEqLit(propName, b"endian")) {
+      val es = vmToString(vm.heap, val64, VM_MODE_AS3)
+      val le = avm2StrEqLit(es, b"littleEndian")
+      val inV = vmGetPropByName(vm.heap, oid, "__sockInBa", false)
+      if (valTag(inV) == VAL_TAG_OBJ) {
+        vmBaSetLittleEndian(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(inV)), le)
+      }
+      val outV = vmGetPropByName(vm.heap, oid, "__sockOutBa", false)
+      if (valTag(outV) == VAL_TAG_OBJ) {
+        vmBaSetLittleEndian(vm.heap, vmObjNativeHandle(vm.heap, valPayloadU32(outV)), le)
+      }
+      return true
+    }
+    if (avm2StrEqLit(propName, b"objectEncoding")) {
+      val enc = if (vmToUint32(vm.heap, val64) == 0u32) { 0u32 } else { 3u32 }
+      val encV = avm2ValUint(enc)
+      val inV = vmGetPropByName(vm.heap, oid, "__sockInBa", false)
+      if (valTag(inV) == VAL_TAG_OBJ) {
+        vmSetPropStr(vm.heap, valPayloadU32(inV), "__objectEncoding", encV, false)
+      }
+      val outV = vmGetPropByName(vm.heap, oid, "__sockOutBa", false)
+      if (valTag(outV) == VAL_TAG_OBJ) {
+        vmSetPropStr(vm.heap, valPayloadU32(outV), "__objectEncoding", encV, false)
+      }
+      return true
+    }
+    if (avm2StrEqLit(propName, b"timeout")) {
+      vmSetPropStr(vm.heap, oid, "timeout", avm2ValUint(vmToUint32(vm.heap, val64)), false)
+      return true
+    }
+  }
+
   // Matrix3D `.position` setter
   if (scCls >= 0i32 && vm.classes[scCls.truncU32().toU64()].nativeId == NCLS_MATRIX3D &&
       avm2StrEqLit(propName, b"position") && valTag(val64) == VAL_TAG_OBJ) {
@@ -485,6 +519,22 @@ fun avm2SetNativeProp(
         )
       } else {
         vm.displays[du] = d.copy(hasScale9Grid = false, dirty = true)
+      }
+      return true
+    }
+    if (avm2StrEqLit(propName, b"scrollRect")) {
+      if (valTag(val64) == VAL_TAG_OBJ) {
+        val r = vmRectRead(vm.heap, valPayloadU32(val64))
+        vm.displays[du] = d.copy(
+          hasScrollRect = true,
+          srX = r.x.toF32(),
+          srY = r.y.toF32(),
+          srW = if (r.width > 0.0f64) { r.width.toF32() } else { 0.0f32 },
+          srH = if (r.height > 0.0f64) { r.height.toF32() } else { 0.0f32 },
+          dirty = true
+        )
+      } else {
+        vm.displays[du] = d.copy(hasScrollRect = false, dirty = true)
       }
       return true
     }
@@ -1045,6 +1095,83 @@ fun avm2EmitRemovedFromStageRec(
   for (i in 0u64 until kids.len) {
     if (vm.hasException || vm.budgetBuf[0u64] == 0u64) { break }
     avm2EmitRemovedFromStageRec(vm, swfBody, kids[i], depth - 1u32)
+  }
+}
+
+fun avm2HasAnyEventListener(heap: &VmHeap, typeId: U32): Bool {
+  if (typeId == NO_STR) { return false }
+  for (i in 0u64 until heap.listeners.len) {
+    val ln = heap.listeners[i]
+    if (ln.alive && ln.typeStr == typeId) { return true }
+  }
+  false
+}
+
+private fun avm2EmitFrameConstructedTreeRec(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  objId: U32,
+  fcTypeId: U32,
+  depth: U32
+) decreases (depth) {
+  if (depth <= 2u32 || objId == NO_OBJ || vm.budgetBuf[0u64] == 0u64) { return }
+  if (vmHasEventListener(vm.heap, objId, fcTypeId)) {
+    avm2EmitSimpleEvent(vm, swfBody, objId, "frameConstructed", depth - 1u32)
+    avm2ClearAndLogException(vm, "Event.FRAME_CONSTRUCTED")
+  }
+  val di = avm2GetObjDisplayIdx(vm, objId)
+  if (di < 0i32 || di.truncU32().toU64() >= vm.displays.len) { return }
+  val kids = vm.displays[di.truncU32().toU64()].children.share()
+  for (i in 0u64 until kids.len) {
+    if (vm.budgetBuf[0u64] == 0u64) { break }
+    avm2EmitFrameConstructedTreeRec(vm, swfBody, kids[i], fcTypeId, depth - 1u32)
+  }
+}
+
+// Pre-order dispatches `Event.FRAME_CONSTRUCTED` on `objId` and its display subtree
+// (runs Adobe Animate / Flash CS6 `__setProp_handler` component property initializers
+// BEFORE frame scripts execute!). Short-circuits in O(listeners) when none exist.
+fun avm2EmitFrameConstructedRec(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  objId: U32,
+  depth: U32
+) decreases (depth) {
+  if (depth <= 2u32 || objId == NO_OBJ || vm.budgetBuf[0u64] == 0u64) { return }
+  val fcId = vmFindStr(vm.heap, "frameConstructed")
+  if (fcId == NO_STR || !avm2HasAnyEventListener(vm.heap, fcId)) { return }
+  avm2EmitFrameConstructedTreeRec(vm, swfBody, objId, fcId, depth - 1u32)
+}
+
+// Fast O(listeners) broadcast of a non-bubbling Flash frame lifecycle event
+// (`Event.FRAME_CONSTRUCTED`, `Event.EXIT_FRAME`) to all live DisplayObjects listening for it.
+fun avm2BroadcastDisplayEvent(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  evtType: &String,
+  depth: U32
+) {
+  if (depth <= 2u32 || vm.budgetBuf[0u64] == 0u64) { return }
+  val typeId = vmFindStr(vm.heap, evtType)
+  if (typeId == NO_STR) { return }
+  var targets = Buf<U32>()
+  for (i in 0u64 until vm.heap.listeners.len) {
+    val ln = vm.heap.listeners[i]
+    if (ln.alive && ln.typeStr == typeId && !ln.useCapture && ln.targetObj != NO_OBJ) {
+      val di = avm2GetObjDisplayIdx(vm, ln.targetObj)
+      if (di >= 0i32 && di.truncU32().toU64() < vm.displays.len && vm.displays[di.truncU32().toU64()].alive) {
+        var dup = false
+        for (ti in 0u64 until targets.len) {
+          if (targets[ti] == ln.targetObj) { dup = true; break }
+        }
+        if (!dup) { targets.push(ln.targetObj) }
+      }
+    }
+  }
+  for (ti in 0u64 until targets.len) {
+    if (vm.budgetBuf[0u64] == 0u64) { break }
+    avm2EmitSimpleEvent(vm, swfBody, targets[ti], evtType, depth - 1u32)
+    avm2ClearAndLogException(vm, evtType)
   }
 }
 

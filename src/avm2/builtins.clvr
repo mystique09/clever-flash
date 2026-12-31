@@ -8,6 +8,50 @@ import self.net.*
 import std.math.*
 import std.strings.*
 
+private fun avm2XmlIsSimpleContent(xst: &VmXmlStore, isList: Bool, handle: U32, listNodes: &Buf<U32>): Bool {
+  if (!isList) {
+    if (handle == NO_HANDLE || handle == XML_NO_NODE) { return true }
+    return xmlHasSimpleContent(xst, handle)
+  }
+  if (listNodes.len == 0u64) { return true }
+  if (listNodes.len == 1u64) { return xmlHasSimpleContent(xst, listNodes[0u64]) }
+  for (i in 0u64 until listNodes.len) {
+    val nid = listNodes[i]
+    if (xmlNodeValid(xst, nid) && xst.nodes[nid.toU64()].kind == XML_NODE_ELEMENT) {
+      return false
+    }
+  }
+  true
+}
+
+private fun avm2XmlIsComplexContent(xst: &VmXmlStore, isList: Bool, handle: U32, listNodes: &Buf<U32>): Bool {
+  if (!isList) {
+    if (handle == NO_HANDLE || handle == XML_NO_NODE) { return false }
+    return xmlHasComplexContent(xst, handle)
+  }
+  if (listNodes.len == 0u64) { return false }
+  if (listNodes.len == 1u64) { return xmlHasComplexContent(xst, listNodes[0u64]) }
+  for (i in 0u64 until listNodes.len) {
+    val nid = listNodes[i]
+    if (xmlNodeValid(xst, nid) && xst.nodes[nid.toU64()].kind == XML_NODE_ELEMENT) {
+      return true
+    }
+  }
+  false
+}
+
+private fun avm2IsXmlStringForwardMethod(methodName: &String): Bool =
+  avm2StrEqLit(methodName, b"indexOf") || avm2StrEqLit(methodName, b"lastIndexOf") ||
+  avm2StrEqLit(methodName, b"substr") || avm2StrEqLit(methodName, b"substring") ||
+  avm2StrEqLit(methodName, b"slice") || avm2StrEqLit(methodName, b"split") ||
+  avm2StrEqLit(methodName, b"toLowerCase") || avm2StrEqLit(methodName, b"toUpperCase") ||
+  avm2StrEqLit(methodName, b"toLocaleLowerCase") || avm2StrEqLit(methodName, b"toLocaleUpperCase") ||
+  avm2StrEqLit(methodName, b"charAt") || avm2StrEqLit(methodName, b"charCodeAt") ||
+  avm2StrEqLit(methodName, b"match") || avm2StrEqLit(methodName, b"replace") ||
+  avm2StrEqLit(methodName, b"search") || avm2StrEqLit(methodName, b"concat") ||
+  avm2StrEqLit(methodName, b"trim") || avm2StrEqLit(methodName, b"trimLeft") ||
+  avm2StrEqLit(methodName, b"trimRight") || avm2StrEqLit(methodName, b"localeCompare")
+
 fun avm2CallNativeMethodXmlObj(
   vm: &mut Avm2Vm,
   swfBody: &Bytes,
@@ -498,12 +542,10 @@ fun avm2CallNativeMethodXmlObj(
       return Avm2PropResult(true, valInt32(-1i32))
     }
     if (avm2StrEqLit(methodName, b"hasSimpleContent")) {
-      if (listNodes.len == 0u64) { return Avm2PropResult(true, valBool(true)) }
-      return Avm2PropResult(true, valBool(xmlHasSimpleContent(vmGetXmlStore(vm.heap), listNodes[0u64])))
+      return Avm2PropResult(true, valBool(avm2XmlIsSimpleContent(vmGetXmlStore(vm.heap), isList, handle, listNodes)))
     }
     if (avm2StrEqLit(methodName, b"hasComplexContent")) {
-      if (listNodes.len == 0u64) { return Avm2PropResult(true, valBool(false)) }
-      return Avm2PropResult(true, valBool(xmlHasComplexContent(vmGetXmlStore(vm.heap), listNodes[0u64])))
+      return Avm2PropResult(true, valBool(avm2XmlIsComplexContent(vmGetXmlStore(vm.heap), isList, handle, listNodes)))
     }
     if (avm2StrEqLit(methodName, b"contains") && args.len >= 1u64) {
       val targetStr = avm2ValToStrAvm2(vm, args[0u64])
@@ -595,6 +637,14 @@ fun avm2CallNativeMethodXmlObj(
       }
       val subs = xmlListChildren(xst, listNodes, pname)
       return Avm2PropResult(true, valBool(subs.len > 0u64))
+    }
+    // ECMA-357 §13.4.4 / §13.5.4: forward String.prototype methods when XML / XMLList has simple content!
+    if (avm2IsXmlStringForwardMethod(methodName) &&
+        avm2XmlIsSimpleContent(vmGetXmlStore(vm.heap), isList, handle, listNodes)) {
+      val xst = vmGetXmlStore(vm.heap)
+      val s = if (isList) { xmlListToString(xst, listNodes) } else { xmlToString(xst, handle) }
+      val strVal = avm2InternVal(vm, s)
+      return avm2CallNativeMethodCore(vm, swfBody, strVal, methodName, args, depth - 1u32)
     }
   }
   if (avm2ClassInheritsNative(vm, clsIdx, NCLS_XML_NODE)) {
@@ -930,7 +980,8 @@ fun avm2ExtractDisplayFilters(vm: &Avm2Vm, objId: U32): Buf<SwfFilter> {
           out.push(swfFilterBasic(FILTER_BLUR, 0u8, 0u8, 0u8, 0u8, bx, by, 1.0f32, 0.0f32, 0.0f32, passes, 0u8, Buf<F32>()))
         } else if (fnid == NCLS_GLOW_FILTER || fnid == NCLS_DROPSHADOW_FILTER || fnid == NCLS_BEVEL_FILTER) {
           val col = vmToUint32(vm.heap, vmGetPropByName(vm.heap, fo, "color", false))
-          val alp = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "alpha", false), VM_MODE_AS3).toF32()
+          val alpRaw = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "alpha", false), VM_MODE_AS3).toF32()
+          val alp = if (alpRaw != alpRaw) { 1.0f32 } else if (alpRaw < 0.0f32) { 0.0f32 } else if (alpRaw > 1.0f32) { 1.0f32 } else { alpRaw }
           val aU8 = clampU8I32((alp * 255.0f32 + 0.5f32).truncI32())
           val bx = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "blurX", false), VM_MODE_AS3).toF32()
           val by = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "blurY", false), VM_MODE_AS3).toF32()
@@ -961,7 +1012,8 @@ fun avm2ExtractDisplayFilters(vm: &Avm2Vm, objId: U32): Buf<SwfFilter> {
           val div = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "divisor", false), VM_MODE_AS3).toF32()
           val bias = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "bias", false), VM_MODE_AS3).toF32()
           val col = vmToUint32(vm.heap, vmGetPropByName(vm.heap, fo, "color", false))
-          val alp = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "alpha", false), VM_MODE_AS3).toF32()
+          val alpRaw = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "alpha", false), VM_MODE_AS3).toF32()
+          val alp = if (alpRaw != alpRaw) { 1.0f32 } else if (alpRaw < 0.0f32) { 0.0f32 } else if (alpRaw > 1.0f32) { 1.0f32 } else { alpRaw }
           var fl = 0u8
           if (vmToBool(vm.heap, vmGetPropByName(vm.heap, fo, "preserveAlpha", false))) { fl = fl | 0x01u8 }
           if (vmToBool(vm.heap, vmGetPropByName(vm.heap, fo, "clamp", false))) { fl = fl | 0x02u8 }
@@ -992,7 +1044,8 @@ fun avm2ExtractDisplayFilters(vm: &Avm2Vm, objId: U32): Buf<SwfFilter> {
           val mStr = vmToString(vm.heap, vmGetPropByName(vm.heap, fo, "mode", false), VM_MODE_AS3)
           val mode = if (avm2StrEqLit(mStr, b"clamp")) { 1u8 } else if (avm2StrEqLit(mStr, b"ignore")) { 2u8 } else if (avm2StrEqLit(mStr, b"color")) { 3u8 } else { 0u8 }
           val col = vmToUint32(vm.heap, vmGetPropByName(vm.heap, fo, "color", false))
-          val alp = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "alpha", false), VM_MODE_AS3).toF32()
+          val alpRaw = vmToF64(vm.heap, vmGetPropByName(vm.heap, fo, "alpha", false), VM_MODE_AS3).toF32()
+          val alp = if (alpRaw != alpRaw) { 1.0f32 } else if (alpRaw < 0.0f32) { 0.0f32 } else if (alpRaw > 1.0f32) { 1.0f32 } else { alpRaw }
           out.push(swfFilterDisplacement(
             texId, cx, cy, sx, sy, mode, mp.x.toF32(), mp.y.toF32(),
             ((col >> 16u32) & 0xFFu32).truncU8(), ((col >> 8u32) & 0xFFu32).truncU8(), (col & 0xFFu32).truncU8(),
@@ -1009,7 +1062,8 @@ fun avm2ExtractDisplayFilters(vm: &Avm2Vm, objId: U32): Buf<SwfFilter> {
             val sc = if (cn > 8u32) { 8u32 } else { cn }
             for (k in 0u32 until sc) {
               val rgb = vmToUint32(vm.heap, vmGetElem(vm.heap, co, k))
-              val al = if (valTag(av) == VAL_TAG_OBJ) { vmToF64(vm.heap, vmGetElem(vm.heap, valPayloadU32(av), k), VM_MODE_AS3).toF32() } else { 1.0f32 }
+              val alRaw = if (valTag(av) == VAL_TAG_OBJ) { vmToF64(vm.heap, vmGetElem(vm.heap, valPayloadU32(av), k), VM_MODE_AS3).toF32() } else { 1.0f32 }
+              val al = if (alRaw != alRaw) { 1.0f32 } else if (alRaw < 0.0f32) { 0.0f32 } else if (alRaw > 1.0f32) { 1.0f32 } else { alRaw }
               val rt = if (valTag(rv) == VAL_TAG_OBJ) { clampU8U32(vmToUint32(vm.heap, vmGetElem(vm.heap, valPayloadU32(rv), k))) } else { ((k * 255u32) / (if (sc > 1u32) { sc - 1u32 } else { 1u32 })).truncU8() }
               stops.push(SwfGradStop(rt, SwfRgba(
                 ((rgb >> 16u32) & 0xFFu32).truncU8(), ((rgb >> 8u32) & 0xFFu32).truncU8(), (rgb & 0xFFu32).truncU8(),
