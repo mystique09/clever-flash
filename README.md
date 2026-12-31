@@ -65,26 +65,26 @@ src/runtime/ (DisplayList + 16 MiB LRU + Multi-SWF ChildSwfSlots + CFVM v3 + CFF
 ### Run Desktop Native Player
 
 ```powershell
-# Showcase #0 (Gradients, Loop-Blinn hole, clipDepth bitmap mask, nested sprite, button)
-.\dist\clever_flash.exe
+# Launch interactive Desktop GUI (opens welcome screen with URL bar, Open .SWF, Drag & Drop, Demos)
+.\dist\CleverFlash.exe
 
 # Built-in Demos: 0=Showcase, 1=Curve Stress, 2=AVM1, 3=AVM2, 4=Filters+Stage3D, 5=Phase 6 Full
-.\dist\clever_flash.exe --demo 4
-.\dist\clever_flash.exe --demo 5
+.\dist\CleverFlash.exe --demo 4
+.\dist\CleverFlash.exe --demo 5
 
-# Any real FWS / CWS / ZWS (LZMA) .swf file (with optional base directory for relative loads)
-.\dist\clever_flash.exe path\to\game.swf --base-dir path\to\assets
+# Any real FWS / CWS / ZWS (LZMA) .swf file or direct HTTP(S) SWF URL
+.\dist\CleverFlash.exe path\to\game.swf --base-dir path\to\assets
 
 # Inspect & render library-only asset SWFs (e.g. AQW armors/weapons with empty root timelines)
-.\dist\clever_flash.exe path\to\library.swf --list-symbols
-.\dist\clever_flash.exe path\to\library.swf --preview-symbols --fit-stage
+.\dist\CleverFlash.exe path\to\library.swf --list-symbols
+.\dist\CleverFlash.exe path\to\library.swf --preview-symbols --fit-stage
 
 # Run the AVM2 ABC -> WebAssembly 1.0 JIT compiler benchmark (optional SWF scan)
-.\dist\clever_flash.exe --jit-bench
-.\dist\clever_flash.exe path\to\game.swf --jit-bench
+.\dist\CleverFlash.exe --jit-bench
+.\dist\CleverFlash.exe path\to\game.swf --jit-bench
 
 # Headless 4x MSAA GPU screenshot + RAM/FPS/trace/filter/Stage3D/IO benchmark (with live TextField typing)
-.\dist\clever_flash.exe --demo 5 --frames 15 --offline --type "!!" --capture screenshots\demo5.bmp --width 960 --height 600
+.\dist\CleverFlash.exe --demo 5 --frames 15 --offline --type "!!" --capture screenshots\demo5.bmp --width 960 --height 600
 ```
 
 Desktop controls: `F1`–`F6` (Switch Demos `0`–`5`), typing directly into focused Flash `TextField`s (`WM_CHAR` + Backspace/Delete/Enter/Arrows/Home/End/Ctrl+A), `P` (Play/Pause), `[` / `]` (Step Frame), `R` (Reset), `J` (JIT Scan/Demo), `Esc` (Quit).

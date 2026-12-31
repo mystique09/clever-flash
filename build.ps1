@@ -2,7 +2,7 @@
 .SYNOPSIS
   Builds and verifies CleverFlash v1.0.0 (Desktop D3D11 + WebAssembly + Formal BV Proofs):
     1. clever check + 142 machine-checked BV proofs (`--verify` + property tests)
-    2. dist/clever_flash.exe   (Native Windows zero-DLL Direct3D 11 + Filters + Stage3D AGAL + WinHTTP/WinSock2/LSO + winmm audio)
+    2. dist/CleverFlash.exe    (Native Windows GUI Direct3D 11 + Filters + Stage3D AGAL + WinHTTP/WinSock2/LSO + winmm audio)
     3. dist/clever_flash.wasm  (Pure-CleverLang wasm32-freestanding module via zig cc)
 #>
 [CmdletBinding()]
@@ -85,7 +85,7 @@ try {
   }
 
   if (-not $SkipDesktop) {
-    Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/clever_flash.exe..." -ForegroundColor Cyan
+    Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/CleverFlash.exe..." -ForegroundColor Cyan
     clever c src\clever_flash.clvr -o build\clever_flash.c
     if ($LASTEXITCODE -ne 0) { throw "clever c failed" }
     Append-SessionShim -CPath (Join-Path $Root "build\clever_flash.c") -IsWasm $false
@@ -99,10 +99,31 @@ try {
     clang -std=c11 -O3 -DCLV_STACK_FOREIGN=8388608u -Wno-everything -c build\clever_flash.c -o build\clever_flash.o
     if ($LASTEXITCODE -ne 0) { throw "clang clever_flash.c failed" }
 
-    clang -O3 -Xlinker /STACK:16777216 build\cf_main.o build\cf_d3d11.o build\cf_io.o build\clever_flash.o `
-      -ld3d11 -ldxgi -luser32 -lgdi32 -lpsapi -lole32 -lwindowscodecs -lwinmm -lwinhttp -lws2_32 -lm `
-      -o dist\clever_flash.exe
-    if ($LASTEXITCODE -ne 0) { throw "link clever_flash.exe failed" }
+    $resInput = $null
+    if (Test-Path host\res\cleverflash.rc) {
+      if (Get-Command llvm-rc -ErrorAction SilentlyContinue) {
+        llvm-rc /I host\res /FO build\cleverflash.res host\res\cleverflash.rc
+        if ($LASTEXITCODE -ne 0) { throw "llvm-rc cleverflash.rc failed" }
+        $resInput = "build\cleverflash.res"
+      } elseif (Get-Command windres -ErrorAction SilentlyContinue) {
+        windres -I host\res host\res\cleverflash.rc -O coff -o build\cleverflash.res.o
+        if ($LASTEXITCODE -ne 0) { throw "windres cleverflash.rc failed" }
+        $resInput = "build\cleverflash.res.o"
+      }
+    }
+
+    $linkInputs = @("build\cf_main.o", "build\cf_d3d11.o", "build\cf_io.o", "build\clever_flash.o")
+    if ($resInput) { $linkInputs += $resInput }
+    clang -O3 -mwindows -Xlinker /STACK:16777216 @linkInputs `
+      -ld3d11 -ldxgi -luser32 -lgdi32 -lcomdlg32 -lshell32 -lpsapi -lole32 -lwindowscodecs -lwinmm -lwinhttp -lws2_32 -lm `
+      -o dist\CleverFlash.exe
+    if ($LASTEXITCODE -ne 0) { throw "link CleverFlash.exe failed" }
+    if (Test-Path dist\clever_flash.exe) { Remove-Item -Force dist\clever_flash.exe }
+
+    if (Test-Path tools\cf_tcp_bridge.c) {
+      clang -std=c11 -O3 -Wall -Wextra -Werror tools\cf_tcp_bridge.c -lws2_32 -o dist\cf_tcp_bridge.exe
+      if ($LASTEXITCODE -ne 0) { throw "build cf_tcp_bridge.exe failed" }
+    }
   }
 
   if (-not $SkipWasm) {
@@ -117,7 +138,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "zig cc wasm32 build failed" }
   }
 
-  $exeKb = if (Test-Path dist\clever_flash.exe) { [Math]::Round((Get-Item dist\clever_flash.exe).Length / 1024, 1) } else { 0 }
+  $exeKb = if (Test-Path dist\CleverFlash.exe) { [Math]::Round((Get-Item dist\CleverFlash.exe).Length / 1024, 1) } else { 0 }
   $wasmKb = if (Test-Path dist\clever_flash.wasm) { [Math]::Round((Get-Item dist\clever_flash.wasm).Length / 1024, 1) } else { 0 }
   Write-Host ("DONE! Desktop D3D11: {0} KB | WASM: {1} KB | 0 unsafe, 0 extern, 0 external DLLs" -f $exeKb, $wasmKb) -ForegroundColor Green
 }

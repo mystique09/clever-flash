@@ -1142,6 +1142,7 @@ bool cf_d3d11_init(void *hwnd_or_null, uint32_t width, uint32_t height, const ch
 }
 
 bool cf_d3d11_resize(uint32_t width, uint32_t height) {
+  if (!g_rd.device || !g_rd.ctx) return true;
   if (width == 0 || height == 0) return true;
   if (width == g_rd.width && height == g_rd.height) return true;
   if (g_rd.swapchain) {
