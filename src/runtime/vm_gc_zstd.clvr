@@ -1,0 +1,856 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.stage3d.*
+import self.avm1.*
+import self.avm2.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- XML / Arena GC Compaction & Lossless Zstd-Lite + Carry-Forward Codec --
+
+fun vmSweepDeadXmlAndCompactArenas(
+  heap: &mut VmHeap,
+  minClosCnt: U64,
+  extraLiveXmlNodes: &Buf<U32>
+) {
+  if (heap.xmlStoreBuf.len > 0u64 || heap.xmlLists.len > 0u64) {
+    val xlLen = heap.xmlLists.len
+    var usedXl = Buf<Bool>.withCapacity(xlLen)
+    for (i in 0u64 until xlLen) { usedXl.push(false) }
+    var rootNids = Buf<U32>.withCapacity(extraLiveXmlNodes.len + 16u64)
+    for (i in 0u64 until extraLiveXmlNodes.len) {
+      rootNids.push(extraLiveXmlNodes[i])
+    }
+    for (oid in 0u64 until heap.objs.len) {
+      if (heap.objs[oid].alive) {
+        val k = heap.objs[oid].classKind
+        val nh = heap.objs[oid].nativeHandle
+        if (k == OBJ_XML && nh != NO_HANDLE && nh != XML_NO_NODE) {
+          rootNids.push(nh)
+        } else if (k == OBJ_XMLLIST && nh != NO_HANDLE && nh.toU64() < xlLen) {
+          val xlu = nh.toU64()
+          if (!usedXl[xlu]) {
+            usedXl[xlu] = true
+            val xl = heap.xmlLists[xlu].share()
+            for (xi in 0u64 until xl.len) {
+              if (xl[xi] != XML_NO_NODE) { rootNids.push(xl[xi]) }
+            }
+          }
+        }
+      }
+    }
+    var newXlLen = 0u64
+    for (i in 0u64 until xlLen) {
+      if (usedXl[i]) {
+        newXlLen = i + 1u64
+      } else if (heap.xmlLists[i].len > 0u64) {
+        heap.xmlLists[i] = Buf<U32>()
+      }
+    }
+    if (newXlLen < xlLen) {
+      heap.xmlLists.truncate(newXlLen)
+    }
+    if (heap.xmlStoreBuf.len > 0u64) {
+      var nodes = heap.xmlStoreBuf[0u64].nodes.share()
+      val nNodes = nodes.len
+      if (nNodes == 0u64 || rootNids.len == 0u64) {
+        heap.xmlStoreBuf.clear()
+      } else {
+        var keep = Buf<Bool>.withCapacity(nNodes)
+        for (i in 0u64 until nNodes) { keep.push(false) }
+        var queue = Buf<U32>.withCapacity(rootNids.len * 2u64 + 16u64)
+        for (ri in 0u64 until rootNids.len) {
+          var cur = rootNids[ri]
+          var guard = 512u32
+          while (cur != XML_NO_NODE && cur.toU64() < nNodes && nodes[cur.toU64()].alive && guard > 0u32) decreases (guard) {
+            guard = guard - 1u32
+            val cu = cur.toU64()
+            if (!keep[cu]) {
+              keep[cu] = true
+              queue.push(cur)
+            }
+            val pid = nodes[cu].parentId
+            if (pid != XML_NO_NODE && pid.toU64() < nNodes && nodes[pid.toU64()].alive && !keep[pid.toU64()]) {
+              cur = pid
+            } else {
+              break
+            }
+          }
+        }
+        var qHead = 0u64
+        while (qHead < queue.len) decreases (nNodes + 1u64 - qHead) {
+          val u = queue[qHead].toU64()
+          qHead = qHead + 1u64
+          val pid = nodes[u].parentId
+          if (pid != XML_NO_NODE && pid.toU64() < nNodes && nodes[pid.toU64()].alive && !keep[pid.toU64()]) {
+            keep[pid.toU64()] = true
+            queue.push(pid)
+          }
+          val ch = nodes[u].children.share()
+          for (ci in 0u64 until ch.len) {
+            val cid = ch[ci]
+            if (cid != XML_NO_NODE && cid.toU64() < nNodes && nodes[cid.toU64()].alive && !keep[cid.toU64()]) {
+              keep[cid.toU64()] = true
+              queue.push(cid)
+            }
+          }
+        }
+        var newNodeLen = 0u64
+        for (ni in 0u64 until nNodes) {
+          if (keep[ni] && nodes[ni].alive) {
+            newNodeLen = ni + 1u64
+          } else if (nodes[ni].alive) {
+            nodes[ni] = VmXmlNode(false, 0u8, XML_NO_NODE, "", "", "", "", Buf<VmXmlAttr>(), Buf<U32>())
+          }
+        }
+        if (newNodeLen == 0u64) {
+          heap.xmlStoreBuf.clear()
+        } else {
+          if (newNodeLen < nNodes) { nodes.truncate(newNodeLen) }
+          heap.xmlStoreBuf[0u64] = VmXmlStore(nodes)
+        }
+      }
+    }
+  }
+
+  var baLen = heap.byteArrays.len
+  while (baLen > 0u64 && !heap.byteArrays[baLen - 1u64].alive) decreases (baLen) { baLen = baLen - 1u64 }
+  if (baLen < heap.byteArrays.len) { heap.byteArrays.truncate(baLen) }
+
+  var bmLen = heap.bitmapDatas.len
+  while (bmLen > 0u64 && !heap.bitmapDatas[bmLen - 1u64].alive) decreases (bmLen) { bmLen = bmLen - 1u64 }
+  if (bmLen < heap.bitmapDatas.len) { heap.bitmapDatas.truncate(bmLen) }
+
+  var gxLen = heap.graphics.len
+  while (gxLen > 0u64 && !heap.graphics[gxLen - 1u64].alive) decreases (gxLen) { gxLen = gxLen - 1u64 }
+  if (gxLen < heap.graphics.len) { heap.graphics.truncate(gxLen) }
+
+  var lsLen = heap.listeners.len
+  while (lsLen > 0u64 && !heap.listeners[lsLen - 1u64].alive) decreases (lsLen) { lsLen = lsLen - 1u64 }
+  if (lsLen < heap.listeners.len) { heap.listeners.truncate(lsLen) }
+
+  var tfLen = heap.textFields.len
+  while (tfLen > 0u64 && !heap.textFields[tfLen - 1u64].alive) decreases (tfLen) { tfLen = tfLen - 1u64 }
+  if (tfLen < heap.textFields.len) { heap.textFields.truncate(tfLen) }
+
+  var clLen = heap.closures.len
+  while (clLen > minClosCnt && !heap.closures[clLen - 1u64].alive) decreases (clLen) { clLen = clLen - 1u64 }
+  if (clLen < heap.closures.len) { heap.closures.truncate(clLen) }
+}
+
+fun vmAppendSelfSlice(out: &mut Buf<U8>, start: U64, len: U64, scratch: &mut Buf<U8>) {
+  if (len == 0u64) { return }
+  scratch.clear()
+  scratch.append(out.sub(start, len))
+  out.append(scratch)
+}
+
+fun vmMakeZero4096(scratch: &mut Buf<U8>): Bytes {
+  var z = Bytes.withCapacity(4096u64)
+  for (i in 0u64 until 256u64) { z.push(0u8) }
+  for (k in 0u64 until 4u64) {
+    val curLen = z.len
+    vmAppendSelfSlice(z, 0u64, curLen, scratch)
+  }
+  z
+}
+
+fun vmAppendZerosFast(out: &mut Buf<U8>, count: U64, z4096: &Bytes) {
+  var rem = count
+  if (z4096.len >= 4096u64) {
+    while (rem >= 4096u64) decreases (rem) {
+      out.append(z4096)
+      rem = rem - 4096u64
+    }
+    if (rem >= 8u64) {
+      out.append(z4096.sub(0u64, rem))
+      return
+    }
+  }
+  for (i in 0u64 until rem) { out.push(0u8) }
+}
+
+fun vmAppendRepeatByteFast(out: &mut Buf<U8>, sym: U8, count: U64, z4096: &Bytes, scratch: &mut Buf<U8>) {
+  if (count == 0u64) { return }
+  if (sym == 0u8) {
+    vmAppendZerosFast(out, count, z4096)
+    return
+  }
+  if (count < 24u64) {
+    for (i in 0u64 until count) { out.push(sym) }
+    return
+  }
+  val start = out.len
+  for (i in 0u64 until 16u64) { out.push(sym) }
+  var copied = 16u64
+  while (copied < count) decreases (count - copied) {
+    val rem = count - copied
+    val step = if (rem < copied) { rem } else { copied }
+    vmAppendSelfSlice(out, start, step, scratch)
+    copied = copied + step
+  }
+}
+
+fun vmAppendMatchBytesFast(
+  out: &mut Buf<U8>,
+  offBytes: U64,
+  lenBytes: U64,
+  z4096: &Bytes,
+  scratch: &mut Buf<U8>
+) {
+  if (lenBytes == 0u64 || offBytes == 0u64 || offBytes > out.len) {
+    vmAppendZerosFast(out, lenBytes, z4096)
+    return
+  }
+  if (offBytes == 1u64) {
+    val b = out[out.len - 1u64]
+    vmAppendRepeatByteFast(out, b, lenBytes, z4096, scratch)
+    return
+  }
+  if (offBytes == 4u64 && u32LeAt(out, out.len - 4u64) == 0u32 && lenBytes >= 16u64) {
+    vmAppendZerosFast(out, lenBytes, z4096)
+    return
+  }
+  if (lenBytes < 16u64) {
+    val srcBase = out.len - offBytes
+    for (k in 0u64 until lenBytes) {
+      val b = out[srcBase + k]
+      out.push(b)
+    }
+    return
+  }
+  if (offBytes >= lenBytes) {
+    val srcPos = out.len - offBytes
+    vmAppendSelfSlice(out, srcPos, lenBytes, scratch)
+    return
+  }
+  // Overlapping match (`offBytes < lenBytes`, `lenBytes >= 16`):
+  // Keep `copied` an EXACT integer multiple of `offBytes` at every step so geometric doubling
+  // (`copied -> 2*copied -> 4*copied ...`) never shifts the phase of period-`offBytes` patterns!
+  val matchStart = out.len
+  val srcInit = out.len - offBytes
+  if (offBytes >= 16u64) {
+    vmAppendSelfSlice(out, srcInit, offBytes, scratch)
+  } else {
+    for (k in 0u64 until offBytes) {
+      val b = out[srcInit + k]
+      out.push(b)
+    }
+  }
+  var copied = offBytes
+  while (copied < 16u64 && copied + offBytes <= lenBytes) decreases (lenBytes - copied) {
+    for (k in 0u64 until offBytes) {
+      val b = out[matchStart + k]
+      out.push(b)
+    }
+    copied = copied + offBytes
+  }
+  while (copied < lenBytes) decreases (lenBytes - copied) {
+    val rem = lenBytes - copied
+    val step = if (rem < copied) { rem } else { copied }
+    vmAppendSelfSlice(out, matchStart, step, scratch)
+    copied = copied + step
+  }
+}
+
+data VmHuffScratch(
+  val clen: Buf<U8>,
+  val blCount: Buf<U32>,
+  val nextCode: Buf<U32>,
+  val tab: Buf<U16>
+)
+
+fun vmNewHuffScratch(): VmHuffScratch {
+  var cl = Buf<U8>.withCapacity(256u64)
+  for (i in 0u64 until 256u64) { cl.push(0u8) }
+  var bl = Buf<U32>.withCapacity(16u64)
+  var nc = Buf<U32>.withCapacity(16u64)
+  for (i in 0u64 until 16u64) { bl.push(0u32); nc.push(0u32) }
+  var tb = Buf<U16>.withCapacity(4096u64)
+  for (i in 0u64 until 4096u64) { tb.push(0x0100u16) }
+  VmHuffScratch(cl, bl, nc, tb)
+}
+
+fun vmPatchU32Le(out: &mut Buf<U8>, pos: U64, v: U32) {
+  if (pos + 4u64 <= out.len) {
+    out[pos] = (v & 0xFFu32).truncU8()
+    out[pos + 1u64] = ((v >> 8u32) & 0xFFu32).truncU8()
+    out[pos + 2u64] = ((v >> 16u32) & 0xFFu32).truncU8()
+    out[pos + 3u64] = ((v >> 24u32) & 0xFFu32).truncU8()
+  }
+}
+
+// 10-bit Canonical LSB-first Huffman stream codec (`mode`: 0=raw, 1=const, 2=packed4, 3=sparse).
+fun vmHuff10Encode(src: &Bytes, out: &mut Buf<U8>, isBmpStream: Bool) {
+  val len = src.len
+  if (len == 0u64) {
+    binPushU8(out, 0u8)
+    binPushU32(out, 0u32)
+    return
+  }
+  var freq = Buf<U32>.withCapacity(256u64)
+  for (s in 0u64 until 256u64) { freq.push(0u32) }
+  for (i in 0u64 until len) {
+    val idx = src[i].toU64()
+    freq[idx] = freq[idx] + 1u32
+  }
+  var nodeW = Buf<U64>.withCapacity(512u64)
+  var nodeL = Buf<I32>.withCapacity(512u64)
+  var nodeR = Buf<I32>.withCapacity(512u64)
+  var nodeSym = Buf<I32>.withCapacity(512u64)
+  var active = Buf<U64>.withCapacity(256u64)
+  var singleSym = 0u8
+  for (s in 0u64 until 256u64) {
+    if (freq[s] > 0u32) {
+      singleSym = s.truncU8()
+      val nid = nodeW.len
+      nodeW.push(freq[s].toU64())
+      nodeL.push(-1i32)
+      nodeR.push(-1i32)
+      nodeSym.push(s.truncI32())
+      active.push(nid)
+    }
+  }
+  val nAct = active.len
+  if (nAct == 1u64) {
+    binPushU8(out, 1u8)
+    binPushU32(out, len.truncU32())
+    binPushU8(out, singleSym)
+    return
+  }
+  if (len < 192u64) {
+    binPushU8(out, 0u8)
+    binPushU32(out, len.truncU32())
+    out.append(src)
+    return
+  }
+  var curAct = nAct
+  for (merge in 0u64 until (nAct - 1u64)) {
+    var b0 = 0u64
+    var b1 = 1u64
+    if (nodeW[active[1u64]] < nodeW[active[0u64]]) { b0 = 1u64; b1 = 0u64 }
+    for (k in 2u64 until curAct) {
+      val w = nodeW[active[k]]
+      if (w < nodeW[active[b0]]) { b1 = b0; b0 = k }
+      else if (w < nodeW[active[b1]]) { b1 = k }
+    }
+    val i0 = active[b0]
+    val i1 = active[b1]
+    val pId = nodeW.len
+    nodeW.push(nodeW[i0] + nodeW[i1])
+    nodeL.push(i0.truncI32())
+    nodeR.push(i1.truncI32())
+    nodeSym.push(-1i32)
+    active[b0] = pId
+    curAct = curAct - 1u64
+    active[b1] = active[curAct]
+  }
+  var clen = Buf<U8>.withCapacity(256u64)
+  for (s in 0u64 until 256u64) { clen.push(0u8) }
+  var stkNode = Buf<U64>.withCapacity(512u64)
+  var stkDepth = Buf<U8>.withCapacity(512u64)
+  stkNode.push(active[0u64])
+  stkDepth.push(0u8)
+  val maxHuffBits = if (isBmpStream) { 10u8 } else { 12u8 }
+  val maxHuffBitsU32 = maxHuffBits.toU32()
+  val kraftTarget = 1u32 << maxHuffBitsU32
+  for (step in 0u64 until 512u64) {
+    if (stkNode.len == 0u64) { break }
+    val topIdx = stkNode.len - 1u64
+    val u = stkNode[topIdx]
+    val d = stkDepth[topIdx]
+    stkNode.truncate(topIdx)
+    stkDepth.truncate(topIdx)
+    val sym = nodeSym[u]
+    if (sym >= 0i32) {
+      val clampedD = if (d == 0u8) { 1u8 } else if (d > maxHuffBits) { maxHuffBits } else { d }
+      clen[sym.truncU32().toU64()] = clampedD
+    } else {
+      val nd = d + 1u8
+      if (nodeL[u] >= 0i32) { stkNode.push(nodeL[u].truncU32().toU64()); stkDepth.push(nd) }
+      if (nodeR[u] >= 0i32) { stkNode.push(nodeR[u].truncU32().toU64()); stkDepth.push(nd) }
+    }
+  }
+  var kraft = 0u32
+  for (s in 0u64 until 256u64) {
+    if (clen[s] > 0u8) { kraft = kraft + (1u32 << (maxHuffBitsU32 - clen[s].toU32())) }
+  }
+  for (fix in 0u64 until 1024u64) {
+    if (kraft <= kraftTarget) { break }
+    var bestS = 256u64
+    var bestF = 0xFFFFFFFFu32
+    for (s in 0u64 until 256u64) {
+      if (clen[s] > 0u8 && clen[s] < maxHuffBits && freq[s] < bestF) {
+        bestF = freq[s]
+        bestS = s
+      }
+    }
+    if (bestS >= 256u64) { break }
+    val oldL = clen[bestS].toU32()
+    kraft = kraft - (1u32 << ((maxHuffBitsU32 - 1u32) - oldL))
+    clen[bestS] = (oldL + 1u32).truncU8()
+  }
+  for (fix in 0u64 until 1024u64) {
+    if (kraft >= kraftTarget) { break }
+    var bestS = 256u64
+    var bestF = 0u32
+    for (s in 0u64 until 256u64) {
+      if (clen[s] > 1u8) {
+        val addK = 1u32 << (maxHuffBitsU32 - clen[s].toU32())
+        if (kraft + addK <= kraftTarget && freq[s] >= bestF) {
+          bestF = freq[s]
+          bestS = s
+        }
+      }
+    }
+    if (bestS >= 256u64) { break }
+    val oldL = clen[bestS].toU32()
+    kraft = kraft + (1u32 << (maxHuffBitsU32 - oldL))
+    clen[bestS] = (oldL - 1u32).truncU8()
+  }
+
+  var totBits = 0u64
+  var maxSym = 0u64
+  var nzSym = 0u64
+  for (s in 0u64 until 256u64) {
+    if (clen[s] > 0u8) {
+      totBits = totBits + freq[s].toU64() * clen[s].toU64()
+      maxSym = s
+      nzSym = nzSym + 1u64
+    }
+  }
+  val useSparse = (nzSym * 2u64) < ((maxSym + 2u64) >> 1u64)
+  val tblBytes = if (useSparse) { 1u64 + nzSym * 2u64 } else { 1u64 + ((maxSym + 2u64) >> 1u64) }
+  val estBytes = 9u64 + tblBytes + ((totBits + 7u64) >> 3u64) + 8u64
+  val minRequiredSave = if (isBmpStream) { 32u64 } else { 0u64 }
+  if (estBytes + minRequiredSave >= 5u64 + len) {
+    binPushU8(out, 0u8)
+    binPushU32(out, len.truncU32())
+    out.append(src)
+    return
+  }
+
+  var blCount = Buf<U32>.withCapacity(14u64)
+  var nextCode = Buf<U32>.withCapacity(14u64)
+  for (b in 0u64 until 14u64) { blCount.push(0u32); nextCode.push(0u32) }
+  for (s in 0u64 until 256u64) {
+    if (clen[s] > 0u8) {
+      val l = clen[s].toU64()
+      blCount[l] = blCount[l] + 1u32
+    }
+  }
+  var code = 0u32
+  for (bits in 1u64 until 13u64) {
+    code = (code + blCount[bits - 1u64]) << 1u32
+    nextCode[bits] = code
+  }
+  var revCode = Buf<U16>.withCapacity(256u64)
+  for (s in 0u64 until 256u64) {
+    val l = clen[s]
+    if (l > 0u8) {
+      val lu = l.toU64()
+      val c = nextCode[lu]
+      nextCode[lu] = c + 1u32
+      var r = 0u32
+      for (b in 0u32 until l.toU32()) {
+        r = (r << 1u32) | ((c >> b) & 1u32)
+      }
+      revCode.push(r.truncU16())
+    } else {
+      revCode.push(0u16)
+    }
+  }
+
+  binPushU8(out, if (useSparse) { 3u8 } else { 2u8 })
+  binPushU32(out, len.truncU32())
+  val bszPos = out.len
+  binPushU32(out, 0u32)
+  if (useSparse) {
+    binPushU8(out, nzSym.truncU8())
+    for (s in 0u64 until 256u64) {
+      if (clen[s] > 0u8) {
+        binPushU8(out, s.truncU8())
+        binPushU8(out, clen[s])
+      }
+    }
+  } else {
+    binPushU8(out, maxSym.truncU8())
+    val pairCnt = (maxSym + 2u64) >> 1u64
+    for (pi in 0u64 until pairCnt) {
+      val s0 = pi << 1u64
+      val lo = clen[s0]
+      val hi = if (s0 + 1u64 <= maxSym) { clen[s0 + 1u64] } else { 0u8 }
+      binPushU8(out, lo | (hi << 4u8))
+    }
+  }
+  val bitStart = out.len
+  var bitBuf = 0u64
+  var bitCnt = 0u32
+  for (i in 0u64 until len) {
+    val s = src[i].toU64()
+    bitBuf = bitBuf | (revCode[s].toU64() << bitCnt.toU64())
+    bitCnt = bitCnt + clen[s].toU32()
+    if (bitCnt >= 32u32) {
+      binPushU32(out, (bitBuf & 0xFFFFFFFFu64).truncU32())
+      bitBuf = bitBuf >> 32u64
+      bitCnt = bitCnt - 32u32
+    }
+  }
+  for (fl in 0u64 until 8u64) {
+    if (bitCnt == 0u32) { break }
+    binPushU8(out, (bitBuf & 0xFFu64).truncU8())
+    bitBuf = bitBuf >> 8u64
+    bitCnt = if (bitCnt >= 8u32) { bitCnt - 8u32 } else { 0u32 }
+  }
+  vmPatchU32Le(out, bszPos, (out.len - bitStart).truncU32())
+}
+
+fun vmHuff10Decode(
+  src: &Bytes,
+  cur: &mut BinCursor,
+  maxCap: U64,
+  z4096: &Bytes,
+  scratch: &mut Buf<U8>,
+  hs: &mut VmHuffScratch
+): Bytes {
+  if (cur.pos + 5u64 > src.len) {
+    cur = BinCursor(src.len)
+    return Bytes()
+  }
+  val mode = curReadU8(src, cur)
+  val rawLen = curReadU32(src, cur).toU64()
+  val outLen = if (rawLen > maxCap) { maxCap } else { rawLen }
+  if (mode == 0u8) {
+    val p = cur.pos
+    if (rawLen > src.len - p) {
+      cur = BinCursor(src.len)
+      return Bytes()
+    }
+    cur = BinCursor(p + rawLen)
+    if (outLen == 0u64) { return Bytes() }
+    var out = Bytes.withCapacity(outLen)
+    out.append(src.sub(p, outLen))
+    return out
+  }
+  if (mode == 1u8) {
+    if (cur.pos + 1u64 > src.len) {
+      cur = BinCursor(src.len)
+      return Bytes()
+    }
+    val sym = curReadU8(src, cur)
+    if (sym == 0u8) {
+      return Bytes.zeros(outLen)
+    }
+    var out = Bytes.withCapacity(outLen)
+    vmAppendRepeatByteFast(out, sym, outLen, z4096, scratch)
+    return out
+  }
+  if (cur.pos + 5u64 > src.len) {
+    cur = BinCursor(src.len)
+    return Bytes()
+  }
+  val bsz = curReadU32(src, cur).toU64()
+  for (s in 0u64 until 256u64) { hs.clen[s] = 0u8 }
+  var scanMaxSym = 0u64
+  if (mode == 3u8) {
+    val nzRaw = curReadU8(src, cur).toU64()
+    val nz = if (nzRaw == 0u64) { 256u64 } else { nzRaw }
+    if (cur.pos + nz * 2u64 > src.len) { cur = BinCursor(src.len); return Bytes() }
+    for (i in 0u64 until nz) {
+      val s = curReadU8(src, cur).toU64()
+      val l = curReadU8(src, cur) & 15u8
+      hs.clen[s] = if (l > 12u8) { 12u8 } else { l }
+      if (s > scanMaxSym) { scanMaxSym = s }
+    }
+  } else {
+    val maxS = curReadU8(src, cur).toU64()
+    scanMaxSym = maxS
+    val nb = (maxS + 2u64) >> 1u64
+    if (cur.pos + nb > src.len) { cur = BinCursor(src.len); return Bytes() }
+    for (pi in 0u64 until nb) {
+      val b = curReadU8(src, cur)
+      val s0 = pi << 1u64
+      val l0 = b & 15u8
+      hs.clen[s0] = if (l0 > 12u8) { 12u8 } else { l0 }
+      if (s0 + 1u64 <= maxS) {
+        val l1 = b >> 4u8
+        hs.clen[s0 + 1u64] = if (l1 > 12u8) { 12u8 } else { l1 }
+      }
+    }
+  }
+  val bitBase = cur.pos
+  if (bsz > src.len - bitBase) {
+    cur = BinCursor(src.len)
+    return Bytes()
+  }
+  cur = BinCursor(bitBase + bsz)
+  if (outLen == 0u64) { return Bytes() }
+
+  for (b in 0u64 until 14u64) { hs.blCount[b] = 0u32; hs.nextCode[b] = 0u32 }
+  var maxL = 1u32
+  val symLim = scanMaxSym + 1u64
+  for (s in 0u64 until symLim) {
+    val l = hs.clen[s].toU32()
+    if (l > 0u32 && l <= 12u32) {
+      val lu = l.toU64()
+      val prev = hs.blCount[lu]
+      hs.blCount[lu] = prev + 1u32
+      if (l > maxL) { maxL = l }
+    }
+  }
+  val tabSize = (1u32 << maxL).toU64()
+  val tabMask = tabSize - 1u64
+  var code = 0u32
+  for (bits in 1u64 until (maxL.toU64() + 1u64)) {
+    code = (code + hs.blCount[bits - 1u64]) << 1u32
+    hs.nextCode[bits] = code
+  }
+  for (q in 0u64 until tabSize) { hs.tab[q] = 0x0100u16 }
+  for (s in 0u64 until symLim) {
+    val l = hs.clen[s].toU32()
+    if (l > 0u32 && l <= maxL) {
+      val lu = l.toU64()
+      val c = hs.nextCode[lu]
+      hs.nextCode[lu] = c + 1u32
+      var r = 0u32
+      for (b in 0u32 until l) { r = (r << 1u32) | ((c >> b) & 1u32) }
+      val entry = (s.truncU16() | (l.truncU16() << 8u16))
+      val step = (1u32 << l).toU64()
+      var idx = r.toU64()
+      while (idx < tabSize) decreases (tabSize - idx) {
+        hs.tab[idx] = entry
+        idx = idx + step
+      }
+    }
+  }
+
+  var out = Bytes.zeros(outLen)
+  var op = 0u64
+  var bi = 0u64
+  var bitBuf = 0u64
+  var bitCnt = 0u32
+  val quadGroups = outLen >> 2u64
+  for (grp in 0u64 until quadGroups) {
+    if (bi + 8u64 > bsz) { break }
+    if (bitCnt <= 32u32) {
+      bitBuf = bitBuf | (u32LeAt(src, bitBase + bi).toU64() << bitCnt.toU64())
+      bitCnt = bitCnt + 32u32
+      bi = bi + 4u64
+    }
+    val e0 = hs.tab[bitBuf & tabMask]; val b0 = (e0 & 0xFFu16).truncU8(); if (b0 != 0u8) { out[op] = b0 }; val l0 = (e0 >> 8u16).toU32(); bitBuf = bitBuf >> l0.toU64(); bitCnt = bitCnt - l0
+    val e1 = hs.tab[bitBuf & tabMask]; val b1 = (e1 & 0xFFu16).truncU8(); if (b1 != 0u8) { out[op + 1u64] = b1 }; val l1 = (e1 >> 8u16).toU32(); bitBuf = bitBuf >> l1.toU64(); bitCnt = bitCnt - l1
+    if (bitCnt < 24u32 && bi + 4u64 <= bsz) {
+      bitBuf = bitBuf | (u32LeAt(src, bitBase + bi).toU64() << bitCnt.toU64())
+      bitCnt = bitCnt + 32u32
+      bi = bi + 4u64
+    }
+    val e2 = hs.tab[bitBuf & tabMask]; val b2 = (e2 & 0xFFu16).truncU8(); if (b2 != 0u8) { out[op + 2u64] = b2 }; val l2 = (e2 >> 8u16).toU32(); bitBuf = bitBuf >> l2.toU64(); bitCnt = bitCnt - l2
+    val e3 = hs.tab[bitBuf & tabMask]; val b3 = (e3 & 0xFFu16).truncU8(); if (b3 != 0u8) { out[op + 3u64] = b3 }; val l3 = (e3 >> 8u16).toU32(); bitBuf = bitBuf >> l3.toU64(); bitCnt = bitCnt - l3
+    op = op + 4u64
+  }
+  while (op < outLen) decreases (outLen - op) {
+    for (rf in 0u64 until 7u64) {
+      if (bitCnt > 48u32 || bi >= bsz) { break }
+      bitBuf = bitBuf | (src[bitBase + bi].toU64() << bitCnt.toU64())
+      bitCnt = bitCnt + 8u32
+      bi = bi + 1u64
+    }
+    val e = hs.tab[bitBuf & tabMask]
+    val bv = (e & 0xFFu16).truncU8()
+    if (bv != 0u8) { out[op] = bv }
+    op = op + 1u64
+    val l = (e >> 8u16).toU32()
+    bitBuf = bitBuf >> l.toU64()
+    bitCnt = if (bitCnt >= l) { bitCnt - l } else { 0u32 }
+  }
+  out
+}
+
+// Fast Zstd-Lite block compressor (`LZ4 + RepCodes + RowStride + 2-stream Huff12`, inline u16 offsets).
+fun vmZstdLiteCompress(src: &Bytes, rowStride: U32, isBmpStream: Bool): Bytes {
+  val len = src.len
+  if (len < 32u64) {
+    var raw = Bytes.withCapacity(5u64 + len)
+    binPushU8(raw, 0u8)
+    binPushU32(raw, len.truncU32())
+    if (len > 0u64) { raw.append(src) }
+    return raw
+  }
+  val hBits = if (isBmpStream) { 17u32 } else { 18u32 }
+  val hSize = if (isBmpStream) { 32768u64 } else { 16384u64 }
+  var ht = Buf<I32>.withCapacity(hSize)
+  for (hi in 0u64 until hSize) { ht.push(-1i32) }
+  var chain = Buf<I32>.withCapacity(if (isBmpStream) { 65536u64 } else { 0u64 })
+  if (isBmpStream) {
+    for (ci in 0u64 until 65536u64) { chain.push(-1i32) }
+  }
+  var litBuf = Bytes.withCapacity((len >> 1u64) + 32u64)
+  var seqBuf = Bytes.withCapacity((len >> 2u64) + 32u64)
+  var anchor = 0u64
+  var i = 0u64
+  var lastOff = 4u64
+  val rsU64 = rowStride.toU64()
+  val useRs = rsU64 >= 2u64 && rsU64 < len
+  val limit = len - 12u64
+  val maxMatchEnd = len - 5u64
+  while (i < limit) decreases (limit - i) {
+    val w4 = u32LeAt(src, i)
+    val w3 = w4 & 0x00FFFFFFu32
+    val h = ((w4 *% 2654435761u32) >> hBits).toU64()
+    val refI32 = ht[h]
+    if (isBmpStream) {
+      chain[i & 65535u64] = refI32
+    }
+    ht[h] = i.truncI32()
+    var bestLen = 0u64
+    var bestOff = 0u64
+    val maxM = maxMatchEnd - i
+
+    if (i >= lastOff) {
+      val lw4 = u32LeAt(src, i - lastOff)
+      if (lw4 == w4) {
+        var m = 4u64
+        val refP = i - lastOff
+        while (m + 8u64 <= maxM && u64LeAt(src, refP + m) == u64LeAt(src, i + m)) decreases (maxM - m) { m = m + 8u64 }
+        while (m < maxM && src[refP + m] == src[i + m]) decreases (maxM - m) { m = m + 1u64 }
+        bestLen = m
+        bestOff = lastOff
+      } else if ((lw4 & 0x00FFFFFFu32) == w3) {
+        bestLen = 3u64
+        bestOff = lastOff
+      }
+    }
+    if (useRs && i >= rsU64 && rsU64 != lastOff) {
+      val rw4 = u32LeAt(src, i - rsU64)
+      if (rw4 == w4) {
+        var m = 4u64
+        val refP = i - rsU64
+        while (m + 8u64 <= maxM && u64LeAt(src, refP + m) == u64LeAt(src, i + m)) decreases (maxM - m) { m = m + 8u64 }
+        while (m < maxM && src[refP + m] == src[i + m]) decreases (maxM - m) { m = m + 1u64 }
+        if (m > bestLen) { bestLen = m; bestOff = rsU64 }
+      } else if (bestLen < 3u64 && (rw4 & 0x00FFFFFFu32) == w3) {
+        bestLen = 3u64
+        bestOff = rsU64
+      }
+    }
+    if (i >= 1u64 && lastOff != 1u64) {
+      val pw4 = u32LeAt(src, i - 1u64)
+      if (pw4 == w4) {
+        var m = 4u64
+        val refP = i - 1u64
+        while (m + 8u64 <= maxM && u64LeAt(src, refP + m) == u64LeAt(src, i + m)) decreases (maxM - m) { m = m + 8u64 }
+        while (m < maxM && src[refP + m] == src[i + m]) decreases (maxM - m) { m = m + 1u64 }
+        if (m > bestLen) { bestLen = m; bestOff = 1u64 }
+      } else if (bestLen < 3u64 && (pw4 & 0x00FFFFFFu32) == w3) {
+        bestLen = 3u64
+        bestOff = 1u64
+      }
+    }
+    var curRef = refI32
+    val maxProbes = if (isBmpStream) { 6u64 } else { 1u64 }
+    for (pr in 0u64 until maxProbes) {
+      if (curRef < 0i32) { break }
+      val refP = curRef.truncU32().toU64()
+      if (refP >= i) { break }
+      val dist = i - refP
+      if (dist > 65535u64) { break }
+      val hw4 = u32LeAt(src, refP)
+      if (hw4 == w4) {
+        var m = 4u64
+        while (m + 8u64 <= maxM && u64LeAt(src, refP + m) == u64LeAt(src, i + m)) decreases (maxM - m) { m = m + 8u64 }
+        while (m < maxM && src[refP + m] == src[i + m]) decreases (maxM - m) { m = m + 1u64 }
+        if (m > bestLen + 1u64 || (bestLen == 0u64 && m >= 4u64)) {
+          bestLen = m
+          bestOff = dist
+          if (bestLen >= 64u64) { break }
+        }
+      } else if (bestLen == 0u64 && dist <= 4096u64 && (hw4 & 0x00FFFFFFu32) == w3) {
+        bestLen = 3u64
+        bestOff = dist
+      }
+      if (!isBmpStream) { break }
+      curRef = chain[refP & 65535u64]
+    }
+
+    if (bestLen >= 3u64) {
+      val litLen = i - anchor
+      if (litLen >= 16u64) {
+        litBuf.append(src.sub(anchor, litLen))
+      } else {
+        for (k in 0u64 until litLen) { litBuf.push(src[anchor + k]) }
+      }
+      var offCode = 0u8
+      if (bestOff == 1u64) {
+        offCode = 1u8
+      } else if (useRs && bestOff == rsU64) {
+        offCode = 2u8
+      } else if (bestOff == lastOff) {
+        offCode = 3u8
+      } else {
+        lastOff = bestOff
+      }
+      val lCode = if (litLen >= 7u64) { 7u8 } else { litLen.truncU8() }
+      val ml = bestLen - 3u64
+      val mCode = if (ml >= 7u64) { 7u8 } else { ml.truncU8() }
+      seqBuf.push((lCode << 5u8) | (offCode << 3u8) | mCode)
+      if (litLen >= 7u64) {
+        var r = litLen - 7u64
+        while (r >= 255u64) decreases (r) { seqBuf.push(255u8); r = r - 255u64 }
+        seqBuf.push(r.truncU8())
+      }
+      if (ml >= 7u64) {
+        var r = ml - 7u64
+        while (r >= 255u64) decreases (r) { seqBuf.push(255u8); r = r - 255u64 }
+        seqBuf.push(r.truncU8())
+      }
+      if (offCode == 0u8) {
+        binPushU16(seqBuf, bestOff.truncU16())
+      }
+      val maxIns = if (isBmpStream) { 24u64 } else { 4u64 }
+      val hashSteps = if (bestLen < maxIns) { bestLen } else { maxIns }
+      for (k in 1u64 until hashSteps) {
+        val ik = i + k
+        if (ik < limit) {
+          val hk = ((u32LeAt(src, ik) *% 2654435761u32) >> hBits).toU64()
+          if (isBmpStream) { chain[ik & 65535u64] = ht[hk] }
+          ht[hk] = ik.truncI32()
+        }
+      }
+      i = i + bestLen
+      anchor = i
+    } else {
+      val rawStep = if (isBmpStream) { 1u64 } else { 1u64 + ((i - anchor) >> 5u64) }
+      i = if (rawStep < limit - i) { i + rawStep } else { limit }
+    }
+  }
+  val tail = len - anchor
+  if (tail >= 16u64) {
+    litBuf.append(src.sub(anchor, tail))
+  } else {
+    for (k in 0u64 until tail) { litBuf.push(src[anchor + k]) }
+  }
+
+  var dst = Bytes.withCapacity(16u64 + (len >> 1u64))
+  binPushU8(dst, 1u8)
+  binPushU32(dst, len.truncU32())
+  binPushU32(dst, rowStride)
+  vmHuff10Encode(litBuf, dst, isBmpStream)
+  vmHuff10Encode(seqBuf, dst, isBmpStream)
+  val minLzSave = if (isBmpStream) { 16u64 } else { 0u64 }
+  if (dst.len + minLzSave >= 5u64 + len) {
+    var raw = Bytes.withCapacity(5u64 + len)
+    binPushU8(raw, 0u8)
+    binPushU32(raw, len.truncU32())
+    raw.append(src)
+    return raw
+  }
+  dst
+}
+
+

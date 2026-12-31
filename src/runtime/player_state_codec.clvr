@@ -1,0 +1,593 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+
+// ============================================================================
+// CleverFlash Player Runtime, LRU Resource Cache & Frame Telemetry
+//
+// Zero persistent mesh/texture bloat in WASM/CPU heap:
+// - Shapes, DefineText, DefineEditText, DefineMorphShape & bitmaps compile /
+//   decode lazily on first visible reference and upload once via
+//   `CMD_UPLOAD_SHAPE` / `CMD_UPLOAD_TEX_*`.
+// - Dynamic morph shapes cache by `(charId, ratio)` and re-upload cleanly
+//   in-place ONLY when `ratio` changes.
+// - A strict LRU byte budget (`DEFAULT_LRU_LIMIT_BYTES = 16 MiB`) tracks GPU
+//   residency and emits `CMD_EVICT_*` automatically under pressure.
+// - Zero copy-on-write buffer cloning during steady-state frame stepping!
+// - Emits a fixed 96-byte telemetry struct every frame for live HUD & benchmarks.
+// ============================================================================
+
+const CFST_MAGIC: U32 = 0x54534643u32 // "CFST" LE
+const CFFR_MAGIC: U32 = 0x52464643u32 // "CFFR" LE
+
+const RES_KIND_SHAPE: U8   = 1u8
+const RES_KIND_TEXTURE: U8 = 2u8
+
+const DEFAULT_LRU_LIMIT_BYTES: U64 = 16777216u64 // 16 MiB strict GPU cache budget
+
+data CachedResource(
+  val kind: U8,          // RES_KIND_SHAPE or RES_KIND_TEXTURE
+  val charId: U16,
+  val ratio: U16,        // last uploaded morph ratio (0 for static shapes/texts/textures)
+  val byteSize: U32,
+  val lastFrame: U32,
+  val tris: U32,
+  val curves: U32,
+  val minX: F32,
+  val minY: F32,
+  val maxX: F32,
+  val maxY: F32,
+  val sourceKey: U32     // 0 for parent/dynamic; ((slotIdx+1)<<16)|localCharId for child SWFs
+)
+
+data ActiveAudioChannel(
+  val channelId: U32,
+  val soundId: U16,
+  val posFixed: U64,
+  val outPos44: U64,
+  val inPoint44: U32,
+  val outPoint44: U32,
+  val loopRemaining: U32,
+  val volume: F32,
+  val pan: F32,
+  val infoFlags: U8,
+  val vmChanObj: U32,
+  val hintByteOff: U64,
+  val hintSampleFrame: U64
+)
+
+data AudioRenderOut(
+  val pcmBytes: Bytes,
+  val activeCount: U32
+)
+
+data SwfEditTextOverride(
+  val charId: U16,
+  val text: String,
+  val caret: U32,
+  val parentSpriteUid: U32,
+  val depth: U16
+)
+
+const HTTP_OFFLINE_TIMEOUT_FRAMES: U32 = 600u32
+const MAX_PENDING_IO_REQS: U64         = 64u64
+const MAX_EXPIRED_IO_REQ_IDS: U64      = 32u64
+
+data PendingIoReq(
+  val reqId: U32,
+  val ownerKind: U8,
+  val ownerObjId: U32,
+  val url: String,
+  val ageFrames: U32
+)
+
+data PlayerState(
+  val frameTick: U32,
+  val accumMs: F32,
+  val playing: Bool,
+  val lruBudget: LruBudget,
+  val resources: Buf<CachedResource>,
+  val sprites: Buf<SpriteInstance>,
+  val vmBytes: Bytes,
+  val prevMouseX: F32,
+  val prevMouseY: F32,
+  val prevMouseButtons: U8,
+  val prevKeysMask: U32,
+  val audioChannels: Buf<ActiveAudioChannel>,
+  val audioMasterVol: F32,
+  val nextAudioChanId: U32,
+  val lastSoundFrame: U32,
+  val childSwfs: Buf<ChildSwfSlot>,
+  val streamLastFrame: U32,
+  val focusedEditCharId: U16,
+  val editOverrides: Buf<SwfEditTextOverride>,
+  val previewInited: Bool,
+  val previewMat: Affine2D,
+  val audioFracSamples: F32,
+  val pendingIoReqs: Buf<PendingIoReq>,
+  val expiredIoReqIds: Buf<U32>
+)
+
+data FrameTelemetry(
+  val swfVersion: U8,
+  val isAvm2: U8,
+  val playing: U8,
+  val compression: U8,
+  val curFrame: U32,
+  val totalFrames: U32,
+  val stageW: F32,
+  val stageH: F32,
+  val frameRate: F32,
+  val activeNodes: U32,
+  val drawCalls: U32,
+  val visibleTris: U32,
+  val visibleCurves: U32,
+  val cachedShapes: U32,
+  val cachedTextures: U32,
+  val lruUsedBytes: U64,
+  val lruPeakBytes: U64,
+  val lruEvictions: U32,
+  val swfShapesTotal: U32,
+  val swfBitmapsTotal: U32,
+  val swfSpritesTotal: U32,
+  val avm1TagCount: U32,
+  val avm2AbcCount: U32,
+  val stateBytesLen: U32,
+  val vmMode: U8,
+  val vmTraceCount: U32,
+  val vmOpsExecuted: U32,
+  val audioActiveChannels: U32,
+  val filterPassCount: U32,
+  val stage3dDrawCalls: U32,
+  val childSwfCount: U32,
+  val pendingIoCount: U32
+)
+
+// ---- PlayerState Compact Binary Codec (`CFST`) -----------------------------
+
+fun createInitialPlayerState(movie: &SwfMovie): PlayerState {
+  var sprites = Buf<SpriteInstance>()
+  val _rootId = allocSpriteInstance(sprites, 0u16, movie.frameCount.toU32())
+  // Root frame 0 executes lazily on first `stepPlayerFrame` where zero-copy `swfBody` is available.
+  PlayerState(
+    0u32,
+    0.0f32,
+    true,
+    lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES),
+    Buf<CachedResource>(),
+    sprites,
+    Bytes(),
+    -1000.0f32,
+    -1000.0f32,
+    0u8,
+    0u32,
+    Buf<ActiveAudioChannel>(),
+    1.0f32,
+    1u32,
+    0xFFFFFFFFu32,
+    Buf<ChildSwfSlot>(),
+    0xFFFFFFFFu32,
+    0u16,
+    Buf<SwfEditTextOverride>(),
+    false,
+    affineIdentity(),
+    0.0f32,
+    Buf<PendingIoReq>(),
+    Buf<U32>()
+  )
+}
+
+fun encodePlayerState(st: &PlayerState): Bytes {
+  var estNodes = 0u64
+  for (i in 0u64 until st.sprites.len) {
+    estNodes = estNodes + st.sprites[i].nodes.len
+  }
+  var childBytesEst = 0u64
+  for (ci in 0u64 until st.childSwfs.len) {
+    childBytesEst = childBytesEst + 32u64 + st.childSwfs[ci].rawBytes.len + st.childSwfs[ci].metaBytes.len + st.childSwfs[ci].body.len
+  }
+  val cap = 160u64 + st.resources.len * 40u64 + st.sprites.len * 20u64 + estNodes * 72u64 + st.vmBytes.len + childBytesEst
+  var out = Bytes.withCapacity(cap)
+  binPushU32(out, CFST_MAGIC)
+  binPushU32(out, st.frameTick)
+  binPushF32(out, st.accumMs)
+  binPushU8(out, if (st.playing) { 1u8 } else { 0u8 })
+  binPushU64(out, st.lruBudget.usedBytes)
+  binPushU64(out, st.lruBudget.limitBytes)
+  binPushU64(out, st.lruBudget.peakBytes)
+  binPushU32(out, st.lruBudget.evictions)
+
+  binPushU32(out, st.resources.len.truncU32())
+  for (i in 0u64 until st.resources.len) {
+    val r = st.resources[i]
+    binPushU8(out, r.kind)
+    binPushU16(out, r.charId)
+    binPushU16(out, r.ratio)
+    binPushU32(out, r.byteSize)
+    binPushU32(out, r.lastFrame)
+    binPushU32(out, r.tris)
+    binPushU32(out, r.curves)
+    binPushF32(out, r.minX)
+    binPushF32(out, r.minY)
+    binPushF32(out, r.maxX)
+    binPushF32(out, r.maxY)
+    binPushU32(out, r.sourceKey)
+  }
+
+  binPushU32(out, st.sprites.len.truncU32())
+  for (i in 0u64 until st.sprites.len) {
+    val sp = st.sprites[i].share()
+    binPushU8(out, if (sp.alive) { 1u8 } else { 0u8 })
+    binPushU16(out, sp.charId)
+    binPushU32(out, sp.curFrame)
+    binPushU32(out, sp.totalFrames)
+    binPushU8(out, if (sp.playing) { 1u8 } else { 0u8 })
+    binPushU8(out, if (sp.initialized) { 1u8 } else { 0u8 })
+    binPushU32(out, sp.lastScriptFrame)
+    binPushU32(out, sp.uid)
+    binPushU32(out, sp.nodes.len.truncU32())
+    for (ni in 0u64 until sp.nodes.len) {
+      val nd = sp.nodes[ni].share()
+      binPushU16(out, nd.depth)
+      binPushU16(out, nd.charId)
+      binPushF32(out, nd.matrix.a)
+      binPushF32(out, nd.matrix.b)
+      binPushF32(out, nd.matrix.c)
+      binPushF32(out, nd.matrix.d)
+      binPushF32(out, nd.matrix.tx)
+      binPushF32(out, nd.matrix.ty)
+      binPushI16(out, nd.cxform.rMul)
+      binPushI16(out, nd.cxform.gMul)
+      binPushI16(out, nd.cxform.bMul)
+      binPushI16(out, nd.cxform.aMul)
+      binPushI16(out, nd.cxform.rAdd)
+      binPushI16(out, nd.cxform.gAdd)
+      binPushI16(out, nd.cxform.bAdd)
+      binPushI16(out, nd.cxform.aAdd)
+      binPushU16(out, nd.ratio)
+      binPushU16(out, nd.clipDepth)
+      binPushU32(out, nd.childSpriteIdx)
+      val hasCa = nd.clipActLen > 0u64
+      val hasBlend = nd.blendMode > 0u8
+      val hasFilt = nd.filters.len > 0u64
+      val hasExtraVis = nd.cacheAsBitmap || !nd.visible || nd.isDynamic || nd.scriptLocked
+      var packedBtn = nd.btnState & 0x0Fu8
+      if (hasExtraVis) { packedBtn = packedBtn | 0x10u8 }
+      if (hasBlend) { packedBtn = packedBtn | 0x20u8 }
+      if (hasFilt) { packedBtn = packedBtn | 0x40u8 }
+      if (hasCa) { packedBtn = packedBtn | 0x80u8 }
+      binPushU8(out, packedBtn)
+      if (hasExtraVis) {
+        val ev = (if (nd.cacheAsBitmap) { 1u8 } else { 0u8 }) |
+                 (if (!nd.visible) { 2u8 } else { 0u8 }) |
+                 (if (nd.isDynamic) { 4u8 } else { 0u8 }) |
+                 (if (nd.scriptLocked) { 8u8 } else { 0u8 })
+        binPushU8(out, ev)
+      }
+      if (hasCa) {
+        binPushU64(out, nd.clipActStart)
+        binPushU64(out, nd.clipActLen)
+      }
+      if (hasBlend) { binPushU8(out, nd.blendMode) }
+      if (hasFilt) {
+        val fCnt = if (nd.filters.len > 8u64) { 8u8 } else { nd.filters.len.truncU8() }
+        binPushU8(out, fCnt)
+        for (fi in 0u64 until fCnt.toU64()) {
+          encodeSwfFilter(out, nd.filters[fi])
+        }
+      }
+      binPushStr(out, nd.name)
+    }
+  }
+  binPushF32(out, st.prevMouseX)
+  binPushF32(out, st.prevMouseY)
+  binPushU8(out, st.prevMouseButtons)
+  binPushU32(out, st.prevKeysMask)
+  binPushBytes(out, st.vmBytes)
+  binPushF32(out, st.audioMasterVol)
+  binPushU32(out, st.nextAudioChanId)
+  binPushU32(out, st.lastSoundFrame)
+  binPushU32(out, st.audioChannels.len.truncU32())
+  for (ai in 0u64 until st.audioChannels.len) {
+    val ch = st.audioChannels[ai]
+    binPushU32(out, ch.channelId)
+    binPushU16(out, ch.soundId)
+    binPushU64(out, ch.posFixed)
+    binPushU64(out, ch.outPos44)
+    binPushU32(out, ch.inPoint44)
+    binPushU32(out, ch.outPoint44)
+    binPushU32(out, ch.loopRemaining)
+    binPushF32(out, ch.volume)
+    binPushF32(out, ch.pan)
+    binPushU8(out, ch.infoFlags)
+    binPushU32(out, ch.vmChanObj)
+    binPushU64(out, ch.hintByteOff)
+    binPushU64(out, ch.hintSampleFrame)
+  }
+
+  // Phase 6 extensions: streamLastFrame, editable DefineEditText overrides, preview auto-fit, ChildSwfSlots
+  binPushU32(out, st.streamLastFrame)
+  binPushU16(out, st.focusedEditCharId)
+  binPushU8(out, if (st.previewInited) { 1u8 } else { 0u8 })
+  binPushF32(out, st.previewMat.a); binPushF32(out, st.previewMat.b)
+  binPushF32(out, st.previewMat.c); binPushF32(out, st.previewMat.d)
+  binPushF32(out, st.previewMat.tx); binPushF32(out, st.previewMat.ty)
+  binPushU16(out, st.editOverrides.len.truncU16())
+  for (ei in 0u64 until st.editOverrides.len) {
+    val eo = st.editOverrides[ei].share()
+    binPushU16(out, eo.charId)
+    binPushStr(out, eo.text)
+    binPushU32(out, eo.caret)
+    binPushU32(out, eo.parentSpriteUid)
+    binPushU16(out, eo.depth)
+  }
+  binPushU16(out, st.childSwfs.len.truncU16())
+  for (ci in 0u64 until st.childSwfs.len) {
+    val cs = st.childSwfs[ci].share()
+    binPushU8(out, cs.slotIdx)
+    binPushStr(out, cs.url)
+    binPushBytes(out, cs.rawBytes)
+    binPushBytes(out, cs.metaBytes)
+    binPushBytes(out, cs.body)
+  }
+  binPushF32(out, st.audioFracSamples)
+  if (st.pendingIoReqs.len > 0u64 || st.expiredIoReqIds.len > 0u64) {
+    val pCnt = if (st.pendingIoReqs.len > MAX_PENDING_IO_REQS) { MAX_PENDING_IO_REQS } else { st.pendingIoReqs.len }
+    binPushU16(out, pCnt.truncU16())
+    for (pi in 0u64 until pCnt) {
+      val pr = st.pendingIoReqs[pi].share()
+      binPushU32(out, pr.reqId)
+      binPushU8(out, pr.ownerKind)
+      binPushU32(out, pr.ownerObjId)
+      binPushStr(out, pr.url)
+      binPushU32(out, pr.ageFrames)
+    }
+    val eCnt = if (st.expiredIoReqIds.len > MAX_EXPIRED_IO_REQ_IDS) { MAX_EXPIRED_IO_REQ_IDS } else { st.expiredIoReqIds.len }
+    binPushU16(out, eCnt.truncU16())
+    for (ei in 0u64 until eCnt) {
+      binPushU32(out, st.expiredIoReqIds[ei])
+    }
+  }
+  out
+}
+
+fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
+  if (raw.len < 32u64) { return createInitialPlayerState(movie) }
+  var cur = binCurNew(0u64)
+  val magic = curReadU32(raw, cur)
+  if (magic != CFST_MAGIC) { return createInitialPlayerState(movie) }
+  val tick = curReadU32(raw, cur)
+  val accumMs = safeFiniteF32(curReadF32(raw, cur), 0.0f32)
+  val playing = curReadU8(raw, cur) != 0u8
+  val lruUsed = curReadU64(raw, cur)
+  val lruLim = curReadU64(raw, cur)
+  val lruPeak = curReadU64(raw, cur)
+  val lruEv = curReadU32(raw, cur)
+
+  val resCnt = curReadU32(raw, cur).toU64()
+  val resCap = if (resCnt > 4096u64) { 4096u64 } else { resCnt }
+  var resources = Buf<CachedResource>.withCapacity(resCap)
+  for (i in 0u64 until resCnt) {
+    if (cur.pos >= raw.len) { break }
+    val kind = curReadU8(raw, cur)
+    val cid = curReadU16(raw, cur)
+    val ratio = curReadU16(raw, cur)
+    val bsz = curReadU32(raw, cur)
+    val lf = curReadU32(raw, cur)
+    val tris = curReadU32(raw, cur)
+    val crv = curReadU32(raw, cur)
+    val minX = curReadF32(raw, cur)
+    val minY = curReadF32(raw, cur)
+    val maxX = curReadF32(raw, cur)
+    val maxY = curReadF32(raw, cur)
+    val srcKey = curReadU32(raw, cur)
+    resources.push(CachedResource(kind, cid, ratio, bsz, lf, tris, crv, minX, minY, maxX, maxY, srcKey))
+  }
+
+  val spCnt = curReadU32(raw, cur).toU64()
+  val spCap = if (spCnt > 8192u64) { 8192u64 } else { spCnt }
+  var sprites = Buf<SpriteInstance>.withCapacity(spCap)
+  for (i in 0u64 until spCnt) {
+    if (cur.pos >= raw.len) { break }
+    val alive = curReadU8(raw, cur) != 0u8
+    val cid = curReadU16(raw, cur)
+    val cf = curReadU32(raw, cur)
+    val tf = curReadU32(raw, cur)
+    val pl = curReadU8(raw, cur) != 0u8
+    val init = curReadU8(raw, cur) != 0u8
+    val lsf = curReadU32(raw, cur)
+    val spUid = curReadU32(raw, cur)
+    val nCnt = curReadU32(raw, cur).toU64()
+    val nCap = if (nCnt > 4096u64) { 4096u64 } else { nCnt }
+    var nodes = Buf<DisplayNode>.withCapacity(nCap)
+    for (ni in 0u64 until nCnt) {
+      if (cur.pos >= raw.len) { break }
+      val depth = curReadU16(raw, cur)
+      val ncid = curReadU16(raw, cur)
+      val ma = curReadF32(raw, cur)
+      val mb = curReadF32(raw, cur)
+      val mc = curReadF32(raw, cur)
+      val md = curReadF32(raw, cur)
+      val mtx = curReadF32(raw, cur)
+      val mty = curReadF32(raw, cur)
+      val rm = curReadI16(raw, cur)
+      val gm = curReadI16(raw, cur)
+      val bm = curReadI16(raw, cur)
+      val am = curReadI16(raw, cur)
+      val ra = curReadI16(raw, cur)
+      val ga = curReadI16(raw, cur)
+      val ba = curReadI16(raw, cur)
+      val aa = curReadI16(raw, cur)
+      val ratio = curReadU16(raw, cur)
+      val clip = curReadU16(raw, cur)
+      val cSp = curReadU32(raw, cur)
+      val packedBtn = curReadU8(raw, cur)
+      val bSt = packedBtn & 0x0Fu8
+      var cacheBmp = false
+      var vis = true
+      var isDyn = false
+      var scriptLocked = false
+      if ((packedBtn & 0x10u8) != 0u8) {
+        val ev = curReadU8(raw, cur)
+        cacheBmp = (ev & 1u8) != 0u8
+        vis = (ev & 2u8) == 0u8
+        isDyn = (ev & 4u8) != 0u8
+        scriptLocked = (ev & 8u8) != 0u8
+      }
+      var caStart = 0u64
+      var caLen = 0u64
+      if ((packedBtn & 0x80u8) != 0u8) {
+        caStart = curReadU64(raw, cur)
+        caLen = curReadU64(raw, cur)
+      }
+      var blendM = 0u8
+      if ((packedBtn & 0x20u8) != 0u8) {
+        blendM = curReadU8(raw, cur)
+      }
+      var filts = Buf<SwfFilter>()
+      if ((packedBtn & 0x40u8) != 0u8) {
+        val fCnt = curReadU8(raw, cur).toU64()
+        for (fi in 0u64 until fCnt) {
+          if (cur.pos >= raw.len) { break }
+          filts.push(decodeSwfFilter(raw, cur))
+        }
+      }
+      val nm = curReadStr(raw, cur)
+      nodes.push(DisplayNode(
+        depth, ncid,
+        Affine2D(ma, mb, mc, md, mtx, mty),
+        SwfCxform(rm, gm, bm, am, ra, ga, ba, aa),
+        ratio, clip, cSp, bSt, caStart, caLen, blendM, filts, nm, cacheBmp, vis, isDyn, scriptLocked
+      ))
+    }
+    sprites.push(SpriteInstance(alive, cid, cf, tf, pl, init, lsf, nodes, spUid))
+  }
+
+  var prevMx = -1000.0f32
+  var prevMy = -1000.0f32
+  var prevMb = 0u8
+  var prevKm = 0u32
+  var vmBytes = Bytes()
+  if (cur.pos + 17u64 <= raw.len) {
+    prevMx = curReadF32(raw, cur)
+    prevMy = curReadF32(raw, cur)
+    prevMb = curReadU8(raw, cur)
+    prevKm = curReadU32(raw, cur)
+    vmBytes = curReadBytes(raw, cur)
+  }
+
+  var audMaster = 1.0f32
+  var nextAudId = 1u32
+  var lastSndF = 0xFFFFFFFFu32
+  var audChans = Buf<ActiveAudioChannel>()
+  if (cur.pos + 16u64 <= raw.len) {
+    audMaster = safeAudioVol(curReadF32(raw, cur))
+    nextAudId = curReadU32(raw, cur)
+    lastSndF = curReadU32(raw, cur)
+    val acCntRaw = curReadU32(raw, cur).toU64()
+    val acCnt = if (acCntRaw > MIXER_MAX_CHANNELS) { MIXER_MAX_CHANNELS } else { acCntRaw }
+    for (ai in 0u64 until acCnt) {
+      if (cur.pos + 63u64 > raw.len) { break }
+      val cid = curReadU32(raw, cur)
+      val sid = curReadU16(raw, cur)
+      val pf = curReadU64(raw, cur)
+      val op44 = curReadU64(raw, cur)
+      val inp = curReadU32(raw, cur)
+      val outp = curReadU32(raw, cur)
+      val lrem = curReadU32(raw, cur)
+      val vol = safeAudioVol(curReadF32(raw, cur))
+      val pan = safeAudioPan(curReadF32(raw, cur))
+      val ifl = curReadU8(raw, cur)
+      val vco = curReadU32(raw, cur)
+      val hbo = curReadU64(raw, cur)
+      val hsf = curReadU64(raw, cur)
+      audChans.push(ActiveAudioChannel(cid, sid, pf, op44, inp, outp, lrem, vol, pan, ifl, vco, hbo, hsf))
+    }
+  }
+
+  var streamLastF = 0xFFFFFFFFu32
+  var focusedEditCid = 0u16
+  var previewInited = false
+  var previewMat = affineIdentity()
+  var editOverrides = Buf<SwfEditTextOverride>()
+  var childSwfs = Buf<ChildSwfSlot>()
+  if (cur.pos + 35u64 <= raw.len) {
+    streamLastF = curReadU32(raw, cur)
+    focusedEditCid = curReadU16(raw, cur)
+    previewInited = curReadU8(raw, cur) != 0u8
+    val pa = curReadF32(raw, cur); val pb = curReadF32(raw, cur)
+    val pc = curReadF32(raw, cur); val pd = curReadF32(raw, cur)
+    val ptx = curReadF32(raw, cur); val pty = curReadF32(raw, cur)
+    previewMat = Affine2D(pa, pb, pc, pd, ptx, pty)
+    val eoCnt = curReadU16(raw, cur).toU64()
+    for (ei in 0u64 until eoCnt) {
+      if (cur.pos >= raw.len) { break }
+      val ecid = curReadU16(raw, cur)
+      val etxt = curReadStr(raw, cur)
+      val ecar = curReadU32(raw, cur)
+      val epUid = curReadU32(raw, cur)
+      val eDep = curReadU16(raw, cur)
+      editOverrides.push(SwfEditTextOverride(ecid, etxt, ecar, epUid, eDep))
+    }
+    if (cur.pos + 2u64 <= raw.len) {
+      val csCnt = curReadU16(raw, cur).toU64()
+      for (ci in 0u64 until csCnt) {
+        if (cur.pos >= raw.len) { break }
+        val sIdx = curReadU8(raw, cur)
+        val sUrl = curReadStr(raw, cur)
+        val sRaw = curReadBytes(raw, cur)
+        val sMeta = curReadBytes(raw, cur)
+        val sBody = curReadBytes(raw, cur)
+        childSwfs.push(ChildSwfSlot(sIdx, sUrl, sRaw, sMeta, sBody))
+      }
+    }
+  }
+
+  var audioFrac = 0.0f32
+  if (cur.pos + 4u64 <= raw.len) {
+    val afRaw = safeFiniteF32(curReadF32(raw, cur), 0.0f32)
+    audioFrac = if (afRaw < 0.0f32) { 0.0f32 } else if (afRaw > 1.0f32) { 0.0f32 } else { afRaw }
+  }
+
+  var pendingIoReqs = Buf<PendingIoReq>()
+  var expiredIoReqIds = Buf<U32>()
+  if (cur.pos + 2u64 <= raw.len) {
+    val pCntRaw = curReadU16(raw, cur).toU64()
+    val pCnt = if (pCntRaw > MAX_PENDING_IO_REQS) { MAX_PENDING_IO_REQS } else { pCntRaw }
+    for (pi in 0u64 until pCnt) {
+      if (cur.pos + 15u64 > raw.len) { break }
+      val rid = curReadU32(raw, cur)
+      val okind = curReadU8(raw, cur)
+      val ooid = curReadU32(raw, cur)
+      val purl = curReadStr(raw, cur)
+      val page = curReadU32(raw, cur)
+      pendingIoReqs.push(PendingIoReq(rid, okind, ooid, purl, page))
+    }
+    if (cur.pos + 2u64 <= raw.len) {
+      val eCntRaw = curReadU16(raw, cur).toU64()
+      val eCnt = if (eCntRaw > MAX_EXPIRED_IO_REQ_IDS) { MAX_EXPIRED_IO_REQ_IDS } else { eCntRaw }
+      for (ei in 0u64 until eCnt) {
+        if (cur.pos + 4u64 > raw.len) { break }
+        expiredIoReqIds.push(curReadU32(raw, cur))
+      }
+    }
+  }
+
+  PlayerState(
+    tick, accumMs, playing, LruBudget(lruUsed, lruLim, lruPeak, lruEv),
+    resources, sprites, vmBytes, prevMx, prevMy, prevMb, prevKm,
+    audChans, audMaster, nextAudId, lastSndF,
+    childSwfs, streamLastF, focusedEditCid, editOverrides, previewInited, previewMat, audioFrac,
+    pendingIoReqs, expiredIoReqIds
+  )
+}
+
+

@@ -1,0 +1,663 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+
+// ---- Lazy GPU Resource Cache with Strict LRU Eviction (Zero-COW In-Place!) --
+
+fun resSortKey(kind: U8, charId: U16): U32 =
+  (kind.toU32() << 16u32) | charId.toU32()
+
+fun findResourceIdx(resources: &Buf<CachedResource>, kind: U8, charId: U16): U64 {
+  val n = resources.len
+  val target = resSortKey(kind, charId)
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val k = resSortKey(resources[mid].kind, resources[mid].charId)
+    if (k == target) { return mid }
+    if (k < target) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun evictLruForRoom(
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  addBytes: U64,
+  cmd: &mut Buf<U8>
+) {
+  if (addBytes > lruBudget.limitBytes) { return }
+  var guard = resources.len + 1u64
+  while (lruBudget.usedBytes + addBytes > lruBudget.limitBytes && resources.len > 0u64 && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    var victimIdx = resources.len
+    var oldestFrame = 0xFFFFFFFFu32
+    for (i in 0u64 until resources.len) {
+      val r = resources[i]
+      if (r.lastFrame < frameTick && r.lastFrame <= oldestFrame) {
+        oldestFrame = r.lastFrame
+        victimIdx = i
+      }
+    }
+    if (victimIdx >= resources.len) { break }
+    val victim = resources[victimIdx]
+    if (victim.kind == RES_KIND_SHAPE) {
+      cmdEvictShape(cmd, victim.charId)
+    } else {
+      cmdEvictTex(cmd, victim.charId)
+    }
+    lruBudget = LruBudget(
+      satSubU64(lruBudget.usedBytes, victim.byteSize.toU64()),
+      lruBudget.limitBytes,
+      lruBudget.peakBytes,
+      lruBudget.evictions + 1u32
+    )
+    var nextRes = Buf<CachedResource>()
+    for (k in 0u64 until resources.len) {
+      if (k != victimIdx) { nextRes.push(resources[k]) }
+    }
+    resources = nextRes
+  }
+}
+
+fun admitResource(
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  res: CachedResource,
+  cmd: &mut Buf<U8>
+) {
+  val bsz = res.byteSize.toU64()
+  evictLruForRoom(frameTick, lruBudget, resources, bsz, cmd)
+  val nextUsed = lruBudget.usedBytes + bsz
+  val nextPeak = if (nextUsed > lruBudget.peakBytes) { nextUsed } else { lruBudget.peakBytes }
+  lruBudget = LruBudget(nextUsed, lruBudget.limitBytes, nextPeak, lruBudget.evictions)
+  // Maintain sorted order by (kind << 16 | charId) for O(log N) binary search!
+  val newKey = resSortKey(res.kind, res.charId)
+  resources.push(res)
+  var j = resources.len - 1u64
+  while (j > 0u64 && resSortKey(resources[j - 1u64].kind, resources[j - 1u64].charId) > newKey) decreases (j) {
+    resources[j] = resources[j - 1u64]
+    j = j - 1u64
+  }
+  resources[j] = res
+}
+
+fun ensureTextureUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  bitmapId: U16,
+  cmd: &mut Buf<U8>
+) {
+  val idx = findResourceIdx(resources, RES_KIND_TEXTURE, bitmapId)
+  if (idx < resources.len) {
+    val cur = resources[idx]
+    if (cur.lastFrame != frameTick) {
+      resources[idx] = cur.copy(lastFrame = frameTick)
+    }
+    return
+  }
+  val tagIdx = findBitmapTagIdx(movie, bitmapId)
+  if (tagIdx >= movie.bitmaps.len) { return }
+  val tag = movie.bitmaps[tagIdx]
+  var tbls = Bytes()
+  if (tag.tagType == 6u8 && movie.jpegTablesLen > 0u64 && movie.jpegTablesStart + movie.jpegTablesLen <= swfBody.len) {
+    tbls.append(swfBody.sub(movie.jpegTablesStart, movie.jpegTablesLen))
+  }
+  val dec = decodeSwfBitmapTagWithTables(swfBody, tag, tbls)
+  if (!dec.valid) { return }
+  val gpuBytes = (dec.width.toU64() * dec.height.toU64() * 4u64).truncU32()
+  if (dec.kind == BMP_KIND_RGBA8) {
+    cmdUploadTexRgba(cmd, bitmapId, dec.width.truncU16(), dec.height.truncU16(), dec.pixels)
+  } else {
+    cmdUploadTexJpeg(cmd, bitmapId, dec.width.truncU16(), dec.height.truncU16(), dec.pixels, dec.alpha)
+  }
+  admitResource(frameTick, lruBudget, resources, CachedResource(
+    RES_KIND_TEXTURE, bitmapId, 0u16, gpuBytes, frameTick, 0u32, 0u32,
+    0.0f32, 0.0f32, dec.width.toF32(), dec.height.toF32(), 0u32
+  ), cmd)
+}
+
+fun ensureShapeBitmapsUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  compiled: &CompiledShape,
+  cmd: &mut Buf<U8>
+) {
+  for (li in 0u64 until compiled.layers.len) {
+    val layer = compiled.layers[li].share()
+    for (fi in 0u64 until layer.fills.len) {
+      val f = layer.fills[fi].share()
+      if (f.fill.kind == FILL_BITMAP && f.fill.bitmapId != 0u16) {
+        ensureTextureUploaded(movie, swfBody, frameTick, lruBudget, resources, f.fill.bitmapId, cmd)
+      }
+    }
+  }
+}
+
+fun ensureShapeUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  charId: U16,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val idx = findResourceIdx(resources, RES_KIND_SHAPE, charId)
+  if (idx < resources.len) {
+    val cur = resources[idx]
+    if (cur.lastFrame != frameTick) {
+      resources[idx] = cur.copy(lastFrame = frameTick)
+    }
+    return cur
+  }
+  val tagIdx = findShapeTagIdx(movie, charId)
+  if (tagIdx >= movie.shapes.len) { return null }
+  val tag = movie.shapes[tagIdx]
+  val compiled = compileDefineShape(swfBody, tag.tagStart, tag.tagLen, tag.shapeVer)
+  ensureShapeBitmapsUploaded(movie, swfBody, frameTick, lruBudget, resources, compiled, cmd)
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(
+    RES_KIND_SHAPE,
+    charId,
+    0u16,
+    compiled.memBytes.truncU32(),
+    frameTick,
+    compiled.totalTris,
+    compiled.totalCurves,
+    compiled.boundsMinX,
+    compiled.boundsMinY,
+    compiled.boundsMaxX,
+    compiled.boundsMaxY,
+    0u32
+  )
+  admitResource(frameTick, lruBudget, resources, rec, cmd)
+  rec
+}
+
+fun ensureTextUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  charId: U16,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val idx = findResourceIdx(resources, RES_KIND_SHAPE, charId)
+  if (idx < resources.len) {
+    val cur = resources[idx]
+    if (cur.lastFrame != frameTick) {
+      resources[idx] = cur.copy(lastFrame = frameTick)
+    }
+    return cur
+  }
+  val tagIdx = findTextTagIdx(movie, charId)
+  if (tagIdx >= movie.texts.len) { return null }
+  val tag = movie.texts[tagIdx]
+  val compiled = compileDefineText(swfBody, tag, movie.fonts)
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(
+    RES_KIND_SHAPE,
+    charId,
+    0u16,
+    compiled.memBytes.truncU32(),
+    frameTick,
+    compiled.totalTris,
+    compiled.totalCurves,
+    compiled.boundsMinX,
+    compiled.boundsMinY,
+    compiled.boundsMaxX,
+    compiled.boundsMaxY,
+    0u32
+  )
+  admitResource(frameTick, lruBudget, resources, rec, cmd)
+  rec
+}
+
+fun findEditOverrideIdx(
+  overrides: &Buf<SwfEditTextOverride>,
+  parentSpriteUid: U32,
+  nodeDepth: U16,
+  charId: U16
+): U64 {
+  if (parentSpriteUid != 0u32) {
+    for (i in 0u64 until overrides.len) {
+      if (overrides[i].parentSpriteUid == parentSpriteUid && overrides[i].depth == nodeDepth && overrides[i].charId == charId) {
+        return i
+      }
+    }
+  }
+  for (i in 0u64 until overrides.len) {
+    if (overrides[i].parentSpriteUid == 0u32 && overrides[i].charId == charId) {
+      return i
+    }
+  }
+  overrides.len
+}
+
+fun hashEditTextU16(s: &String): U16 {
+  val b = s.utf8
+  var h = 2166136261u32
+  for (i in 0u64 until b.len) {
+    h = (h ^ b[i].toU32()) *% 16777619u32
+  }
+  val r = (h & 0xFFFFu32).truncU16()
+  if (r == 0u16) { 1u16 } else { r }
+}
+
+fun ensureEditTextUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  charId: U16,
+  parentSpriteUid: U32,
+  nodeDepth: U16,
+  editOverrides: &Buf<SwfEditTextOverride>,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val ovIdx = findEditOverrideIdx(editOverrides, parentSpriteUid, nodeDepth, charId)
+  val hasOv = ovIdx < editOverrides.len
+  val ovText = if (hasOv) { editOverrides[ovIdx].text.share() } else { "" }
+  val isPerInstance = hasOv && editOverrides[ovIdx].parentSpriteUid != 0u32
+  val gpuCharId = if (isPerInstance) {
+    (0xFC00u32 + (ovIdx & 0x03FFu64).truncU32()).truncU16()
+  } else {
+    charId
+  }
+  val tagIdx = findEditTextTagIdx(movie, charId)
+  if (tagIdx >= movie.editTexts.len) { return null }
+  val tag = movie.editTexts[tagIdx]
+  val meta = parseEditTextMeta(swfBody, tag)
+  val isEmptyOv = hasOv && ovText.utf8.len == 0u64 && !meta.hasBorder
+  val verKey = if (hasOv && ovText.utf8.len == 0u64) { 0xFFFFu16 } else if (hasOv) { hashEditTextU16(ovText) } else { 0u16 }
+  val compileTxt = if (hasOv && ovText.utf8.len == 0u64) { " " } else { ovText.share() }
+  val idx = findResourceIdx(resources, RES_KIND_SHAPE, gpuCharId)
+  if (idx < resources.len) {
+    val cur = resources[idx]
+    if (cur.ratio == verKey) {
+      if (cur.lastFrame != frameTick) {
+        resources[idx] = cur.copy(lastFrame = frameTick)
+      }
+      return cur
+    }
+    if (isEmptyOv) {
+      val updated = CachedResource(RES_KIND_SHAPE, gpuCharId, verKey, 0u32, frameTick, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+      resources[idx] = updated
+      return updated
+    }
+    val compiledRaw = compileEditTextShapeWithInfos(swfBody, meta, compileTxt, movie.fonts, movie.fontInfos)
+    val compiled = if (gpuCharId != charId) { compiledRaw.copy(charId = gpuCharId) } else { compiledRaw }
+    cmdUploadShape(cmd, compiled)
+    val updated = CachedResource(
+      RES_KIND_SHAPE, gpuCharId, verKey, compiled.memBytes.truncU32(), frameTick,
+      compiled.totalTris, compiled.totalCurves,
+      compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, 0u32
+    )
+    resources[idx] = updated
+    return updated
+  }
+  if (isEmptyOv) {
+    val rec = CachedResource(RES_KIND_SHAPE, gpuCharId, verKey, 0u32, frameTick, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+    admitResource(frameTick, lruBudget, resources, rec, cmd)
+    return rec
+  }
+  val compiledRaw = compileEditTextShapeWithInfos(swfBody, meta, compileTxt, movie.fonts, movie.fontInfos)
+  val compiled = if (gpuCharId != charId) { compiledRaw.copy(charId = gpuCharId) } else { compiledRaw }
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(
+    RES_KIND_SHAPE,
+    gpuCharId,
+    verKey,
+    compiled.memBytes.truncU32(),
+    frameTick,
+    compiled.totalTris,
+    compiled.totalCurves,
+    compiled.boundsMinX,
+    compiled.boundsMinY,
+    compiled.boundsMaxX,
+    compiled.boundsMaxY,
+    0u32
+  )
+  admitResource(frameTick, lruBudget, resources, rec, cmd)
+  rec
+}
+
+// 9-Slice scaling cache (`0xE000..0xE7FF`) preserving crisp 1:1 rounded corners!
+fun ensureScale9ShapeUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  charId: U16,
+  grid: &SwfScalingGridTag,
+  sx: F32,
+  sy: F32,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val tagIdx = findShapeTagIdx(movie, charId)
+  if (tagIdx >= movie.shapes.len) { return null }
+  val sxSafe = safeFiniteF32(sx, 1.0f32)
+  val sySafe = safeFiniteF32(sy, 1.0f32)
+  val sxCl = if (sxSafe < 0.0f32) { 0.0f32 } else if (sxSafe > 4095.0f32) { 4095.0f32 } else { sxSafe }
+  val syCl = if (sySafe < 0.0f32) { 0.0f32 } else if (sySafe > 4095.0f32) { 4095.0f32 } else { sySafe }
+  val qx = clampU16I32((sxCl * 16.0f32 + 0.5f32).truncI32())
+  val qy = clampU16I32((syCl * 16.0f32 + 0.5f32).truncI32())
+  val slot = ((charId.toU32() *% 37u32) +% (qx.toU32() *% 7u32) +% qy.toU32()) & 0x07FFu32
+  val s9Id = (0xE000u32 + slot).truncU16()
+  val keyRatio = ((qx & 0xFFu16) | ((qy & 0xFFu16) << 8u16))
+  val idx = findResourceIdx(resources, RES_KIND_SHAPE, s9Id)
+  if (idx < resources.len && resources[idx].ratio == keyRatio) {
+    val cur = resources[idx]
+    if (cur.lastFrame != frameTick) { resources[idx] = cur.copy(lastFrame = frameTick) }
+    return cur
+  }
+  val tag = movie.shapes[tagIdx]
+  val baseCompiled = compileDefineShape(swfBody, tag.tagStart, tag.tagLen, tag.shapeVer)
+  ensureShapeBitmapsUploaded(movie, swfBody, frameTick, lruBudget, resources, baseCompiled, cmd)
+  val s9Raw = compileShapeWithScale9(baseCompiled, grid, sx, sy)
+  val s9Compiled = s9Raw.copy(charId = s9Id)
+  cmdUploadShape(cmd, s9Compiled)
+  val rec = CachedResource(
+    RES_KIND_SHAPE, s9Id, keyRatio, s9Compiled.memBytes.truncU32(), frameTick,
+    s9Compiled.totalTris, s9Compiled.totalCurves,
+    s9Compiled.boundsMinX, s9Compiled.boundsMinY, s9Compiled.boundsMaxX, s9Compiled.boundsMaxY, 0u32
+  )
+  if (idx < resources.len) {
+    resources[idx] = rec
+  } else {
+    admitResource(frameTick, lruBudget, resources, rec, cmd)
+  }
+  rec
+}
+
+fun clampU16I32(v: I32): U16 =
+  if (v < 0i32) { 0u16 } else if (v > 65535i32) { 65535u16 } else { v.truncU16() }
+
+fun ensureMorphUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  charId: U16,
+  ratio: U16,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val idx = findResourceIdx(resources, RES_KIND_SHAPE, charId)
+  if (idx < resources.len) {
+    val cur = resources[idx]
+    if (cur.ratio == ratio) {
+      if (cur.lastFrame != frameTick) {
+        resources[idx] = cur.copy(lastFrame = frameTick)
+      }
+      return cur
+    }
+    // Dynamic ratio changed: recompile & replace GPU shape in-place!
+    val tagIdx = findMorphTagIdx(movie, charId)
+    if (tagIdx >= movie.morphs.len) { return cur }
+    val compiled = compileMorphShape(swfBody, movie.morphs[tagIdx], ratio)
+    ensureShapeBitmapsUploaded(movie, swfBody, frameTick, lruBudget, resources, compiled, cmd)
+    cmdUploadShape(cmd, compiled)
+    val newBytes = compiled.memBytes.truncU32()
+    val adjusted = satSubU64(lruBudget.usedBytes, cur.byteSize.toU64()) + newBytes.toU64()
+    val nextPeak = if (adjusted > lruBudget.peakBytes) { adjusted } else { lruBudget.peakBytes }
+    lruBudget = LruBudget(adjusted, lruBudget.limitBytes, nextPeak, lruBudget.evictions)
+    val updated = CachedResource(
+      RES_KIND_SHAPE,
+      charId,
+      ratio,
+      newBytes,
+      frameTick,
+      compiled.totalTris,
+      compiled.totalCurves,
+      compiled.boundsMinX,
+      compiled.boundsMinY,
+      compiled.boundsMaxX,
+      compiled.boundsMaxY,
+      0u32
+    )
+    resources[idx] = updated
+    return updated
+  }
+  val tagIdx = findMorphTagIdx(movie, charId)
+  if (tagIdx >= movie.morphs.len) { return null }
+  val compiled = compileMorphShape(swfBody, movie.morphs[tagIdx], ratio)
+  ensureShapeBitmapsUploaded(movie, swfBody, frameTick, lruBudget, resources, compiled, cmd)
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(
+    RES_KIND_SHAPE,
+    charId,
+    ratio,
+    compiled.memBytes.truncU32(),
+    frameTick,
+    compiled.totalTris,
+    compiled.totalCurves,
+    compiled.boundsMinX,
+    compiled.boundsMinY,
+    compiled.boundsMaxX,
+    compiled.boundsMaxY,
+    0u32
+  )
+  admitResource(frameTick, lruBudget, resources, rec, cmd)
+  rec
+}
+
+fun ensureDrawableUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  kind: U8,
+  charId: U16,
+  ratio: U16,
+  parentSpriteUid: U32,
+  nodeDepth: U16,
+  editOverrides: &Buf<SwfEditTextOverride>,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  if (kind == CHAR_SHAPE) {
+    return ensureShapeUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, cmd)
+  }
+  if (kind == CHAR_TEXT) {
+    return ensureTextUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, cmd)
+  }
+  if (kind == CHAR_EDIT_TEXT) {
+    return ensureEditTextUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, parentSpriteUid, nodeDepth, editOverrides, cmd)
+  }
+  if (kind == CHAR_MORPH) {
+    return ensureMorphUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, ratio, cmd)
+  }
+  null
+}
+
+// Lazily decodes SWF Video (`DefineVideoStream` tag 60 + `VideoFrame` tag 61:
+// Sorenson Spark H.263, Screen Video v1/v2, On2 VP6/VP6A, and H.264/AVC Baseline)
+// into an RGBA8 GPU texture + textured quad `CompiledShape`!
+fun ensureVideoUploaded(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  curTimelineFrame: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  charId: U16,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val vIdx = findVideoStreamIdx(movie, charId)
+  if (vIdx >= movie.videoStreams.len) { return null }
+  val vSpan = movie.videoStreams[vIdx]
+  val vDef = parseDefineVideoStreamTag(swfBody, vSpan.tagStart, vSpan.tagLen)
+  if (vDef.width == 0u16 || vDef.height == 0u16 || !isSupportedSwfVideoCodec(vDef.codecId)) {
+    return null
+  }
+  val nF = if (vDef.numFrames == 0u16) { 1u32 } else { vDef.numFrames.toU32() }
+  val targetVf = (curTimelineFrame % nF).truncU16()
+  val wF = vDef.width.toF32()
+  val hF = vDef.height.toF32()
+
+  // 1. Decode & upload video texture lazily whenever `targetVf` changes
+  val texIdx = findResourceIdx(resources, RES_KIND_TEXTURE, charId)
+  val needDecode = texIdx >= resources.len || resources[texIdx].ratio != targetVf
+  if (needDecode) {
+    var vState = createVideoDecoderState(vDef.width.toU32(), vDef.height.toU32())
+    var decodedOk = false
+    for (fi in 0u64 until movie.videoFrames.len) {
+      val vfs = movie.videoFrames[fi]
+      if (vfs.streamId == charId && vfs.frameNum <= targetVf) {
+        val vfTag = parseVideoFrameTag(swfBody, vfs.tagStart, vfs.tagLen)
+        val dec = decodeSwfVideoFrameAny(vDef.codecId, swfBody, vfTag.dataStart, vfTag.dataLen, vState)
+        if (dec.ok) { decodedOk = true }
+      }
+    }
+    val texW = if (vState.width > 0u32) { vState.width.truncU16() } else { vDef.width }
+    val texH = if (vState.height > 0u32) { vState.height.truncU16() } else { vDef.height }
+    if (decodedOk && vState.frameRgba.len >= texW.toU64() * texH.toU64() * 4u64) {
+      var rgbaBytes = Bytes.withCapacity(vState.frameRgba.len)
+      for (pi in 0u64 until vState.frameRgba.len) { rgbaBytes.push(vState.frameRgba[pi]) }
+      cmdUploadTexRgba(cmd, charId, texW, texH, rgbaBytes)
+      val gpuBytes = rgbaBytes.len.truncU32()
+      val tRec = CachedResource(
+        RES_KIND_TEXTURE, charId, targetVf, gpuBytes, frameTick,
+        0u32, 0u32, 0.0f32, 0.0f32, wF, hF, 0u32
+      )
+      if (texIdx < resources.len) {
+        resources[texIdx] = tRec
+      } else {
+        admitResource(frameTick, lruBudget, resources, tRec, cmd)
+      }
+    }
+  } else if (resources[texIdx].lastFrame != frameTick) {
+    resources[texIdx] = resources[texIdx].copy(lastFrame = frameTick)
+  }
+
+  // 2. Upload 2-triangle textured quad shape once for `charId`
+  val shIdx = findResourceIdx(resources, RES_KIND_SHAPE, charId)
+  if (shIdx < resources.len) {
+    val cur = resources[shIdx]
+    if (cur.lastFrame != frameTick) { resources[shIdx] = cur.copy(lastFrame = frameTick) }
+    return cur
+  }
+  val fill = SwfFillStyle(
+    FILL_BITMAP, SPREAD_PAD, SwfRgba(255u8, 255u8, 255u8, 255u8),
+    affineIdentity(), Buf<SwfGradStop>(), 0.0f32, charId, true
+  )
+  var verts = Buf<F32>.withCapacity(24u64)
+  // Triangle 1: (0,0), (w,0), (w,h)
+  verts.push(0.0f32); verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(wF);     verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(wF);     verts.push(hF);     verts.push(0.0f32); verts.push(1.0f32)
+  // Triangle 2: (0,0), (w,h), (0,h)
+  verts.push(0.0f32); verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(wF);     verts.push(hF);     verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(0.0f32); verts.push(hF);     verts.push(0.0f32); verts.push(1.0f32)
+  var fills = Buf<CompiledFillBatch>()
+  fills.push(CompiledFillBatch(fill, affineIdentity(), 0.0f32, 0.0f32, wF, hF, 2u32, 0u32, verts))
+  var layers = Buf<CompiledLayer>()
+  layers.push(CompiledLayer(fills, Buf<CompiledStrokeBatch>()))
+  val compiled = CompiledShape(charId, 0.0f32, 0.0f32, wF, hF, false, 2u32, 0u32, 256u64, layers)
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(RES_KIND_SHAPE, charId, 0u16, 256u32, frameTick, 2u32, 0u32, 0.0f32, 0.0f32, wF, hF, 0u32)
+  admitResource(frameTick, lruBudget, resources, rec, cmd)
+  rec
+}
+
+
+fun ensureVmGfxUploaded(
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  dynCharId: U16,
+  heap: &VmHeap,
+  gfxId: U32,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val ver32 = vmGfxVersion(heap, gfxId)
+  val raw16 = (ver32 & 0xFFFFu32).truncU16()
+  val verKey = if (raw16 == 0u16) { 1u16 } else { raw16 }
+  val idx = findResourceIdx(resources, RES_KIND_SHAPE, dynCharId)
+  if (idx < resources.len) {
+    val cur = resources[idx]
+    if (cur.ratio == verKey) {
+      if (cur.lastFrame != frameTick) {
+        resources[idx] = cur.copy(lastFrame = frameTick)
+      }
+      return cur
+    }
+    val compiled = vmGfxCompile(heap, gfxId, dynCharId)
+    if (compiled.totalTris > 0u32) {
+      cmdUploadShape(cmd, compiled)
+    }
+    val newBytes = compiled.memBytes.truncU32()
+    val adjusted = satSubU64(lruBudget.usedBytes, cur.byteSize.toU64()) + newBytes.toU64()
+    val nextPeak = if (adjusted > lruBudget.peakBytes) { adjusted } else { lruBudget.peakBytes }
+    lruBudget = LruBudget(adjusted, lruBudget.limitBytes, nextPeak, lruBudget.evictions)
+    val updated = CachedResource(
+      RES_KIND_SHAPE, dynCharId, verKey, newBytes, frameTick,
+      compiled.totalTris, compiled.totalCurves,
+      compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, 0u32
+    )
+    resources[idx] = updated
+    return updated
+  }
+  val compiled = vmGfxCompile(heap, gfxId, dynCharId)
+  if (compiled.totalTris == 0u32) { return null }
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(
+    RES_KIND_SHAPE, dynCharId, verKey, compiled.memBytes.truncU32(), frameTick,
+    compiled.totalTris, compiled.totalCurves,
+    compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, 0u32
+  )
+  admitResource(frameTick, lruBudget, resources, rec, cmd)
+  rec
+}
+
+fun evictDynamicVmShapes(
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>
+) {
+  var nextRes = Buf<CachedResource>()
+  var freed = 0u64
+  for (i in 0u64 until resources.len) {
+    val r = resources[i]
+    if ((r.kind == RES_KIND_SHAPE && r.charId >= 0xF000u16) || r.sourceKey != 0u32) {
+      if (r.kind == RES_KIND_SHAPE) { cmdEvictShape(cmd, r.charId) } else { cmdEvictTex(cmd, r.charId) }
+      freed = freed + r.byteSize.toU64()
+    } else {
+      nextRes.push(r)
+    }
+  }
+  if (freed > 0u64 || nextRes.len != resources.len) {
+    lruBudget = LruBudget(
+      satSubU64(lruBudget.usedBytes, freed),
+      lruBudget.limitBytes,
+      lruBudget.peakBytes,
+      lruBudget.evictions
+    )
+    resources = nextRes
+  }
+}
+
+

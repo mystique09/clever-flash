@@ -1,0 +1,512 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.stage3d.*
+import self.avm1.*
+import self.avm2.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+fun decodeAvm2VmDeltaFromBody(
+  src: &Bytes,
+  cur: &mut BinCursor,
+  frozenRaw: &Bytes,
+  hasFrozen: Bool,
+  frozenUncompLen: U32,
+  frozenSliceOff: U64,
+  frozenSliceLen: U64,
+  rawSrc: &Bytes,
+  baCur: &mut BinCursor,
+  isSplitBa: Bool,
+  bmpCur: &mut BinCursor,
+  isSplit: Bool,
+  skipFrozenFps: Bool,
+  skipLazyBlobs: Bool,
+  z4096: &Bytes,
+  scratch: &mut Buf<U8>,
+  hs: &mut VmHuffScratch,
+  elapsedMs: U32,
+  vm: &mut Avm2Vm,
+  baCarryOut: &mut Buf<VmBaCarryEntry>,
+  bmpCarryOut: &mut Buf<VmBmpCarryEntry>,
+  frozenCarryOut: &mut VmFrozenCarry
+) {
+  var hp = vm.heap.share()
+  decodeVmHeapDeltaEx(
+    src, cur, frozenRaw, hasFrozen, frozenUncompLen, frozenSliceOff, frozenSliceLen,
+    rawSrc, baCur, isSplitBa, bmpCur, isSplit, skipFrozenFps, skipLazyBlobs,
+    z4096, scratch, hs, hp, baCarryOut, bmpCarryOut, frozenCarryOut
+  )
+
+  val rootObj = curReadU32(src, cur)
+  val scriptsInited = curReadU32(src, cur)
+  val defXmlNs = curReadStr(src, cur)
+
+  val srCnt = curReadCntU32(src, cur, 1u64, 65536u64)
+  var scriptsRun = Buf<Bool>.withCapacity(srCnt)
+  for (i in 0u64 until srCnt) { scriptsRun.push(readBool(src, cur)) }
+  val soCnt = curReadCntU32(src, cur, 4u64, 65536u64)
+  var abcScriptOff = Buf<U32>.withCapacity(soCnt)
+  for (i in 0u64 until soCnt) { abcScriptOff.push(curReadU32(src, cur)) }
+
+  val extraCls = curReadCntU32(src, cur, 32u64, 65536u64)
+  for (i in 0u64 until extraCls) {
+    if (cur.pos >= src.len) { break }
+    vm.classes.push(decodeAvm2ClassDef(src, cur))
+  }
+
+  val rawExtraMeta = curReadU32(src, cur).toU64()
+  val extraMeta = if (rawExtraMeta > 524288u64) { 524288u64 } else { rawExtraMeta }
+  if (extraMeta > 64u64) {
+    val bLen = vm.objClassIdx.len
+    var nCls = Buf<I32>.withCapacity(bLen + extraMeta)
+    var nDisp = Buf<I32>.withCapacity(bLen + extraMeta)
+    var nActA = Buf<I32>.withCapacity(bLen + extraMeta)
+    var nActB = Buf<I32>.withCapacity(bLen + extraMeta)
+    for (bi in 0u64 until bLen) {
+      nCls.push(vm.objClassIdx[bi])
+      nDisp.push(if (bi < vm.objDisplayIdx.len) { vm.objDisplayIdx[bi] } else { -1i32 })
+      nActA.push(if (bi < vm.objActAbc.len) { vm.objActAbc[bi] } else { -1i32 })
+      nActB.push(if (bi < vm.objActBody.len) { vm.objActBody[bi] } else { -1i32 })
+    }
+    var mp = cur.pos
+    var filledMeta = 0u64
+    while (filledMeta < extraMeta && mp + 2u64 <= src.len) decreases (extraMeta - filledMeta) {
+      val tag = u16LeAt(src, mp); mp = mp + 2u64
+      if (tag == 0xFFFFu16) {
+        if (mp + 16u64 > src.len) { break }
+        nCls.push(u32LeAt(src, mp).truncI32())
+        nDisp.push(u32LeAt(src, mp + 4u64).truncI32())
+        nActA.push(u32LeAt(src, mp + 8u64).truncI32())
+        nActB.push(u32LeAt(src, mp + 12u64).truncI32())
+        mp = mp + 16u64
+        filledMeta = filledMeta + 1u64
+      } else if ((tag & 0x8000u16) != 0u16) {
+        if (mp + 2u64 > src.len) { break }
+        val rawRun = u16LeAt(src, mp).toU64(); mp = mp + 2u64
+        val remM = extraMeta - filledMeta
+        val run = if (rawRun == 0u64) { 1u64 } else if (rawRun > remM) { remM } else { rawRun }
+        val clsVal = (tag & 0x7FFFu16).toI32() - 1i32
+        for (rk in 0u64 until run) {
+          nCls.push(clsVal)
+          nDisp.push(-1i32)
+          nActA.push(-1i32)
+          nActB.push(-1i32)
+        }
+        filledMeta = filledMeta + run
+      } else {
+        nCls.push(tag.toI32() - 1i32)
+        nDisp.push(-1i32)
+        nActA.push(-1i32)
+        nActB.push(-1i32)
+        filledMeta = filledMeta + 1u64
+      }
+    }
+    cur = BinCursor(mp)
+    vm = vm.copy(heap = vm.heap.share(), objClassIdx = nCls, objDisplayIdx = nDisp, objActAbc = nActA, objActBody = nActB)
+  } else {
+    var mp = cur.pos
+    var filledMeta = 0u64
+    while (filledMeta < extraMeta && mp + 2u64 <= src.len) decreases (extraMeta - filledMeta) {
+      val tag = u16LeAt(src, mp); mp = mp + 2u64
+      if (tag == 0xFFFFu16) {
+        if (mp + 16u64 > src.len) { break }
+        vm.objClassIdx.push(u32LeAt(src, mp).truncI32())
+        vm.objDisplayIdx.push(u32LeAt(src, mp + 4u64).truncI32())
+        vm.objActAbc.push(u32LeAt(src, mp + 8u64).truncI32())
+        vm.objActBody.push(u32LeAt(src, mp + 12u64).truncI32())
+        mp = mp + 16u64
+        filledMeta = filledMeta + 1u64
+      } else if ((tag & 0x8000u16) != 0u16) {
+        if (mp + 2u64 > src.len) { break }
+        val rawRun = u16LeAt(src, mp).toU64(); mp = mp + 2u64
+        val remM = extraMeta - filledMeta
+        val run = if (rawRun == 0u64) { 1u64 } else if (rawRun > remM) { remM } else { rawRun }
+        val clsVal = (tag & 0x7FFFu16).toI32() - 1i32
+        for (rk in 0u64 until run) {
+          vm.objClassIdx.push(clsVal)
+          vm.objDisplayIdx.push(-1i32)
+          vm.objActAbc.push(-1i32)
+          vm.objActBody.push(-1i32)
+        }
+        filledMeta = filledMeta + run
+      } else {
+        vm.objClassIdx.push(tag.toI32() - 1i32)
+        vm.objDisplayIdx.push(-1i32)
+        vm.objActAbc.push(-1i32)
+        vm.objActBody.push(-1i32)
+        filledMeta = filledMeta + 1u64
+      }
+    }
+    cur = BinCursor(mp)
+  }
+
+  val dispCnt = curReadCntU32(src, cur, 1u64, 65536u64)
+  var displays = Buf<Avm2DisplayMirror>.withCapacity(dispCnt)
+  for (i in 0u64 until dispCnt) {
+    if (cur.pos >= src.len) { break }
+    val dfl = curReadU8(src, cur)
+    if ((dfl & 0x01u8) == 0u8) {
+      displays.push(Avm2DisplayMirror(
+        false, NO_OBJ, NO_OBJ, Buf<U32>(), "",
+        0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, false,
+        0.0f32, 0.0f32, 1u32, 1u32, false, NO_HANDLE, NO_HANDLE,
+        "", 0u32, Buf<Avm2FrameScript>(), NO_SPRITE, NO_OBJ, "normal",
+        false, false, false, false, false, false, false,
+        -1i32, 0u16, NO_HANDLE, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u8, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0u16, false
+      ))
+    } else {
+      val dfl2 = curReadU8(src, cur)
+      val oid = curReadU32(src, cur)
+      val par = curReadU32(src, cur)
+      val chCnt = curReadCntU32(src, cur, 4u64, 65536u64)
+      var children = Buf<U32>.withCapacity(chCnt)
+      for (ci in 0u64 until chCnt) { children.push(curReadU32(src, cur)) }
+      val nm = curReadStr(src, cur)
+      val x = curReadF32(src, cur); val y = curReadF32(src, cur)
+      val sx = curReadF32(src, cur); val sy = curReadF32(src, cur)
+      val rot = curReadF32(src, cur); val al = curReadF32(src, cur)
+      val w = curReadF32(src, cur); val h = curReadF32(src, cur)
+      val cf = curReadU32(src, cur); val tf = curReadU32(src, cur)
+      val gid = curReadU32(src, cur)
+      val bmd = curReadU32(src, cur)
+      val txt = curReadStr(src, cur)
+      val tCol = curReadU32(src, cur)
+      val fsCnt = curReadCntU16(src, cur, 12u64, 4096u64)
+      var fScripts = Buf<Avm2FrameScript>.withCapacity(fsCnt)
+      for (fi in 0u64 until fsCnt) {
+        val fr = curReadU32(src, cur); val cb = curReadU64(src, cur)
+        fScripts.push(Avm2FrameScript(fr, cb))
+      }
+      val spIdx = curReadU32(src, cur)
+      val maskObj = curReadU32(src, cur)
+      val blend = curReadStr(src, cur)
+      val cSlotIdx = curReadI32(src, cur)
+      val symCid = curReadU16(src, cur)
+      val tfId = curReadU32(src, cur)
+      val hasS9 = (dfl2 & 0x08u8) != 0u8
+      var s9x0 = 0.0f32; var s9y0 = 0.0f32; var s9x1 = 0.0f32; var s9y1 = 0.0f32
+      if (hasS9) {
+        s9x0 = curReadF32(src, cur); s9y0 = curReadF32(src, cur)
+        s9x1 = curReadF32(src, cur); s9y1 = curReadF32(src, cur)
+      }
+      val sFlags = if ((dfl2 & 0x80u8) != 0u8) { curReadU8(src, cur) } else { 0u8 }
+      val hasTlM = (dfl2 & 0x10u8) != 0u8
+      var tlA = 1.0f32; var tlB = 0.0f32; var tlC = 0.0f32; var tlD = 1.0f32
+      if (hasTlM) {
+        tlA = curReadF32(src, cur); tlB = curReadF32(src, cur)
+        tlC = curReadF32(src, cur); tlD = curReadF32(src, cur)
+      }
+      val tlClip = if ((dfl2 & 0x40u8) != 0u8) { curReadU16(src, cur) } else { 0u16 }
+      val isRootC = (dfl2 & 0x20u8) != 0u8
+      displays.push(Avm2DisplayMirror(
+        true, oid, par, children, nm, x, y, sx, sy, rot, al,
+        (dfl & 0x02u8) != 0u8, w, h, cf, tf, (dfl & 0x04u8) != 0u8,
+        gid, bmd, txt, tCol, fScripts, spIdx, maskObj, blend,
+        (dfl & 0x08u8) != 0u8, (dfl & 0x10u8) != 0u8,
+        (dfl & 0x20u8) != 0u8, (dfl & 0x40u8) != 0u8,
+        (dfl2 & 1u8) != 0u8, (dfl2 & 2u8) != 0u8, (dfl & 0x80u8) != 0u8,
+        cSlotIdx, symCid, tfId, (dfl2 & 4u8) != 0u8, hasS9, s9x0, s9y0, s9x1, s9y1,
+        sFlags, hasTlM, tlA, tlB, tlC, tlD, tlClip, isRootC
+      ))
+    }
+  }
+
+  val tmCnt = curReadCntU32(src, cur, 1u64, 4096u64)
+  var timers = Buf<Avm2Timer>.withCapacity(tmCnt)
+  for (i in 0u64 until tmCnt) {
+    if (cur.pos >= src.len) { break }
+    val tfl = curReadU8(src, cur)
+    if ((tfl & 1u8) == 0u8) {
+      timers.push(Avm2Timer(false, NO_OBJ, 0.0f64, 0u32, 0u32, false, 0.0f64, false, false, valUndefined(), Buf<U64>()))
+    } else {
+      val oid = curReadU32(src, cur)
+      val dMs = readF64(src, cur)
+      val rep = curReadU32(src, cur)
+      val cnt = curReadU32(src, cur)
+      val acc = readF64(src, cur)
+      val cb = curReadU64(src, cur)
+      val aCnt = curReadCntU16(src, cur, 8u64, 1024u64)
+      var args = Buf<U64>.withCapacity(aCnt)
+      for (ai in 0u64 until aCnt) { args.push(curReadU64(src, cur)) }
+      timers.push(Avm2Timer(
+        true, oid, dMs, rep, cnt, (tfl & 2u8) != 0u8, acc,
+        (tfl & 4u8) != 0u8, (tfl & 8u8) != 0u8, cb, args
+      ))
+    }
+  }
+
+  val alCnt = curReadCntU16(src, cur, 6u64, 4096u64)
+  var aliases = Buf<Avm2AliasEntry>.withCapacity(alCnt)
+  for (i in 0u64 until alCnt) {
+    val nm = curReadStr(src, cur); val cid = curReadU32(src, cur)
+    aliases.push(Avm2AliasEntry(nm, cid))
+  }
+  val shCnt = curReadCntU16(src, cur, 4u64, 4096u64)
+  var sharedObjs = Buf<U32>.withCapacity(shCnt)
+  for (i in 0u64 until shCnt) { sharedObjs.push(curReadU32(src, cur)) }
+
+  var s3dActive = false
+  var s3dCtx = s3dContextNew()
+  if (cur.pos < src.len) {
+    s3dActive = readBool(src, cur)
+    if (s3dActive) {
+      val bw = curReadU32(src, cur); val bh = curReadU32(src, cur)
+      val aa = curReadU32(src, cur); val enD = readBool(src, cur)
+      val dCmp = curReadU8(src, cur); val dMask = readBool(src, cur)
+      val cull = curReadU8(src, cur); val sBl = curReadU8(src, cur); val dBl = curReadU8(src, cur)
+      val scEn = readBool(src, cur)
+      val scX = curReadI32(src, cur); val scY = curReadI32(src, cur)
+      val scW = curReadI32(src, cur); val scH = curReadI32(src, cur)
+      val actProg = curReadU32(src, cur); val presCnt = curReadU32(src, cur)
+      val aCnt = curReadU8(src, cur).toU64()
+      for (ai in 0u64 until aCnt) {
+        val act = readBool(src, cur); val vbh = curReadU32(src, cur)
+        val boff = curReadU32(src, cur); val fmt = curReadU8(src, cur)
+        if (ai < s3dCtx.activeAttrs.len) { s3dCtx.activeAttrs[ai] = S3dAttrBinding(act, vbh, boff, fmt) }
+      }
+      val tSlotCnt = curReadU8(src, cur).toU64()
+      for (ti in 0u64 until tSlotCnt) {
+        val th = curReadU32(src, cur)
+        if (ti < s3dCtx.activeTextures.len) { s3dCtx.activeTextures[ti] = th }
+      }
+      val vbCnt = curReadU16(src, cur).toU64()
+      var vbs = Buf<S3dVertexBuffer>.withCapacity(vbCnt)
+      for (vi in 0u64 until vbCnt) {
+        val vfl = curReadU8(src, cur)
+        if ((vfl & 1u8) == 0u8) {
+          vbs.push(S3dVertexBuffer(false, 0u32, 0u32, Buf<F32>(), false))
+        } else {
+          val nv = curReadU32(src, cur); val d32 = curReadU32(src, cur)
+          val dirty = (vfl & 2u8) != 0u8
+          var fls = Buf<F32>()
+          if (dirty) {
+            val flCnt = curReadU32(src, cur).toU64()
+            fls = Buf<F32>.withCapacity(flCnt)
+            for (fi in 0u64 until flCnt) { fls.push(curReadF32(src, cur)) }
+          }
+          vbs.push(S3dVertexBuffer(true, nv, d32, fls, dirty))
+        }
+      }
+      val ibCnt = curReadU16(src, cur).toU64()
+      var ibs = Buf<S3dIndexBuffer>.withCapacity(ibCnt)
+      for (ii in 0u64 until ibCnt) {
+        val ifl = curReadU8(src, cur)
+        if ((ifl & 1u8) == 0u8) {
+          ibs.push(S3dIndexBuffer(false, 0u32, Buf<U16>(), false))
+        } else {
+          val ni = curReadU32(src, cur)
+          val dirty = (ifl & 2u8) != 0u8
+          var inds = Buf<U16>()
+          if (dirty) {
+            val iCnt = curReadU32(src, cur).toU64()
+            inds = Buf<U16>.withCapacity(iCnt)
+            for (ki in 0u64 until iCnt) { inds.push(curReadU16(src, cur)) }
+          }
+          ibs.push(S3dIndexBuffer(true, ni, inds, dirty))
+        }
+      }
+      val txCnt = curReadU16(src, cur).toU64()
+      var txs = Buf<S3dTexture>.withCapacity(txCnt)
+      for (ti in 0u64 until txCnt) {
+        val tfl = curReadU8(src, cur)
+        if ((tfl & 1u8) == 0u8) {
+          txs.push(S3dTexture(false, 0u32, 0u32, 0u8, Bytes(), false))
+        } else {
+          val tw = curReadU32(src, cur); val th = curReadU32(src, cur); val tfmt = curReadU8(src, cur)
+          val dirty = (tfl & 2u8) != 0u8
+          val px = if (dirty) { curReadBytes(src, cur) } else { Bytes() }
+          txs.push(S3dTexture(true, tw, th, tfmt, px, dirty))
+        }
+      }
+      val prCnt = curReadU16(src, cur).toU64()
+      var prs = Buf<S3dProgram>.withCapacity(prCnt)
+      for (pi in 0u64 until prCnt) {
+        val pfl = curReadU8(src, cur)
+        val alive = (pfl & 1u8) != 0u8
+        val upl = (pfl & 2u8) != 0u8
+        val dirty = (pfl & 4u8) != 0u8
+        if (alive && upl && dirty) {
+          val vv = curReadU32(src, cur); val fv = curReadU32(src, cur)
+          val vsA = curReadBytes(src, cur); val fsA = curReadBytes(src, cur)
+          prs.push(S3dProgram(true, false, Bytes(), Bytes(), "", "", "", "", vv, fv, false))
+          // Re-transpile dirty shader cleanly into slot
+          s3dCtx = s3dCtx.copy(programs = prs)
+          val _up = s3dUploadProgram(s3dCtx, pi.truncU32(), vsA, fsA)
+          prs = s3dCtx.programs.share()
+        } else {
+          prs.push(S3dProgram(alive, upl, Bytes(), Bytes(), "", "", "", "", 1u32, 1u32, false))
+        }
+      }
+      s3dCtx = s3dCtx.copy(
+        backBufW = bw, backBufH = bh, antiAlias = aa, enableDepth = enD,
+        depthCompare = dCmp, depthMask = dMask, cullMode = cull,
+        srcBlend = sBl, dstBlend = dBl, scissorEnabled = scEn,
+        scissorRect = S3dScissorRect(scX, scY, scW, scH),
+        activeProgram = actProg, presentCount = presCnt,
+        vertexBuffers = vbs, indexBuffers = ibs, textures = txs, programs = prs
+      )
+    }
+  }
+
+  var s3dBufOut = Buf<S3dContext>()
+  if (s3dActive) { s3dBufOut.push(s3dCtx) }
+
+  var nextIoReqId = 1u32
+  var nextChildSlot = 0u8
+  var focusObj = NO_OBJ
+  var scenes = Buf<SwfSceneDef>()
+  var rootLabels = Buf<SwfFrameLabel>()
+  if (cur.pos + 9u64 <= src.len) {
+    nextIoReqId = curReadU32(src, cur)
+    nextChildSlot = curReadU8(src, cur)
+    focusObj = curReadU32(src, cur)
+    if (cur.pos + 2u64 <= src.len) {
+      val scCnt = curReadU16(src, cur).toU64()
+      for (si in 0u64 until scCnt) {
+        if (cur.pos >= src.len) { break }
+        val fo = curReadU32(src, cur)
+        val nm = curReadStr(src, cur)
+        scenes.push(SwfSceneDef(fo, nm))
+      }
+    }
+    if (cur.pos + 2u64 <= src.len) {
+      val rlCnt = curReadU16(src, cur).toU64()
+      for (li in 0u64 until rlCnt) {
+        if (cur.pos >= src.len) { break }
+        val fi = curReadU32(src, cur)
+        val nm = curReadStr(src, cur)
+        rootLabels.push(SwfFrameLabel(fi, nm))
+      }
+    }
+  }
+  var persistedSwfUrl = vm.swfUrl.share()
+  if (cur.pos + 4u64 <= src.len) {
+    val u = curReadStr(src, cur)
+    if (u.utf8.len > 0u64) { persistedSwfUrl = u }
+  }
+
+  vm = vm.copy(
+    heap = hp,
+    scriptsRun = scriptsRun,
+    abcScriptOffset = abcScriptOff,
+    rootObj = rootObj,
+    displays = displays,
+    timers = timers,
+    classAliases = aliases,
+    sharedObjs = sharedObjs,
+    elapsedMs = elapsedMs,
+    scriptsInited = scriptsInited,
+    defaultXmlNs = defXmlNs,
+    s3dBuf = s3dBufOut,
+    s3dFrameStream = Bytes(),
+    s3dFrameDraws = 0u32,
+    nextIoReqId = nextIoReqId,
+    nextChildSlotIdx = nextChildSlot,
+    focusObj = focusObj,
+    scenes = scenes,
+    rootLabels = rootLabels,
+    swfUrl = persistedSwfUrl
+  )
+}
+
+fun decodeAvm2VmDelta(
+  rawSrc: &Bytes,
+  skipFrozenFps: Bool,
+  skipLazyBlobs: Bool,
+  vm: &mut Avm2Vm,
+  baCarryOut: &mut Buf<VmBaCarryEntry>,
+  bmpCarryOut: &mut Buf<VmBmpCarryEntry>,
+  frozenCarryOut: &mut VmFrozenCarry
+) {
+  baCarryOut.clear()
+  frozenCarryOut = vmEmptyFrozenCarry()
+  val elapsedMs = u32LeAt(rawSrc, 16u64)
+  val compKind = if (rawSrc.len >= 8u64) { rawSrc[7u64] } else { 0u8 }
+  var scratch = Bytes.withCapacity(65536u64)
+  val z4096 = vmMakeZero4096(scratch)
+  var hs = vmNewHuffScratch()
+  if (compKind == CFVM_COMP_FROZEN_SPLIT_BA && rawSrc.len >= 52u64) {
+    val fUncomp = u32LeAt(rawSrc, 32u64)
+    val fComp = u32LeAt(rawSrc, 36u64).toU64()
+    val lUncomp = u32LeAt(rawSrc, 40u64).toU64()
+    val lComp = u32LeAt(rawSrc, 44u64).toU64()
+    val baLen = u32LeAt(rawSrc, 48u64).toU64()
+    val hasFrz = fComp > 0u64
+    var frozenRaw = Bytes()
+    if (hasFrz) {
+      val fCap = if (fUncomp.toU64() > 134217728u64) { 134217728u64 } else { fUncomp.toU64() }
+      var fCur = binCurNew(52u64)
+      frozenRaw = vmZstdLiteDecompress(rawSrc, fCur, fCap, z4096, scratch, hs)
+    }
+    val liveOff = if (52u64 + fComp <= rawSrc.len) { 52u64 + fComp } else { rawSrc.len }
+    val lCap = if (lUncomp > 134217728u64) { 134217728u64 } else { lUncomp }
+    var lCur = binCurNew(liveOff)
+    val decodedBody = vmZstdLiteDecompress(rawSrc, lCur, lCap, z4096, scratch, hs)
+    var cur = binCurNew(0u64)
+    val baOff = if (liveOff + lComp <= rawSrc.len) { liveOff + lComp } else { rawSrc.len }
+    var baCur = binCurNew(baOff)
+    val bmpOff = if (baOff + baLen <= rawSrc.len) { baOff + baLen } else { rawSrc.len }
+    var bmpCur = binCurNew(bmpOff)
+    decodeAvm2VmDeltaFromBody(
+      decodedBody, cur, frozenRaw, hasFrz, fUncomp, 52u64, fComp,
+      rawSrc, baCur, true, bmpCur, true, skipFrozenFps, skipLazyBlobs,
+      z4096, scratch, hs, elapsedMs, vm, baCarryOut, bmpCarryOut, frozenCarryOut
+    )
+    return
+  }
+  var noBaCur = binCurNew(0u64)
+  if (compKind == CFVM_COMP_FROZEN_SPLIT && rawSrc.len >= 48u64) {
+    val fUncomp = u32LeAt(rawSrc, 32u64)
+    val fComp = u32LeAt(rawSrc, 36u64).toU64()
+    val lUncomp = u32LeAt(rawSrc, 40u64).toU64()
+    val lComp = u32LeAt(rawSrc, 44u64).toU64()
+    val fCap = if (fUncomp.toU64() > 134217728u64) { 134217728u64 } else { fUncomp.toU64() }
+    val lCap = if (lUncomp > 134217728u64) { 134217728u64 } else { lUncomp }
+    var fCur = binCurNew(48u64)
+    val frozenRaw = vmZstdLiteDecompress(rawSrc, fCur, fCap, z4096, scratch, hs)
+    val liveOff = if (48u64 + fComp <= rawSrc.len) { 48u64 + fComp } else { rawSrc.len }
+    var lCur = binCurNew(liveOff)
+    val decodedBody = vmZstdLiteDecompress(rawSrc, lCur, lCap, z4096, scratch, hs)
+    var cur = binCurNew(0u64)
+    val bmpOff = if (liveOff + lComp <= rawSrc.len) { liveOff + lComp } else { rawSrc.len }
+    var bmpCur = binCurNew(bmpOff)
+    decodeAvm2VmDeltaFromBody(
+      decodedBody, cur, frozenRaw, true, fUncomp, 48u64, fComp,
+      rawSrc, noBaCur, false, bmpCur, true, skipFrozenFps, skipLazyBlobs,
+      z4096, scratch, hs, elapsedMs, vm, baCarryOut, bmpCarryOut, frozenCarryOut
+    )
+    return
+  }
+  val emptyFrozen = Bytes()
+  if (compKind == CFVM_COMP_ZSTD_LITE && rawSrc.len >= 32u64) {
+    val uncompLen = u32LeAt(rawSrc, 24u64).toU64()
+    val cap = if (uncompLen > 134217728u64) { 134217728u64 } else { uncompLen }
+    var zCur = binCurNew(32u64)
+    val decodedBody = vmZstdLiteDecompress(rawSrc, zCur, cap, z4096, scratch, hs)
+    var cur = binCurNew(0u64)
+    val bmpOff = 32u64 + u32LeAt(rawSrc, 28u64).toU64()
+    var bmpCur = binCurNew(if (bmpOff <= rawSrc.len) { bmpOff } else { rawSrc.len })
+    decodeAvm2VmDeltaFromBody(
+      decodedBody, cur, emptyFrozen, false, 0u32, 0u64, 0u64,
+      rawSrc, noBaCur, false, bmpCur, true, skipFrozenFps, skipLazyBlobs,
+      z4096, scratch, hs, elapsedMs, vm, baCarryOut, bmpCarryOut, frozenCarryOut
+    )
+  } else {
+    var cur = binCurNew(CFVM_HDR_SIZE)
+    var bmpCur = binCurNew(CFVM_HDR_SIZE)
+    decodeAvm2VmDeltaFromBody(
+      rawSrc, cur, emptyFrozen, false, 0u32, 0u64, 0u64,
+      rawSrc, noBaCur, false, bmpCur, false, false, false,
+      z4096, scratch, hs, elapsedMs, vm, baCarryOut, bmpCarryOut, frozenCarryOut
+    )
+  }
+}
+
+

@@ -1,0 +1,516 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.stage3d.*
+import self.avm1.*
+import self.avm2.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+fun avm1SyncDirtyTransformsToDisplayList(vm: &mut Avm1Vm, sprites: &mut Buf<SpriteInstance>) {
+  if (sprites.len == 0u64 || !sprites[0u64].alive) { return }
+  for (ci in 0u64 until vm.clips.len) {
+    val cl = vm.clips[ci].share()
+    if (cl.objId != NO_OBJ && cl.dirtyTransform && cl.objId != vm.rootObj) {
+      val pCi = avm1FindClipIdxByObj(vm, cl.parentObj)
+      val parentSp = if (pCi < vm.clips.len && vm.clips[pCi].spriteIdx != NO_SPRITE) { vm.clips[pCi].spriteIdx } else { 0u32 }
+      val pu = parentSp.toU64()
+      if (pu < sprites.len && sprites[pu].alive) {
+        val pNodes = sprites[pu].nodes.share()
+        var matchNi = pNodes.len
+        if (cl.spriteIdx != NO_SPRITE) {
+          val csIdx = cl.spriteIdx.toU64()
+          if (csIdx < sprites.len && sprites[csIdx].alive &&
+              (cl.spriteUid == 0u32 || sprites[csIdx].uid == cl.spriteUid)) {
+            for (ni in 0u64 until pNodes.len) {
+              if (pNodes[ni].childSpriteIdx == cl.spriteIdx) { matchNi = ni; break }
+            }
+          }
+        } else {
+          val dispD = avm1ScriptDepthToDisplay(cl.depth)
+          for (ni in 0u64 until pNodes.len) {
+            if (pNodes[ni].depth == dispD && (cl.charId == 0u16 || pNodes[ni].charId == cl.charId)) {
+              matchNi = ni; break
+            }
+          }
+        }
+        if (matchNi < pNodes.len) {
+          val oldNd = sprites[pu].nodes[matchNi].share()
+          val mat = avm1ClipToAffine2D(cl)
+          val clCx = avm1ClipToCxform(cl)
+          val newAlphaMul = if (cl.visible) { clCx.aMul } else { 0i16 }
+          val rgbVal = vmGetPropByName(vm.heap, cl.objId, "__colorRgb", false)
+          val cx = if (valTag(rgbVal) != VAL_TAG_UNDEF) {
+            val rgbU = vmF64ToInt32(vmToF64(vm.heap, rgbVal, 8u8)).truncU32()
+            val rr = ((rgbU >> 16u32) & 0xFFu32).truncI16()
+            val gg = ((rgbU >> 8u32) & 0xFFu32).truncI16()
+            val bb = (rgbU & 0xFFu32).truncI16()
+            SwfCxform(0i16, 0i16, 0i16, newAlphaMul, rr, gg, bb, clCx.aAdd)
+          } else {
+            SwfCxform(
+              oldNd.cxform.rMul, oldNd.cxform.gMul, oldNd.cxform.bMul, newAlphaMul,
+              oldNd.cxform.rAdd, oldNd.cxform.gAdd, oldNd.cxform.bAdd, clCx.aAdd
+            )
+          }
+          sprites[pu].nodes[matchNi] = oldNd.copy(matrix = mat, cxform = cx, visible = cl.visible, scriptLocked = true)
+        }
+      }
+      // Clear ONLY `dirtyTransform` — NEVER wipe `dirtyText` or `dirtyGfx` before EditText/Graphics sync!
+      { val _u = vm.clips[ci].share().copy(dirtyTransform = false); vm.clips[ci] = _u }
+    }
+  }
+}
+
+fun avm1UpsertEditOverride(
+  overrides: &mut Buf<SwfEditTextOverride>,
+  parentSpriteUid: U32,
+  depth: U16,
+  charId: U16,
+  text: &String
+) {
+  for (i in 0u64 until overrides.len) {
+    if (overrides[i].parentSpriteUid == parentSpriteUid && overrides[i].depth == depth && overrides[i].charId == charId) {
+      if (!avm2StrEq(overrides[i].text, text)) {
+        overrides[i] = SwfEditTextOverride(charId, text.share(), 0u32, parentSpriteUid, depth)
+      }
+      return
+    }
+  }
+  overrides.push(SwfEditTextOverride(charId, text.share(), 0u32, parentSpriteUid, depth))
+}
+
+fun avm1ResolveEditVar(vm: &mut Avm1Vm, parentObj: U32, varName: &String): U64 {
+  val b = varName.utf8
+  if (b.len == 0u64) { return valUndefined() }
+  var sepPos = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == 46u8 || b[i] == 58u8) { sepPos = i }
+  }
+  if (sepPos < b.len) {
+    val pathPart = if (sepPos == 0u64) { "" } else { fromUtf8Lossy(b.sub(0u64, sepPos)) }
+    val propPart = fromUtf8Lossy(b.sub(sepPos + 1u64, b.len - sepPos - 1u64))
+    val tgt = if (pathPart.utf8.len == 0u64) { vm.rootObj } else { avm1ResolveTarget(vm, parentObj, pathPart) }
+    if (tgt != NO_OBJ) {
+      return avm1GetMember(vm, valObj(tgt), propPart)
+    }
+    return valUndefined()
+  }
+  val localV = avm1GetMember(vm, valObj(parentObj), varName)
+  if (valTag(localV) != VAL_TAG_UNDEF) { return localV }
+  if (parentObj != vm.rootObj) {
+    return avm1GetMember(vm, valObj(vm.rootObj), varName)
+  }
+  valUndefined()
+}
+
+fun avm1SyncEditTextOverridesRec(
+  vm: &mut Avm1Vm,
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  sprites: &Buf<SpriteInstance>,
+  spIdx: U32,
+  parentObj: U32,
+  editOverrides: &mut Buf<SwfEditTextOverride>,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || spIdx.toU64() >= sprites.len || !sprites[spIdx.toU64()].alive) { return }
+  val ver = avm1EffVer(vm)
+  val spUid = sprites[spIdx.toU64()].uid
+  val nodes = sprites[spIdx.toU64()].nodes.share()
+  for (ni in 0u64 until nodes.len) {
+    val nd = nodes[ni].share()
+    if (nd.childSpriteIdx != NO_SPRITE && nd.childSpriteIdx.toU64() < sprites.len && sprites[nd.childSpriteIdx.toU64()].alive) {
+      val cObj = avm1FindClipBySpriteUid(vm, nd.childSpriteIdx, sprites[nd.childSpriteIdx.toU64()].uid)
+      avm1SyncEditTextOverridesRec(
+        vm, movie, swfBody, sprites, nd.childSpriteIdx,
+        if (cObj != NO_OBJ) { cObj } else { parentObj },
+        editOverrides, depthLimit - 1u32
+      )
+    } else if (nd.charId > 0u16) {
+      val eIdx = findEditTextTagIdx(movie, nd.charId)
+      if (eIdx < movie.editTexts.len) {
+        var appliedClipText = false
+        val cObj = avm1FindNonSpriteClip(vm, parentObj, nd.depth, nd.charId)
+        if (cObj != NO_OBJ) {
+          val ci = avm1FindClipIdxByObj(vm, cObj)
+          if (ci < vm.clips.len && vm.clips[ci].dirtyText) {
+            val newTxt = vm.clips[ci].text.share()
+            avm1UpsertEditOverride(editOverrides, spUid, nd.depth, nd.charId, newTxt)
+            val meta = parseEditTextMeta(swfBody, movie.editTexts[eIdx])
+            val fh = if (meta.fontHeightPx >= 4.0f32) { meta.fontHeightPx } else { 12.0f32 }
+            val ciProp = avm1CaseInsensitive(vm)
+            vmSetPropStr(vm.heap, cObj, "textHeight", valFromF64((fh + 2.0f32).toF64()), ciProp)
+            vmSetPropStr(vm.heap, cObj, "textWidth", valFromF64((newTxt.utf8.len.toF32() * fh * 0.54f32).toF64()), ciProp)
+            { val _u = vm.clips[ci].share().copy(dirtyText = false); vm.clips[ci] = _u }
+            appliedClipText = true
+          }
+        }
+        if (!appliedClipText) {
+          val meta = parseEditTextMeta(swfBody, movie.editTexts[eIdx])
+          if (meta.variableName.utf8.len > 0u64) {
+            val v = avm1ResolveEditVar(vm, parentObj, meta.variableName)
+            val vt = valTag(v)
+            val isSelfTfObj = vt == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(v)) &&
+              (vmObjKind(vm.heap, valPayloadU32(v)) == OBJ_TEXTFIELD || vmObjKind(vm.heap, valPayloadU32(v)) == OBJ_DISPLAY)
+            if (vt != VAL_TAG_UNDEF && !isSelfTfObj) {
+              val s = vmValToStrEx(vm.heap, v, ver)
+              avm1UpsertEditOverride(editOverrides, spUid, nd.depth, nd.charId, s)
+              if (cObj != NO_OBJ) {
+                val ci2 = avm1FindClipIdxByObj(vm, cObj)
+                if (ci2 < vm.clips.len && !avm2StrEq(vm.clips[ci2].text, s)) {
+                  { val _u = vm.clips[ci2].share().copy(text = s.share()); vm.clips[ci2] = _u }
+                }
+                val tfId = vmObjNativeHandle(vm.heap, cObj)
+                if (vmTextFieldValid(vm.heap, tfId)) {
+                  val tfu = tfId.toU64()
+                  if (!avm2StrEq(vm.heap.textFields[tfu].text, s)) {
+                    var tfSt = vm.heap.textFields[tfu].share()
+                    tfSetText(tfSt, s)
+                    vm.heap.textFields[tfu] = tfSt
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fun avm1SyncEditTextOverrides(
+  vm: &mut Avm1Vm,
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  sprites: &Buf<SpriteInstance>,
+  editOverrides: &mut Buf<SwfEditTextOverride>
+) {
+  if (movie.editTexts.len == 0u64 || sprites.len == 0u64 || !sprites[0u64].alive) { return }
+  // Prune per-instance overrides whose parent sprite was destroyed so dynamic slots stay compact
+  if (editOverrides.len > 0u64) {
+    var kept = Buf<SwfEditTextOverride>.withCapacity(editOverrides.len)
+    for (ei in 0u64 until editOverrides.len) {
+      val eo = editOverrides[ei].share()
+      if (eo.parentSpriteUid == 0u32) {
+        kept.push(eo)
+      } else {
+        var aliveSp = false
+        for (si in 0u64 until sprites.len) {
+          if (sprites[si].alive && sprites[si].uid == eo.parentSpriteUid) {
+            aliveSp = true
+            break
+          }
+        }
+        if (aliveSp) { kept.push(eo) }
+      }
+    }
+    if (kept.len != editOverrides.len) { editOverrides = kept }
+  }
+  avm1SyncEditTextOverridesRec(vm, movie, swfBody, sprites, 0u32, vm.rootObj, editOverrides, 16u32)
+}
+
+fun avm1InvokeCallbackProp(vm: &mut Avm1Vm, objId: U32, propName: &String, args: &Buf<U64>) {
+  if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return }
+  val ci = avm1CaseInsensitive(vm)
+  val cb = vmGetPropByName(vm.heap, objId, propName, ci)
+  if (valTag(cb) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(cb)) == OBJ_FUNCTION) {
+    val _r = avm1CallValue(vm, cb, valObj(objId), args, AVM1_DEFAULT_DEPTH)
+  }
+}
+
+fun avm1DeliverIoResps(
+  vm: &mut Avm1Vm,
+  ioResps: &Buf<HostIoResp>,
+  childSwfs: &mut Buf<ChildSwfSlot>,
+  existingBankCount: U64,
+  existingBankBytes: U64
+) {
+  val ci = avm1CaseInsensitive(vm)
+  for (i in 0u64 until ioResps.len) {
+    val resp = ioResps[i].share()
+    if (resp.kind == IO_RESP_HTTP) {
+      val ok = resp.flag != 0u8
+      if (resp.ownerKind == IO_OWNER_AVM1_LOADVARS && vmObjValid(vm.heap, resp.ownerObjId)) {
+        val isXmlTarget = vmObjKind(vm.heap, resp.ownerObjId) == OBJ_XML
+        var lvOk = ok
+        if (isXmlTarget) {
+          if (lvOk) {
+            val rawTxt = fromUtf8Lossy(resp.payload)
+            val ignWs = vmToBool(vm.heap, vmGetPropByName(vm.heap, resp.ownerObjId, "ignoreWhite", false))
+            val stCode = avm1XmlDocParseInto(vm, resp.ownerObjId, rawTxt, ignWs)
+            vmSetPropStr(vm.heap, resp.ownerObjId, "status", valFromF64(stCode.toF64()), false)
+          }
+        } else {
+          if (lvOk) {
+            if (urlVarsLooksLikeHtml(resp.payload)) {
+              lvOk = false
+            } else {
+              val nVars = populateUrlVarsOntoObj(vm.heap, resp.ownerObjId, resp.payload, ci)
+              if (nVars == 0u32 && resp.payload.len > 0u64) {
+                lvOk = false
+              }
+            }
+          }
+        }
+        vmSetPropStr(vm.heap, resp.ownerObjId, "loaded", valBool(lvOk), ci)
+        vmSetPropStr(vm.heap, resp.ownerObjId, "_bytesLoaded", valFromF64(resp.payload.len.toF64()), ci)
+        vmSetPropStr(vm.heap, resp.ownerObjId, "_bytesTotal", valFromF64(resp.payload.len.toF64()), ci)
+        var args = Buf<U64>()
+        args.push(valBool(lvOk))
+        avm1InvokeCallbackProp(vm, resp.ownerObjId, "onLoad", args)
+      } else if (resp.ownerKind == IO_OWNER_AVM1_LOADMOVIE) {
+        if (ok && resp.payload.len >= 8u64) {
+          val parsed = parseSwfMovie(resp.payload)
+          when (parsed) {
+            is Ok -> {
+              val b = parsed.value.share()
+              val slotIdx = (existingBankCount + childSwfs.len).truncU8()
+              if (slotIdx.toU64() < MAX_CHILD_SWFS) {
+                val meta = encodeSwfMovieMeta(b.movie)
+                pushChildSwfSlotCapped(vm.heap, childSwfs, existingBankBytes, ChildSwfSlot(slotIdx, resp.text.share(), Bytes(), meta, b.body.share()))
+                if (vmObjValid(vm.heap, resp.ownerObjId)) {
+                  vmSetPropStr(vm.heap, resp.ownerObjId, "__childSlotIdx", valInt32(slotIdx.toI32()), ci)
+                }
+              }
+            }
+            is Err -> {}
+          }
+        }
+        if (vmObjValid(vm.heap, resp.ownerObjId)) {
+          val tgtV = vmGetPropByName(vm.heap, resp.ownerObjId, "__mclTarget", ci)
+          val tgt = if (valTag(tgtV) == VAL_TAG_OBJ) { tgtV } else { valObj(resp.ownerObjId) }
+          var args = Buf<U64>()
+          args.push(tgt)
+          var errArgs = Buf<U64>()
+          errArgs.push(tgt)
+          errArgs.push(valStr(vmIntern(vm.heap, "URLNotFound")))
+          errArgs.push(valInt32(0i32))
+          if (ok) {
+            avm1InvokeCallbackProp(vm, resp.ownerObjId, "onLoadComplete", args)
+            avm1InvokeCallbackProp(vm, resp.ownerObjId, "onLoadInit", args)
+          } else {
+            avm1InvokeCallbackProp(vm, resp.ownerObjId, "onLoadError", errArgs)
+          }
+          val lsV = vmGetPropByName(vm.heap, resp.ownerObjId, "_listeners", ci)
+          if (valTag(lsV) == VAL_TAG_OBJ) {
+            val lArr = valPayloadU32(lsV)
+            val ln = vmArrayLen(vm.heap, lArr)
+            for (li in 0u32 until ln) {
+              val lo = vmGetElem(vm.heap, lArr, li)
+              if (valTag(lo) == VAL_TAG_OBJ) {
+                val loid = valPayloadU32(lo)
+                if (ok) {
+                  avm1InvokeCallbackProp(vm, loid, "onLoadComplete", args)
+                  avm1InvokeCallbackProp(vm, loid, "onLoadInit", args)
+                } else {
+                  avm1InvokeCallbackProp(vm, loid, "onLoadError", errArgs)
+                }
+              }
+            }
+          }
+          val mclV = vmGetPropByName(vm.heap, resp.ownerObjId, "__mclLoader", ci)
+          if (valTag(mclV) == VAL_TAG_OBJ) {
+            val mclObj = valPayloadU32(mclV)
+            if (mclObj != resp.ownerObjId && vmObjValid(vm.heap, mclObj)) {
+              if (ok) {
+                avm1InvokeCallbackProp(vm, mclObj, "onLoadComplete", args)
+                avm1InvokeCallbackProp(vm, mclObj, "onLoadInit", args)
+              } else {
+                avm1InvokeCallbackProp(vm, mclObj, "onLoadError", errArgs)
+              }
+              val mlsV = vmGetPropByName(vm.heap, mclObj, "_listeners", ci)
+              if (valTag(mlsV) == VAL_TAG_OBJ) {
+                val mlArr = valPayloadU32(mlsV)
+                val mln = vmArrayLen(vm.heap, mlArr)
+                for (li in 0u32 until mln) {
+                  val lo = vmGetElem(vm.heap, mlArr, li)
+                  if (valTag(lo) == VAL_TAG_OBJ) {
+                    val loid = valPayloadU32(lo)
+                    if (ok) {
+                      avm1InvokeCallbackProp(vm, loid, "onLoadComplete", args)
+                      avm1InvokeCallbackProp(vm, loid, "onLoadInit", args)
+                    } else {
+                      avm1InvokeCallbackProp(vm, loid, "onLoadError", errArgs)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (resp.kind == IO_RESP_SOCK_EVENT && vmObjValid(vm.heap, resp.ownerObjId)) {
+      if (resp.flag == IO_SOCK_EV_CONNECT) {
+        var args = Buf<U64>()
+        args.push(valBool(true))
+        avm1InvokeCallbackProp(vm, resp.ownerObjId, "onConnect", args)
+      } else if (resp.flag == IO_SOCK_EV_DATA) {
+        var dLen = resp.payload.len
+        if (dLen > 0u64 && resp.payload[dLen - 1u64] == 0u8) { dLen = dLen - 1u64 }
+        val txt = fromUtf8Lossy(resp.payload.sub(0u64, dLen))
+        val sid = vmIntern(vm.heap, txt)
+        var args = Buf<U64>()
+        args.push(valStr(sid))
+        avm1InvokeCallbackProp(vm, resp.ownerObjId, "onData", args)
+      } else if (resp.flag == IO_SOCK_EV_CLOSE) {
+        avm1InvokeCallbackProp(vm, resp.ownerObjId, "onClose", Buf<U64>())
+      } else if (resp.flag == IO_SOCK_EV_ERROR) {
+        var args = Buf<U64>()
+        args.push(valBool(false))
+        avm1InvokeCallbackProp(vm, resp.ownerObjId, "onConnect", args)
+      }
+    } else if (resp.kind == IO_RESP_LSO_DATA && resp.flag != 0u8 && resp.payload.len > 0u64) {
+      if (vmObjValid(vm.heap, resp.ownerObjId)) {
+        val dv = vmGetPropByName(vm.heap, resp.ownerObjId, "data", ci)
+        if (valTag(dv) == VAL_TAG_OBJ) {
+          val _ok = lsoDecodeSol(vm.heap, resp.payload, valPayloadU32(dv))
+        }
+      }
+    }
+  }
+}
+
+fun avm1RouteTextFieldInput(
+  vm: &mut Avm1Vm,
+  mouseX: F32,
+  mouseY: F32,
+  mousePressed: Bool,
+  keysMask: U32,
+  lastKeyCode: U16,
+  lastCharCode: U16
+) {
+  if (vm.heap.textFields.len == 0u64) { return }
+  if (mousePressed) {
+    var hitObj = NO_OBJ
+    for (ti in 0u64 until vm.heap.textFields.len) {
+      if (vm.heap.textFields[ti].alive) {
+        val oid = vm.heap.textFields[ti].objId
+        val mat = avm1ClipWorldAffine(vm, oid)
+        val inv = affineInvert(mat)
+        val lx = inv.a * mouseX + inv.c * mouseY + inv.tx
+        val ly = inv.b * mouseX + inv.d * mouseY + inv.ty
+        var tf = vm.heap.textFields[ti].share()
+        if (tfHandleMouseClick(tf, lx, ly)) {
+          vm.heap.textFields[ti] = tf
+          hitObj = oid
+          break
+        }
+      }
+    }
+    if (hitObj != NO_OBJ) {
+      vm = vm.copy(heap = vm.heap.share(), focusObj = hitObj)
+      for (ti in 0u64 until vm.heap.textFields.len) {
+        if (vm.heap.textFields[ti].alive && vm.heap.textFields[ti].objId != hitObj && vm.heap.textFields[ti].focused) {
+          { val _u = vm.heap.textFields[ti].share().copy(focused = false, dirty = true); vm.heap.textFields[ti] = _u }
+        }
+      }
+    }
+  }
+  if (lastKeyCode != 0u16 || lastCharCode != 0u16) {
+    val shiftDown = (keysMask & (1u32 << 6u32)) != 0u32
+    val ctrlDown = (keysMask & (1u32 << 7u32)) != 0u32
+    var targetTi = vm.heap.textFields.len
+    for (ti in 0u64 until vm.heap.textFields.len) {
+      val tf = vm.heap.textFields[ti].share()
+      if (tf.alive && (tf.focused || (vm.focusObj != NO_OBJ && tf.objId == vm.focusObj))) {
+        targetTi = ti
+        break
+      }
+    }
+    if (targetTi < vm.heap.textFields.len) {
+      var tf = vm.heap.textFields[targetTi].share()
+      if (!tf.focused) { tf = tf.copy(focused = true) }
+      if (tfHandleKeyInput(tf, lastKeyCode, lastCharCode, shiftDown, ctrlDown)) {
+        val newTxt = tf.text.share()
+        val oid = tf.objId
+        vm.heap.textFields[targetTi] = tf
+        val ci = avm1FindClipIdxByObj(vm, oid)
+        if (ci < vm.clips.len) {
+          { val _u = vm.clips[ci].share().copy(text = newTxt.share(), dirtyText = true); vm.clips[ci] = _u }
+        }
+        var args = Buf<U64>()
+        args.push(valObj(oid))
+        avm1InvokeCallbackProp(vm, oid, "onChanged", args)
+      } else {
+        vm.heap.textFields[targetTi] = tf
+      }
+    }
+  }
+}
+
+fun avm1CollectDynamicDraws(
+  vm: &mut Avm1Vm,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>
+): Buf<VmDynDrawCmd> {
+  // Collect clip indices with visible non-empty graphics, sorted ascending by Flash `depth`
+  var order = Buf<U64>()
+  for (i in 0u64 until vm.clips.len) {
+    if (i >= DYN_CHAR_MAX_SLOTS) { break }
+    val oid = vm.clips[i].objId
+    val gid = vm.clips[i].gfxId
+    if (oid != NO_OBJ && gid != NO_HANDLE && gid.toU64() < vm.heap.graphics.len) {
+      val gu = gid.toU64()
+      if (vm.heap.graphics[gu].alive && vm.heap.graphics[gu].cmds.len > 0u64 && avm1ClipIsWorldVisible(vm, oid)) {
+        order.push(i)
+      }
+    }
+  }
+  // Insertion sort by depth (painter's order!)
+  for (i in 1u64 until order.len) {
+    val key = order[i]
+    val keyDepth = vm.clips[key].depth
+    var j = i
+    while (j > 0u64 && vm.clips[order[j - 1u64]].depth > keyDepth) decreases (j) {
+      order[j] = order[j - 1u64]
+      j = j - 1u64
+    }
+    order[j] = key
+  }
+
+  var draws = Buf<VmDynDrawCmd>()
+  for (oi in 0u64 until order.len) {
+    val ci = order[oi]
+    val c = vm.clips[ci].share()
+    val dynId = (DYN_CHAR_AVM1_BASE + ci.truncU32()).truncU16()
+    val shRes = ensureVmGfxUploaded(frameTick, lruBudget, resources, dynId, vm.heap, c.gfxId, cmd)
+    if (shRes != null && shRes.tris > 0u32) {
+      val wMat = avm1ClipWorldAffine(vm, c.objId)
+      val wCx = avm1ClipWorldCxform(vm, c.objId)
+      draws.push(VmDynDrawCmd(
+        DYN_DRAW_SHAPE, dynId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), wMat, wCx, 0u8, Buf<SwfFilter>(),
+        false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, shRes.tris, shRes.curves
+      ))
+    }
+  }
+  // Collect live AVM1 dynamic `createTextField` instances (`charId == 0u16`);
+  // authored timeline `DefineEditText` (`charId > 0u16`) renders natively via SWF DisplayList + `SwfEditTextOverride`!
+  for (ti in 0u64 until vm.heap.textFields.len) {
+    if (vm.heap.textFields[ti].alive) {
+      val oid = vm.heap.textFields[ti].objId
+      val tci = avm1FindClipIdxByObj(vm, oid)
+      val isDynamicTf = tci >= vm.clips.len || vm.clips[tci].charId == 0u16
+      if (oid != NO_OBJ && isDynamicTf && avm1ClipIsWorldVisible(vm, oid)) {
+        val tfRes = ensureVmTextFieldUploaded(vm.heap, ti.truncU32(), frameTick, lruBudget, resources, cmd)
+        if (tfRes != null && tfRes.tris > 0u32) {
+          val wMat = avm1ClipWorldAffine(vm, oid)
+          val wCx = avm1ClipWorldCxform(vm, oid)
+          draws.push(VmDynDrawCmd(
+            DYN_DRAW_SHAPE, tfRes.charId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), wMat, wCx, 0u8, Buf<SwfFilter>(),
+            false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, tfRes.tris, tfRes.curves
+          ))
+        }
+      }
+    }
+  }
+  draws
+}
+
+

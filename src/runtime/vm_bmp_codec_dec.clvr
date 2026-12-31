@@ -1,0 +1,624 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.stage3d.*
+import self.avm1.*
+import self.avm2.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+fun vmDecodeBitmapPayload(
+  src: &Bytes,
+  cur: &mut BinCursor,
+  w: U32,
+  h: U32,
+  decodedBmps: &Buf<VmBitmapData>,
+  z4096: &Bytes,
+  scratch: &mut Buf<U8>,
+  hs: &mut VmHuffScratch,
+  outRefIdx: &mut U32
+): Bytes {
+  outRefIdx = NO_HANDLE
+  val wu = w.toU64()
+  val hu = h.toU64()
+  val np = wu * hu
+  val needBytes = np << 2u64
+  if (cur.pos + 5u64 > src.len) {
+    cur = BinCursor(src.len)
+    return Bytes()
+  }
+  val mode = curReadU8(src, cur)
+  val payLen = curReadU32(src, cur).toU64()
+  val payStart = cur.pos
+  if (payLen > src.len - payStart) {
+    cur = BinCursor(src.len)
+    return Bytes()
+  }
+  cur = BinCursor(payStart + payLen)
+  if (needBytes == 0u64) { return Bytes() }
+
+  if (mode == 0u8) {
+    val take = if (payLen < needBytes) { payLen } else { needBytes }
+    var out = Bytes.withCapacity(needBytes)
+    if (take > 0u64) { out.append(src.sub(payStart, take)) }
+    return out
+  }
+  if (mode == 1u8) {
+    if (payLen < 4u64) { return Bytes() }
+    val col = u32LeAt(src, payStart)
+    if (col == 0u32) {
+      return Bytes.zeros(needBytes)
+    }
+    var out = Bytes.withCapacity(needBytes)
+    binPushU32(out, col)
+    vmAppendMatchBytesFast(out, 4u64, needBytes - 4u64, z4096, scratch)
+    return out
+  }
+  var pCur = binCurNew(payStart)
+  if (mode == 2u8) {
+    if (payLen < 2u64) { return Bytes() }
+    val nCol = curReadU16(src, pCur).toU64()
+    val palBase = pCur.pos
+    if (nCol == 0u64 || nCol > 256u64 || palBase + (nCol << 2u64) > payStart + payLen) {
+      return Bytes()
+    }
+    pCur = BinCursor(palBase + (nCol << 2u64))
+    return vmZstdLiteDecompressPal32(src, pCur, palBase, nCol, np, z4096, scratch, hs)
+  }
+  if (mode == 7u8) {
+    val emptyRef = Bytes()
+    return vmDecodePixel2dPayload(src, pCur, np, false, emptyRef, z4096, scratch, hs)
+  }
+  if (mode == 8u8) {
+    if (payLen < 4u64) { return Bytes() }
+    val refIdx = curReadU32(src, pCur)
+    outRefIdx = refIdx
+    val ru = refIdx.toU64()
+    if (ru >= decodedBmps.len || !decodedBmps[ru].alive) {
+      return Bytes()
+    }
+    val rw = decodedBmps[ru].width
+    val rh = decodedBmps[ru].height
+    if (rw != w || rh != h || decodedBmps[ru].pixels.len < needBytes) {
+      return Bytes()
+    }
+    return vmDecodePixel2dPayload(src, pCur, np, true, decodedBmps[ru].pixels, z4096, scratch, hs)
+  }
+  if (mode == 5u8) {
+    return vmZstdLiteDecompress(src, pCur, needBytes, z4096, scratch, hs)
+  }
+  if (mode == 6u8) {
+    if (payLen < 2u64) { return Bytes() }
+    val nCol = curReadU16(src, pCur).toU64()
+    if (nCol == 0u64 || nCol > 32768u64) { return Bytes() }
+    val pDG = vmHuff10Decode(src, pCur, nCol, z4096, scratch, hs)
+    val pDRG = vmHuff10Decode(src, pCur, nCol, z4096, scratch, hs)
+    val pDBG = vmHuff10Decode(src, pCur, nCol, z4096, scratch, hs)
+    val pDA = vmHuff10Decode(src, pCur, nCol, z4096, scratch, hs)
+    if (pDG.len < nCol || pDRG.len < nCol || pDBG.len < nCol || pDA.len < nCol) { return Bytes() }
+    var palBytes = Bytes.withCapacity(nCol << 2u64)
+    var cr = 0u32
+    var cg = 0u32
+    var cb = 0u32
+    var ca = 0u32
+    for (ci in 0u64 until nCol) {
+      val dg = pDG[ci].toU32()
+      val dr = (pDRG[ci].toU32() +% dg) & 0xFFu32
+      val db = (pDBG[ci].toU32() +% dg) & 0xFFu32
+      cr = (cr +% dr) & 0xFFu32
+      cg = (cg +% dg) & 0xFFu32
+      cb = (cb +% db) & 0xFFu32
+      ca = (ca +% pDA[ci].toU32()) & 0xFFu32
+      palBytes.push(cr.truncU8())
+      palBytes.push(cg.truncU8())
+      palBytes.push(cb.truncU8())
+      palBytes.push(ca.truncU8())
+    }
+    return vmZstdLiteDecompressPal16(src, pCur, palBytes, nCol, np, z4096, scratch, hs)
+  }
+  if (mode == 3u8) {
+    val dG = vmZstdLiteDecompress(src, pCur, np, z4096, scratch, hs)
+    val dRG = vmZstdLiteDecompress(src, pCur, np, z4096, scratch, hs)
+    val dBG = vmZstdLiteDecompress(src, pCur, np, z4096, scratch, hs)
+    val dA = vmZstdLiteDecompress(src, pCur, np, z4096, scratch, hs)
+    if (dG.len < np || dRG.len < np || dBG.len < np || dA.len < np) { return Bytes() }
+    val rowBytes = wu << 2u64
+    var out = Bytes.withCapacity(needBytes)
+    var curR = 0u32
+    var curG = 0u32
+    var curB = 0u32
+    var curA = 0u32
+    val row0Lim = if (wu <= np) { wu } else { np }
+    for (x in 0u64 until row0Lim) {
+      val dg = dG[x].toU32()
+      val dr = (dRG[x].toU32() +% dg) & 0xFFu32
+      val db = (dBG[x].toU32() +% dg) & 0xFFu32
+      curR = (curR +% dr) & 0xFFu32
+      curG = (curG +% dg) & 0xFFu32
+      curB = (curB +% db) & 0xFFu32
+      curA = (curA +% dA[x].toU32()) & 0xFFu32
+      out.push(curR.truncU8())
+      out.push(curG.truncU8())
+      out.push(curB.truncU8())
+      out.push(curA.truncU8())
+    }
+    var q = row0Lim
+    while (q + 8u64 <= np) decreases (np - q) {
+      if ((u64LeAt(dG, q) | u64LeAt(dRG, q) | u64LeAt(dBG, q) | u64LeAt(dA, q)) == 0u64) {
+        val runStart = q
+        q = q + 8u64
+        while (q + 8u64 <= np &&
+               (u64LeAt(dG, q) | u64LeAt(dRG, q) | u64LeAt(dBG, q) | u64LeAt(dA, q)) == 0u64)
+          decreases (np - q) {
+          q = q + 8u64
+        }
+        vmAppendMatchBytesFast(out, rowBytes, (q - runStart) << 2u64, z4096, scratch)
+      } else {
+        for (k in 0u64 until 8u64) {
+          val pk = q + k
+          val upOff = (pk - wu) << 2u64
+          val dg = dG[pk].toU32()
+          val dr = (dRG[pk].toU32() +% dg) & 0xFFu32
+          val db = (dBG[pk].toU32() +% dg) & 0xFFu32
+          out.push(((out[upOff].toU32() +% dr) & 0xFFu32).truncU8())
+          out.push(((out[upOff + 1u64].toU32() +% dg) & 0xFFu32).truncU8())
+          out.push(((out[upOff + 2u64].toU32() +% db) & 0xFFu32).truncU8())
+          out.push(((out[upOff + 3u64].toU32() +% dA[pk].toU32()) & 0xFFu32).truncU8())
+        }
+        q = q + 8u64
+      }
+    }
+    while (q < np) decreases (np - q) {
+      val upOff = (q - wu) << 2u64
+      val dg = dG[q].toU32()
+      val dr = (dRG[q].toU32() +% dg) & 0xFFu32
+      val db = (dBG[q].toU32() +% dg) & 0xFFu32
+      out.push(((out[upOff].toU32() +% dr) & 0xFFu32).truncU8())
+      out.push(((out[upOff + 1u64].toU32() +% dg) & 0xFFu32).truncU8())
+      out.push(((out[upOff + 2u64].toU32() +% db) & 0xFFu32).truncU8())
+      out.push(((out[upOff + 3u64].toU32() +% dA[q].toU32()) & 0xFFu32).truncU8())
+      q = q + 1u64
+    }
+    return out
+  }
+  if (mode == 4u8) {
+    if (payLen < 4u64) { return Bytes() }
+    val refIdx = curReadU32(src, pCur)
+    outRefIdx = refIdx
+    val ru = refIdx.toU64()
+    if (ru >= decodedBmps.len || !decodedBmps[ru].alive) {
+      return Bytes()
+    }
+    val rw = decodedBmps[ru].width
+    val rh = decodedBmps[ru].height
+    val rwu = rw.toU64()
+    val rhu = rh.toU64()
+    val rNeed = rwu * rhu * 4u64
+    if (rw == 0u32 || rh == 0u32 || decodedBmps[ru].pixels.len < rNeed) {
+      return Bytes()
+    }
+    val rG = vmZstdLiteDecompress(src, pCur, np, z4096, scratch, hs)
+    val rRG = vmZstdLiteDecompress(src, pCur, np, z4096, scratch, hs)
+    val rBG = vmZstdLiteDecompress(src, pCur, np, z4096, scratch, hs)
+    val rA = vmZstdLiteDecompress(src, pCur, np, z4096, scratch, hs)
+    if (rG.len < np || rRG.len < np || rBG.len < np || rA.len < np) { return Bytes() }
+    val rpx = decodedBmps[ru].pixels.share()
+    var out = Bytes.withCapacity(needBytes)
+    if (rw == w && rh == h) {
+      var q = 0u64
+      while (q + 8u64 <= np) decreases (np - q) {
+        if ((u64LeAt(rG, q) | u64LeAt(rRG, q) | u64LeAt(rBG, q) | u64LeAt(rA, q)) == 0u64) {
+          val runStart = q
+          q = q + 8u64
+          while (q + 8u64 <= np &&
+                 (u64LeAt(rG, q) | u64LeAt(rRG, q) | u64LeAt(rBG, q) | u64LeAt(rA, q)) == 0u64)
+            decreases (np - q) {
+            q = q + 8u64
+          }
+          out.append(rpx.sub(runStart << 2u64, (q - runStart) << 2u64))
+        } else {
+          for (k in 0u64 until 8u64) {
+            val pk = q + k
+            val off = pk << 2u64
+            val dg = rG[pk].toU32()
+            val dr = (rRG[pk].toU32() +% dg) & 0xFFu32
+            val db = (rBG[pk].toU32() +% dg) & 0xFFu32
+            out.push(((rpx[off].toU32() +% dr) & 0xFFu32).truncU8())
+            out.push(((rpx[off + 1u64].toU32() +% dg) & 0xFFu32).truncU8())
+            out.push(((rpx[off + 2u64].toU32() +% db) & 0xFFu32).truncU8())
+            out.push(((rpx[off + 3u64].toU32() +% rA[pk].toU32()) & 0xFFu32).truncU8())
+          }
+          q = q + 8u64
+        }
+      }
+      while (q < np) decreases (np - q) {
+        val off = q << 2u64
+        val dg = rG[q].toU32()
+        val dr = (rRG[q].toU32() +% dg) & 0xFFu32
+        val db = (rBG[q].toU32() +% dg) & 0xFFu32
+        out.push(((rpx[off].toU32() +% dr) & 0xFFu32).truncU8())
+        out.push(((rpx[off + 1u64].toU32() +% dg) & 0xFFu32).truncU8())
+        out.push(((rpx[off + 2u64].toU32() +% db) & 0xFFu32).truncU8())
+        out.push(((rpx[off + 3u64].toU32() +% rA[q].toU32()) & 0xFFu32).truncU8())
+        q = q + 1u64
+      }
+    } else {
+      val minW = if (wu <= rwu) { wu } else { rwu }
+      for (y in 0u64 until hu) {
+        val pRow = y * wu
+        if (y < rhu) {
+          val rRow = y * rwu
+          var x = 0u64
+          while (x + 8u64 <= minW) decreases (minW - x) {
+            val q = pRow + x
+            if ((u64LeAt(rG, q) | u64LeAt(rRG, q) | u64LeAt(rBG, q) | u64LeAt(rA, q)) == 0u64) {
+              val runX = x
+              x = x + 8u64
+              while (x + 8u64 <= minW &&
+                     (u64LeAt(rG, pRow + x) | u64LeAt(rRG, pRow + x) | u64LeAt(rBG, pRow + x) | u64LeAt(rA, pRow + x)) == 0u64)
+                decreases (minW - x) {
+                x = x + 8u64
+              }
+              out.append(rpx.sub((rRow + runX) << 2u64, (x - runX) << 2u64))
+            } else {
+              for (k in 0u64 until 8u64) {
+                val pk = pRow + x + k
+                val rOff = (rRow + x + k) << 2u64
+                val dg = rG[pk].toU32()
+                val dr = (rRG[pk].toU32() +% dg) & 0xFFu32
+                val db = (rBG[pk].toU32() +% dg) & 0xFFu32
+                out.push(((rpx[rOff].toU32() +% dr) & 0xFFu32).truncU8())
+                out.push(((rpx[rOff + 1u64].toU32() +% dg) & 0xFFu32).truncU8())
+                out.push(((rpx[rOff + 2u64].toU32() +% db) & 0xFFu32).truncU8())
+                out.push(((rpx[rOff + 3u64].toU32() +% rA[pk].toU32()) & 0xFFu32).truncU8())
+              }
+              x = x + 8u64
+            }
+          }
+          while (x < minW) decreases (minW - x) {
+            val pk = pRow + x
+            val rOff = (rRow + x) << 2u64
+            val dg = rG[pk].toU32()
+            val dr = (rRG[pk].toU32() +% dg) & 0xFFu32
+            val db = (rBG[pk].toU32() +% dg) & 0xFFu32
+            out.push(((rpx[rOff].toU32() +% dr) & 0xFFu32).truncU8())
+            out.push(((rpx[rOff + 1u64].toU32() +% dg) & 0xFFu32).truncU8())
+            out.push(((rpx[rOff + 2u64].toU32() +% db) & 0xFFu32).truncU8())
+            out.push(((rpx[rOff + 3u64].toU32() +% rA[pk].toU32()) & 0xFFu32).truncU8())
+            x = x + 1u64
+          }
+          for (rx in minW until wu) {
+            val pk = pRow + rx
+            val dg = rG[pk].toU32()
+            out.push(((rRG[pk].toU32() +% dg) & 0xFFu32).truncU8())
+            out.push(dg.truncU8())
+            out.push(((rBG[pk].toU32() +% dg) & 0xFFu32).truncU8())
+            out.push(rA[pk])
+          }
+        } else {
+          for (x in 0u64 until wu) {
+            val pk = pRow + x
+            val dg = rG[pk].toU32()
+            out.push(((rRG[pk].toU32() +% dg) & 0xFFu32).truncU8())
+            out.push(dg.truncU8())
+            out.push(((rBG[pk].toU32() +% dg) & 0xFFu32).truncU8())
+            out.push(rA[pk])
+          }
+        }
+      }
+    }
+    return out
+  }
+  Bytes()
+}
+
+fun vmSnapshotAndRestoreBmpGpuDirty(
+  heap: &mut VmHeap,
+  bmpCarry: &Buf<VmBmpCarryEntry>
+): Buf<Bool> {
+  val bmLen = heap.bitmapDatas.len
+  var mutated = Buf<Bool>.withCapacity(bmLen)
+  for (i in 0u64 until bmLen) {
+    val bm = heap.bitmapDatas[i].share()
+    val hasCarry = i < bmpCarry.len && bmpCarry[i].valid
+    val didMutate = !hasCarry || !bm.alive || bm.dirty ||
+      bm.width != bmpCarry[i].w || bm.height != bmpCarry[i].h || bm.transparent != bmpCarry[i].transparent
+    mutated.push(didMutate)
+    if (hasCarry && bm.alive && bmpCarry[i].origGpuDirty && !bm.dirty) {
+      heap.bitmapDatas[i] = bm.copy(dirty = true)
+    }
+  }
+  mutated
+}
+
+fun vmObjectsEqualExact(a: &VmObject, b: &VmObject): Bool {
+  if (!a.alive || !b.alive) { return false }
+  if (a.classKind != b.classKind || a.protoObj != b.protoObj ||
+      a.classNameStr != b.classNameStr || a.nativeHandle != b.nativeHandle) {
+    return false
+  }
+  val pLen = if (a.props.len > VM_COLL_PERSIST_CAP) { VM_COLL_PERSIST_CAP } else { a.props.len }
+  val bpLen = if (b.props.len > VM_COLL_PERSIST_CAP) { VM_COLL_PERSIST_CAP } else { b.props.len }
+  val eLen = if (a.elems.len > VM_COLL_PERSIST_CAP) { VM_COLL_PERSIST_CAP } else { a.elems.len }
+  val beLen = if (b.elems.len > VM_COLL_PERSIST_CAP) { VM_COLL_PERSIST_CAP } else { b.elems.len }
+  if (pLen != bpLen || eLen != beLen) { return false }
+  for (i in 0u64 until pLen) {
+    if (a.props[i].keyStr != b.props[i].keyStr ||
+        a.props[i].val64 != b.props[i].val64 ||
+        a.props[i].flags != b.props[i].flags) {
+      return false
+    }
+  }
+  for (i in 0u64 until eLen) {
+    if (a.elems[i] != b.elems[i]) { return false }
+  }
+  true
+}
+
+fun vmObjectsSameSchemaSimple(a: &VmObject, b: &VmObject): Bool {
+  if (!a.alive || !b.alive) { return false }
+  if (a.classKind != b.classKind || a.protoObj != b.protoObj || a.classNameStr != b.classNameStr) { return false }
+  if (a.nativeHandle != NO_HANDLE || b.nativeHandle != NO_HANDLE) { return false }
+  if (a.elems.len != 0u64 || b.elems.len != 0u64) { return false }
+  val pLen = a.props.len
+  if (pLen == 0u64 || pLen > 32u64 || b.props.len != pLen) { return false }
+  for (i in 0u64 until pLen) {
+    if (a.props[i].keyStr != b.props[i].keyStr || a.props[i].flags != b.props[i].flags) {
+      return false
+    }
+  }
+  true
+}
+
+fun vmSchemaSlotForObj(kind: U8, pLen: U64, key0: U32): U64 =
+  ((kind.toU64() * 13u64) ^ (pLen * 3u64) ^ key0.toU64()) & 7u64
+
+fun encodeVmObjectsRange(
+  out: &mut Buf<U8>,
+  objs: &Buf<VmObject>,
+  startIdx: U64,
+  endIdx: U64,
+  strU16: Bool
+) {
+  val cnt = if (endIdx > startIdx) { endIdx - startIdx } else { 0u64 }
+  val useObjDedup = cnt >= 64u64
+  val tblCap = if (cnt >= 4096u64) { 65536u64 } else if (useObjDedup) { 16384u64 } else { 0u64 }
+  val tblMask = if (tblCap > 0u64) { tblCap - 1u64 } else { 0u64 }
+  var seenSlotA = Buf<I32>.withCapacity(tblCap)
+  var seenSlotB = Buf<I32>.withCapacity(tblCap)
+  for (si in 0u64 until tblCap) { seenSlotA.push(-1i32); seenSlotB.push(-1i32) }
+  var schemaSlots = Buf<U64>.withCapacity(8u64)
+  for (si in 0u64 until 8u64) { schemaSlots.push(endIdx) }
+  var oi = startIdx
+  while (oi < endIdx) decreases (endIdx - oi) {
+    if (!objs[oi].alive) {
+      var runEnd = oi + 1u64
+      while (runEnd < endIdx && !objs[runEnd].alive && (runEnd - oi) < 65535u64)
+        decreases (endIdx - runEnd) {
+        runEnd = runEnd + 1u64
+      }
+      val runLen = runEnd - oi
+      if (runLen >= 3u64) {
+        out.push(0x04u8)
+        binPushU16(out, runLen.truncU16())
+      } else {
+        for (rk in 0u64 until runLen) { out.push(0x00u8) }
+      }
+      oi = runEnd
+    } else {
+      var emitted = false
+      if (useObjDedup) {
+        val pLen = objs[oi].props.len
+        val eLen = objs[oi].elems.len
+        if ((pLen > 0u64 || eLen > 0u64) && pLen + eLen <= 128u64) {
+          val fp = vmObjectFingerprint(objs[oi])
+          val slot = ((fp ^ (fp >> 33u64)) & tblMask)
+          val candA = seenSlotA[slot]
+          if (candA >= 0i32) {
+            val candIdx = candA.truncU32().toU64()
+            if (candIdx >= startIdx && candIdx < oi && vmObjectsEqualExact(objs[candIdx], objs[oi])) {
+              val dist = oi - candIdx
+              if (dist <= 256u64) { out.push(0x02u8); out.push((dist - 1u64).truncU8()) }
+              else { out.push(0x06u8); binPushU32(out, candIdx.truncU32()) }
+              emitted = true
+            }
+          }
+          if (!emitted) {
+            val candB = seenSlotB[slot]
+            if (candB >= 0i32) {
+              val candIdx = candB.truncU32().toU64()
+              if (candIdx >= startIdx && candIdx < oi && vmObjectsEqualExact(objs[candIdx], objs[oi])) {
+                val dist = oi - candIdx
+                if (dist <= 256u64) { out.push(0x02u8); out.push((dist - 1u64).truncU8()) }
+                else { out.push(0x06u8); binPushU32(out, candIdx.truncU32()) }
+                emitted = true
+              }
+            }
+          }
+          if (!emitted) {
+            seenSlotB[slot] = candA
+            seenSlotA[slot] = oi.truncI32()
+          }
+        }
+      }
+      val curPLen = objs[oi].props.len
+      if (!emitted && objs[oi].nativeHandle == NO_HANDLE && objs[oi].elems.len == 0u64 &&
+          curPLen > 0u64 && curPLen <= 32u64) {
+        val sSlot = vmSchemaSlotForObj(objs[oi].classKind, curPLen, objs[oi].props[0u64].keyStr)
+        val candSchema = schemaSlots[sSlot]
+        if (candSchema < oi && vmObjectsSameSchemaSimple(objs[candSchema], objs[oi])) {
+          out.push((0x08u64 + (sSlot << 1u64)).truncU8())
+          for (pi in 0u64 until curPLen) {
+            vmPushValCompact(out, objs[oi].props[pi].val64)
+          }
+          schemaSlots[sSlot] = oi
+          emitted = true
+        }
+      }
+      if (!emitted) {
+        encodeVmObject(out, objs[oi], strU16)
+        if (objs[oi].nativeHandle == NO_HANDLE && objs[oi].elems.len == 0u64 &&
+            curPLen > 0u64 && curPLen <= 32u64) {
+          val sSlot = vmSchemaSlotForObj(objs[oi].classKind, curPLen, objs[oi].props[0u64].keyStr)
+          schemaSlots[sSlot] = oi
+        }
+      }
+      oi = oi + 1u64
+    }
+  }
+}
+
+fun decodeVmObjectsRange(
+  src: &Bytes,
+  cur: &mut BinCursor,
+  strU16: Bool,
+  count: U64,
+  expanded: &mut Buf<VmObject>,
+  wantFps: Bool,
+  baseIdx: U64,
+  fpsOut: &mut Buf<U64>
+) {
+  var schemaSlots = Buf<U64>.withCapacity(8u64)
+  for (si in 0u64 until 8u64) { schemaSlots.push(NO_OBJ.toU64()) }
+  var filled = 0u64
+  while (filled < count && cur.pos < src.len) decreases (count - filled) {
+    val peekHdr = src[cur.pos]
+    if (peekHdr == 0x00u8) {
+      cur = BinCursor(cur.pos + 1u64)
+      expanded.push(VmObject(false, false, OBJ_PLAIN, NO_OBJ, NO_STR, NO_HANDLE, Buf<VmProp>(), Buf<U64>()))
+      if (wantFps) { fpsOut.push(0u64) }
+      filled = filled + 1u64
+    } else if (peekHdr == 0x02u8) {
+      if (cur.pos + 2u64 > src.len) { cur = BinCursor(src.len); break }
+      val backDist = src[cur.pos + 1u64].toU64() + 1u64
+      cur = BinCursor(cur.pos + 2u64)
+      if (backDist <= expanded.len) {
+        val srcIdx = expanded.len - backDist
+        val cloned = expanded[srcIdx].share()
+        if (wantFps) {
+          val fp = if (srcIdx >= baseIdx && srcIdx - baseIdx < fpsOut.len) {
+            fpsOut[srcIdx - baseIdx]
+          } else {
+            vmObjectFingerprint(cloned)
+          }
+          fpsOut.push(fp)
+        }
+        expanded.push(cloned)
+      } else {
+        expanded.push(VmObject(false, false, OBJ_PLAIN, NO_OBJ, NO_STR, NO_HANDLE, Buf<VmProp>(), Buf<U64>()))
+        if (wantFps) { fpsOut.push(0u64) }
+      }
+      filled = filled + 1u64
+    } else if (peekHdr == 0x04u8) {
+      if (cur.pos + 3u64 > src.len) { cur = BinCursor(src.len); break }
+      val rawRun = u16LeAt(src, cur.pos + 1u64).toU64()
+      cur = BinCursor(cur.pos + 3u64)
+      val remSlots = count - filled
+      val run = if (rawRun == 0u64) { 1u64 } else if (rawRun > remSlots) { remSlots } else { rawRun }
+      for (rk in 0u64 until run) {
+        expanded.push(VmObject(false, false, OBJ_PLAIN, NO_OBJ, NO_STR, NO_HANDLE, Buf<VmProp>(), Buf<U64>()))
+        if (wantFps) { fpsOut.push(0u64) }
+      }
+      filled = filled + run
+    } else if (peekHdr == 0x06u8) {
+      if (cur.pos + 5u64 > src.len) { cur = BinCursor(src.len); break }
+      val refIdx = u32LeAt(src, cur.pos + 1u64).toU64()
+      cur = BinCursor(cur.pos + 5u64)
+      if (refIdx < expanded.len) {
+        val cloned = expanded[refIdx].share()
+        if (wantFps) {
+          val fp = if (refIdx >= baseIdx && refIdx - baseIdx < fpsOut.len) {
+            fpsOut[refIdx - baseIdx]
+          } else {
+            vmObjectFingerprint(cloned)
+          }
+          fpsOut.push(fp)
+        }
+        expanded.push(cloned)
+      } else {
+        expanded.push(VmObject(false, false, OBJ_PLAIN, NO_OBJ, NO_STR, NO_HANDLE, Buf<VmProp>(), Buf<U64>()))
+        if (wantFps) { fpsOut.push(0u64) }
+      }
+      filled = filled + 1u64
+    } else if ((peekHdr & 1u8) == 0u8 && peekHdr >= 0x08u8 && peekHdr <= 0x16u8) {
+      val sSlot = (peekHdr - 0x08u8).toU64() >> 1u64
+      var p = cur.pos + 1u64
+      val tIdx = schemaSlots[sSlot]
+      if (tIdx < expanded.len) {
+        val tKind = expanded[tIdx].classKind
+        val tProto = expanded[tIdx].protoObj
+        val tCls = expanded[tIdx].classNameStr
+        val pLen = expanded[tIdx].props.len
+        var nProps = Buf<VmProp>.withCapacity(pLen)
+        var h = 14695981039346656037u64
+        if (wantFps) {
+          val hdr64 = 1u64 | (tKind.toU64() << 8u64) | (tProto.toU64() << 16u64)
+          h = fnvMixU64(h, hdr64)
+          h = fnvMixU64(h, tCls.toU64() | (NO_HANDLE.toU64() << 32u64))
+          h = fnvMixU64(h, pLen)
+        }
+        for (pi in 0u64 until pLen) {
+          val tp = expanded[tIdx].props[pi]
+          val ks = tp.keyStr
+          val fl = tp.flags
+          val v64 = vmReadValCompactAt(src, p)
+          nProps.push(VmProp(ks, v64, fl))
+          if (wantFps) {
+            val kv = ((ks.toU64() | (fl.toU64() << 32u64)) *% 0x517CC1B727220A95u64) ^ v64
+            h = fnvMixU64(h, kv)
+          }
+        }
+        if (wantFps) {
+          fpsOut.push(((h ^ (h >> 31u64)) *% 0xBF58476D1CE4E5B9u64) | 1u64)
+        }
+        cur = BinCursor(p)
+        schemaSlots[sSlot] = expanded.len
+        expanded.push(VmObject(true, false, tKind, tProto, tCls, NO_HANDLE, nProps, Buf<U64>()))
+      } else {
+        cur = BinCursor(p)
+        expanded.push(VmObject(false, false, OBJ_PLAIN, NO_OBJ, NO_STR, NO_HANDLE, Buf<VmProp>(), Buf<U64>()))
+        if (wantFps) { fpsOut.push(0u64) }
+      }
+      filled = filled + 1u64
+    } else {
+      val decObj = decodeVmObject(src, cur, strU16)
+      if (wantFps) { fpsOut.push(vmObjectFingerprint(decObj)) }
+      if (decObj.alive && decObj.nativeHandle == NO_HANDLE && decObj.elems.len == 0u64 &&
+          decObj.props.len > 0u64 && decObj.props.len <= 32u64) {
+        val sSlot = vmSchemaSlotForObj(decObj.classKind, decObj.props.len, decObj.props[0u64].keyStr)
+        schemaSlots[sSlot] = expanded.len
+      }
+      expanded.push(decObj)
+      filled = filled + 1u64
+    }
+  }
+}
+
+data VmBaCarryEntry(
+  val valid: Bool,
+  val origLen: U32,
+  val isDedup: Bool,
+  val refIdx: U32,
+  val sliceOff: U64,
+  val sliceLen: U64
+)
+
+fun vmBaIsLikelyIncompressible(src: &Bytes, len: U64): Bool {
+  if (len < 4u64) { return true }
+  val b0 = src[0u64]; val b1 = src[1u64]; val b2 = src[2u64]; val b3 = src[3u64]
+  // CWS (zlib SWF), ZWS (LZMA SWF), PNG, JPEG, ZIP/PK, GZIP, Zlib (0x78 0x9C/0xDA/0x5E)
+  if ((b0 == 67u8 || b0 == 90u8) && b1 == 87u8 && b2 == 83u8) { return true }
+  if (b0 == 0x89u8 && b1 == 0x50u8 && b2 == 0x4Eu8 && b3 == 0x47u8) { return true }
+  if (b0 == 0xFFu8 && b1 == 0xD8u8) { return true }
+  if (b0 == 0x50u8 && b1 == 0x4Bu8) { return true }
+  if (b0 == 0x1Fu8 && b1 == 0x8Bu8) { return true }
+  if (b0 == 0x78u8 && (b1 == 0x9Cu8 || b1 == 0xDAu8 || b1 == 0x5Eu8)) { return true }
+  false
+}
+
+

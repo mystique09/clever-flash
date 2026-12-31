@@ -1,0 +1,728 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.stage3d.*
+import self.avm1.*
+import self.avm2.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+fun avm2PushUniqueStr(out: &mut Buf<String>, s: &String) {
+  if (s.utf8.len == 0u64) { return }
+  for (i in 0u64 until out.len) {
+    if (avm2StrEq(out[i], s)) { return }
+  }
+  out.push(s.share())
+}
+
+fun avm2IsAutoInstanceName(s: &String): Bool {
+  val b = s.utf8
+  if (b.len <= 8u64) { return false }
+  if (b[0] != 105u8 || b[1] != 110u8 || b[2] != 115u8 || b[3] != 116u8 ||
+      b[4] != 97u8 || b[5] != 110u8 || b[6] != 99u8 || b[7] != 101u8) {
+    return false
+  }
+  for (i in 8u64 until b.len) {
+    if (b[i] < 48u8 || b[i] > 57u8) { return false }
+  }
+  true
+}
+
+fun avm2CharIdSkipToken(charId: U16): String {
+  var sb = stringBuilder()
+  sb.add("__cf_cid:")
+  sb.addU64(charId.toU64())
+  sb.build()
+}
+
+fun avm2ParseRemovedNamesInto(vm: &Avm2Vm, objId: U32, out: &mut Buf<String>) {
+  if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return }
+  val rv = vmGetPropByName(vm.heap, objId, "__cf_removed_names", false)
+  if (valTag(rv) != VAL_TAG_STR) { return }
+  val raw = vmGetStr(vm.heap, valPayloadU32(rv))
+  val b = raw.utf8
+  if (b.len == 0u64) { return }
+  var start = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] == 124u8) {
+      if (i > start) {
+        val tok = fromUtf8Lossy(b.sub(start, i - start))
+        avm2PushUniqueStr(out, tok)
+      }
+      start = i + 1u64
+    }
+  }
+  if (start < b.len) {
+    val tok = fromUtf8Lossy(b.sub(start, b.len - start))
+    avm2PushUniqueStr(out, tok)
+  }
+}
+
+fun avm2HasRemovedNames(vm: &Avm2Vm, objId: U32): Bool {
+  if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return false }
+  val rv = vmGetPropByName(vm.heap, objId, "__cf_removed_names", false)
+  if (valTag(rv) != VAL_TAG_STR) { return false }
+  val b = vmGetStr(vm.heap, valPayloadU32(rv)).utf8
+  for (i in 0u64 until b.len) {
+    if (b[i] != 124u8) { return true }
+  }
+  false
+}
+
+fun avm2TextFieldHasLiveOverride(vm: &Avm2Vm, d: &Avm2DisplayMirror): Bool {
+  if (d.tfId == NO_HANDLE) { return false }
+  if (d.dirty) { return true }
+  val tu = d.tfId.toU64()
+  if (tu < vm.heap.textFields.len && vm.heap.textFields[tu].alive) {
+    val tf = vm.heap.textFields[tu].share()
+    if (tf.dirty || tf.focused) { return true }
+    if (d.symbolCharId == 0u16 && (tf.text.utf8.len > 0u64 || tf.hasBg || tf.hasBorder)) { return true }
+  }
+  false
+}
+
+fun avm2DisplayNeedsOwnParentSymDraw(
+  vm: &Avm2Vm,
+  d: &Avm2DisplayMirror,
+  depthLimit: U32
+): Bool decreases (depthLimit) {
+  if (depthLimit == 0u32 || !d.alive) { return false }
+  if (d.spriteIdx == NO_SPRITE) { return true }
+  if (d.dirty || d.curFrame > 1u32) { return true }
+  if (d.bitmapDataId != NO_HANDLE) { return true }
+  if (d.gfxId != NO_HANDLE && d.gfxId.toU64() < vm.heap.graphics.len &&
+      vm.heap.graphics[d.gfxId.toU64()].alive && vm.heap.graphics[d.gfxId.toU64()].cmds.len > 0u64) {
+    return true
+  }
+  if (avm2HasRemovedNames(vm, d.objId)) { return true }
+  if (depthLimit > 1u32) {
+    for (ci in 0u64 until d.children.len) {
+      val cdi = avm2GetObjDisplayIdx(vm, d.children[ci])
+      if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
+        val cd = vm.displays[cdi.truncU32().toU64()].share()
+        if (cd.alive) {
+          if (!cd.visible || !(cd.alpha > 0.001f32)) { return true }
+          if (avm2TextFieldHasLiveOverride(vm, cd)) { return true }
+          if (avm2DisplayNeedsOwnParentSymDraw(vm, cd, depthLimit - 1u32)) { return true }
+        }
+      }
+    }
+  }
+  false
+}
+
+fun avm2CollectSkipNames(
+  vm: &Avm2Vm,
+  d: &Avm2DisplayMirror,
+  isChildSwf: Bool,
+  isParentSym: Bool
+): Buf<String> {
+  var skipNames = Buf<String>()
+  // 1. Always skip timeline children explicitly removed via removeChild/removeChildAt/removeChildren
+  avm2ParseRemovedNamesInto(vm, d.objId, skipNames)
+
+  // 2. Skip live children that are hidden OR will be drawn separately by `avm2CollectDisplayRec`
+  var seenVisibleSplit = false
+  for (ci in 0u64 until d.children.len) {
+    val cdi = avm2GetObjDisplayIdx(vm, d.children[ci])
+    if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
+      val cd = vm.displays[cdi.truncU32().toU64()].share()
+      if (cd.alive) {
+        val hidden = !cd.visible || !(cd.alpha > 0.001f32) || cd.tlClipDepth > 0u16
+        val liveTf = avm2TextFieldHasLiveOverride(vm, cd)
+        val liveBmp = cd.bitmapDataId != NO_HANDLE
+        val drawnSeparately = if (isChildSwf) {
+          (cd.childSlotIdx >= 0i32 && (cd.symbolCharId > 0u16 || cd.isChildSwfRoot) && cd.spriteIdx != TIMELINE_LEAF_SPRITE) || liveTf || liveBmp
+        } else if (isParentSym) {
+          val ownNeed = liveTf || liveBmp || cd.tlClipDepth > 0u16 ||
+            (cd.symbolCharId > 0u16 && (cd.spriteIdx == NO_SPRITE ||
+              (cd.spriteIdx == TIMELINE_LEAF_SPRITE && avm2DisplayNeedsOwnParentSymDraw(vm, cd, 16u32))))
+          if (!hidden && ownNeed) {
+            seenVisibleSplit = true
+            true
+          } else if (!hidden && seenVisibleSplit && cd.symbolCharId > 0u16 &&
+                     (cd.spriteIdx == NO_SPRITE || cd.spriteIdx == TIMELINE_LEAF_SPRITE)) {
+            true
+          } else {
+            ownNeed
+          }
+        } else {
+          false
+        }
+        if (hidden || drawnSeparately) {
+          if (cd.name.utf8.len > 0u64) {
+            avm2PushUniqueStr(skipNames, cd.name)
+            if (avm2IsAutoInstanceName(cd.name) && cd.symbolCharId > 0u16) {
+              val tok = avm2CharIdSkipToken(cd.symbolCharId)
+              avm2PushUniqueStr(skipNames, tok)
+            }
+          } else if (cd.symbolCharId > 0u16) {
+            val tok = avm2CharIdSkipToken(cd.symbolCharId)
+            avm2PushUniqueStr(skipNames, tok)
+          }
+        }
+      }
+    }
+  }
+  skipNames
+}
+
+fun avm2SkipNamesMatchesChild(skipNames: &Buf<String>, cd: &Avm2DisplayMirror): Bool {
+  if (skipNames.len == 0u64) { return false }
+  if (cd.name.utf8.len > 0u64) {
+    for (i in 0u64 until skipNames.len) {
+      if (avm2StrEq(skipNames[i], cd.name)) { return true }
+    }
+    if (avm2IsAutoInstanceName(cd.name) && cd.symbolCharId > 0u16) {
+      val tok = avm2CharIdSkipToken(cd.symbolCharId)
+      for (i in 0u64 until skipNames.len) {
+        if (avm2StrEq(skipNames[i], tok)) { return true }
+      }
+    }
+  } else if (cd.symbolCharId > 0u16) {
+    val tok = avm2CharIdSkipToken(cd.symbolCharId)
+    for (i in 0u64 until skipNames.len) {
+      if (avm2StrEq(skipNames[i], tok)) { return true }
+    }
+  }
+  false
+}
+
+fun avm2AbsF32Diff(a: F32, b: F32): F32 {
+  val d = a - b
+  if (d < 0.0f32) { 0.0f32 - d } else { d }
+}
+
+fun avm2SyncDisplaysToHostRec(
+  vm: &Avm2Vm,
+  sprites: &mut Buf<SpriteInstance>,
+  spIdx: U32,
+  parentObj: U32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || parentObj == NO_OBJ || spIdx.toU64() >= sprites.len || !sprites[spIdx.toU64()].alive) {
+    return
+  }
+  val pdi = avm2GetObjDisplayIdx(vm, parentObj)
+  if (pdi < 0i32 || pdi.truncU32().toU64() >= vm.displays.len) { return }
+  var removedNames = Buf<String>()
+  avm2ParseRemovedNamesInto(vm, parentObj, removedNames)
+  val su = spIdx.toU64()
+  var nodes = sprites[su].nodes.share()
+  var modified = false
+
+  for (ni in 0u64 until nodes.len) {
+    val nd = nodes[ni].share()
+    if (nd.name.utf8.len > 0u64) {
+      var isRemoved = false
+      for (ri in 0u64 until removedNames.len) {
+        if (avm2StrEq(removedNames[ri], nd.name)) { isRemoved = true; break }
+      }
+      if (isRemoved) {
+        if (nd.visible) {
+          nodes[ni] = nd.copy(visible = false, scriptLocked = true)
+          modified = true
+        }
+      } else {
+        val propV = vmGetPropByName(vm.heap, parentObj, nd.name, false)
+        if (valTag(propV) == VAL_TAG_OBJ) {
+          val childObj = valPayloadU32(propV)
+          if (vmObjValid(vm.heap, childObj)) {
+            val cdi = avm2GetObjDisplayIdx(vm, childObj)
+            if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
+              val cd = vm.displays[cdi.truncU32().toU64()].share()
+              if (cd.parentObj != parentObj) {
+                if (nd.visible) {
+                  nodes[ni] = nd.copy(visible = false, scriptLocked = true)
+                  modified = true
+                }
+              } else {
+                val liveTf = avm2TextFieldHasLiveOverride(vm, cd)
+                if (cd.dirty || !cd.visible || liveTf) {
+                  val wantVis = cd.visible && !liveTf
+                  var wantMat = nd.matrix
+                  if (cd.dirty) {
+                    val dm = avm1DecomposeAffine(nd.matrix)
+                    val sxDiff = avm2AbsF32Diff(cd.scaleX, dm.sx * 0.01f32)
+                    val syDiff = avm2AbsF32Diff(cd.scaleY, dm.sy * 0.01f32)
+                    val rotDiff = avm2AbsF32Diff(cd.rotation, dm.rot)
+                    val txDiff = avm2AbsF32Diff(cd.x, nd.matrix.tx)
+                    val tyDiff = avm2AbsF32Diff(cd.y, nd.matrix.ty)
+                    if (txDiff > 0.01f32 || tyDiff > 0.01f32 || sxDiff > 0.001f32 || syDiff > 0.001f32 || rotDiff > 0.01f32) {
+                      wantMat = avm2DisplayToAffine2D(cd)
+                    }
+                  }
+                  var wantCx = nd.cxform
+                  if (cd.dirty) {
+                    val locCx = avm2ExtractDisplayCxform(vm, cd)
+                    if (locCx.rMul != 256i16 || locCx.gMul != 256i16 || locCx.bMul != 256i16 ||
+                        locCx.rAdd != 0i16 || locCx.gAdd != 0i16 || locCx.bAdd != 0i16 || locCx.aAdd != 0i16) {
+                      wantCx = locCx
+                    } else if (locCx.aMul != nd.cxform.aMul) {
+                      wantCx = SwfCxform(nd.cxform.rMul, nd.cxform.gMul, nd.cxform.bMul, locCx.aMul, nd.cxform.rAdd, nd.cxform.gAdd, nd.cxform.bAdd, nd.cxform.aAdd)
+                    }
+                  }
+                  nodes[ni] = nd.copy(matrix = wantMat, cxform = wantCx, visible = wantVis, scriptLocked = true)
+                  modified = true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (modified) {
+    val updSp = sprites[su].share().copy(nodes = nodes)
+    sprites[su] = updSp
+  }
+  val curNodes = sprites[su].nodes.share()
+  for (ni in 0u64 until curNodes.len) {
+    val nd = curNodes[ni].share()
+    if (nd.visible && nd.name.utf8.len > 0u64 && nd.childSpriteIdx != NO_SPRITE &&
+        nd.childSpriteIdx.toU64() < sprites.len && sprites[nd.childSpriteIdx.toU64()].alive) {
+      val propV = vmGetPropByName(vm.heap, parentObj, nd.name, false)
+      if (valTag(propV) == VAL_TAG_OBJ) {
+        val childObj = valPayloadU32(propV)
+        if (vmObjValid(vm.heap, childObj) && avm2GetObjDisplayIdx(vm, childObj) >= 0i32) {
+          avm2SyncDisplaysToHostRec(vm, sprites, nd.childSpriteIdx, childObj, depthLimit - 1u32)
+        }
+      }
+    }
+  }
+}
+
+fun avm2SyncDisplaysToHostSprites(
+  vm: &Avm2Vm,
+  sprites: &mut Buf<SpriteInstance>
+) {
+  if (vm.rootObj == NO_OBJ || sprites.len == 0u64 || !sprites[0u64].alive) { return }
+  avm2SyncDisplaysToHostRec(vm, sprites, 0u32, vm.rootObj, 12u32)
+}
+
+fun avm2ExtractDisplayCxform(vm: &Avm2Vm, d: &Avm2DisplayMirror): SwfCxform {
+  val aMul = if (d.alpha != d.alpha) { 0i16 } else { clampI16I32((d.alpha * 256.0f32).truncI32()) }
+  val tk = vmFindStr(vm.heap, "__transform")
+  if (tk != NO_STR && vmObjValid(vm.heap, d.objId)) {
+    val tv = vmGetPropOwn(vm.heap, d.objId, tk, false)
+    if (valTag(tv) == VAL_TAG_OBJ) {
+      val xfObj = valPayloadU32(tv)
+      val ck = vmFindStr(vm.heap, "colorTransform")
+      if (ck != NO_STR && vmObjValid(vm.heap, xfObj)) {
+        val cxV = vmGetPropOwn(vm.heap, xfObj, ck, false)
+        if (valTag(cxV) == VAL_TAG_OBJ) {
+          val cxOid = valPayloadU32(cxV)
+          if (vmObjValid(vm.heap, cxOid) && vmObjKind(vm.heap, cxOid) == OBJ_CXFORM) {
+            val cx = vmCxRead(vm.heap, cxOid)
+            return SwfCxform(
+              clampI16I32((cx.redMultiplier * 256.0f64).truncI32()),
+              clampI16I32((cx.greenMultiplier * 256.0f64).truncI32()),
+              clampI16I32((cx.blueMultiplier * 256.0f64).truncI32()),
+              aMul,
+              clampI16I32(cx.redOffset.truncI32()),
+              clampI16I32(cx.greenOffset.truncI32()),
+              clampI16I32(cx.blueOffset.truncI32()),
+              clampI16I32(cx.alphaOffset.truncI32())
+            )
+          }
+        }
+      }
+    }
+  }
+  SwfCxform(256i16, 256i16, 256i16, aMul, 0i16, 0i16, 0i16, 0i16)
+}
+
+fun avm2BuildMaskObjSet(vm: &Avm2Vm): Buf<U32> {
+  var set = Buf<U32>()
+  for (i in 0u64 until vm.displays.len) {
+    if (vm.displays[i].alive && vm.displays[i].maskObj != NO_OBJ) {
+      val mObj = vm.displays[i].maskObj
+      var dup = false
+      for (j in 0u64 until set.len) {
+        if (set[j] == mObj) { dup = true; break }
+      }
+      if (!dup) { set.push(mObj) }
+    }
+  }
+  set
+}
+
+fun avm2ObjInMaskSet(maskSet: &Buf<U32>, objId: U32): Bool {
+  for (i in 0u64 until maskSet.len) {
+    if (maskSet[i] == objId) { return true }
+  }
+  false
+}
+
+fun avm2PushDynClipCmd(draws: &mut Buf<VmDynDrawCmd>, kind: U8) {
+  draws.push(VmDynDrawCmd(
+    kind, 0u16, -1i32, 0u32, 0u16, 65535u16, Buf<String>(),
+    affineIdentity(), cxformIdentity(), 0u8, Buf<SwfFilter>(),
+    false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32, 0u32
+  ))
+}
+
+// Emits unnamed SWF timeline depth range `[nextMinDepth..targetMaxDepth]`, splitting cleanly
+// around any active `tlClipEnds` mask boundaries so depths `<= clipEnd` render inside the mask
+// and depths `> clipEnd` render after `DYN_DRAW_CLIP_POP`!
+fun avm2EmitTimelineSliceWithClips(
+  draws: &mut Buf<VmDynDrawCmd>,
+  tlClipEnds: &mut Buf<U16>,
+  nextMinDepth: &mut U32,
+  targetMaxDepth: U32,
+  drawKind: U8,
+  symbolCharId: U16,
+  drawSlot: I32,
+  curFrame: U32,
+  skipNames: &Buf<String>,
+  worldMat: &Affine2D,
+  wCx: &SwfCxform,
+  blendCode: U8,
+  filts: &Buf<SwfFilter>,
+  hasScale9Grid: Bool,
+  s9MinX: F32,
+  s9MinY: F32,
+  s9MaxX: F32,
+  s9MaxY: F32
+) {
+  var popGuard = tlClipEnds.len + 1u64
+  while (tlClipEnds.len > 0u64 && popGuard > 0u64) decreases (popGuard) {
+    popGuard = popGuard - 1u64
+    val topIdx = tlClipEnds.len - 1u64
+    val topEnd = tlClipEnds[topIdx].toU32()
+    if (topEnd < targetMaxDepth) {
+      if (nextMinDepth <= topEnd && topEnd <= 65535u32) {
+        draws.push(VmDynDrawCmd(
+          drawKind, symbolCharId, drawSlot, curFrame, nextMinDepth.truncU16(), topEnd.truncU16(),
+          skipNames.share(), worldMat, wCx, blendCode, filts.share(),
+          hasScale9Grid, s9MinX, s9MinY, s9MaxX, s9MaxY, 0u32, 0u32
+        ))
+        nextMinDepth = topEnd + 1u32
+      }
+      tlClipEnds.truncate(topIdx)
+      avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_POP)
+    } else {
+      break
+    }
+  }
+  if (nextMinDepth <= targetMaxDepth && targetMaxDepth <= 65535u32) {
+    draws.push(VmDynDrawCmd(
+      drawKind, symbolCharId, drawSlot, curFrame, nextMinDepth.truncU16(), targetMaxDepth.truncU16(),
+      skipNames.share(), worldMat, wCx, blendCode, filts.share(),
+      hasScale9Grid, s9MinX, s9MinY, s9MaxX, s9MaxY, 0u32, 0u32
+    ))
+    nextMinDepth = targetMaxDepth + 1u32
+  }
+}
+
+fun avm2PopTlClipsBeforeDepth(draws: &mut Buf<VmDynDrawCmd>, tlClipEnds: &mut Buf<U16>, curDepth: U32) {
+  var popGuard = tlClipEnds.len + 1u64
+  while (tlClipEnds.len > 0u64 && popGuard > 0u64) decreases (popGuard) {
+    popGuard = popGuard - 1u64
+    val topIdx = tlClipEnds.len - 1u64
+    if (tlClipEnds[topIdx].toU32() < curDepth) {
+      tlClipEnds.truncate(topIdx)
+      avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_POP)
+    } else {
+      break
+    }
+  }
+}
+
+fun avm2CollectDisplayRec(
+  vm: &mut Avm2Vm,
+  parentSwfBody: &Bytes,
+  objId: U32,
+  inheritedChildSlot: I32,
+  forceDynParentSym: Bool,
+  parentMat: &Affine2D,
+  parentCx: &SwfCxform,
+  maskSet: &Buf<U32>,
+  inMaskRender: Bool,
+  ignoreSelfVis: Bool,
+  vmBytesIn: &Bytes,
+  bmpCarry: &Buf<VmBmpCarryEntry>,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>,
+  draws: &mut Buf<VmDynDrawCmd>,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || objId == NO_OBJ) { return }
+  // Mask DisplayObjects (`target.mask = maskObj`) NEVER render visibly in the normal pass!
+  if (!inMaskRender && avm2ObjInMaskSet(maskSet, objId)) { return }
+  val di = avm2GetObjDisplayIdx(vm, objId)
+  if (di < 0i32) { return }
+  val du = di.truncU32().toU64()
+  if (du >= vm.displays.len) { return }
+  val d = vm.displays[du].share()
+  if (!d.alive || (!d.visible && !ignoreSelfVis)) { return }
+  // Named SWF timeline mask layers (`clipDepth > 0`) NEVER render visibly in normal traversal!
+  if (!inMaskRender && d.tlClipDepth > 0u16) { return }
+
+  val localCx = avm2ExtractDisplayCxform(vm, d)
+  val wCx = cxformMul(parentCx, localCx)
+  if (!inMaskRender && wCx.aMul <= 0i16 && wCx.aAdd <= 0i16) { return }
+
+  // If this DisplayObject has an active `.mask`, push its mask subtree into hardware stencil first!
+  var hasActiveClip = false
+  if (!inMaskRender && d.maskObj != NO_OBJ && d.maskObj != objId && vmObjValid(vm.heap, d.maskObj)) {
+    val mdi = avm2GetObjDisplayIdx(vm, d.maskObj)
+    if (mdi >= 0i32 && mdi.truncU32().toU64() < vm.displays.len && vm.displays[mdi.truncU32().toU64()].alive) {
+      val mdPar = vm.displays[mdi.truncU32().toU64()].parentObj
+      val maskParentMat = if (mdPar != NO_OBJ) { avm2ComputeDisplayWorldAffine(vm, mdPar) } else { affineIdentity() }
+      val pushIdx = draws.len
+      avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_PUSH)
+      avm2CollectDisplayRec(
+        vm, parentSwfBody, d.maskObj, -1i32, false, maskParentMat, cxformIdentity(), maskSet, true, true,
+        vmBytesIn, bmpCarry, frameTick, lruBudget, resources, cmd, draws,
+        if (depthLimit > 1u32) { depthLimit - 1u32 } else { 0u32 }
+      )
+      if (draws.len > pushIdx + 1u64) {
+        avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_END_MASK)
+        hasActiveClip = true
+      } else {
+        // Mask has zero geometry -> maskee is completely clipped out
+        draws.truncate(pushIdx)
+        return
+      }
+    }
+  }
+
+  val localMat = avm2DisplayToAffine2D(d)
+  val worldMat = affineMul(parentMat, localMat)
+  val blendCode = avm2BlendStrToCode(d.blendMode)
+  val filts = avm2ExtractDisplayFilters(vm, d.objId)
+
+  // Ensure any DisplacementMapFilter mapBitmap textures are uploaded to GPU!
+  for (fi in 0u64 until filts.len) {
+    if (filts[fi].kind == FILTER_DISPLACEMENT && filts[fi].dispTexId >= 0xE800u16 && filts[fi].dispTexId < 0xEC00u16) {
+      val bmpIdx = (filts[fi].dispTexId - 0xE800u16).toU32()
+      val _tid = ensureVmBitmapTexUploaded(vm.heap, bmpIdx, vmBytesIn, bmpCarry, frameTick, lruBudget, resources, cmd)
+    }
+  }
+
+  // 1. Dynamic Vector `Graphics` (`beginFill`, `drawGraphicsData`, `drawPath`, `drawTriangles`, ...)
+  if (du < DYN_CHAR_MAX_SLOTS && d.gfxId != NO_HANDLE && d.gfxId.toU64() < vm.heap.graphics.len) {
+    val gu = d.gfxId.toU64()
+    if (vm.heap.graphics[gu].alive && vm.heap.graphics[gu].cmds.len > 0u64) {
+      val dynId = (DYN_CHAR_AVM2_BASE + du.truncU32()).truncU16()
+      val shRes = ensureVmGfxUploaded(frameTick, lruBudget, resources, dynId, vm.heap, d.gfxId, cmd)
+      if (shRes != null && shRes.tris > 0u32) {
+        draws.push(VmDynDrawCmd(
+          DYN_DRAW_SHAPE, dynId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), worldMat, wCx, blendCode, filts.share(),
+          d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY, shRes.tris, shRes.curves
+        ))
+      }
+    }
+  }
+
+  // 2. Live Interactive `TextField` (Embedded DefineFont1/2/3 Loop-Blinn + HTML/CSS/Password/Caret)
+  val tfLiveOverride = avm2TextFieldHasLiveOverride(vm, d)
+  if (d.tfId != NO_HANDLE && tfLiveOverride) {
+    avm2EnsureSwfFontsParsed(vm, parentSwfBody)
+    val preferSlot = if (d.childSlotIdx >= 0i32) { d.childSlotIdx } else { inheritedChildSlot }
+    val parsedFontsSnap = vm.swfParsedFonts.share()
+    val childBodiesSnap = vm.childBodies.share()
+    val tfRes = ensureVmTextFieldUploadedWithFonts(
+      vm.heap, d.tfId, parsedFontsSnap, preferSlot, parentSwfBody, childBodiesSnap,
+      frameTick, lruBudget, resources, cmd
+    )
+    if (tfRes != null && tfRes.tris > 0u32) {
+      val bminxV = vmGetPropByName(vm.heap, d.objId, "__cf_bminx", false)
+      val bminyV = vmGetPropByName(vm.heap, d.objId, "__cf_bminy", false)
+      val bx = if (vmValIsNumeric(bminxV)) { vmToF64(vm.heap, bminxV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+      val by = if (vmValIsNumeric(bminyV)) { vmToF64(vm.heap, bminyV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+      val tfMat = if (bx != 0.0f32 || by != 0.0f32) {
+        affineMul(worldMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, bx, by))
+      } else {
+        worldMat
+      }
+      draws.push(VmDynDrawCmd(
+        DYN_DRAW_SHAPE, tfRes.charId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), tfMat, wCx, blendCode, filts.share(),
+        false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, tfRes.tris, tfRes.curves
+      ))
+    }
+  }
+
+  // 3. Live `Bitmap` backed by `VmBitmapData` (perlinNoise / floodFill / draw / applyFilter)
+  if (d.bitmapDataId != NO_HANDLE) {
+    val bmRes = ensureVmBitmapQuadUploaded(vm.heap, d.bitmapDataId, vmBytesIn, bmpCarry, frameTick, lruBudget, resources, cmd)
+    if (bmRes != null && bmRes.tris > 0u32) {
+      draws.push(VmDynDrawCmd(
+        DYN_DRAW_SHAPE, bmRes.charId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), worldMat, wCx, blendCode, filts.share(),
+        false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, bmRes.tris, bmRes.curves
+      ))
+    }
+  }
+
+  // 4 & 5. Interleave unnamed SWF timeline nodes (`DYN_DRAW_CHILD_SWF` / `DYN_DRAW_PARENT_SYM`)
+  //        with `d.children` in exact SWF depth order, honoring named SWF timeline masks
+  //        (`tlClipDepth > 0`) via `DYN_DRAW_CLIP_PUSH` / `END_MASK` / `POP`!
+  val emitChildSwf = d.childSlotIdx >= 0i32 && (d.symbolCharId > 0u16 || d.isChildSwfRoot) && d.spriteIdx != TIMELINE_LEAF_SPRITE && !tfLiveOverride
+  val emitParentSym = !emitChildSwf && d.childSlotIdx < 0i32 && inheritedChildSlot < 0i32 &&
+    d.symbolCharId > 0u16 && d.objId != vm.rootObj &&
+    (d.spriteIdx == NO_SPRITE || (forceDynParentSym && d.spriteIdx == TIMELINE_LEAF_SPRITE)) && !tfLiveOverride
+  val nextChildSlot = if (d.childSlotIdx >= 0i32) { d.childSlotIdx } else { inheritedChildSlot }
+
+  if (emitChildSwf || emitParentSym) {
+    val drawKind = if (emitChildSwf) { DYN_DRAW_CHILD_SWF } else { DYN_DRAW_PARENT_SYM }
+    val drawSlot = if (emitChildSwf) { d.childSlotIdx } else { -1i32 }
+    val skipNames = avm2CollectSkipNames(vm, d, emitChildSwf, emitParentSym)
+    val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
+    var tlDepths = Buf<I32>.withCapacity(d.children.len)
+    var lastTlIdx = -1i32
+    for (ci in 0u64 until d.children.len) {
+      val cObj = d.children[ci]
+      var td = -1i32
+      if (kTlDepth != NO_STR && vmObjValid(vm.heap, cObj)) {
+        val dv = vmGetPropOwn(vm.heap, cObj, kTlDepth, false)
+        if (valTag(dv) == VAL_TAG_INT32) {
+          val v = valPayloadI32(dv)
+          if (v >= 0i32 && v <= 65535i32) { td = v }
+        }
+      }
+      tlDepths.push(td)
+      if (td >= 0i32) { lastTlIdx = ci.truncI32() }
+    }
+
+    var nextMinDepth = 0u32
+    var emittedTrailing = false
+    var tlClipEnds = Buf<U16>()
+    for (ci in 0u64 until d.children.len) {
+      val childObj = d.children[ci]
+      val tlD = tlDepths[ci]
+      val cdiPre = avm2GetObjDisplayIdx(vm, childObj)
+      val childClipDepth = if (!inMaskRender && cdiPre >= 0i32 && cdiPre.truncU32().toU64() < vm.displays.len &&
+                               vm.displays[cdiPre.truncU32().toU64()].alive) {
+        vm.displays[cdiPre.truncU32().toU64()].tlClipDepth
+      } else { 0u16 }
+
+      if (tlD >= 0i32 && childClipDepth > 0u16) {
+        val tlDu = tlD.truncU32()
+        if (tlDu > 0u32 && tlDu > nextMinDepth) {
+          avm2EmitTimelineSliceWithClips(
+            draws, tlClipEnds, nextMinDepth, tlDu - 1u32,
+            drawKind, d.symbolCharId, drawSlot, d.curFrame, skipNames,
+            worldMat, wCx, blendCode, filts,
+            d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY
+          )
+        }
+        avm2PopTlClipsBeforeDepth(draws, tlClipEnds, tlDu)
+        if (tlDu + 1u32 > nextMinDepth) { nextMinDepth = tlDu + 1u32 }
+        // Push named timeline mask into hardware stencil for depths `tlD+1 .. childClipDepth`!
+        avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_PUSH)
+        var maskForceSym = false
+        if (emitParentSym && skipNames.len > 0u64 && cdiPre >= 0i32 && cdiPre.truncU32().toU64() < vm.displays.len) {
+          maskForceSym = avm2SkipNamesMatchesChild(skipNames, vm.displays[cdiPre.truncU32().toU64()])
+        }
+        avm2CollectDisplayRec(
+          vm, parentSwfBody, childObj, nextChildSlot, maskForceSym, worldMat, cxformIdentity(), maskSet, true, true,
+          vmBytesIn, bmpCarry, frameTick, lruBudget, resources, cmd, draws, depthLimit - 1u32
+        )
+        avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_END_MASK)
+        tlClipEnds.push(childClipDepth)
+        continue
+      }
+
+      if (tlD >= 0i32) {
+        val tlDu = tlD.truncU32()
+        if (tlDu >= nextMinDepth && tlDu <= 65535u32) {
+          avm2EmitTimelineSliceWithClips(
+            draws, tlClipEnds, nextMinDepth, tlDu,
+            drawKind, d.symbolCharId, drawSlot, d.curFrame, skipNames,
+            worldMat, wCx, blendCode, filts,
+            d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY
+          )
+        }
+        avm2PopTlClipsBeforeDepth(draws, tlClipEnds, tlDu)
+      } else if (lastTlIdx < 0i32 || ci.truncI32() > lastTlIdx) {
+        // Dynamically appended children (`addChild` after all timeline children) draw on top of the full timeline
+        if (!emittedTrailing && nextMinDepth <= 65535u32) {
+          avm2EmitTimelineSliceWithClips(
+            draws, tlClipEnds, nextMinDepth, 65535u32,
+            drawKind, d.symbolCharId, drawSlot, d.curFrame, skipNames,
+            worldMat, wCx, blendCode, filts,
+            d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY
+          )
+          emittedTrailing = true
+          nextMinDepth = 65536u32
+        }
+        while (tlClipEnds.len > 0u64) decreases (tlClipEnds.len) {
+          tlClipEnds.truncate(tlClipEnds.len - 1u64)
+          avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_POP)
+        }
+      } else {
+        // Dynamically inserted (`addChildAt`) before a later timeline child:
+        // flush unnamed depths below that later timeline child when replacing a hidden layer or after earlier siblings.
+        var nextTlIdx = d.children.len
+        for (nj in (ci + 1u64) until d.children.len) {
+          if (tlDepths[nj] >= 0i32) { nextTlIdx = nj; break }
+        }
+        if (nextTlIdx < d.children.len) {
+          val ntd = tlDepths[nextTlIdx].truncU32()
+          var nextHidden = false
+          val ndi = avm2GetObjDisplayIdx(vm, d.children[nextTlIdx])
+          if (ndi >= 0i32 && ndi.truncU32().toU64() < vm.displays.len) {
+            nextHidden = !vm.displays[ndi.truncU32().toU64()].visible
+          }
+          if ((ci > 0u64 || nextHidden) && ntd > nextMinDepth) {
+            avm2EmitTimelineSliceWithClips(
+              draws, tlClipEnds, nextMinDepth, ntd - 1u32,
+              drawKind, d.symbolCharId, drawSlot, d.curFrame, skipNames,
+              worldMat, wCx, blendCode, filts,
+              d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY
+            )
+            avm2PopTlClipsBeforeDepth(draws, tlClipEnds, ntd)
+          }
+        }
+      }
+
+      var childForceSym = false
+      if (emitParentSym && skipNames.len > 0u64) {
+        val cdi = avm2GetObjDisplayIdx(vm, childObj)
+        if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
+          val cd = vm.displays[cdi.truncU32().toU64()].share()
+          if (cd.alive) {
+            childForceSym = avm2SkipNamesMatchesChild(skipNames, cd)
+          }
+        }
+      }
+      avm2CollectDisplayRec(
+        vm, parentSwfBody, childObj, nextChildSlot, childForceSym, worldMat, wCx, maskSet, inMaskRender, false,
+        vmBytesIn, bmpCarry, frameTick, lruBudget, resources, cmd, draws, depthLimit - 1u32
+      )
+    }
+
+    if (!emittedTrailing && nextMinDepth <= 65535u32) {
+      avm2EmitTimelineSliceWithClips(
+        draws, tlClipEnds, nextMinDepth, 65535u32,
+        drawKind, d.symbolCharId, drawSlot, d.curFrame, skipNames,
+        worldMat, wCx, blendCode, filts,
+        d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY
+      )
+    }
+    while (tlClipEnds.len > 0u64) decreases (tlClipEnds.len) {
+      tlClipEnds.truncate(tlClipEnds.len - 1u64)
+      avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_POP)
+    }
+  } else {
+    for (ci in 0u64 until d.children.len) {
+      avm2CollectDisplayRec(
+        vm, parentSwfBody, d.children[ci], nextChildSlot, false, worldMat, wCx, maskSet, inMaskRender, false,
+        vmBytesIn, bmpCarry, frameTick, lruBudget, resources, cmd, draws, depthLimit - 1u32
+      )
+    }
+  }
+  if (hasActiveClip) {
+    avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_POP)
+  }
+}
+
+

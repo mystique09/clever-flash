@@ -1,0 +1,1064 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.stage3d.*
+import self.avm1.*
+import self.avm2.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+fun encodeVmHeapDelta(
+  out: &mut Buf<U8>,
+  baSection: &mut Buf<U8>,
+  directBaOffOut: &mut U64,
+  directBaLenOut: &mut U64,
+  allowSplitBa: Bool,
+  bmpSection: &mut Buf<U8>,
+  directBmpOffOut: &mut U64,
+  directBmpLenOut: &mut U64,
+  frozenOut: &mut Buf<U8>,
+  frozenStrEndOut: &mut U32,
+  frozenObjEndOut: &mut U32,
+  frozenUncompLenOut: &mut U32,
+  allowFrozenBank: Bool,
+  frozenCarry: &VmFrozenCarry,
+  heap: &mut VmHeap,
+  wm: &VmBaseWatermark,
+  vmBytesIn: &Bytes,
+  baCarry: &Buf<VmBaCarryEntry>,
+  bmpCarry: &Buf<VmBmpCarryEntry>,
+  bmpMutated: &Buf<Bool>
+) {
+  directBaOffOut = 0u64
+  directBaLenOut = 0u64
+  directBmpOffOut = 0u64
+  directBmpLenOut = 0u64
+  frozenOut.clear()
+  frozenStrEndOut = 0u32
+  frozenObjEndOut = 0u32
+  frozenUncompLenOut = 0u32
+
+  val baseLim = if (wm.objCnt < heap.objs.len) { wm.objCnt } else { heap.objs.len }
+  var effStrStart = wm.strCnt
+  var effObjStart = wm.objCnt
+  var patchedIds = Buf<U32>()
+  for (i in 0u64 until baseLim) {
+    if (vmObjectFingerprint(heap.objs[i]) != wm.objFingerprints[i]) {
+      patchedIds.push(i.truncU32())
+    }
+  }
+
+  var usedFrozen = false
+  if (allowFrozenBank && frozenCarry.valid &&
+      heap.strings.len >= frozenCarry.strEnd &&
+      heap.objs.len >= frozenCarry.objEnd &&
+      frozenCarry.objEnd > wm.objCnt &&
+      frozenCarry.objFps.len == (frozenCarry.objEnd - wm.objCnt) &&
+      frozenCarry.sliceLen > 0u64 &&
+      frozenCarry.sliceOff <= vmBytesIn.len &&
+      frozenCarry.sliceLen <= vmBytesIn.len - frozenCarry.sliceOff) {
+    val fCnt = frozenCarry.objEnd - wm.objCnt
+    var fDiffIds = Buf<U32>()
+    for (fi in 0u64 until fCnt) {
+      val oid = wm.objCnt + fi
+      if (vmObjectFingerprint(heap.objs[oid]) != frozenCarry.objFps[fi]) {
+        fDiffIds.push(oid.truncU32())
+      }
+    }
+    if (fDiffIds.len <= (fCnt >> 2u64) + 64u64) {
+      frozenOut.append(vmBytesIn.sub(frozenCarry.sliceOff, frozenCarry.sliceLen))
+      frozenStrEndOut = frozenCarry.strEnd.truncU32()
+      frozenObjEndOut = frozenCarry.objEnd.truncU32()
+      frozenUncompLenOut = frozenCarry.uncompLen
+      effStrStart = frozenCarry.strEnd
+      effObjStart = frozenCarry.objEnd
+      for (di in 0u64 until fDiffIds.len) { patchedIds.push(fDiffIds[di]) }
+      usedFrozen = true
+    }
+  }
+
+  if (allowFrozenBank && !usedFrozen && heap.objs.len >= wm.objCnt + 2048u64) {
+    val fStrEnd = heap.strings.len
+    val fObjEnd = heap.objs.len
+    val fStrU16 = fStrEnd <= 65534u64
+    var fRaw = Bytes.withCapacity((fObjEnd - wm.objCnt) * 16u64 + 1024u64)
+    binPushU8(fRaw, if (fStrU16) { 1u8 } else { 0u8 })
+    val fStrCnt = if (fStrEnd > wm.strCnt) { fStrEnd - wm.strCnt } else { 0u64 }
+    binPushU32(fRaw, fStrCnt.truncU32())
+    for (si in wm.strCnt until fStrEnd) {
+      vmPushStr32(fRaw, heap.strings[si])
+      binPushU32(fRaw, heap.stringsLower[si])
+      binPushU32(fRaw, heap.stringHashes[si])
+    }
+    val fObjCnt = fObjEnd - wm.objCnt
+    binPushU32(fRaw, fObjCnt.truncU32())
+    encodeVmObjectsRange(fRaw, heap.objs, wm.objCnt, fObjEnd, fStrU16)
+    val fComp = vmZstdLiteCompress(fRaw, 0u32, true)
+    frozenOut.append(fComp)
+    frozenStrEndOut = fStrEnd.truncU32()
+    frozenObjEndOut = fObjEnd.truncU32()
+    frozenUncompLenOut = fRaw.len.truncU32()
+    effStrStart = fStrEnd
+    effObjStart = fObjEnd
+  }
+
+  // 1. Extra interned strings above base/frozen watermark (32-bit length safe for >64KB strings!)
+  val extraStr = if (heap.strings.len > effStrStart) { heap.strings.len - effStrStart } else { 0u64 }
+  binPushU32(out, extraStr.truncU32())
+  for (i in effStrStart until heap.strings.len) {
+    vmPushStr32(out, heap.strings[i])
+    binPushU32(out, heap.stringsLower[i])
+  }
+
+  // 2. Patched base/frozen objects (only the tiny subset whose fingerprint changed!)
+  val strU16 = heap.strings.len <= 65534u64
+  binPushU32(out, patchedIds.len.truncU32())
+  for (i in 0u64 until patchedIds.len) {
+    val oid = patchedIds[i]
+    binPushU32(out, oid)
+    encodeVmObject(out, heap.objs[oid.toU64()], strU16)
+  }
+
+  // 3. User-allocated objects above base/frozen watermark
+  val extraObj = if (heap.objs.len > effObjStart) { heap.objs.len - effObjStart } else { 0u64 }
+  binPushU32(out, extraObj.truncU32())
+  if (extraObj > 0u64) {
+    encodeVmObjectsRange(out, heap.objs, effObjStart, heap.objs.len, strU16)
+  }
+
+  // 4. Free-list object IDs (`0xFFFFFFFF` sentinel rebuilds descending free-list in O(N) with 0 wire bytes!)
+  var canAutoRebuildFree = heap.freeObjs.len >= 32u64
+  if (canAutoRebuildFree) {
+    for (bi in 0u64 until baseLim) {
+      if (!heap.objs[bi].alive) { canAutoRebuildFree = false; break }
+    }
+  }
+  if (canAutoRebuildFree) {
+    binPushU32(out, 0xFFFFFFFFu32)
+  } else {
+    binPushU32(out, heap.freeObjs.len.truncU32())
+    for (i in 0u64 until heap.freeObjs.len) {
+      binPushU32(out, heap.freeObjs[i])
+    }
+  }
+
+  // 5. User closures above base watermark
+  val extraClos = if (heap.closures.len > wm.closCnt) { heap.closures.len - wm.closCnt } else { 0u64 }
+  binPushU32(out, extraClos.truncU32())
+  for (i in wm.closCnt until heap.closures.len) {
+    encodeVmClosure(out, heap.closures[i])
+  }
+
+  // 6. Graphics states (all — empty at baseline)
+  binPushU32(out, heap.graphics.len.truncU32())
+  for (i in 0u64 until heap.graphics.len) {
+    encodeGfxState(out, heap.graphics[i])
+  }
+
+  // 7. ByteArrays (Zero-Recompress Carry-Forward Split `baSection` for >=256B + Dedup + Inline for tiny BAs!)
+  val baLen = heap.byteArrays.len
+  binPushU32(out, baLen.truncU32())
+  var canCarryBa = Buf<Bool>.withCapacity(baLen)
+  for (i in 0u64 until baLen) {
+    val ba = heap.byteArrays[i].share()
+    val effLen = if (ba.buf.len > 0u64) { ba.buf.len } else { ba.lazyLen.toU64() }
+    val saveLen = if (effLen > VM_BA_PERSIST_CAP) { VM_BA_PERSIST_CAP } else { effLen }
+    var ok = allowSplitBa && i < baCarry.len && baCarry[i].valid && ba.alive && !ba.dirty &&
+      saveLen >= VM_BA_SPLIT_MIN_BYTES && saveLen == baCarry[i].origLen.toU64()
+    if (ok && baCarry[i].isDedup) {
+      val r = baCarry[i].refIdx.toU64()
+      if (r >= i || !canCarryBa[r]) { ok = false }
+    }
+    if (ok && !baCarry[i].isDedup) {
+      val so = baCarry[i].sliceOff
+      val sl = baCarry[i].sliceLen
+      if (sl < 5u64 || so > vmBytesIn.len || sl > vmBytesIn.len - so) { ok = false }
+    }
+    canCarryBa.push(ok)
+  }
+
+  var allBaCarried = allowSplitBa
+  var contiguousBaCarry = allowSplitBa
+  var firstBaOff = 0u64
+  var curBaEnd = 0u64
+  var hasAnyBaCarrySlice = false
+  if (allowSplitBa) {
+    for (i in 0u64 until baLen) {
+      val ba = heap.byteArrays[i].share()
+      if (ba.alive) {
+        val effLen = if (ba.buf.len > 0u64) { ba.buf.len } else { ba.lazyLen.toU64() }
+        val saveLen = if (effLen > VM_BA_PERSIST_CAP) { VM_BA_PERSIST_CAP } else { effLen }
+        if (saveLen >= VM_BA_SPLIT_MIN_BYTES) {
+          if (!canCarryBa[i]) {
+            allBaCarried = false
+            contiguousBaCarry = false
+            break
+          }
+          val ce = baCarry[i]
+          if (!ce.isDedup) {
+            if (!hasAnyBaCarrySlice) {
+              firstBaOff = ce.sliceOff
+              curBaEnd = ce.sliceOff + ce.sliceLen
+              hasAnyBaCarrySlice = true
+            } else if (ce.sliceOff == curBaEnd) {
+              curBaEnd = curBaEnd + ce.sliceLen
+            } else {
+              contiguousBaCarry = false
+            }
+          }
+        }
+      }
+    }
+  }
+  val useDirectBaCarry = allBaCarried && contiguousBaCarry && hasAnyBaCarrySlice &&
+    curBaEnd >= firstBaOff && curBaEnd <= vmBytesIn.len
+  if (useDirectBaCarry) {
+    directBaOffOut = firstBaOff
+    directBaLenOut = curBaEnd - firstBaOff
+  }
+
+  var seenBaHash = Buf<U64>.withCapacity(if (!allBaCarried && baLen > 16u64) { baLen } else { 8u64 })
+  var seenBaLen = Buf<U64>.withCapacity(if (!allBaCarried && baLen > 16u64) { baLen } else { 8u64 })
+  var seenBaIdx = Buf<U32>.withCapacity(if (!allBaCarried && baLen > 16u64) { baLen } else { 8u64 })
+  for (i in 0u64 until baLen) {
+    val ba = heap.byteArrays[i].share()
+    if (!ba.alive) {
+      binPushU8(out, 0u8)
+    } else {
+      val effLen = if (ba.buf.len > 0u64) { ba.buf.len } else { ba.lazyLen.toU64() }
+      val saveLen = if (effLen > VM_BA_PERSIST_CAP) { VM_BA_PERSIST_CAP } else { effLen }
+      var fl = if (ba.littleEndian) { 3u8 } else { 1u8 }
+      if (canCarryBa[i]) {
+        val ce = baCarry[i]
+        if (ce.isDedup) {
+          binPushU8(out, fl | 8u8)
+          binPushU32(out, ba.pos)
+          binPushU32(out, ce.refIdx)
+        } else {
+          if (!allBaCarried && ba.buf.len >= saveLen && saveLen >= 64u64) {
+            seenBaHash.push(vmHashBytesFast64(ba.buf, saveLen))
+            seenBaLen.push(saveLen)
+            seenBaIdx.push(i.truncU32())
+          }
+          binPushU8(out, fl | 16u8)
+          binPushU32(out, ba.pos)
+          binPushU32(out, saveLen.truncU32())
+          if (!useDirectBaCarry) {
+            baSection.append(vmBytesIn.sub(ce.sliceOff, ce.sliceLen))
+          }
+        }
+      } else {
+        val availLen = if (ba.buf.len > VM_BA_PERSIST_CAP) { VM_BA_PERSIST_CAP } else { ba.buf.len }
+        var baDedup = NO_HANDLE
+        var baH = 0u64
+        if (availLen >= 64u64) {
+          baH = vmHashBytesFast64(ba.buf, availLen)
+          for (si in 0u64 until seenBaHash.len) {
+            if (seenBaHash[si] == baH && seenBaLen[si] == availLen) {
+              val cand = seenBaIdx[si].toU64()
+              if (cand < i && heap.byteArrays[cand].buf.len >= availLen &&
+                  vmBytesEqualExact(heap.byteArrays[cand].buf, ba.buf, availLen)) {
+                baDedup = seenBaIdx[si]
+                break
+              }
+            }
+          }
+        }
+        if (baDedup != NO_HANDLE) {
+          binPushU8(out, fl | 8u8)
+          binPushU32(out, ba.pos)
+          binPushU32(out, baDedup)
+        } else if (allowSplitBa && availLen >= VM_BA_SPLIT_MIN_BYTES) {
+          seenBaHash.push(baH)
+          seenBaLen.push(availLen)
+          seenBaIdx.push(i.truncU32())
+          binPushU8(out, fl | 16u8)
+          binPushU32(out, ba.pos)
+          binPushU32(out, availLen.truncU32())
+          var rawCopy = Bytes.withCapacity(availLen)
+          rawCopy.append(ba.buf.sub(0u64, availLen))
+          if (vmBaIsLikelyIncompressible(rawCopy, availLen)) {
+            binPushU8(baSection, 0u8)
+            binPushU32(baSection, availLen.truncU32())
+            baSection.append(rawCopy)
+          } else {
+            val comp = vmZstdLiteCompress(rawCopy, 0u32, false)
+            if (comp.len + 16u64 < availLen) {
+              binPushU8(baSection, 1u8)
+              binPushU32(baSection, comp.len.truncU32())
+              baSection.append(comp)
+            } else {
+              binPushU8(baSection, 0u8)
+              binPushU32(baSection, availLen.truncU32())
+              baSection.append(rawCopy)
+            }
+          }
+        } else {
+          if (availLen >= 64u64) {
+            seenBaHash.push(baH)
+            seenBaLen.push(availLen)
+            seenBaIdx.push(i.truncU32())
+          }
+          binPushU8(out, fl)
+          binPushU32(out, ba.pos)
+          binPushU32(out, availLen.truncU32())
+          if (availLen > 0u64) { out.append(ba.buf.sub(0u64, availLen)) }
+        }
+      }
+    }
+  }
+
+  // 8. EventListeners (all)
+  binPushU32(out, heap.listeners.len.truncU32())
+  for (i in 0u64 until heap.listeners.len) {
+    val ls = heap.listeners[i]
+    if (!ls.alive) {
+      binPushU8(out, 0u8)
+    } else {
+      binPushU8(out, if (ls.useCapture) { 3u8 } else { 1u8 })
+      binPushU32(out, ls.targetObj)
+      binPushU32(out, ls.typeStr)
+      binPushU64(out, ls.callbackVal)
+      binPushU64(out, ls.thisVal)
+      binPushI32(out, ls.priority)
+    }
+  }
+
+  // 9. BitmapDatas (Zero-Recompress Steady-Frame Carry-Forward + Content Dedup + Pal256 / SubGreen / RefDelta!)
+  val bmLen = heap.bitmapDatas.len
+  binPushU32(out, bmLen.truncU32())
+  var canCarry = Buf<Bool>.withCapacity(bmLen)
+  for (i in 0u64 until bmLen) {
+    var ok = i < bmpCarry.len && i < bmpMutated.len && !bmpMutated[i] && bmpCarry[i].valid && heap.bitmapDatas[i].alive
+    if (ok && bmpCarry[i].refIdx != NO_HANDLE) {
+      val r = bmpCarry[i].refIdx.toU64()
+      if (r >= i || !canCarry[r]) { ok = false }
+    }
+    if (ok && !bmpCarry[i].isDedup) {
+      val so = bmpCarry[i].sliceOff
+      val sl = bmpCarry[i].sliceLen
+      if (sl < 5u64 || so > vmBytesIn.len || sl > vmBytesIn.len - so) { ok = false }
+    }
+    canCarry.push(ok)
+  }
+
+  var allCarried = true
+  var contiguousCarry = true
+  var firstCarryOff = 0u64
+  var curCarryEnd = 0u64
+  var hasAnyCarrySlice = false
+  for (i in 0u64 until bmLen) {
+    if (heap.bitmapDatas[i].alive) {
+      if (!canCarry[i]) {
+        allCarried = false
+        contiguousCarry = false
+        break
+      }
+      val ce = bmpCarry[i]
+      if (!ce.isDedup) {
+        if (!hasAnyCarrySlice) {
+          firstCarryOff = ce.sliceOff
+          curCarryEnd = ce.sliceOff + ce.sliceLen
+          hasAnyCarrySlice = true
+        } else if (ce.sliceOff == curCarryEnd) {
+          curCarryEnd = curCarryEnd + ce.sliceLen
+        } else {
+          contiguousCarry = false
+        }
+      }
+    }
+  }
+  val useDirectBmpCarry = allCarried && contiguousCarry && hasAnyCarrySlice &&
+    curCarryEnd >= firstCarryOff && curCarryEnd <= vmBytesIn.len
+  if (useDirectBmpCarry) {
+    directBmpOffOut = firstCarryOff
+    directBmpLenOut = curCarryEnd - firstCarryOff
+  }
+
+  var seenBmHash = Buf<U64>.withCapacity(if (!allCarried && bmLen > 64u64) { bmLen } else { 16u64 })
+  var seenBmLen = Buf<U64>.withCapacity(if (!allCarried && bmLen > 64u64) { bmLen } else { 16u64 })
+  var seenBmIdx = Buf<U32>.withCapacity(if (!allCarried && bmLen > 64u64) { bmLen } else { 16u64 })
+  for (i in 0u64 until bmLen) {
+    val bm = heap.bitmapDatas[i].share()
+    if (!bm.alive) {
+      binPushU8(out, 0u8)
+    } else {
+      val saveW = if (bm.width > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { bm.width }
+      var saveH = if (bm.height > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { bm.height }
+      if (saveW > 0u32 && saveW.toU64() * saveH.toU64() * 4u64 > VM_BMP_PIXELS_PERSIST_CAP) {
+        saveH = (VM_BMP_PIXELS_PERSIST_CAP / (saveW.toU64() * 4u64)).truncU32()
+      }
+      val maxBytes = saveW.toU64() * saveH.toU64() * 4u64
+      var bfl = 1u8
+      if (bm.transparent) { bfl = bfl | 2u8 }
+      if (bm.dirty) { bfl = bfl | 4u8 }
+
+      if (canCarry[i]) {
+        val ce = bmpCarry[i]
+        if (ce.isDedup) {
+          binPushU8(out, bfl | 16u8)
+          binPushU32(out, saveW)
+          binPushU32(out, saveH)
+          binPushU16(out, bm.gpuTexId)
+          binPushU32(out, ce.refIdx)
+        } else {
+          if (!allCarried && bm.pixels.len >= maxBytes && maxBytes >= 64u64) {
+            seenBmHash.push(vmHashBytesFast64(bm.pixels, maxBytes))
+            seenBmLen.push(maxBytes)
+            seenBmIdx.push(i.truncU32())
+          }
+          binPushU8(out, bfl)
+          binPushU32(out, saveW)
+          binPushU32(out, saveH)
+          binPushU16(out, bm.gpuTexId)
+          if (!useDirectBmpCarry) {
+            bmpSection.append(vmBytesIn.sub(ce.sliceOff, ce.sliceLen))
+          }
+        }
+      } else {
+        val pLen = if (bm.pixels.len > maxBytes) { maxBytes } else { bm.pixels.len }
+        var effPx = bm.pixels.share()
+        if (bm.transparent && pLen >= 4u64) {
+          val canonPx = vmCanonicalizeTransparentRgba(effPx, pLen)
+          if (canonPx.len == pLen) {
+            effPx = canonPx
+            if (effPx.len == bm.pixels.len) {
+              heap.bitmapDatas[i] = bm.copy(pixels = effPx.share())
+            }
+          }
+        }
+        var dedupRef = NO_HANDLE
+        var hVal = 0u64
+        if (pLen >= 64u64 && pLen == maxBytes) {
+          hVal = vmHashBytesFast64(effPx, pLen)
+          for (si in 0u64 until seenBmHash.len) {
+            if (seenBmHash[si] == hVal && seenBmLen[si] == pLen) {
+              val candIdx = seenBmIdx[si].toU64()
+              if (candIdx < i && vmBytesEqualExact(heap.bitmapDatas[candIdx].pixels, effPx, pLen)) {
+                dedupRef = seenBmIdx[si]
+                break
+              }
+            }
+          }
+        }
+        if (dedupRef != NO_HANDLE) {
+          binPushU8(out, bfl | 16u8)
+          binPushU32(out, saveW)
+          binPushU32(out, saveH)
+          binPushU16(out, bm.gpuTexId)
+          binPushU32(out, dedupRef)
+        } else {
+          if (pLen >= 64u64 && pLen == maxBytes) {
+            seenBmHash.push(hVal)
+            seenBmLen.push(pLen)
+            seenBmIdx.push(i.truncU32())
+          }
+          binPushU8(out, bfl)
+          binPushU32(out, saveW)
+          binPushU32(out, saveH)
+          binPushU16(out, bm.gpuTexId)
+          vmEncodeBitmapPayload(effPx, saveW, saveH, i, heap.bitmapDatas, bmpSection)
+        }
+      }
+    }
+  }
+
+  // 10. Recent traces (capped to last VM_TRACE_STATE_MAX entries) + scalar counters
+  val tStart = if (heap.traces.len > VM_TRACE_STATE_MAX) { heap.traces.len - VM_TRACE_STATE_MAX } else { 0u64 }
+  val tCnt = heap.traces.len - tStart
+  binPushU16(out, tCnt.truncU16())
+  for (i in tStart until heap.traces.len) {
+    vmPushStr32(out, heap.traces[i])
+  }
+  binPushU32(out, heap.traceTotal)
+  binPushU32(out, heap.rngState)
+  binPushU32(out, heap.gcAllocSinceSweep)
+  binPushU32(out, heap.gcCollections)
+
+  // 11. XML store & XMLList arenas (0 bytes overhead beyond 8-byte header when unused!)
+  val xNodes = if (heap.xmlStoreBuf.len > 0u64) { heap.xmlStoreBuf[0u64].nodes.share() } else { Buf<VmXmlNode>() }
+  binPushU32(out, xNodes.len.truncU32())
+  for (i in 0u64 until xNodes.len) {
+    val nd = xNodes[i].share()
+    if (!nd.alive) {
+      binPushU8(out, 0u8)
+    } else {
+      binPushU8(out, 1u8)
+      binPushU8(out, nd.kind)
+      binPushU32(out, nd.parentId)
+      vmPushStr32(out, nd.name)
+      vmPushStr32(out, nd.prefix)
+      vmPushStr32(out, nd.nsUri)
+      vmPushStr32(out, nd.textVal)
+      binPushU16(out, nd.attrs.len.truncU16())
+      for (ai in 0u64 until nd.attrs.len) {
+        val a = nd.attrs[ai].share()
+        vmPushStr32(out, a.name)
+        vmPushStr32(out, a.nsUri)
+        vmPushStr32(out, a.value)
+      }
+      binPushU32(out, nd.children.len.truncU32())
+      for (ci in 0u64 until nd.children.len) {
+        binPushU32(out, nd.children[ci])
+      }
+    }
+  }
+  binPushU32(out, heap.xmlLists.len.truncU32())
+  for (i in 0u64 until heap.xmlLists.len) {
+    val xl = heap.xmlLists[i].share()
+    binPushU32(out, xl.len.truncU32())
+    for (j in 0u64 until xl.len) { binPushU32(out, xl[j]) }
+  }
+
+  // 12. Interactive TextFields (0 extra bytes beyond 4B count when unused)
+  binPushU32(out, heap.textFields.len.truncU32())
+  for (i in 0u64 until heap.textFields.len) {
+    val tf = heap.textFields[i].share()
+    if (!tf.alive) {
+      binPushU8(out, 0u8)
+    } else {
+      var fl1 = 0x01u8
+      if (tf.isHtml) { fl1 = fl1 | 0x02u8 }
+      if (tf.isInput) { fl1 = fl1 | 0x04u8 }
+      if (tf.displayAsPassword) { fl1 = fl1 | 0x08u8 }
+      if (tf.multiline) { fl1 = fl1 | 0x10u8 }
+      if (tf.wordWrap) { fl1 = fl1 | 0x20u8 }
+      if (tf.selectable) { fl1 = fl1 | 0x40u8 }
+      if (tf.focused) { fl1 = fl1 | 0x80u8 }
+      binPushU8(out, fl1)
+      var fl2 = 0u8
+      if (tf.hasBg) { fl2 = fl2 | 0x01u8 }
+      if (tf.hasBorder) { fl2 = fl2 | 0x02u8 }
+      if (tf.dirty) { fl2 = fl2 | 0x04u8 }
+      fl2 = fl2 | ((tf.autoSize & 0x03u8) << 3u8)
+      if (tf.bold) { fl2 = fl2 | 0x20u8 }
+      if (tf.italic) { fl2 = fl2 | 0x40u8 }
+      if (tf.embedFonts) { fl2 = fl2 | 0x80u8 }
+      binPushU8(out, fl2)
+      binPushU32(out, tf.objId)
+      vmPushStr32(out, tf.text)
+      vmPushStr32(out, tf.htmlText)
+      binPushU32(out, tf.maxChars)
+      vmPushStr32(out, tf.restrict)
+      binPushU32(out, tf.caretIdx)
+      binPushU32(out, tf.selAnchor)
+      binPushU32(out, tf.scrollV)
+      binPushU32(out, tf.scrollH)
+      binPushF32(out, tf.widthPx)
+      binPushF32(out, tf.heightPx)
+      binPushF32(out, tf.fontSizePx)
+      binPushU8(out, tf.textColor.r); binPushU8(out, tf.textColor.g)
+      binPushU8(out, tf.textColor.b); binPushU8(out, tf.textColor.a)
+      binPushU8(out, tf.bgColor.r); binPushU8(out, tf.bgColor.g)
+      binPushU8(out, tf.bgColor.b); binPushU8(out, tf.bgColor.a)
+      binPushU8(out, tf.borderColor.r); binPushU8(out, tf.borderColor.g)
+      binPushU8(out, tf.borderColor.b); binPushU8(out, tf.borderColor.a)
+      binPushU8(out, tf.align)
+      binPushU32(out, tf.styleSheetIdx)
+      binPushU16(out, tf.fontId)
+      vmPushStr32(out, tf.fontName)
+    }
+  }
+
+  // 13. CSS StyleSheets (0 extra bytes beyond 4B count when unused)
+  binPushU32(out, heap.styleSheets.len.truncU32())
+  for (i in 0u64 until heap.styleSheets.len) {
+    val ss = heap.styleSheets[i].share()
+    binPushU16(out, ss.rules.len.truncU16())
+    for (ri in 0u64 until ss.rules.len) {
+      val rl = ss.rules[ri].share()
+      binPushStr(out, rl.selector)
+      binPushU16(out, rl.props.len.truncU16())
+      for (pi in 0u64 until rl.props.len) {
+        binPushStr(out, rl.props[pi].name)
+        binPushStr(out, rl.props[pi].value)
+      }
+    }
+  }
+
+  // 14. Diagnostic deduplication hashes (`diagSeen`)
+  val dsCnt = if (heap.diagSeen.len > 256u64) { 256u64 } else { heap.diagSeen.len }
+  binPushU16(out, dsCnt.truncU16())
+  for (i in 0u64 until dsCnt) {
+    binPushU32(out, heap.diagSeen[i])
+  }
+}
+
+fun decodeVmHeapDeltaEx(
+  src: &Bytes,
+  cur: &mut BinCursor,
+  frozenRaw: &Bytes,
+  hasFrozen: Bool,
+  frozenUncompLen: U32,
+  frozenSliceOff: U64,
+  frozenSliceLen: U64,
+  rawVmSrc: &Bytes,
+  baCur: &mut BinCursor,
+  isSplitBa: Bool,
+  bmpCur: &mut BinCursor,
+  isSplitBmp: Bool,
+  skipFrozenFps: Bool,
+  skipLazyBlobs: Bool,
+  z4096: &Bytes,
+  scratch: &mut Buf<U8>,
+  hs: &mut VmHuffScratch,
+  heap: &mut VmHeap,
+  baCarryOut: &mut Buf<VmBaCarryEntry>,
+  bmpCarryOut: &mut Buf<VmBmpCarryEntry>,
+  frozenCarryOut: &mut VmFrozenCarry
+) {
+  baCarryOut.clear()
+  bmpCarryOut.clear()
+  frozenCarryOut = vmEmptyFrozenCarry()
+  val baseObjCnt = heap.objs.len
+  var addedStrings = 0u64
+
+  if (hasFrozen && frozenRaw.len >= 9u64) {
+    var fCur = binCurNew(0u64)
+    val fStrU16 = curReadU8(frozenRaw, fCur) != 0u8
+    val fStrCnt = curReadCntU32(frozenRaw, fCur, 12u64, 524288u64)
+    for (si in 0u64 until fStrCnt) {
+      if (fCur.pos >= frozenRaw.len) { break }
+      val s = vmReadStr32(frozenRaw, fCur)
+      val lowId = curReadU32(frozenRaw, fCur)
+      val h = curReadU32(frozenRaw, fCur)
+      heap.strings.push(s)
+      heap.stringHashes.push(h)
+      heap.stringsLower.push(lowId)
+      addedStrings = addedStrings + 1u64
+    }
+    val rawFObjCnt = curReadU32(frozenRaw, fCur).toU64()
+    val fObjCnt = if (rawFObjCnt > 524288u64) { 524288u64 } else { rawFObjCnt }
+    if (fObjCnt > 0u64) {
+      var expandedF = Buf<VmObject>.withCapacity(baseObjCnt + fObjCnt + 64u64)
+      for (bi in 0u64 until baseObjCnt) {
+        expandedF.push(heap.objs[bi].share())
+      }
+      val wantFps = !skipFrozenFps
+      var fps = Buf<U64>.withCapacity(if (wantFps) { fObjCnt } else { 0u64 })
+      decodeVmObjectsRange(frozenRaw, fCur, fStrU16, fObjCnt, expandedF, wantFps, baseObjCnt, fps)
+      if (wantFps && expandedF.len == baseObjCnt + fObjCnt && fps.len == fObjCnt) {
+        frozenCarryOut = VmFrozenCarry(
+          true, heap.strings.len, expandedF.len, frozenUncompLen,
+          frozenSliceOff, frozenSliceLen, fps
+        )
+      }
+      heap = heap.copy(objs = expandedF)
+    }
+  }
+
+  // 1. Extra strings (32-bit length safe!)
+  val extraStr = curReadCntU32(src, cur, 8u64, 524288u64)
+  for (i in 0u64 until extraStr) {
+    if (cur.pos >= src.len) { break }
+    val s = vmReadStr32(src, cur)
+    val lowId = curReadU32(src, cur)
+    val h = vmHashString(s)
+    heap.strings.push(s)
+    heap.stringHashes.push(h)
+    heap.stringsLower.push(lowId)
+    addedStrings = addedStrings + 1u64
+  }
+  if (addedStrings > 0u64) {
+    rebuildHeapStrBuckets(heap)
+  }
+
+  // 2. Patched base/frozen objects
+  val strU16 = heap.strings.len <= 65534u64
+  val patchedCnt = curReadCntU32(src, cur, 5u64, 262144u64)
+  for (i in 0u64 until patchedCnt) {
+    if (cur.pos >= src.len) { break }
+    val oid = curReadU32(src, cur).toU64()
+    val obj = decodeVmObject(src, cur, strU16)
+    if (oid < heap.objs.len) {
+      heap.objs[oid] = obj
+    }
+  }
+
+  // 3. Extra user objects above base/frozen watermark
+  val rawExtraObj = curReadU32(src, cur).toU64()
+  val extraObj = if (rawExtraObj > 524288u64) { 524288u64 } else { rawExtraObj }
+  if (extraObj > 0u64) {
+    val curBaseLen = heap.objs.len
+    var expanded = Buf<VmObject>.withCapacity(curBaseLen + extraObj)
+    for (bi in 0u64 until curBaseLen) {
+      expanded.push(heap.objs[bi].share())
+    }
+    var dummyFps = Buf<U64>()
+    decodeVmObjectsRange(src, cur, strU16, extraObj, expanded, false, curBaseLen, dummyFps)
+    heap = heap.copy(objs = expanded)
+  }
+
+  // 4. Free-list (`0xFFFFFFFF` sentinel rebuilds canonical descending LIFO free-list directly from `!alive`!)
+  val rawFreeCnt = curReadU32(src, cur)
+  heap.freeObjs.clear()
+  if (rawFreeCnt == 0xFFFFFFFFu32) {
+    var fi = heap.objs.len
+    while (fi > 0u64) decreases (fi) {
+      fi = fi - 1u64
+      if (!heap.objs[fi].alive) {
+        heap.freeObjs.push(fi.truncU32())
+      }
+    }
+  } else {
+    val maxFreeByBytes = if (cur.pos < src.len) { (src.len - cur.pos) >> 2u64 } else { 0u64 }
+    var freeCnt = rawFreeCnt.toU64()
+    if (freeCnt > maxFreeByBytes) { freeCnt = maxFreeByBytes }
+    if (freeCnt > 524288u64) { freeCnt = 524288u64 }
+    for (i in 0u64 until freeCnt) {
+      if (cur.pos >= src.len) { break }
+      heap.freeObjs.push(curReadU32(src, cur))
+    }
+  }
+
+  // 5. Extra closures
+  val extraClos = curReadCntU32(src, cur, 1u64, 262144u64)
+  for (i in 0u64 until extraClos) {
+    if (cur.pos >= src.len) { break }
+    heap.closures.push(decodeVmClosure(src, cur))
+  }
+
+  // 6. Graphics
+  val gfxCnt = curReadCntU32(src, cur, 1u64, 65536u64)
+  heap.graphics.clear()
+  for (i in 0u64 until gfxCnt) {
+    if (cur.pos >= src.len) { break }
+    heap.graphics.push(decodeGfxState(src, cur))
+  }
+
+  // 7. ByteArrays (supports BOTH split carry-forward `baSection` + legacy inline!)
+  val baCnt = curReadCntU32(src, cur, 1u64, 65536u64)
+  heap.byteArrays.clear()
+  for (i in 0u64 until baCnt) {
+    if (cur.pos >= src.len) { break }
+    val fl = curReadU8(src, cur)
+    if ((fl & 1u8) == 0u8) {
+      heap.byteArrays.push(VmByteArray(false, Buf<U8>(), 0u32, false, 0u32, false))
+      baCarryOut.push(VmBaCarryEntry(false, 0u32, false, NO_HANDLE, 0u64, 0u64))
+    } else {
+      val le = (fl & 2u8) != 0u8
+      val isBaDedup = (fl & 8u8) != 0u8
+      val isBaSplitEntry = isSplitBa && (fl & 16u8) != 0u8
+      val pos = curReadU32(src, cur)
+      if (isBaDedup) {
+        val refU32 = curReadU32(src, cur)
+        val refIdx = refU32.toU64()
+        if (refIdx < heap.byteArrays.len && heap.byteArrays[refIdx].alive) {
+          val rBuf = heap.byteArrays[refIdx].buf.share()
+          val rLazy = heap.byteArrays[refIdx].lazyLen
+          val rOrigLen = if (rBuf.len > 0u64) { rBuf.len.truncU32() } else { rLazy }
+          heap.byteArrays.push(VmByteArray(true, rBuf, pos, le, rLazy, false))
+          baCarryOut.push(VmBaCarryEntry(isSplitBa && refIdx < baCarryOut.len && baCarryOut[refIdx].valid, rOrigLen, true, refU32, 0u64, 0u64))
+        } else {
+          heap.byteArrays.push(VmByteArray(true, Bytes(), pos, le, 0u32, false))
+          baCarryOut.push(VmBaCarryEntry(false, 0u32, false, NO_HANDLE, 0u64, 0u64))
+        }
+      } else if (isBaSplitEntry) {
+        val origLen = curReadU32(src, cur)
+        val sliceStart = baCur.pos
+        var validSlice = false
+        var decBuf = Bytes()
+        if (sliceStart + 5u64 <= rawVmSrc.len) {
+          val bMode = curReadU8(rawVmSrc, baCur)
+          val payLen = curReadU32(rawVmSrc, baCur).toU64()
+          if (payLen <= rawVmSrc.len - baCur.pos) {
+            validSlice = true
+            if (skipLazyBlobs) {
+              baCur = BinCursor(baCur.pos + payLen)
+            } else if (bMode == 0u8) {
+              decBuf = Bytes.withCapacity(payLen)
+              if (payLen > 0u64) { decBuf.append(rawVmSrc.sub(baCur.pos, payLen)) }
+              baCur = BinCursor(baCur.pos + payLen)
+            } else {
+              val cap = if (origLen.toU64() > VM_BA_PERSIST_CAP) { VM_BA_PERSIST_CAP } else { origLen.toU64() }
+              decBuf = vmZstdLiteDecompress(rawVmSrc, baCur, cap, z4096, scratch, hs)
+              baCur = BinCursor(sliceStart + 5u64 + payLen)
+            }
+          } else {
+            baCur = BinCursor(rawVmSrc.len)
+          }
+        } else {
+          baCur = BinCursor(rawVmSrc.len)
+        }
+        val sliceLen = if (baCur.pos >= sliceStart) { baCur.pos - sliceStart } else { 0u64 }
+        baCarryOut.push(VmBaCarryEntry(validSlice && sliceLen >= 5u64, origLen, false, NO_HANDLE, sliceStart, sliceLen))
+        if (skipLazyBlobs) {
+          heap.byteArrays.push(VmByteArray(true, Buf<U8>(), pos, le, origLen, false))
+        } else {
+          heap.byteArrays.push(VmByteArray(true, decBuf, pos, le, 0u32, false))
+        }
+      } else {
+        val buf = curReadBytes(src, cur)
+        heap.byteArrays.push(VmByteArray(true, buf, pos, le, 0u32, false))
+        baCarryOut.push(VmBaCarryEntry(false, 0u32, false, NO_HANDLE, 0u64, 0u64))
+      }
+    }
+  }
+
+  // 8. EventListeners
+  val lsCnt = curReadCntU32(src, cur, 1u64, 65536u64)
+  heap.listeners.clear()
+  for (i in 0u64 until lsCnt) {
+    if (cur.pos >= src.len) { break }
+    val fl = curReadU8(src, cur)
+    if ((fl & 1u8) == 0u8) {
+      heap.listeners.push(VmEventListener(false, NO_OBJ, STR_EMPTY, valUndefined(), valUndefined(), false, 0i32))
+    } else {
+      val useCap = (fl & 2u8) != 0u8
+      val tgt = curReadU32(src, cur)
+      val tStr = curReadU32(src, cur)
+      val cb = curReadU64(src, cur)
+      val tv = curReadU64(src, cur)
+      val pri = curReadI32(src, cur)
+      heap.listeners.push(VmEventListener(true, tgt, tStr, cb, tv, useCap, pri))
+    }
+  }
+
+  // 9. BitmapDatas (supports BOTH split Zstd-Lite/Pal256/SubGreen/RefDelta + legacy inline PackBits/raw!)
+  val bmCnt = curReadCntU32(src, cur, 1u64, 65536u64)
+  heap.bitmapDatas.clear()
+  for (i in 0u64 until bmCnt) {
+    if (cur.pos >= src.len) { break }
+    val fl = curReadU8(src, cur)
+    if ((fl & 1u8) == 0u8) {
+      heap.bitmapDatas.push(VmBitmapData(false, 0u32, 0u32, true, Buf<U8>(), false, 0u16))
+      bmpCarryOut.push(VmBmpCarryEntry(false, 0u32, 0u32, true, false, false, NO_HANDLE, 0u64, 0u64))
+    } else {
+      val transp = (fl & 2u8) != 0u8
+      val origDirty = (fl & 4u8) != 0u8
+      val isRle = (fl & 8u8) != 0u8
+      val isDedup = (fl & 16u8) != 0u8
+      val wRaw = curReadU32(src, cur)
+      val hRaw = curReadU32(src, cur)
+      val w = if (wRaw > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { wRaw }
+      var h = if (hRaw > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { hRaw }
+      if (w > 0u32 && w.toU64() * h.toU64() * 4u64 > VM_BMP_PIXELS_PERSIST_CAP) {
+        h = (VM_BMP_PIXELS_PERSIST_CAP / (w.toU64() * 4u64)).truncU32()
+      }
+      val needBytes = w.toU64() * h.toU64() * 4u64
+      val tid = curReadU16(src, cur)
+      var px = Bytes()
+      val lazySkipped = isSplitBmp && skipLazyBlobs
+      if (isDedup) {
+        val refU32 = curReadU32(src, cur)
+        val refIdx = refU32.toU64()
+        if (!lazySkipped && refIdx < heap.bitmapDatas.len && heap.bitmapDatas[refIdx].alive && heap.bitmapDatas[refIdx].pixels.len == needBytes) {
+          px = heap.bitmapDatas[refIdx].pixels.share()
+        }
+        if (isSplitBmp) {
+          bmpCarryOut.push(VmBmpCarryEntry(true, w, h, transp, origDirty, true, refU32, 0u64, 0u64))
+        } else {
+          bmpCarryOut.push(VmBmpCarryEntry(false, 0u32, 0u32, true, origDirty, false, NO_HANDLE, 0u64, 0u64))
+        }
+      } else if (lazySkipped) {
+        val sliceStart = bmpCur.pos
+        var deltaRef = NO_HANDLE
+        var validSkip = false
+        if (sliceStart + 5u64 <= rawVmSrc.len) {
+          val bMode = curReadU8(rawVmSrc, bmpCur)
+          val payLen = curReadU32(rawVmSrc, bmpCur).toU64()
+          if (payLen <= rawVmSrc.len - bmpCur.pos) {
+            if ((bMode == 4u8 || bMode == 8u8) && payLen >= 4u64) {
+              deltaRef = u32LeAt(rawVmSrc, bmpCur.pos)
+            }
+            bmpCur = BinCursor(bmpCur.pos + payLen)
+            validSkip = true
+          } else {
+            bmpCur = BinCursor(rawVmSrc.len)
+          }
+        } else {
+          bmpCur = BinCursor(rawVmSrc.len)
+        }
+        val sliceLen = if (bmpCur.pos >= sliceStart) { bmpCur.pos - sliceStart } else { 0u64 }
+        bmpCarryOut.push(VmBmpCarryEntry(validSkip && sliceLen >= 5u64, w, h, transp, origDirty, false, deltaRef, sliceStart, sliceLen))
+      } else if (isSplitBmp) {
+        val sliceStart = bmpCur.pos
+        var deltaRef = NO_HANDLE
+        px = vmDecodeBitmapPayload(rawVmSrc, bmpCur, w, h, heap.bitmapDatas, z4096, scratch, hs, deltaRef)
+        val sliceLen = if (bmpCur.pos >= sliceStart) { bmpCur.pos - sliceStart } else { 0u64 }
+        bmpCarryOut.push(VmBmpCarryEntry(sliceLen >= 5u64, w, h, transp, origDirty, false, deltaRef, sliceStart, sliceLen))
+      } else {
+        px = if (isRle) {
+          vmDecodeBitmapPixelsPackBits(src, cur, needBytes)
+        } else {
+          curReadBytes(src, cur)
+        }
+        bmpCarryOut.push(VmBmpCarryEntry(false, w, h, transp, origDirty, false, NO_HANDLE, 0u64, 0u64))
+      }
+      if (!lazySkipped) {
+        if (px.len > needBytes) {
+          px.truncate(needBytes)
+        } else if (px.len < needBytes) {
+          var padded = Bytes.withCapacity(needBytes)
+          if (px.len > 0u64) { padded.append(px) }
+          vmAppendZerosFast(padded, needBytes - padded.len, z4096)
+          px = padded
+        }
+      }
+      // Set `dirty = false` during VM step so only real per-frame BitmapData mutations mark `dirty = true`;
+      // `vmSnapshotAndRestoreBmpGpuDirty` restores `origDirty` right before GPU upload!
+      val stepDirty = if (isSplitBmp) { false } else { origDirty }
+      heap.bitmapDatas.push(VmBitmapData(true, w, h, transp, px, stepDirty, tid))
+    }
+  }
+
+  // 10. Traces & counters
+  val tCnt = curReadCntU16(src, cur, 4u64, VM_TRACE_STATE_MAX)
+  heap.traces.clear()
+  for (i in 0u64 until tCnt) {
+    if (cur.pos >= src.len) { break }
+    heap.traces.push(vmReadStr32(src, cur))
+  }
+  val tTotal = curReadU32(src, cur)
+  val rng = curReadU32(src, cur)
+  val gcAlloc = curReadU32(src, cur)
+  val gcCol = curReadU32(src, cur)
+
+  // 11. XML store & XMLList arenas
+  var xStoreNodes = Buf<VmXmlNode>()
+  val xnCnt = curReadCntU32(src, cur, 1u64, 65536u64)
+  for (i in 0u64 until xnCnt) {
+    if (cur.pos >= src.len) { break }
+    val alive = curReadU8(src, cur) != 0u8
+    if (!alive) {
+      xStoreNodes.push(VmXmlNode(false, 0u8, XML_NO_NODE, "", "", "", "", Buf<VmXmlAttr>(), Buf<U32>()))
+    } else {
+      val kind = curReadU8(src, cur)
+      val parId = curReadU32(src, cur)
+      val nm = vmReadStr32(src, cur)
+      val pfx = vmReadStr32(src, cur)
+      val nsu = vmReadStr32(src, cur)
+      val txt = vmReadStr32(src, cur)
+      val aCnt = curReadCntU16(src, cur, 12u64, 4096u64)
+      var attrs = Buf<VmXmlAttr>.withCapacity(aCnt)
+      for (ai in 0u64 until aCnt) {
+        if (cur.pos >= src.len) { break }
+        val an = vmReadStr32(src, cur)
+        val au = vmReadStr32(src, cur)
+        val av = vmReadStr32(src, cur)
+        attrs.push(VmXmlAttr(an, au, av))
+      }
+      val cCnt = curReadCntU32(src, cur, 4u64, 65536u64)
+      var children = Buf<U32>.withCapacity(cCnt)
+      for (ci in 0u64 until cCnt) {
+        if (cur.pos >= src.len) { break }
+        children.push(curReadU32(src, cur))
+      }
+      xStoreNodes.push(VmXmlNode(true, kind, parId, nm, pfx, nsu, txt, attrs, children))
+    }
+  }
+  var xLists = Buf<Buf<U32>>()
+  val xlCnt = curReadCntU32(src, cur, 4u64, 65536u64)
+  for (i in 0u64 until xlCnt) {
+    if (cur.pos >= src.len) { break }
+    val ln = curReadCntU32(src, cur, 4u64, 65536u64)
+    var ids = Buf<U32>.withCapacity(ln)
+    for (j in 0u64 until ln) {
+      if (cur.pos >= src.len) { break }
+      ids.push(curReadU32(src, cur))
+    }
+    xLists.push(ids)
+  }
+
+  var xStoreBuf = Buf<VmXmlStore>()
+  if (xStoreNodes.len > 0u64) { xStoreBuf.push(VmXmlStore(xStoreNodes)) }
+
+  // 12. Interactive TextFields
+  var tfs = Buf<VmTextFieldState>()
+  if (cur.pos + 4u64 <= src.len) {
+    val tfCnt = curReadCntU32(src, cur, 1u64, 65536u64)
+    for (i in 0u64 until tfCnt) {
+      if (cur.pos >= src.len) { break }
+      val fl1 = curReadU8(src, cur)
+      if ((fl1 & 0x01u8) == 0u8) {
+        tfs.push(tfNew(NO_OBJ, 100.0f32, 24.0f32).copy(alive = false))
+      } else {
+        val fl2 = curReadU8(src, cur)
+        val oid = curReadU32(src, cur)
+        val txt = vmReadStr32(src, cur)
+        val htxt = vmReadStr32(src, cur)
+        val mc = curReadU32(src, cur)
+        val rest = vmReadStr32(src, cur)
+        val ci = curReadU32(src, cur)
+        val sa = curReadU32(src, cur)
+        val sv = curReadU32(src, cur)
+        val sh = curReadU32(src, cur)
+        val wp = curReadF32(src, cur)
+        val hp = curReadF32(src, cur)
+        val fs = curReadF32(src, cur)
+        val tr = curReadU8(src, cur); val tg = curReadU8(src, cur); val tb = curReadU8(src, cur); val ta = curReadU8(src, cur)
+        val br = curReadU8(src, cur); val bg = curReadU8(src, cur); val bb = curReadU8(src, cur); val ba = curReadU8(src, cur)
+        val rr = curReadU8(src, cur); val rg = curReadU8(src, cur); val rb = curReadU8(src, cur); val ra = curReadU8(src, cur)
+        val al = curReadU8(src, cur)
+        val ssi = curReadU32(src, cur)
+        val fid = curReadU16(src, cur)
+        val fnm = vmReadStr32(src, cur)
+        tfs.push(VmTextFieldState(
+          true, oid, txt, htxt,
+          (fl1 & 0x02u8) != 0u8, (fl1 & 0x04u8) != 0u8, (fl1 & 0x08u8) != 0u8,
+          (fl1 & 0x10u8) != 0u8, (fl1 & 0x20u8) != 0u8, (fl1 & 0x40u8) != 0u8,
+          (fl1 & 0x80u8) != 0u8, mc, rest, ci, sa, sv, sh, wp, hp, fs,
+          SwfRgba(tr, tg, tb, ta),
+          (fl2 & 0x01u8) != 0u8, SwfRgba(br, bg, bb, ba),
+          (fl2 & 0x02u8) != 0u8, SwfRgba(rr, rg, rb, ra),
+          al, (fl2 >> 3u8) & 0x03u8, (fl2 & 0x04u8) != 0u8, ssi,
+          fid, fnm, (fl2 & 0x20u8) != 0u8, (fl2 & 0x40u8) != 0u8, (fl2 & 0x80u8) != 0u8
+        ))
+      }
+    }
+  }
+
+  // 13. CSS StyleSheets
+  var sheets = Buf<VmStyleSheet>()
+  if (cur.pos + 4u64 <= src.len) {
+    val ssCnt = curReadCntU32(src, cur, 2u64, 4096u64)
+    for (i in 0u64 until ssCnt) {
+      if (cur.pos >= src.len) { break }
+      val rCnt = curReadCntU16(src, cur, 4u64, 4096u64)
+      var rules = Buf<VmStyleRule>.withCapacity(rCnt)
+      for (ri in 0u64 until rCnt) {
+        if (cur.pos >= src.len) { break }
+        val sel = curReadStr(src, cur)
+        val pCnt = curReadCntU16(src, cur, 4u64, 4096u64)
+        var props = Buf<VmStyleProp>.withCapacity(pCnt)
+        for (pi in 0u64 until pCnt) {
+          if (cur.pos >= src.len) { break }
+          val pn = curReadStr(src, cur)
+          val pv = curReadStr(src, cur)
+          props.push(VmStyleProp(pn, pv))
+        }
+        rules.push(VmStyleRule(sel, props))
+      }
+      sheets.push(VmStyleSheet(rules))
+    }
+  }
+
+  // 14. Diagnostic deduplication hashes (`diagSeen`)
+  var diagSeen = Buf<U32>()
+  if (cur.pos + 2u64 <= src.len) {
+    val dsCnt = curReadU16(src, cur).toU64()
+    for (i in 0u64 until dsCnt) {
+      if (cur.pos + 4u64 > src.len) { break }
+      diagSeen.push(curReadU32(src, cur))
+    }
+  }
+
+  heap = heap.copy(
+    xmlStoreBuf = xStoreBuf,
+    xmlLists = xLists,
+    textFields = tfs,
+    styleSheets = sheets,
+    traceTotal = tTotal,
+    rngState = rng,
+    gcAllocSinceSweep = gcAlloc,
+    gcCollections = gcCol,
+    diagSeen = diagSeen
+  )
+}
+
+

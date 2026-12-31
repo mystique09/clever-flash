@@ -1,0 +1,495 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.stage3d.*
+import self.avm1.*
+import self.avm2.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- Shared Dynamic TextField / BitmapData GPU Upload & URL Query Helpers --
+
+fun pushChildSwfSlotCapped(
+  heap: &mut VmHeap,
+  childSwfs: &mut Buf<ChildSwfSlot>,
+  existingBankBytes: U64,
+  slot: ChildSwfSlot
+) {
+  if (slot.slotIdx.toU64() >= MAX_CHILD_SWFS) {
+    if (vmDiagEnabled(heap)) {
+      var sb = stringBuilder()
+      sb.add("pushChildSwfSlotCapped rejected (slotIdx>=MAX_CHILD_SWFS): slotIdx=")
+      sb.addU64(slot.slotIdx.toU64())
+      sb.add(" url=")
+      sb.add(slot.url)
+      val msg = sb.build()
+      vmDiagWarn(heap, "IO", msg)
+    }
+    return
+  }
+  var totalBytes = existingBankBytes + slot.body.len + slot.metaBytes.len
+  for (i in 0u64 until childSwfs.len) {
+    if (childSwfs[i].slotIdx != slot.slotIdx) {
+      totalBytes = totalBytes + childSwfs[i].body.len + childSwfs[i].metaBytes.len
+    }
+  }
+  if (totalBytes > MAX_CHILD_SWF_TOTAL_BYTES) {
+    if (vmDiagEnabled(heap)) {
+      var sb = stringBuilder()
+      sb.add("pushChildSwfSlotCapped rejected (totalBytes>MAX_CHILD_SWF_TOTAL_BYTES): totalBytes=")
+      sb.addU64(totalBytes)
+      sb.add(" cap=")
+      sb.addU64(MAX_CHILD_SWF_TOTAL_BYTES)
+      sb.add(" slotIdx=")
+      sb.addU64(slot.slotIdx.toU64())
+      sb.add(" url=")
+      sb.add(slot.url)
+      val msg = sb.build()
+      vmDiagWarn(heap, "IO", msg)
+    }
+    return
+  }
+  for (i in 0u64 until childSwfs.len) {
+    if (childSwfs[i].slotIdx == slot.slotIdx) {
+      childSwfs[i] = slot
+      return
+    }
+  }
+  if (childSwfs.len < MAX_CHILD_SWFS) {
+    childSwfs.push(slot)
+  } else if (vmDiagEnabled(heap)) {
+    var sb = stringBuilder()
+    sb.add("pushChildSwfSlotCapped rejected (childSwfs.len>=MAX_CHILD_SWFS): len=")
+    sb.addU64(childSwfs.len)
+    sb.add(" url=")
+    sb.add(slot.url)
+    val msg = sb.build()
+    vmDiagWarn(heap, "IO", msg)
+  }
+}
+
+fun urlDecodePctSimple(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len)
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    if (b[i] == 43u8) { // '+'
+      out.push(32u8)
+      i = i + 1u64
+    } else if (b[i] == 37u8 && i + 2u64 < b.len) {
+      val h0 = b[i + 1u64]
+      val h1 = b[i + 2u64]
+      val d0 = if (h0 >= 48u8 && h0 <= 57u8) { (h0 - 48u8).toI32() }
+               else if (h0 >= 65u8 && h0 <= 70u8) { (h0 - 55u8).toI32() }
+               else if (h0 >= 97u8 && h0 <= 102u8) { (h0 - 87u8).toI32() } else { -1i32 }
+      val d1 = if (h1 >= 48u8 && h1 <= 57u8) { (h1 - 48u8).toI32() }
+               else if (h1 >= 65u8 && h1 <= 70u8) { (h1 - 55u8).toI32() }
+               else if (h1 >= 97u8 && h1 <= 102u8) { (h1 - 87u8).toI32() } else { -1i32 }
+      if (d0 >= 0i32 && d1 >= 0i32) {
+        out.push(((d0.truncU32() << 4u32) | d1.truncU32()).truncU8())
+        i = i + 3u64
+      } else {
+        out.push(b[i])
+        i = i + 1u64
+      }
+    } else {
+      out.push(b[i])
+      i = i + 1u64
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+fun urlVarsLooksLikeHtml(body: &Bytes): Bool {
+  var p = 0u64
+  if (body.len >= 3u64 && body[0u64] == 0xEFu8 && body[1u64] == 0xBBu8 && body[2u64] == 0xBFu8) {
+    p = 3u64
+  }
+  while (p < body.len) decreases (body.len - p) {
+    val c = body[p]
+    if (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8) {
+      p = p + 1u64
+    } else {
+      break
+    }
+  }
+  if (p + 5u64 > body.len || body[p] != 60u8) { return false }
+  val c1 = body[p + 1u64]
+  if (c1 == 33u8) {
+    if (p + 9u64 <= body.len) {
+      val b2 = body[p + 2u64] | 32u8
+      val b3 = body[p + 3u64] | 32u8
+      val b4 = body[p + 4u64] | 32u8
+      val b5 = body[p + 5u64] | 32u8
+      if (b2 == 100u8 && b3 == 111u8 && b4 == 99u8 && b5 == 116u8) { return true }
+    }
+    return false
+  }
+  val a1 = c1 | 32u8
+  val a2 = body[p + 2u64] | 32u8
+  val a3 = body[p + 3u64] | 32u8
+  val a4 = body[p + 4u64] | 32u8
+  a1 == 104u8 && a2 == 116u8 && a3 == 109u8 && a4 == 108u8
+}
+
+fun populateUrlVarsOntoObj(heap: &mut VmHeap, targetObj: U32, body: &Bytes, ci: Bool): U32 {
+  if (!vmObjValid(heap, targetObj) || body.len == 0u64) { return 0u32 }
+  val txt = fromUtf8Lossy(body)
+  val parts = strSplit(txt, "&", 0u32, false)
+  var count = 0u32
+  for (i in 0u64 until parts.len) {
+    val pair = parts[i].share()
+    val eq = strIndexOf(pair, "=", 0i32)
+    if (eq > 0i32) {
+      val kRaw = strSubstring(pair, 0i32, eq, true)
+      val vRaw = strSubstring(pair, eq + 1i32, 0i32, false)
+      val kDec = urlDecodePctSimple(kRaw)
+      val vDec = urlDecodePctSimple(vRaw)
+      val vSid = vmIntern(heap, vDec)
+      vmSetPropStr(heap, targetObj, kDec, valStr(vSid), ci)
+      count = count +% 1u32
+    }
+  }
+  count
+}
+
+fun vmEnsureSingleBitmapDecoded(
+  bmpIdx: U64,
+  vmBytesIn: &Bytes,
+  bmpCarry: &Buf<VmBmpCarryEntry>,
+  z4096: &Bytes,
+  scratch: &mut Buf<U8>,
+  hs: &mut VmHuffScratch,
+  heap: &mut VmHeap,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || bmpIdx >= heap.bitmapDatas.len || !heap.bitmapDatas[bmpIdx].alive) {
+    return
+  }
+  val bm = heap.bitmapDatas[bmpIdx].share()
+  val needBytes = bm.width.toU64() * bm.height.toU64() * 4u64
+  if (bm.pixels.len >= needBytes || bmpIdx >= bmpCarry.len || !bmpCarry[bmpIdx].valid) {
+    return
+  }
+  val ce = bmpCarry[bmpIdx]
+  if (ce.isDedup) {
+    val ru = ce.refIdx.toU64()
+    if (ru < bmpIdx) {
+      vmEnsureSingleBitmapDecoded(ru, vmBytesIn, bmpCarry, z4096, scratch, hs, heap, depthLimit - 1u32)
+      if (heap.bitmapDatas[ru].pixels.len >= needBytes) {
+        val sharedPx = heap.bitmapDatas[ru].pixels.share()
+        heap.bitmapDatas[bmpIdx] = bm.copy(pixels = sharedPx)
+      }
+    }
+    return
+  }
+  if (ce.refIdx != NO_HANDLE && ce.refIdx.toU64() < bmpIdx) {
+    vmEnsureSingleBitmapDecoded(ce.refIdx.toU64(), vmBytesIn, bmpCarry, z4096, scratch, hs, heap, depthLimit - 1u32)
+  }
+  if (ce.sliceLen >= 5u64 && ce.sliceOff <= vmBytesIn.len && ce.sliceLen <= vmBytesIn.len - ce.sliceOff) {
+    var bCur = binCurNew(ce.sliceOff)
+    var dummyRef = NO_HANDLE
+    var px = vmDecodeBitmapPayload(vmBytesIn, bCur, bm.width, bm.height, heap.bitmapDatas, z4096, scratch, hs, dummyRef)
+    if (px.len > needBytes) {
+      px.truncate(needBytes)
+    } else if (px.len < needBytes) {
+      var padded = Bytes.withCapacity(needBytes)
+      if (px.len > 0u64) { padded.append(px) }
+      vmAppendZerosFast(padded, needBytes - padded.len, z4096)
+      px = padded
+    }
+    heap.bitmapDatas[bmpIdx] = bm.copy(pixels = px)
+  }
+}
+
+fun ensureVmBitmapTexUploaded(
+  heap: &mut VmHeap,
+  bmpId: U32,
+  vmBytesIn: &Bytes,
+  bmpCarry: &Buf<VmBmpCarryEntry>,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>
+): U16 {
+  val bu = bmpId.toU64()
+  if (bmpId == NO_HANDLE || bu >= heap.bitmapDatas.len || !heap.bitmapDatas[bu].alive) {
+    return 0u16
+  }
+  val w = heap.bitmapDatas[bu].width
+  val h = heap.bitmapDatas[bu].height
+  if (w == 0u32 || h == 0u32) { return 0u16 }
+  val texId = (DYN_CHAR_TEX_BMP_BASE + (bmpId & 0x03FFu32)).truncU16()
+  val idx = findResourceIdx(resources, RES_KIND_TEXTURE, texId)
+  val needUpload = idx >= resources.len || heap.bitmapDatas[bu].dirty
+  if (needUpload) {
+    val expected = w.toU64() * h.toU64() * 4u64
+    if (heap.bitmapDatas[bu].pixels.len < expected && bu < bmpCarry.len && bmpCarry[bu].valid) {
+      var scratch = Bytes.withCapacity(65536u64)
+      val z4096 = vmMakeZero4096(scratch)
+      var hs = vmNewHuffScratch()
+      vmEnsureSingleBitmapDecoded(bu, vmBytesIn, bmpCarry, z4096, scratch, hs, heap, 32u32)
+    }
+    val px = heap.bitmapDatas[bu].pixels.share()
+    if (px.len >= expected) {
+      var rgba = Bytes.withCapacity(expected)
+      rgba.append(px.sub(0u64, expected))
+      cmdUploadTexRgba(cmd, texId, w.truncU16(), h.truncU16(), rgba)
+      val rec = CachedResource(
+        RES_KIND_TEXTURE, texId, 1u16, expected.truncU32(), frameTick,
+        0u32, 0u32, 0.0f32, 0.0f32, w.toF32(), h.toF32(), 0u32
+      )
+      if (idx < resources.len) {
+        resources[idx] = rec
+      } else {
+        admitResource(frameTick, lruBudget, resources, rec, cmd)
+      }
+      { val _u = heap.bitmapDatas[bu].share().copy(dirty = false, gpuTexId = texId); heap.bitmapDatas[bu] = _u }
+    }
+  } else if (resources[idx].lastFrame != frameTick) {
+    resources[idx] = resources[idx].copy(lastFrame = frameTick)
+  }
+  texId
+}
+
+fun ensureVmBitmapQuadUploaded(
+  heap: &mut VmHeap,
+  bmpId: U32,
+  vmBytesIn: &Bytes,
+  bmpCarry: &Buf<VmBmpCarryEntry>,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val texId = ensureVmBitmapTexUploaded(heap, bmpId, vmBytesIn, bmpCarry, frameTick, lruBudget, resources, cmd)
+  if (texId == 0u16) { return null }
+  val bu = bmpId.toU64()
+  val wF = heap.bitmapDatas[bu].width.toF32()
+  val hF = heap.bitmapDatas[bu].height.toF32()
+  val shapeId = (DYN_CHAR_BMP_SHAPE_BASE + (bmpId & 0x03FFu32)).truncU16()
+  val sIdx = findResourceIdx(resources, RES_KIND_SHAPE, shapeId)
+  if (sIdx < resources.len) {
+    val cur = resources[sIdx]
+    if (cur.maxX == wF && cur.maxY == hF) {
+      if (cur.lastFrame != frameTick) { resources[sIdx] = cur.copy(lastFrame = frameTick) }
+      return cur
+    }
+  }
+  val fill = SwfFillStyle(
+    FILL_BITMAP, SPREAD_PAD, SwfRgba(255u8, 255u8, 255u8, 255u8),
+    affineIdentity(), Buf<SwfGradStop>(), 0.0f32, texId, true
+  )
+  var verts = Buf<F32>.withCapacity(24u64)
+  verts.push(0.0f32); verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(wF);     verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(wF);     verts.push(hF);     verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(0.0f32); verts.push(0.0f32); verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(wF);     verts.push(hF);     verts.push(0.0f32); verts.push(1.0f32)
+  verts.push(0.0f32); verts.push(hF);     verts.push(0.0f32); verts.push(1.0f32)
+  var fills = Buf<CompiledFillBatch>()
+  fills.push(CompiledFillBatch(fill, affineIdentity(), 0.0f32, 0.0f32, wF, hF, 2u32, 0u32, verts))
+  var layers = Buf<CompiledLayer>()
+  layers.push(CompiledLayer(fills, Buf<CompiledStrokeBatch>()))
+  val compiled = CompiledShape(shapeId, 0.0f32, 0.0f32, wF, hF, false, 2u32, 0u32, 256u64, layers)
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(RES_KIND_SHAPE, shapeId, 1u16, 256u32, frameTick, 2u32, 0u32, 0.0f32, 0.0f32, wF, hF, 0u32)
+  if (sIdx < resources.len) {
+    resources[sIdx] = rec
+  } else {
+    admitResource(frameTick, lruBudget, resources, rec, cmd)
+  }
+  rec
+}
+
+fun ensureVmTextFieldUploadedWithFonts(
+  heap: &mut VmHeap,
+  tfId: U32,
+  fonts: &Buf<TfEmbeddedFont>,
+  preferSlot: I32,
+  parentBody: &Bytes,
+  childBodies: &Buf<Bytes>,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>
+): CachedResource? {
+  val tu = tfId.toU64()
+  if (tfId == NO_HANDLE || tu >= heap.textFields.len || !heap.textFields[tu].alive) { return null }
+  val tf = heap.textFields[tu].share()
+  val dynId = (DYN_CHAR_TF_BASE + (tfId & 0x03FFu32)).truncU16()
+  val showCaret = tf.focused && tf.isInput && ((frameTick / 20u32) & 1u32) == 0u32
+  val caretTag = if (showCaret) { 2u16 } else { 1u16 }
+  val idx = findResourceIdx(resources, RES_KIND_SHAPE, dynId)
+  val needCompile = idx >= resources.len || tf.dirty || resources[idx].ratio != caretTag
+  if (!needCompile) {
+    val cur = resources[idx]
+    if (cur.lastFrame != frameTick) { resources[idx] = cur.copy(lastFrame = frameTick) }
+    return cur
+  }
+  val ss = if (tf.styleSheetIdx != NO_HANDLE && tf.styleSheetIdx.toU64() < heap.styleSheets.len) {
+    heap.styleSheets[tf.styleSheetIdx.toU64()].share()
+  } else {
+    styleSheetNew()
+  }
+  val compiled = compileVmTextFieldToShapeWithFonts(tf, ss, fonts, preferSlot, parentBody, childBodies, dynId, showCaret)
+  if (tf.dirty) {
+    { val _u = heap.textFields[tu].share().copy(dirty = false); heap.textFields[tu] = _u }
+  }
+  if (compiled.totalTris == 0u32) { return null }
+  cmdUploadShape(cmd, compiled)
+  val rec = CachedResource(
+    RES_KIND_SHAPE, dynId, caretTag, compiled.memBytes.truncU32(), frameTick,
+    compiled.totalTris, compiled.totalCurves,
+    compiled.boundsMinX, compiled.boundsMinY, compiled.boundsMaxX, compiled.boundsMaxY, 0u32
+  )
+  if (idx < resources.len) {
+    resources[idx] = rec
+  } else {
+    admitResource(frameTick, lruBudget, resources, rec, cmd)
+  }
+  rec
+}
+
+fun ensureVmTextFieldUploaded(
+  heap: &mut VmHeap,
+  tfId: U32,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  cmd: &mut Buf<U8>
+): CachedResource? =
+  ensureVmTextFieldUploadedWithFonts(
+    heap, tfId, Buf<TfEmbeddedFont>(), -1i32, Bytes(), Buf<Bytes>(),
+    frameTick, lruBudget, resources, cmd
+  )
+
+// ---- Trace Delta Extraction (NEW traces emitted during this frame, <= 16KB) -
+
+fun swfVideoCodecName(codecId: U8): String {
+  if (codecId == 2u8) { return "Sorenson H.263" }
+  if (codecId == 3u8) { return "ScreenVideo v1" }
+  if (codecId == 4u8) { return "On2 VP6" }
+  if (codecId == 5u8) { return "On2 VP6 Alpha" }
+  if (codecId == 6u8) { return "ScreenVideo v2" }
+  if (codecId == 7u8) { return "H.264/AVC" }
+  "Unknown"
+}
+
+fun swfSoundFmtName(fmt: U8): String {
+  if (fmt == 0u8) { return "Uncompressed NE" }
+  if (fmt == 1u8) { return "ADPCM" }
+  if (fmt == 2u8) { return "MP3" }
+  if (fmt == 3u8) { return "Uncompressed LE" }
+  if (fmt == 4u8) { return "Nellymoser 16kHz" }
+  if (fmt == 5u8) { return "Nellymoser 8kHz" }
+  if (fmt == 6u8) { return "Nellymoser" }
+  if (fmt == 10u8) { return "AAC" }
+  if (fmt == 11u8) { return "Speex" }
+  "Unknown"
+}
+
+fun diagInspectSwfCodecs(heap: &mut VmHeap, movie: &SwfMovie, swfBody: &Bytes) {
+  if (!vmDiagEnabled(heap)) { return }
+  for (i in 0u64 until movie.videoStreams.len) {
+    val vs = movie.videoStreams[i]
+    if (vs.tagLen >= 10u64 && vs.tagStart + 10u64 <= swfBody.len) {
+      val codecId = swfBody[vs.tagStart + 9u64]
+      if (codecId != 0u8 && !isSupportedSwfVideoCodec(codecId)) {
+        var sb = stringBuilder()
+        sb.add("Unsupported video codec: ")
+        sb.add(swfVideoCodecName(codecId))
+        sb.add(" (codecId=")
+        sb.addU64(codecId.toU64())
+        sb.add(")")
+        val msg = sb.build()
+        vmDiagWarn(heap, "SWF", msg)
+      }
+    }
+  }
+  for (i in 0u64 until movie.sounds.len) {
+    val ss = movie.sounds[i]
+    if (ss.tagLen >= 7u64 && ss.tagStart + 7u64 <= swfBody.len) {
+      val fmt = (swfBody[ss.tagStart + 2u64] >> 4u8) & 0x0Fu8
+      if (fmt > 3u8 && fmt != 4u8 && fmt != 5u8 && fmt != 6u8 && fmt != 10u8 && fmt != 11u8) {
+        var sb = stringBuilder()
+        sb.add("Unsupported DefineSound audio codec: ")
+        sb.add(swfSoundFmtName(fmt))
+        sb.add(" (format=")
+        sb.addU64(fmt.toU64())
+        sb.add(")")
+        val msg = sb.build()
+        vmDiagWarn(heap, "SWF", msg)
+      }
+    }
+  }
+  for (i in 0u64 until movie.streamHeads.len) {
+    val sh = movie.streamHeads[i]
+    if (sh.tagLen >= 4u64 && sh.tagStart + 4u64 <= swfBody.len) {
+      val fmt = (swfBody[sh.tagStart + 1u64] >> 4u8) & 0x0Fu8
+      if (fmt > 3u8 && fmt != 4u8 && fmt != 5u8 && fmt != 6u8 && fmt != 10u8 && fmt != 11u8) {
+        var sb = stringBuilder()
+        sb.add("Unsupported SoundStream audio codec: ")
+        sb.add(swfSoundFmtName(fmt))
+        sb.add(" (format=")
+        sb.addU64(fmt.toU64())
+        sb.add(")")
+        val msg = sb.build()
+        vmDiagWarn(heap, "SWF", msg)
+      }
+    }
+  }
+}
+
+fun extractNewTracesUtf8(heap: &VmHeap, startTraceTotal: U32): Bytes {
+  if (heap.traceTotal <= startTraceTotal || heap.traces.len == 0u64) {
+    return Bytes()
+  }
+  val diff = (heap.traceTotal - startTraceTotal).toU64()
+  val take = if (diff > heap.traces.len) { heap.traces.len } else { diff }
+  val firstIdx = heap.traces.len - take
+  var out = Bytes.withCapacity(256u64)
+  for (i in firstIdx until heap.traces.len) {
+    val line = heap.traces[i].utf8
+    val need = line.len + (if (out.len > 0u64) { 1u64 } else { 0u64 })
+    if (out.len + need > VM_TRACE_FRAME_CAP) { break }
+    if (out.len > 0u64) { out.push(10u8) } // '\n'
+    out.append(line)
+  }
+  out
+}
+
+// ---- Shared Header Helper (`CFVM` v1, 24 bytes) ----------------------------
+
+fun pushCfvmHeader(
+  out: &mut Buf<U8>,
+  vmMode: U8,
+  flags: U8,
+  totalOps: U32,
+  traceTotal: U32,
+  elapsedMs: U32,
+  extraU32: U32
+) {
+  binPushU32(out, CFVM_MAGIC)     // 0..3
+  binPushU8(out, CFVM_VERSION)    // 4
+  binPushU8(out, vmMode)          // 5
+  binPushU8(out, flags)           // 6
+  binPushU8(out, 0u8)             // 7
+  binPushU32(out, totalOps)       // 8..11
+  binPushU32(out, traceTotal)     // 12..15
+  binPushU32(out, elapsedMs)      // 16..19
+  binPushU32(out, extraU32)       // 20..23
+}
+
+fun cfvmValidHeader(raw: &Bytes, expectedMode: U8): Bool =
+  raw.len >= CFVM_HDR_SIZE &&
+  u32LeAt(raw, 0u64) == CFVM_MAGIC &&
+  raw[4] == CFVM_VERSION &&
+  raw[5] == expectedMode
+
+

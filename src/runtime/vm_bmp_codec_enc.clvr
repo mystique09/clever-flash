@@ -1,0 +1,932 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.stage3d.*
+import self.avm1.*
+import self.avm2.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+fun vmEncodePixel2dPayload(
+  px: &Bytes,
+  w: U32,
+  h: U32,
+  _pal: &Buf<U32>,
+  _palFreq: &Buf<U32>,
+  useSameRef: Bool,
+  rpx: &Bytes
+): Bytes {
+  val wu = w.toU64()
+  val hu = h.toU64()
+  val np = wu * hu
+
+  var ht = Buf<I32>.withCapacity(32768u64)
+  for (hi in 0u64 until 32768u64) { ht.push(-1i32) }
+  var chain = Buf<I32>.withCapacity(65536u64)
+  for (ci in 0u64 until 65536u64) { chain.push(-1i32) }
+
+  var litStarts = Buf<U32>.withCapacity((np >> 3u64) + 16u64)
+  var litLens = Buf<U32>.withCapacity((np >> 3u64) + 16u64)
+  var seqBuf = Bytes.withCapacity((np >> 3u64) + 32u64)
+  val useRs = wu >= 2u64 && wu < np
+  var lastOff = if (wu > 1u64 && wu - 1u64 < np) { wu - 1u64 } else { 1u64 }
+
+  // Pass 1: 2D Pixel-Aligned LZ Match Finder (`rpx`, `left=1`, `up=wu`, `diag=wu-1/wu+1`, `lastOff`, 65K-px hash!)
+  var anchor = 0u64
+  var i = 0u64
+  val limit = if (np > 4u64) { np - 4u64 } else { 0u64 }
+  val maxMatchEnd = if (np > 1u64) { np - 1u64 } else { 0u64 }
+  while (i < limit) decreases (limit - i) {
+    val c0 = u32LeAt(px, i << 2u64)
+    val c1 = u32LeAt(px, (i + 1u64) << 2u64)
+    val hMix = ((c0 *% 2654435761u32) ^ ((c1 *% 2246822519u32) << 1u32))
+    val h = (hMix >> 17u32).toU64() & 32767u64
+    val refI32 = ht[h]
+    chain[i & 65535u64] = refI32
+    ht[h] = i.truncI32()
+
+    var bestLen = 0u64
+    var bestOff = 0u64
+    var bestIsRef = false
+    val maxM = maxMatchEnd - i
+
+    if (useSameRef) {
+      if (u32LeAt(rpx, i << 2u64) == c0 && u32LeAt(rpx, (i + 1u64) << 2u64) == c1) {
+        var m = 2u64
+        while (m + 2u64 <= maxM && u64LeAt(rpx, (i + m) << 2u64) == u64LeAt(px, (i + m) << 2u64))
+          decreases (maxM - m) { m = m + 2u64 }
+        while (m < maxM && u32LeAt(rpx, (i + m) << 2u64) == u32LeAt(px, (i + m) << 2u64))
+          decreases (maxM - m) { m = m + 1u64 }
+        bestLen = m
+        bestIsRef = true
+      }
+    }
+
+    if (i >= 1u64 && u32LeAt(px, (i - 1u64) << 2u64) == c0 && c0 == c1) {
+      var m = 2u64
+      while (m < maxM && u32LeAt(px, (i + m) << 2u64) == c0) decreases (maxM - m) { m = m + 1u64 }
+      if (m > bestLen) { bestLen = m; bestOff = 1u64; bestIsRef = false }
+    }
+    if (useRs && i >= wu &&
+        u32LeAt(px, (i - wu) << 2u64) == c0 && u32LeAt(px, (i - wu + 1u64) << 2u64) == c1) {
+      var m = 2u64
+      val refP = i - wu
+      while (m + 2u64 <= maxM && u64LeAt(px, (refP + m) << 2u64) == u64LeAt(px, (i + m) << 2u64))
+        decreases (maxM - m) { m = m + 2u64 }
+      while (m < maxM && u32LeAt(px, (refP + m) << 2u64) == u32LeAt(px, (i + m) << 2u64))
+        decreases (maxM - m) { m = m + 1u64 }
+      if (m > bestLen) { bestLen = m; bestOff = wu; bestIsRef = false }
+    }
+    if (!useSameRef && i >= lastOff && lastOff != 1u64 && (!useRs || lastOff != wu) &&
+        u32LeAt(px, (i - lastOff) << 2u64) == c0 && u32LeAt(px, (i - lastOff + 1u64) << 2u64) == c1) {
+      var m = 2u64
+      val refP = i - lastOff
+      while (m + 2u64 <= maxM && u64LeAt(px, (refP + m) << 2u64) == u64LeAt(px, (i + m) << 2u64))
+        decreases (maxM - m) { m = m + 2u64 }
+      while (m < maxM && u32LeAt(px, (refP + m) << 2u64) == u32LeAt(px, (i + m) << 2u64))
+        decreases (maxM - m) { m = m + 1u64 }
+      if (m > bestLen) { bestLen = m; bestOff = lastOff; bestIsRef = false }
+    }
+    if (useRs && wu <= 65534u64 && bestLen < 16u64) {
+      val d1 = wu - 1u64
+      if (d1 > 1u64 && i >= d1 && u32LeAt(px, (i - d1) << 2u64) == c0 && u32LeAt(px, (i - d1 + 1u64) << 2u64) == c1) {
+        var m = 2u64
+        val refP = i - d1
+        while (m < maxM && u32LeAt(px, (refP + m) << 2u64) == u32LeAt(px, (i + m) << 2u64)) decreases (maxM - m) { m = m + 1u64 }
+        val needM = if (!useSameRef && d1 == lastOff) { 2u64 } else { 3u64 }
+        if (m >= needM && m > bestLen + 1u64) { bestLen = m; bestOff = d1; bestIsRef = false }
+      }
+      val d2 = wu + 1u64
+      if (i >= d2 && u32LeAt(px, (i - d2) << 2u64) == c0 && u32LeAt(px, (i - d2 + 1u64) << 2u64) == c1) {
+        var m = 2u64
+        val refP = i - d2
+        while (m < maxM && u32LeAt(px, (refP + m) << 2u64) == u32LeAt(px, (i + m) << 2u64)) decreases (maxM - m) { m = m + 1u64 }
+        val needM = if (!useSameRef && d2 == lastOff) { 2u64 } else { 3u64 }
+        if (m >= needM && m > bestLen + 1u64) { bestLen = m; bestOff = d2; bestIsRef = false }
+      }
+    }
+
+    if (bestLen < 32u64) {
+      var curRef = refI32
+      for (pr in 0u64 until 5u64) {
+        if (curRef < 0i32) { break }
+        val refP = curRef.truncU32().toU64()
+        if (refP >= i) { break }
+        val dist = i - refP
+        if (dist > 65535u64) { break }
+        if (u32LeAt(px, refP << 2u64) == c0 && u32LeAt(px, (refP + 1u64) << 2u64) == c1) {
+          var m = 2u64
+          while (m + 2u64 <= maxM && u64LeAt(px, (refP + m) << 2u64) == u64LeAt(px, (i + m) << 2u64))
+            decreases (maxM - m) { m = m + 2u64 }
+          while (m < maxM && u32LeAt(px, (refP + m) << 2u64) == u32LeAt(px, (i + m) << 2u64))
+            decreases (maxM - m) { m = m + 1u64 }
+          if (m >= 3u64 && (m > bestLen + 1u64 || bestLen < 2u64)) {
+            bestLen = m
+            bestOff = dist
+            bestIsRef = false
+            if (bestLen >= 64u64) { break }
+          }
+        }
+        curRef = chain[refP & 65535u64]
+      }
+    }
+
+    var offCode = 0u8
+    if (bestLen >= 2u64) {
+      if (useSameRef) {
+        if (bestIsRef) {
+          offCode = 1u8
+        } else if (bestOff == 1u64) {
+          offCode = 2u8
+        } else if (useRs && bestOff == wu) {
+          offCode = 3u8
+        }
+      } else {
+        if (bestOff == 1u64) {
+          offCode = 1u8
+        } else if (useRs && bestOff == wu) {
+          offCode = 2u8
+        } else if (bestOff == lastOff) {
+          offCode = 3u8
+        }
+      }
+    }
+
+    if (bestLen >= 3u64 || (bestLen == 2u64 && offCode != 0u8)) {
+      val litLen = i - anchor
+      litStarts.push(anchor.truncU32())
+      litLens.push(litLen.truncU32())
+      if (!useSameRef && offCode == 0u8) {
+        lastOff = bestOff
+      }
+      val lCode = if (litLen >= 7u64) { 7u8 } else { litLen.truncU8() }
+      val ml = bestLen - 2u64
+      val mCode = if (ml >= 7u64) { 7u8 } else { ml.truncU8() }
+      seqBuf.push((lCode << 5u8) | (offCode << 3u8) | mCode)
+      if (litLen >= 7u64) {
+        var rem = litLen - 7u64
+        while (rem >= 255u64) decreases (rem) { seqBuf.push(255u8); rem = rem - 255u64 }
+        seqBuf.push(rem.truncU8())
+      }
+      if (ml >= 7u64) {
+        var rem = ml - 7u64
+        while (rem >= 255u64) decreases (rem) { seqBuf.push(255u8); rem = rem - 255u64 }
+        seqBuf.push(rem.truncU8())
+      }
+      if (offCode == 0u8) {
+        binPushU16(seqBuf, bestOff.truncU16())
+      }
+      val hashSteps = if (bestLen < 16u64) { bestLen } else { 16u64 }
+      for (k in 1u64 until hashSteps) {
+        val ik = i + k
+        if (ik < limit) {
+          val kc0 = u32LeAt(px, ik << 2u64)
+          val kc1 = u32LeAt(px, (ik + 1u64) << 2u64)
+          val khMix = ((kc0 *% 2654435761u32) ^ ((kc1 *% 2246822519u32) << 1u32))
+          val kh = (khMix >> 17u32).toU64() & 32767u64
+          chain[ik & 65535u64] = ht[kh]
+          ht[kh] = ik.truncI32()
+        }
+      }
+      i = i + bestLen
+      anchor = i
+    } else {
+      i = i + 1u64
+    }
+  }
+  val tail = np - anchor
+  litStarts.push(anchor.truncU32())
+  litLens.push(tail.truncU32())
+
+  // Pass 2: Build pruned Top-252 palette ONLY from unmatched literal pixels occurring >= 3 times!
+  // Eliminates ~228 KB of unused raw palette headers across sprite sheets & animation RefCopy frames!
+  var lPal = Buf<U32>.withCapacity(256u64)
+  var lFreq = Buf<U32>.withCapacity(256u64)
+  var lHCol = Buf<U32>.withCapacity(16384u64)
+  var lHIdx = Buf<I32>.withCapacity(16384u64)
+  for (hi in 0u64 until 16384u64) { lHCol.push(0u32); lHIdx.push(-1i32) }
+  var totalLits = 0u64
+  for (si in 0u64 until litStarts.len) {
+    val st = litStarts[si].toU64()
+    val ln = litLens[si].toU64()
+    totalLits = totalLits + ln
+    for (k in 0u64 until ln) {
+      val col = u32LeAt(px, (st + k) << 2u64)
+      var sl = ((col *% 2654435761u32) >> 18u32).toU64() & 16383u64
+      var pr = 0u64
+      while (lHIdx[sl] >= 0i32 && lHCol[sl] != col && pr < 16384u64) decreases (16384u64 - pr) {
+        sl = (sl + 1u64) & 16383u64
+        pr = pr + 1u64
+      }
+      if (lHIdx[sl] < 0i32) {
+        if (lPal.len < 8192u64) {
+          val ci = lPal.len
+          lPal.push(col)
+          lFreq.push(1u32)
+          lHCol[sl] = col
+          lHIdx[sl] = ci.truncI32()
+        }
+      } else {
+        val ci = lHIdx[sl].truncU32().toU64()
+        val pf = lFreq[ci]
+        lFreq[ci] = pf + 1u32
+      }
+    }
+  }
+
+  var topCols = Buf<U32>.withCapacity(252u64)
+  var topCnts = Buf<U32>.withCapacity(252u64)
+  for (ci in 0u64 until lPal.len) {
+    val fc = lFreq[ci]
+    if (fc >= 3u32 && (topCols.len < 252u64 || fc > topCnts[251u64])) {
+      if (topCols.len < 252u64) {
+        topCols.push(lPal[ci])
+        topCnts.push(fc)
+      } else {
+        topCols[251u64] = lPal[ci]
+        topCnts[251u64] = fc
+      }
+      var pos = topCols.len - 1u64
+      while (pos > 0u64 && topCnts[pos] > topCnts[pos - 1u64]) decreases (pos) {
+        val tc = topCols[pos - 1u64]
+        val tf = topCnts[pos - 1u64]
+        topCols[pos - 1u64] = topCols[pos]
+        topCnts[pos - 1u64] = topCnts[pos]
+        topCols[pos] = tc
+        topCnts[pos] = tf
+        pos = pos - 1u64
+      }
+    }
+  }
+  val nTop = topCols.len
+  var topHCol = Buf<U32>.withCapacity(1024u64)
+  var topHIdx = Buf<I32>.withCapacity(1024u64)
+  for (hi in 0u64 until 1024u64) { topHCol.push(0u32); topHIdx.push(-1i32) }
+  for (ti in 0u64 until nTop) {
+    val col = topCols[ti]
+    var sl = ((col *% 2654435761u32) >> 22u32).toU64() & 1023u64
+    var pr = 0u64
+    while (topHIdx[sl] >= 0i32 && pr < 1024u64) decreases (1024u64 - pr) {
+      sl = (sl + 1u64) & 1023u64
+      pr = pr + 1u64
+    }
+    topHCol[sl] = col
+    topHIdx[sl] = ti.truncI32()
+  }
+
+  // Pass 3: Encode unmatched literals via pruned Top-252 or spatial SubGreen escape!
+  var litTag = Bytes.withCapacity(totalLits + 16u64)
+  var extLit = Bytes.withCapacity(totalLits + 16u64)
+  for (si in 0u64 until litStarts.len) {
+    val st = litStarts[si].toU64()
+    val ln = litLens[si].toU64()
+    for (k in 0u64 until ln) {
+      val p = st + k
+      val pOff = p << 2u64
+      val col = u32LeAt(px, pOff)
+      var tFound = -1i32
+      if (nTop > 0u64) {
+        var sl = ((col *% 2654435761u32) >> 22u32).toU64() & 1023u64
+        var tpr = 0u64
+        while (topHIdx[sl] >= 0i32 && tpr < 1024u64) decreases (1024u64 - tpr) {
+          if (topHCol[sl] == col) { tFound = topHIdx[sl]; break }
+          sl = (sl + 1u64) & 1023u64
+          tpr = tpr + 1u64
+        }
+      }
+      if (tFound >= 0i32) {
+        litTag.push(tFound.truncU32().truncU8())
+      } else {
+        val r = px[pOff].toU32()
+        val g = px[pOff + 1u64].toU32()
+        val b = px[pOff + 2u64].toU32()
+        val a = px[pOff + 3u64].toU32()
+        var lr = 0u32; var lg = 0u32; var lb = 0u32; var la = 0u32
+        if (p > 0u64) {
+          val lOff = (p - 1u64) << 2u64
+          lr = px[lOff].toU32(); lg = px[lOff + 1u64].toU32(); lb = px[lOff + 2u64].toU32(); la = px[lOff + 3u64].toU32()
+        }
+        var ur = 0u32; var ug = 0u32; var ub = 0u32; var ua = 0u32
+        if (useSameRef) {
+          ur = rpx[pOff].toU32(); ug = rpx[pOff + 1u64].toU32(); ub = rpx[pOff + 2u64].toU32(); ua = rpx[pOff + 3u64].toU32()
+        } else if (useRs && p >= wu) {
+          val uOff = (p - wu) << 2u64
+          ur = px[uOff].toU32(); ug = px[uOff + 1u64].toU32(); ub = px[uOff + 2u64].toU32(); ua = px[uOff + 3u64].toU32()
+        }
+        val lCost = vmAbsDiffU32(r, lr) + vmAbsDiffU32(g, lg) + vmAbsDiffU32(b, lb) + vmAbsDiffU32(a, la) * 2u32
+        val uCost = vmAbsDiffU32(r, ur) + vmAbsDiffU32(g, ug) + vmAbsDiffU32(b, ub) + vmAbsDiffU32(a, ua) * 2u32
+        val useUp = (useSameRef || (useRs && p >= wu)) && uCost <= lCost
+        val pr = if (useUp) { ur } else { lr }
+        val pg = if (useUp) { ug } else { lg }
+        val pb = if (useUp) { ub } else { lb }
+        val pa = if (useUp) { ua } else { la }
+        val dr = (r -% pr) & 0xFFu32
+        val dg = (g -% pg) & 0xFFu32
+        val db = (b -% pb) & 0xFFu32
+        val da = (a -% pa) & 0xFFu32
+        val drg = (dr -% dg) & 0xFFu32
+        val dbg = (db -% dg) & 0xFFu32
+        if (da == 0u32) {
+          litTag.push(if (useUp) { 253u8 } else { 252u8 })
+          extLit.push(dg.truncU8()); extLit.push(drg.truncU8()); extLit.push(dbg.truncU8())
+        } else {
+          litTag.push(if (useUp) { 255u8 } else { 254u8 })
+          extLit.push(dg.truncU8()); extLit.push(drg.truncU8()); extLit.push(dbg.truncU8()); extLit.push(da.truncU8())
+        }
+      }
+    }
+  }
+
+  var dst = Bytes.withCapacity(32u64 + (nTop << 2u64) + litTag.len + extLit.len + seqBuf.len)
+  binPushU8(dst, nTop.truncU8())
+  for (ti in 0u64 until nTop) { binPushU32(dst, topCols[ti]) }
+  binPushU32(dst, w)
+  vmHuff10Encode(litTag, dst, true)
+  vmHuff10Encode(seqBuf, dst, true)
+  if (extLit.len > 0u64) {
+    binPushU8(dst, 1u8)
+    vmHuff10Encode(extLit, dst, true)
+  } else {
+    binPushU8(dst, 0u8)
+  }
+  dst
+}
+
+fun vmDecodePixel2dPayload(
+  src: &Bytes,
+  cur: &mut BinCursor,
+  numPix: U64,
+  useSameRef: Bool,
+  rpx: &Bytes,
+  z4096: &Bytes,
+  scratch: &mut Buf<U8>,
+  hs: &mut VmHuffScratch
+): Bytes {
+  if (cur.pos + 6u64 > src.len) {
+    cur = BinCursor(src.len)
+    return Bytes()
+  }
+  val nTop = curReadU8(src, cur).toU64()
+  val palBase = cur.pos
+  if (nTop > 252u64 || palBase + (nTop << 2u64) + 4u64 > src.len) {
+    cur = BinCursor(src.len)
+    return Bytes()
+  }
+  var pCol = Buf<U32>.withCapacity(nTop + 1u64)
+  var pR = Buf<U8>.withCapacity(nTop + 1u64)
+  var pG = Buf<U8>.withCapacity(nTop + 1u64)
+  var pB = Buf<U8>.withCapacity(nTop + 1u64)
+  var pA = Buf<U8>.withCapacity(nTop + 1u64)
+  if (nTop == 0u64) {
+    pCol.push(0u32); pR.push(0u8); pG.push(0u8); pB.push(0u8); pA.push(0u8)
+  } else {
+    for (ti in 0u64 until nTop) {
+      val bo = palBase + (ti << 2u64)
+      pCol.push(u32LeAt(src, bo))
+      pR.push(src[bo]); pG.push(src[bo + 1u64]); pB.push(src[bo + 2u64]); pA.push(src[bo + 3u64])
+    }
+  }
+  cur = BinCursor(palBase + (nTop << 2u64))
+  val rowStride = curReadU32(src, cur).toU64()
+  val litTag = vmHuff10Decode(src, cur, numPix, z4096, scratch, hs)
+  val seqBuf = vmHuff10Decode(src, cur, numPix + 64u64, z4096, scratch, hs)
+  val hasExt = if (cur.pos < src.len) { curReadU8(src, cur) != 0u8 } else { false }
+  val extLit = if (hasExt) { vmHuff10Decode(src, cur, (numPix << 2u64) + 16u64, z4096, scratch, hs) } else { Bytes() }
+
+  val outBytes = numPix << 2u64
+  val rowBytes = rowStride << 2u64
+  var lastOff = if (rowStride > 1u64 && rowStride - 1u64 < numPix) { rowStride - 1u64 } else { 1u64 }
+
+  // Demand-zero `calloc` buffer: skipping `0x00000000` writes avoids faulting untouched 4KB VirtualAlloc pages!
+  var out = Bytes.zeros(outBytes)
+  var wp = 0u64
+  val litLen = litTag.len
+  val seqLen = seqBuf.len
+  val extLen = extLit.len
+  var lp = 0u64
+  var sp = 0u64
+  var ep = 0u64
+
+  while (sp < seqLen && wp < outBytes) decreases (seqLen - sp) {
+    val tok = seqBuf[sp]
+    sp = sp + 1u64
+    var ll = (tok >> 5u8).toU64()
+    val offCode = (tok >> 3u8) & 3u8
+    var ml = (tok & 7u8).toU64() + 2u64
+    if (ll == 7u64) {
+      while (sp < seqLen) decreases (seqLen - sp) {
+        val s = seqBuf[sp]
+        sp = sp + 1u64
+        ll = ll + s.toU64()
+        if (s != 255u8) { break }
+      }
+    }
+    if (ml == 9u64) {
+      while (sp < seqLen) decreases (seqLen - sp) {
+        val s = seqBuf[sp]
+        sp = sp + 1u64
+        ml = ml + s.toU64()
+        if (s != 255u8) { break }
+      }
+    }
+    var off = 1u64
+    var isRefCopy = false
+    if (useSameRef) {
+      if (offCode == 1u8) {
+        isRefCopy = true
+      } else if (offCode == 2u8) {
+        off = 1u64
+      } else if (offCode == 3u8) {
+        off = if (rowStride > 0u64) { rowStride } else { 1u64 }
+      } else if (sp + 2u64 <= seqLen) {
+        val rawOff = u16LeAt(seqBuf, sp).toU64()
+        sp = sp + 2u64
+        off = if (rawOff > 0u64) { rawOff } else { 1u64 }
+      }
+    } else {
+      if (offCode == 1u8) {
+        off = 1u64
+      } else if (offCode == 2u8) {
+        off = if (rowStride > 0u64) { rowStride } else { 1u64 }
+      } else if (offCode == 3u8) {
+        off = lastOff
+      } else if (sp + 2u64 <= seqLen) {
+        val rawOff = u16LeAt(seqBuf, sp).toU64()
+        sp = sp + 2u64
+        off = if (rawOff > 0u64) { rawOff } else { 1u64 }
+        lastOff = off
+      }
+    }
+
+    if (ll > 0u64 && lp < litLen && wp < outBytes) {
+      var takeL = if (ll <= litLen - lp) { ll } else { litLen - lp }
+      val remPix = (outBytes - wp) >> 2u64
+      if (takeL > remPix) { takeL = remPix }
+      for (k in 0u64 until takeL) {
+        val sym = litTag[lp + k]
+        val d = wp
+        if (sym < 252u8) {
+          val si = if (sym.toU64() < nTop) { sym.toU64() } else { 0u64 }
+          if (pCol[si] != 0u32) {
+            out[d] = pR[si]; out[d + 1u64] = pG[si]; out[d + 2u64] = pB[si]; out[d + 3u64] = pA[si]
+          }
+        } else {
+          val useUp = (sym & 1u8) != 0u8
+          val hasDa = sym >= 254u8
+          var pr = 0u32; var pg = 0u32; var pb = 0u32; var pa = 0u32
+          if (useUp) {
+            if (useSameRef && d + 4u64 <= rpx.len) {
+              pr = rpx[d].toU32(); pg = rpx[d + 1u64].toU32(); pb = rpx[d + 2u64].toU32(); pa = rpx[d + 3u64].toU32()
+            } else if (!useSameRef && rowBytes > 0u64 && d >= rowBytes) {
+              val uOff = d - rowBytes
+              pr = out[uOff].toU32(); pg = out[uOff + 1u64].toU32(); pb = out[uOff + 2u64].toU32(); pa = out[uOff + 3u64].toU32()
+            }
+          } else if (d >= 4u64) {
+            val lOff = d - 4u64
+            pr = out[lOff].toU32(); pg = out[lOff + 1u64].toU32(); pb = out[lOff + 2u64].toU32(); pa = out[lOff + 3u64].toU32()
+          }
+          val dg = if (ep < extLen) { extLit[ep].toU32() } else { 0u32 }
+          val drg = if (ep + 1u64 < extLen) { extLit[ep + 1u64].toU32() } else { 0u32 }
+          val dbg = if (ep + 2u64 < extLen) { extLit[ep + 2u64].toU32() } else { 0u32 }
+          ep = ep + 3u64
+          var da = 0u32
+          if (hasDa) {
+            da = if (ep < extLen) { extLit[ep].toU32() } else { 0u32 }
+            ep = ep + 1u64
+          }
+          val dr = (drg +% dg) & 0xFFu32
+          val db = (dbg +% dg) & 0xFFu32
+          val nr = ((pr +% dr) & 0xFFu32).truncU8()
+          val ng = ((pg +% dg) & 0xFFu32).truncU8()
+          val nb = ((pb +% db) & 0xFFu32).truncU8()
+          val na = ((pa +% da) & 0xFFu32).truncU8()
+          if ((nr | ng | nb | na) != 0u8) {
+            out[d] = nr; out[d + 1u64] = ng; out[d + 2u64] = nb; out[d + 3u64] = na
+          }
+        }
+        wp = d + 4u64
+      }
+      lp = lp + takeL
+    }
+
+    if (wp < outBytes) {
+      val remPix = (outBytes - wp) >> 2u64
+      val takeM = if (ml <= remPix) { ml } else { remPix }
+      val copyBytes = takeM << 2u64
+      if (isRefCopy && wp + copyBytes <= rpx.len) {
+        var mk = 0u64
+        while (mk + 32u64 <= copyBytes) decreases (copyBytes - mk) {
+          if ((u64LeAt(rpx, wp + mk) | u64LeAt(rpx, wp + mk + 8u64) |
+               u64LeAt(rpx, wp + mk + 16u64) | u64LeAt(rpx, wp + mk + 24u64)) != 0u64) {
+            for (bk in 0u64 until 32u64) { out[wp + mk + bk] = rpx[wp + mk + bk] }
+          }
+          mk = mk + 32u64
+        }
+        while (mk < copyBytes) decreases (copyBytes - mk) {
+          val bv = rpx[wp + mk]
+          if (bv != 0u8) { out[wp + mk] = bv }
+          mk = mk + 1u64
+        }
+        wp = wp + copyBytes
+      } else {
+        val offBytes = off << 2u64
+        if (offBytes == 0u64 || offBytes > wp) {
+          wp = wp + copyBytes
+        } else if (off == 1u64) {
+          if (u32LeAt(out, wp - 4u64) != 0u32) {
+            val r = out[wp - 4u64]; val g = out[wp - 3u64]; val b = out[wp - 2u64]; val a = out[wp - 1u64]
+            for (mk in 0u64 until takeM) {
+              val d = wp + (mk << 2u64)
+              out[d] = r; out[d + 1u64] = g; out[d + 2u64] = b; out[d + 3u64] = a
+            }
+          }
+          wp = wp + copyBytes
+        } else {
+          val srcBase = wp - offBytes
+          if (offBytes >= 32u64) {
+            var mk = 0u64
+            while (mk + 32u64 <= copyBytes) decreases (copyBytes - mk) {
+              if ((u64LeAt(out, srcBase + mk) | u64LeAt(out, srcBase + mk + 8u64) |
+                   u64LeAt(out, srcBase + mk + 16u64) | u64LeAt(out, srcBase + mk + 24u64)) != 0u64) {
+                for (bk in 0u64 until 32u64) {
+                  val bv = out[srcBase + mk + bk]
+                  out[wp + mk + bk] = bv
+                }
+              }
+              mk = mk + 32u64
+            }
+            while (mk < copyBytes) decreases (copyBytes - mk) {
+              val bv = out[srcBase + mk]
+              if (bv != 0u8) { out[wp + mk] = bv }
+              mk = mk + 1u64
+            }
+          } else {
+            for (mk in 0u64 until copyBytes) {
+              val bv = out[srcBase + mk]
+              if (bv != 0u8) { out[wp + mk] = bv }
+            }
+          }
+          wp = wp + copyBytes
+        }
+      }
+    }
+  }
+
+  if (lp < litLen && wp < outBytes) {
+    var rem = litLen - lp
+    val remPix = (outBytes - wp) >> 2u64
+    if (rem > remPix) { rem = remPix }
+    for (k in 0u64 until rem) {
+      val sym = litTag[lp + k]
+      val d = wp
+      if (sym < 252u8) {
+        val si = if (sym.toU64() < nTop) { sym.toU64() } else { 0u64 }
+        if (pCol[si] != 0u32) {
+          out[d] = pR[si]; out[d + 1u64] = pG[si]; out[d + 2u64] = pB[si]; out[d + 3u64] = pA[si]
+        }
+      } else {
+        val useUp = (sym & 1u8) != 0u8
+        val hasDa = sym >= 254u8
+        var pr = 0u32; var pg = 0u32; var pb = 0u32; var pa = 0u32
+        if (useUp) {
+          if (useSameRef && d + 4u64 <= rpx.len) {
+            pr = rpx[d].toU32(); pg = rpx[d + 1u64].toU32(); pb = rpx[d + 2u64].toU32(); pa = rpx[d + 3u64].toU32()
+          } else if (!useSameRef && rowBytes > 0u64 && d >= rowBytes) {
+            val uOff = d - rowBytes
+            pr = out[uOff].toU32(); pg = out[uOff + 1u64].toU32(); pb = out[uOff + 2u64].toU32(); pa = out[uOff + 3u64].toU32()
+          }
+        } else if (d >= 4u64) {
+          val lOff = d - 4u64
+          pr = out[lOff].toU32(); pg = out[lOff + 1u64].toU32(); pb = out[lOff + 2u64].toU32(); pa = out[lOff + 3u64].toU32()
+        }
+        val dg = if (ep < extLen) { extLit[ep].toU32() } else { 0u32 }
+        val drg = if (ep + 1u64 < extLen) { extLit[ep + 1u64].toU32() } else { 0u32 }
+        val dbg = if (ep + 2u64 < extLen) { extLit[ep + 2u64].toU32() } else { 0u32 }
+        ep = ep + 3u64
+        var da = 0u32
+        if (hasDa) {
+          da = if (ep < extLen) { extLit[ep].toU32() } else { 0u32 }
+          ep = ep + 1u64
+        }
+        val dr = (drg +% dg) & 0xFFu32
+        val db = (dbg +% dg) & 0xFFu32
+        val nr = ((pr +% dr) & 0xFFu32).truncU8()
+        val ng = ((pg +% dg) & 0xFFu32).truncU8()
+        val nb = ((pb +% db) & 0xFFu32).truncU8()
+        val na = ((pa +% da) & 0xFFu32).truncU8()
+        if ((nr | ng | nb | na) != 0u8) {
+          out[d] = nr; out[d + 1u64] = ng; out[d + 2u64] = nb; out[d + 3u64] = na
+        }
+      }
+      wp = d + 4u64
+    }
+  }
+  out
+}
+
+// Encodes one non-deduped BitmapData into `bmpSection` as `[u8 codecMode][u32 compLen][payload]`:
+//   mode 0 = raw RGBA
+//   mode 1 = solid single 32-bit RGBA color (4B payload!)
+//   mode 2 = Pal256 (`<= 256` unique RGBA colors) + Zstd-Lite 2D index stream
+//   mode 3 = 4-Plane Row-Up SubGreen (`dG`, `dRG`, `dBG`, `dA`) for photographic gradients
+//   mode 4 = 4-Plane Inter-Bitmap RefDelta for near-size (`rw != w || rh != h`) animation frames
+//   mode 5 = Direct Interleaved RGBA Zstd-Lite (`rowStride = w * 4`)
+//   mode 6 = Legacy PalU16
+//   mode 7 = Single-Pass Pixel2D Intra (Top-252 Raw Palette + 256KB 2D LZ + 1-Stream SubGreen Escape!)
+//   mode 8 = Single-Pass Pixel2D Inter RefCopy (`u32 refIdx` + Direct `rpx` Copy + 256KB 2D LZ + SubGreen Escape!)
+fun vmEncodeBitmapPayload(
+  px: &Bytes,
+  w: U32,
+  h: U32,
+  selfIdx: U64,
+  allBmps: &Buf<VmBitmapData>,
+  bmpSection: &mut Buf<U8>
+) {
+  val wu = w.toU64()
+  val hu = h.toU64()
+  val np = wu * hu
+  val pLen = np << 2u64
+  if (np == 0u64 || px.len < pLen) {
+    binPushU8(bmpSection, 0u8)
+    binPushU32(bmpSection, 0u32)
+    return
+  }
+
+  val pTblCap = if (np > 512u64) { 65536u64 } else { 2048u64 }
+  val pTblMask = pTblCap - 1u64
+  val pTblShift = if (np > 512u64) { 16u32 } else { 21u32 }
+  val maxPalColors = if (np > 512u64) { 32768u64 } else { 512u64 }
+  var pal = Buf<U32>.withCapacity(512u64)
+  var palFreq = Buf<U32>.withCapacity(512u64)
+  var pHash = Buf<U32>.withCapacity(pTblCap)
+  var pIdx = Buf<I32>.withCapacity(pTblCap)
+  for (q in 0u64 until pTblCap) { pHash.push(0u32); pIdx.push(-1i32) }
+  var idx8 = Bytes.withCapacity(if (np <= 65536u64) { np } else { 256u64 })
+  var okPal256 = true
+  for (q in 0u64 until np) {
+    val col = u32LeAt(px, q << 2u64)
+    var sl = ((col *% 2654435761u32) >> pTblShift).toU64() & pTblMask
+    var probes = 0u64
+    while (pIdx[sl] >= 0i32 && pHash[sl] != col && probes < pTblCap) decreases (pTblCap - probes) {
+      sl = (sl + 1u64) & pTblMask
+      probes = probes + 1u64
+    }
+    if (pIdx[sl] < 0i32) {
+      if (pal.len < maxPalColors) {
+        val ci = pal.len
+        pal.push(col)
+        palFreq.push(1u32)
+        pHash[sl] = col
+        pIdx[sl] = ci.truncI32()
+        if (okPal256) {
+          if (ci < 256u64) {
+            idx8.push(ci.truncU8())
+          } else {
+            okPal256 = false
+          }
+        }
+      } else {
+        okPal256 = false
+      }
+    } else {
+      val ci = pIdx[sl].truncU32().toU64()
+      val prevF = palFreq[ci]
+      palFreq[ci] = prevF + 1u32
+      if (okPal256) {
+        idx8.push(ci.truncU8())
+      }
+    }
+  }
+
+  if (okPal256 && pal.len == 1u64) {
+    binPushU8(bmpSection, 1u8)
+    binPushU32(bmpSection, 4u32)
+    binPushU32(bmpSection, pal[0u64])
+    return
+  }
+
+  if (okPal256 && pal.len <= 256u64 && idx8.len == np) {
+    val cz = vmZstdLiteCompress(idx8, w, true)
+    val payLen = 2u64 + (pal.len << 2u64) + cz.len
+    if (payLen < pLen) {
+      binPushU8(bmpSection, 2u8)
+      binPushU32(bmpSection, payLen.truncU32())
+      binPushU16(bmpSection, pal.len.truncU16())
+      for (pi in 0u64 until pal.len) { binPushU32(bmpSection, pal[pi]) }
+      bmpSection.append(cz)
+      return
+    }
+  }
+
+  // 1. Scan up to 192 prior same-or-near-(w, h) bitmaps on a 16x8 grid to find the true animation neighbor!
+  var bestCandRi = NO_HANDLE
+  var bestScore = 0u32
+  var secondCandRi = NO_HANDLE
+  var secondScore = 0u32
+  var checked = 0u64
+  var ri = selfIdx
+  while (ri > 0u64 && checked < 192u64) decreases (ri) {
+    ri = ri - 1u64
+    if (allBmps[ri].alive) {
+      val rw = allBmps[ri].width
+      val rh = allBmps[ri].height
+      val dw = vmAbsDiffU32(w, rw)
+      val dh = vmAbsDiffU32(h, rh)
+      val rNeed = rw.toU64() * rh.toU64() * 4u64
+      if (rw > 0u32 && rh > 0u32 && dw <= 24u32 && dh <= 24u32 &&
+          dw * 4u32 <= w && dh * 4u32 <= h && allBmps[ri].pixels.len >= rNeed) {
+        checked = checked + 1u64
+        val rpx = allBmps[ri].pixels.share()
+        val rwu = rw.toU64()
+        val minW = if (wu <= rwu) { wu } else { rwu }
+        val rhu = rh.toU64()
+        val minH = if (hu <= rhu) { hu } else { rhu }
+        var score = if (rw == w && rh == h) { 24u32 } else { 0u32 }
+        for (gy in 0u64 until 8u64) {
+          val sy = (gy * minH) >> 3u64
+          val pRow = sy * wu
+          val rRow = sy * rwu
+          for (gx in 0u64 until 16u64) {
+            val sx = (gx * minW) >> 4u64
+            val pOff = (pRow + sx) << 2u64
+            val rOff = (rRow + sx) << 2u64
+            val pCol = u32LeAt(px, pOff)
+            val rCol = u32LeAt(rpx, rOff)
+            if (pCol == rCol) {
+              score = score + (if (pCol != 0u32) { 8u32 } else { 2u32 })
+            } else {
+              val l1 = vmAbsDiffU32(px[pOff].toU32(), rpx[rOff].toU32()) +
+                       vmAbsDiffU32(px[pOff + 1u64].toU32(), rpx[rOff + 1u64].toU32()) +
+                       vmAbsDiffU32(px[pOff + 2u64].toU32(), rpx[rOff + 2u64].toU32()) +
+                       vmAbsDiffU32(px[pOff + 3u64].toU32(), rpx[rOff + 3u64].toU32())
+              if (l1 <= 24u32) { score = score + 3u32 }
+            }
+          }
+        }
+        if (score > bestScore) {
+          secondScore = bestScore
+          secondCandRi = bestCandRi
+          bestScore = score
+          bestCandRi = ri.truncU32()
+        } else if (score > secondScore) {
+          secondScore = score
+          secondCandRi = ri.truncU32()
+        }
+      }
+    }
+  }
+
+  var bestRef = NO_HANDLE
+  var bestRefMode = 8u8
+  var bestRefPack = Bytes()
+  var bestRefLen = pLen + 1u64
+  if (bestCandRi != NO_HANDLE && (np < 128u64 || bestScore >= 96u32)) {
+    val ru = bestCandRi.toU64()
+    if (allBmps[ru].width == w && allBmps[ru].height == h) {
+      val pack8 = vmEncodePixel2dPayload(px, w, h, pal, palFreq, true, allBmps[ru].pixels)
+      bestRef = bestCandRi
+      bestRefMode = 8u8
+      bestRefPack = pack8
+      bestRefLen = 4u64 + bestRefPack.len
+    } else {
+      val pack4 = vmEncodeRefDeltaPayload(px, w, h, allBmps[ru].pixels, allBmps[ru].width, allBmps[ru].height)
+      bestRef = bestCandRi
+      bestRefMode = 4u8
+      bestRefPack = pack4
+      bestRefLen = 4u64 + bestRefPack.len
+    }
+    if (secondCandRi != NO_HANDLE && secondScore >= 120u32 && secondScore * 5u32 >= bestScore * 4u32 && bestRefLen * 5u64 >= pLen) {
+      val ru2 = secondCandRi.toU64()
+      if (allBmps[ru2].width == w && allBmps[ru2].height == h) {
+        val pack8b = vmEncodePixel2dPayload(px, w, h, pal, palFreq, true, allBmps[ru2].pixels)
+        if (4u64 + pack8b.len + 32u64 < bestRefLen) {
+          bestRef = secondCandRi
+          bestRefMode = 8u8
+          bestRefPack = pack8b
+          bestRefLen = 4u64 + bestRefPack.len
+        }
+      } else {
+        val pack4b = vmEncodeRefDeltaPayload(px, w, h, allBmps[ru2].pixels, allBmps[ru2].width, allBmps[ru2].height)
+        if (4u64 + pack4b.len + 1024u64 < bestRefLen) {
+          bestRef = secondCandRi
+          bestRefMode = 4u8
+          bestRefPack = pack4b
+          bestRefLen = 4u64 + bestRefPack.len
+        }
+      }
+    }
+    if (bestRefMode == 8u8 && bestRefLen * 8u64 < pLen) {
+      binPushU8(bmpSection, 8u8)
+      binPushU32(bmpSection, bestRefLen.truncU32())
+      binPushU32(bmpSection, bestRef)
+      bmpSection.append(bestRefPack)
+      return
+    }
+  }
+
+  // 2. Single-Pass Intra Pixel2D (`mode 7`): 256KB 2D LZ + Top-252 Raw Palette + 1-Stream SubGreen Escape!
+  val emptyRef = Bytes()
+  val mode7Pack = vmEncodePixel2dPayload(px, w, h, pal, palFreq, false, emptyRef)
+  val mode7Len = mode7Pack.len
+
+  // Fast exit when single-pass Mode 7 / Mode 8 already compresses cleanly (> 6.5x on large or any small/medium sprite)!
+  val bestFastLen = if (bestRef != NO_HANDLE && bestRefLen + 64u64 < mode7Len) { bestRefLen } else { mode7Len }
+  if (np < 32768u64 || bestFastLen * 13u64 < pLen * 2u64) {
+    if (bestFastLen >= pLen) {
+      binPushU8(bmpSection, 0u8)
+      binPushU32(bmpSection, pLen.truncU32())
+      bmpSection.append(px.sub(0u64, pLen))
+      return
+    }
+    if (bestRef != NO_HANDLE && bestRefLen + 64u64 < mode7Len) {
+      binPushU8(bmpSection, bestRefMode)
+      binPushU32(bmpSection, bestRefLen.truncU32())
+      binPushU32(bmpSection, bestRef)
+      bmpSection.append(bestRefPack)
+      return
+    }
+    binPushU8(bmpSection, 7u8)
+    binPushU32(bmpSection, mode7Len.truncU32())
+    bmpSection.append(mode7Pack)
+    return
+  }
+
+  // 3. On large high-color photographic backgrounds (`>= 32,768` pixels and `< 6.5x` in Mode 7),
+  // test Mode 3 (4-Plane Row-Up SubGreen) and use Mode 3 ONLY if it saves > 22% AND >= 8 KB!
+  var dG = Bytes.withCapacity(np)
+  var dRG = Bytes.withCapacity(np)
+  var dBG = Bytes.withCapacity(np)
+  var dA = Bytes.withCapacity(np)
+  var prevR = 0u32
+  var prevG = 0u32
+  var prevB = 0u32
+  var prevA = 0u32
+  val row0Lim = if (wu <= np) { wu } else { np }
+  for (x in 0u64 until row0Lim) {
+    val off = x << 2u64
+    val r = px[off].toU32()
+    val g = px[off + 1u64].toU32()
+    val b = px[off + 2u64].toU32()
+    val a = px[off + 3u64].toU32()
+    val dr = (r -% prevR) & 0xFFu32
+    val dg = (g -% prevG) & 0xFFu32
+    val db = (b -% prevB) & 0xFFu32
+    val da = (a -% prevA) & 0xFFu32
+    dG.push(dg.truncU8())
+    dRG.push(((dr -% dg) & 0xFFu32).truncU8())
+    dBG.push(((db -% dg) & 0xFFu32).truncU8())
+    dA.push(da.truncU8())
+    prevR = r; prevG = g; prevB = b; prevA = a
+  }
+  for (q in row0Lim until np) {
+    val off = q << 2u64
+    val upOff = (q - wu) << 2u64
+    val dr = (px[off].toU32() -% px[upOff].toU32()) & 0xFFu32
+    val dg = (px[off + 1u64].toU32() -% px[upOff + 1u64].toU32()) & 0xFFu32
+    val db = (px[off + 2u64].toU32() -% px[upOff + 2u64].toU32()) & 0xFFu32
+    val da = (px[off + 3u64].toU32() -% px[upOff + 3u64].toU32()) & 0xFFu32
+    dG.push(dg.truncU8())
+    dRG.push(((dr -% dg) & 0xFFu32).truncU8())
+    dBG.push(((db -% dg) & 0xFFu32).truncU8())
+    dA.push(da.truncU8())
+  }
+  val czG = vmZstdLiteCompress(dG, w, true)
+  val czRG = vmZstdLiteCompress(dRG, w, true)
+  val czBG = vmZstdLiteCompress(dBG, w, true)
+  val czA = vmZstdLiteCompress(dA, w, true)
+  val mode3Len = czG.len + czRG.len + czBG.len + czA.len
+
+  val useMode3 = (mode3Len + 8192u64 < bestFastLen) && (mode3Len * 9u64 < bestFastLen * 7u64) && (mode3Len < pLen)
+  if (useMode3) {
+    binPushU8(bmpSection, 3u8)
+    binPushU32(bmpSection, mode3Len.truncU32())
+    bmpSection.append(czG)
+    bmpSection.append(czRG)
+    bmpSection.append(czBG)
+    bmpSection.append(czA)
+    return
+  }
+  if (bestFastLen >= pLen) {
+    binPushU8(bmpSection, 0u8)
+    binPushU32(bmpSection, pLen.truncU32())
+    bmpSection.append(px.sub(0u64, pLen))
+    return
+  }
+  if (bestRef != NO_HANDLE && bestRefLen + 64u64 < mode7Len) {
+    binPushU8(bmpSection, bestRefMode)
+    binPushU32(bmpSection, bestRefLen.truncU32())
+    binPushU32(bmpSection, bestRef)
+    bmpSection.append(bestRefPack)
+    return
+  }
+  binPushU8(bmpSection, 7u8)
+  binPushU32(bmpSection, mode7Len.truncU32())
+  bmpSection.append(mode7Pack)
+}
+
+

@@ -1,0 +1,775 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.media.*
+import self.render.*
+import self.vm.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+
+// ---- Recursive DisplayList Render Walker + Button Hit-Testing --------------
+
+fun pointInButtonHit(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  btn: &SwfButtonDef,
+  btnWorldMat: &Affine2D,
+  mouseX: F32,
+  mouseY: F32,
+  editOverrides: &Buf<SwfEditTextOverride>,
+  cmd: &mut Buf<U8>
+): Bool {
+  val inv = affineInvert(btnWorldMat)
+  val lx = inv.a * mouseX + inv.c * mouseY + inv.tx
+  val ly = inv.b * mouseX + inv.d * mouseY + inv.ty
+
+  var hasExplicitHit = false
+  for (ri in 0u64 until btn.records.len) {
+    if ((btn.records[ri].stateMask & BTN_STATE_HIT) != 0u8) { hasExplicitHit = true; break }
+  }
+  val testMask = if (hasExplicitHit) { BTN_STATE_HIT } else { BTN_STATE_UP }
+  for (ri in 0u64 until btn.records.len) {
+    val rec = btn.records[ri]
+    if ((rec.stateMask & testMask) != 0u8) {
+      val rKind = classifyCharId(movie, rec.charId)
+      val shRes = ensureDrawableUploaded(movie, swfBody, frameTick, lruBudget, resources, rKind, rec.charId, 0u16, 0u32, 0u16, editOverrides, cmd)
+      if (shRes != null) {
+        val rInv = affineInvert(rec.matrix)
+        val sx = rInv.a * lx + rInv.c * ly + rInv.tx
+        val sy = rInv.b * lx + rInv.d * ly + rInv.ty
+        if (sx >= shRes.minX && sx <= shRes.maxX && sy >= shRes.minY && sy <= shRes.maxY) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fun absF32Pl(v: F32): F32 = if (v < 0.0f32) { 0.0f32 - v } else { v }
+
+fun normBlendMode(b: U8): U8 =
+  if (b <= 1u8) { 0u8 } else { b }
+
+fun countFilterPasses(filters: &Buf<SwfFilter>): U32 {
+  val n = if (filters.len > 8u64) { 8u64 } else { filters.len }
+  var total = 0u32
+  for (i in 0u64 until n) {
+    val p = filters[i].passes
+    total = total + (if (p == 0u8) { 1u32 } else if (p > 3u8) { 3u32 } else { p.toU32() })
+  }
+  total
+}
+
+fun renderCharRec(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  curTimelineFrame: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  sprites: &mut Buf<SpriteInstance>,
+  charId: U16,
+  ratio: U16,
+  childSpriteIdx: U32,
+  parentSpriteUid: U32,
+  nodeDepth: U16,
+  worldMat: &Affine2D,
+  worldCx: &SwfCxform,
+  clipLevel: U8,
+  isMaskPush: Bool,
+  mouseX: F32,
+  mouseY: F32,
+  mouseDown: Bool,
+  hasInheritedS9: Bool,
+  inheritedS9: &SwfScalingGridTag,
+  editOverrides: &Buf<SwfEditTextOverride>,
+  audioChannels: &mut Buf<ActiveAudioChannel>,
+  nextAudioChanId: &mut U32,
+  depthLimit: U32,
+  cmd: &mut Buf<U8>,
+  curBlend: &mut U8,
+  filterPassCount: &mut U32,
+  activeNodes: &mut U32,
+  drawCalls: &mut U32,
+  visTris: &mut U32,
+  visCurves: &mut U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32) { return }
+
+  // Fast-path: live nested MovieClip already resolved to a sprite arena handle!
+  if (childSpriteIdx != NO_SPRITE && childSpriteIdx.toU64() < sprites.len) {
+    var nextHasS9 = hasInheritedS9
+    var nextS9 = inheritedS9.share()
+    val s9Idx = scale9FindGridForChar(movie.scalingGrids, charId)
+    if (s9Idx < movie.scalingGrids.len && scale9IsValidGrid(movie.scalingGrids[s9Idx])) {
+      nextHasS9 = true
+      nextS9 = movie.scalingGrids[s9Idx]
+    }
+    renderSpriteList(
+      movie, swfBody, frameTick, lruBudget, resources, sprites, childSpriteIdx,
+      worldMat, worldCx, clipLevel, isMaskPush,
+      mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
+      audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
+      curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+    )
+    return
+  }
+
+  val kind = classifyCharId(movie, charId)
+
+  if (kind == CHAR_SHAPE) {
+    // Check 9-Slice Scaling (`DefineScalingGrid` Tag 78 or inherited sprite/script `scale9Grid`)
+    var useS9 = hasInheritedS9 && scale9IsValidGrid(inheritedS9)
+    var s9Grid = inheritedS9.share()
+    val s9Idx = scale9FindGridForChar(movie.scalingGrids, charId)
+    if (s9Idx < movie.scalingGrids.len && scale9IsValidGrid(movie.scalingGrids[s9Idx])) {
+      useS9 = true
+      s9Grid = movie.scalingGrids[s9Idx]
+    }
+    if (useS9) {
+      val sx = (worldMat.a * worldMat.a + worldMat.b * worldMat.b).sqrt()
+      val sy = (worldMat.c * worldMat.c + worldMat.d * worldMat.d).sqrt()
+      if (sx > 0.01f32 && sy > 0.01f32 && (absF32Pl(sx - 1.0f32) > 0.015f32 || absF32Pl(sy - 1.0f32) > 0.015f32)) {
+        val noScaleMat = Affine2D(
+          worldMat.a / sx, worldMat.b / sx,
+          worldMat.c / sy, worldMat.d / sy,
+          worldMat.tx, worldMat.ty
+        )
+        val s9Opt = ensureScale9ShapeUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, s9Grid, sx, sy, cmd)
+        if (s9Opt != null && s9Opt.tris > 0u32) {
+          cmdDrawShape(cmd, s9Opt.charId, clipLevel, isMaskPush, noScaleMat, worldCx)
+          drawCalls = drawCalls + 1u32
+          visTris = visTris + s9Opt.tris
+          visCurves = visCurves + s9Opt.curves
+          return
+        }
+      }
+    }
+    val shOpt = ensureShapeUploaded(movie, swfBody, frameTick, lruBudget, resources, charId, cmd)
+    if (shOpt != null && shOpt.tris > 0u32) {
+      cmdDrawShape(cmd, charId, clipLevel, isMaskPush, worldMat, worldCx)
+      drawCalls = drawCalls + 1u32
+      visTris = visTris + shOpt.tris
+      visCurves = visCurves + shOpt.curves
+    }
+    return
+  }
+
+  if (kind == CHAR_TEXT || kind == CHAR_EDIT_TEXT || kind == CHAR_MORPH) {
+    val shOpt = ensureDrawableUploaded(movie, swfBody, frameTick, lruBudget, resources, kind, charId, ratio, parentSpriteUid, nodeDepth, editOverrides, cmd)
+    if (shOpt != null && shOpt.tris > 0u32) {
+      cmdDrawShape(cmd, shOpt.charId, clipLevel, isMaskPush, worldMat, worldCx)
+      drawCalls = drawCalls + 1u32
+      visTris = visTris + shOpt.tris
+      visCurves = visCurves + shOpt.curves
+    }
+    return
+  }
+
+  if (kind == CHAR_SPRITE && depthLimit > 1u32) {
+    // Render un-instantiated DefineSprite at `curTimelineFrame` (e.g. parent symbol instantiated via `new Cls()`)
+    val sIdx = findSpriteDefIdx(movie, charId)
+    if (sIdx < movie.sprites.len) {
+      val entry = movie.sprites[sIdx]
+      val sfc = if (entry.frameCount > 0u16) { entry.frameCount.toU32() } else { 1u32 }
+      val targetF = curTimelineFrame % sfc
+      val frameOps = if (targetF == 0u32) {
+        decodeSpriteFrameOpsAt(swfBody, entry.off, entry.len, 0u32)
+      } else {
+        parseSpriteTimeline(swfBody, entry.off.toU64(), entry.off.toU64() + entry.len.toU64(), charId, entry.frameCount).ops.share()
+      }
+      val resolvedNodes = evalTimelineOpsUpToFrame(frameOps, targetF)
+      var nextHasS9 = hasInheritedS9
+      var nextS9 = inheritedS9.share()
+      val s9Idx = scale9FindGridForChar(movie.scalingGrids, charId)
+      if (s9Idx < movie.scalingGrids.len && scale9IsValidGrid(movie.scalingGrids[s9Idx])) {
+        nextHasS9 = true
+        nextS9 = movie.scalingGrids[s9Idx]
+      }
+      var clipEnds = Buf<U16>()
+      var curClip = clipLevel
+      for (ni in 0u64 until resolvedNodes.len) {
+        val nd = resolvedNodes[ni].share()
+        var popGuard = clipEnds.len
+        while (clipEnds.len > 0u64 && popGuard > 0u64) decreases (popGuard) {
+          popGuard = popGuard - 1u64
+          val topIdx = clipEnds.len - 1u64
+          if (clipEnds[topIdx] < nd.depth) {
+            var nextEnds = Buf<U16>()
+            for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+            clipEnds = nextEnds
+            if (curClip > 0u8) {
+              curClip = curClip - 1u8
+              cmdClipPop(cmd, curClip)
+            }
+          } else {
+            break
+          }
+        }
+        if (nd.visible && nd.charId > 0u16) {
+          val cm = affineMul(worldMat, nd.matrix)
+          val ccx = cxformMul(worldCx, nd.cxform)
+          activeNodes = activeNodes + 1u32
+          val isMaskNode = !isMaskPush && nd.clipDepth > 0u16 && curClip < 125u8
+          if (isMaskNode) {
+            renderCharRec(
+              movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
+              nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, true,
+              mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
+              audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
+              curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+            )
+            curClip = curClip + 1u8
+            clipEnds.push(nd.clipDepth)
+          } else {
+            renderCharRec(
+              movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
+              nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, isMaskPush,
+              mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
+              audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
+              curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+            )
+          }
+        }
+      }
+      var endGuard = clipEnds.len
+      while (clipEnds.len > 0u64 && endGuard > 0u64) decreases (endGuard) {
+        endGuard = endGuard - 1u64
+        val topIdx = clipEnds.len - 1u64
+        var nextEnds = Buf<U16>()
+        for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+        clipEnds = nextEnds
+        if (curClip > 0u8) {
+          curClip = curClip - 1u8
+          cmdClipPop(cmd, curClip)
+        }
+      }
+    }
+    return
+  }
+
+  if (kind == CHAR_VIDEO) {
+    val vidOpt = ensureVideoUploaded(movie, swfBody, frameTick, curTimelineFrame, lruBudget, resources, charId, cmd)
+    if (vidOpt != null && vidOpt.tris > 0u32) {
+      cmdDrawShape(cmd, charId, clipLevel, isMaskPush, worldMat, worldCx)
+      drawCalls = drawCalls + 1u32
+      visTris = visTris + vidOpt.tris
+    }
+    return
+  }
+
+  if (kind == CHAR_BUTTON) {
+    val bIdx = findButtonDefIdx(movie, charId)
+    if (bIdx >= movie.buttons.len) { return }
+    val bTag = movie.buttons[bIdx]
+    val btn = parseDefineButton(swfBody, bTag.tagStart, bTag.tagLen, bTag.isBtn2 != 0u8)
+    val hovered = !isMaskPush && pointInButtonHit(
+      movie, swfBody, frameTick, lruBudget, resources, btn, worldMat, mouseX, mouseY, editOverrides, cmd
+    )
+    val wantedMask = if (hovered && mouseDown) {
+      BTN_STATE_DOWN
+    } else if (hovered) {
+      BTN_STATE_OVER
+    } else {
+      BTN_STATE_UP
+    }
+    for (ri in 0u64 until btn.records.len) {
+      val rec = btn.records[ri]
+      if ((rec.stateMask & wantedMask) != 0u8) {
+        val rm = affineMul(worldMat, rec.matrix)
+        val rcx = cxformMul(worldCx, rec.cxform)
+        activeNodes = activeNodes + 1u32
+        renderCharRec(
+          movie, swfBody, frameTick, curTimelineFrame, lruBudget, resources, sprites, rec.charId, 0u16, NO_SPRITE,
+          0u32, 0u16, rm, rcx, clipLevel, isMaskPush,
+          mouseX, mouseY, mouseDown, hasInheritedS9, inheritedS9, editOverrides,
+          audioChannels, nextAudioChanId, depthLimit - 1u32, cmd,
+          curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+      }
+    }
+  }
+}
+
+fun renderSpriteList(
+  movie: &SwfMovie,
+  swfBody: &Bytes,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  sprites: &mut Buf<SpriteInstance>,
+  spriteIdx: U32,
+  parentMat: &Affine2D,
+  parentCx: &SwfCxform,
+  baseClipLevel: U8,
+  forceMaskPush: Bool,
+  mouseX: F32,
+  mouseY: F32,
+  mouseDown: Bool,
+  hasInheritedS9: Bool,
+  inheritedS9: &SwfScalingGridTag,
+  editOverrides: &Buf<SwfEditTextOverride>,
+  audioChannels: &mut Buf<ActiveAudioChannel>,
+  nextAudioChanId: &mut U32,
+  depthLimit: U32,
+  cmd: &mut Buf<U8>,
+  curBlend: &mut U8,
+  filterPassCount: &mut U32,
+  activeNodes: &mut U32,
+  drawCalls: &mut U32,
+  visTris: &mut U32,
+  visCurves: &mut U32
+) decreases (depthLimit) {
+  if (depthLimit == 0u32 || spriteIdx.toU64() >= sprites.len) { return }
+  val su = spriteIdx.toU64()
+  val sp = sprites[su].share()
+  if (!sp.alive) { return }
+
+  var clipEnds = Buf<U16>()
+  var curClip = baseClipLevel
+
+  for (ni in 0u64 until sp.nodes.len) {
+    val ndVisible = sp.nodes[ni].visible
+    val ndDepth = sp.nodes[ni].depth
+    val ndCharId = sp.nodes[ni].charId
+    val ndRatio = sp.nodes[ni].ratio
+    val ndClipDepth = sp.nodes[ni].clipDepth
+    val ndChildSp = sp.nodes[ni].childSpriteIdx
+    val ndMat = sp.nodes[ni].matrix
+    val ndCx = sp.nodes[ni].cxform
+    val ndBlend = sp.nodes[ni].blendMode
+    val ndFilters = sp.nodes[ni].filters.share()
+    val ndBtnState = sp.nodes[ni].btnState
+
+    // Pop any clip masks whose scope has ended before this node's depth
+    var popGuard = clipEnds.len
+    while (clipEnds.len > 0u64 && popGuard > 0u64) decreases (popGuard) {
+      popGuard = popGuard - 1u64
+      val topIdx = clipEnds.len - 1u64
+      if (clipEnds[topIdx] < ndDepth) {
+        var nextEnds = Buf<U16>()
+        for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+        clipEnds = nextEnds
+        if (curClip > 0u8) {
+          curClip = curClip - 1u8
+          cmdClipPop(cmd, curClip)
+        }
+      } else {
+        break
+      }
+    }
+
+    if (ndVisible) {
+      val worldMat = affineMul(parentMat, ndMat)
+      val worldCx = cxformMul(parentCx, ndCx)
+      activeNodes = activeNodes + 1u32
+
+      // Trigger DefineButtonSound (Tag 17) on live non-scripted button state transitions
+      // (scripted buttons with `actionLen > 0` manage `btnState` inside AVM1 dispatch so
+      // mismatched hit/enabled states cannot re-trigger a sound every frame!)
+      if (!forceMaskPush && movie.buttonSounds.len > 0u64 && findButtonDefIdx(movie, ndCharId) < movie.buttons.len) {
+        val bTag = movie.buttons[findButtonDefIdx(movie, ndCharId)]
+        if (bTag.actionLen == 0u64) {
+          val btn = parseDefineButton(swfBody, bTag.tagStart, bTag.tagLen, bTag.isBtn2 != 0u8)
+          val hovered = pointInButtonHit(movie, swfBody, frameTick, lruBudget, resources, btn, worldMat, mouseX, mouseY, editOverrides, cmd)
+          val newSt = if (hovered && mouseDown) { BTN_STATE_DOWN } else if (hovered) { BTN_STATE_OVER } else { BTN_STATE_UP }
+          if (newSt != ndBtnState) {
+            triggerButtonTransitionSound(movie, swfBody, ndCharId, ndBtnState, newSt, audioChannels, nextAudioChanId)
+            if (ni < sprites[su].nodes.len) {
+              { val _u = sprites[su].nodes[ni].share().copy(btnState = newSt); sprites[su].nodes[ni] = _u }
+            }
+          }
+        }
+      }
+
+      val isMaskNode = !forceMaskPush && ndClipDepth > 0u16 && curClip < 125u8
+      val hasFilt = !forceMaskPush && !isMaskNode && ndFilters.len > 0u64
+      val ownBlend = normBlendMode(ndBlend)
+      val targetBlend = if (ownBlend != 0u8) { ownBlend } else { curBlend }
+      val changedBlend = !forceMaskPush && !isMaskNode && targetBlend != curBlend
+      val savedBlend = curBlend
+
+      if (hasFilt) {
+        val fCnt = if (ndFilters.len > 8u64) { 8u8 } else { ndFilters.len.truncU8() }
+        cmdFilterBegin(cmd, fCnt)
+      }
+      if (changedBlend) {
+        cmdSetBlend(cmd, targetBlend)
+        if (!hasFilt) { curBlend = targetBlend }
+      }
+
+      if (isMaskNode) {
+        renderCharRec(
+          movie, swfBody, frameTick, sp.curFrame, lruBudget, resources, sprites,
+          ndCharId, ndRatio, ndChildSp, sp.uid, ndDepth, worldMat, worldCx,
+          curClip, true, mouseX, mouseY, mouseDown, hasInheritedS9, inheritedS9,
+          editOverrides, audioChannels, nextAudioChanId, depthLimit - 1u32,
+          cmd, curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+        curClip = curClip + 1u8
+        clipEnds.push(ndClipDepth)
+      } else if (hasFilt) {
+        var innerBlend = 0u8
+        renderCharRec(
+          movie, swfBody, frameTick, sp.curFrame, lruBudget, resources, sprites,
+          ndCharId, ndRatio, ndChildSp, sp.uid, ndDepth, worldMat, worldCx,
+          curClip, forceMaskPush, mouseX, mouseY, mouseDown, hasInheritedS9, inheritedS9,
+          editOverrides, audioChannels, nextAudioChanId, depthLimit - 1u32,
+          cmd, innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+        if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
+      } else {
+        renderCharRec(
+          movie, swfBody, frameTick, sp.curFrame, lruBudget, resources, sprites,
+          ndCharId, ndRatio, ndChildSp, sp.uid, ndDepth, worldMat, worldCx,
+          curClip, forceMaskPush, mouseX, mouseY, mouseDown, hasInheritedS9, inheritedS9,
+          editOverrides, audioChannels, nextAudioChanId, depthLimit - 1u32,
+          cmd, curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
+        )
+      }
+
+      if (hasFilt) {
+        cmdFilterEnd(cmd, ndFilters)
+        filterPassCount = filterPassCount + countFilterPasses(ndFilters)
+        if (changedBlend || savedBlend != 0u8) {
+          cmdSetBlend(cmd, savedBlend)
+          curBlend = savedBlend
+        }
+      } else if (changedBlend) {
+        cmdSetBlend(cmd, savedBlend)
+        curBlend = savedBlend
+      }
+    }
+  }
+
+  // Pop all remaining masks scoped inside this sprite
+  var endGuard = clipEnds.len
+  while (clipEnds.len > 0u64 && endGuard > 0u64) decreases (endGuard) {
+    endGuard = endGuard - 1u64
+    val topIdx = clipEnds.len - 1u64
+    var nextEnds = Buf<U16>()
+    for (k in 0u64 until topIdx) { nextEnds.push(clipEnds[k]) }
+    clipEnds = nextEnds
+    if (curClip > 0u8) {
+      curClip = curClip - 1u8
+      cmdClipPop(cmd, curClip)
+    }
+  }
+}
+
+// ---- Multi-SWF Child Renderer (Collision-Free Dense GPU IDs: 0x8000..0xDFFF) -
+
+const CHILD_GPU_ID_BASE: U32   = 0x8000u32
+const CHILD_GPU_ID_COUNT: U32  = 0x6000u32 // 24,576 unique shapes + 24,576 unique textures
+const CHILD_RES_HASH_SIZE: U64 = 4096u64
+const CHILD_RES_HASH_MASK: U64 = 4095u64
+
+fun childSourceKey(slotIdx: U8, localCharId: U16): U32 =
+  ((slotIdx.toU32() + 1u32) << 16u32) | localCharId.toU32()
+
+fun childResMapKey(kind: U8, srcKey: U32): U64 =
+  (kind.toU64() << 32u64) | srcKey.toU64()
+
+fun childResHash(key: U64): U64 {
+  val h = (key ^ (key >> 17u64)) *% 2654435761u64
+  (h ^ (h >> 12u64)) & CHILD_RES_HASH_MASK
+}
+
+data ChildResMap(
+  val head: Buf<I32>,     // size 4096, -1 = empty
+  val next: Buf<I32>,
+  val keys: Buf<U64>,     // (kind << 32) | sourceKey
+  val gpuIds: Buf<U16>,
+  val cursors: Buf<U32>   // [0] = nextShapeOff, [1] = nextTexOff
+)
+
+fun childResMapInsert(m: &mut ChildResMap, kind: U8, srcKey: U32, gpuId: U16) {
+  val key = childResMapKey(kind, srcKey)
+  val bucket = childResHash(key)
+  var cur = m.head[bucket]
+  var guard = m.keys.len + 1u64
+  while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val cu = cur.truncU32().toU64()
+    if (m.keys[cu] == key) {
+      m.gpuIds[cu] = gpuId
+      return
+    }
+    cur = m.next[cu]
+  }
+  val idx = m.keys.len.truncU32().truncI32()
+  m.keys.push(key)
+  m.gpuIds.push(gpuId)
+  m.next.push(m.head[bucket])
+  m.head[bucket] = idx
+}
+
+fun childResMapBuild(resources: &Buf<CachedResource>): ChildResMap {
+  var head = Buf<I32>.withCapacity(CHILD_RES_HASH_SIZE)
+  for (i in 0u64 until CHILD_RES_HASH_SIZE) { head.push(-1i32) }
+  var cursors = Buf<U32>.withCapacity(2u64)
+  cursors.push(0u32)
+  cursors.push(0u32)
+  var m = ChildResMap(head, Buf<I32>(), Buf<U64>(), Buf<U16>(), cursors)
+  for (i in 0u64 until resources.len) {
+    val r = resources[i]
+    if (r.sourceKey != 0u32) {
+      childResMapInsert(m, r.kind, r.sourceKey, r.charId)
+    }
+  }
+  m
+}
+
+fun findChildResourceIdx(
+  resources: &Buf<CachedResource>,
+  childMap: &ChildResMap,
+  kind: U8,
+  slotIdx: U8,
+  localCharId: U16
+): U64 {
+  val srcKey = childSourceKey(slotIdx, localCharId)
+  val key = childResMapKey(kind, srcKey)
+  val bucket = childResHash(key)
+  var cur = childMap.head[bucket]
+  var guard = childMap.keys.len + 1u64
+  while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val cu = cur.truncU32().toU64()
+    if (childMap.keys[cu] == key) {
+      val gpuId = childMap.gpuIds[cu]
+      val rIdx = findResourceIdx(resources, kind, gpuId)
+      if (rIdx < resources.len && resources[rIdx].sourceKey == srcKey) {
+        return rIdx
+      }
+      return resources.len
+    }
+    cur = childMap.next[cu]
+  }
+  resources.len
+}
+
+fun allocChildGpuId(
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
+  kind: U8,
+  cmd: &mut Buf<U8>
+): U16 {
+  val cIdx = if (kind == RES_KIND_SHAPE) { 0u64 } else { 1u64 }
+  var off = childMap.cursors[cIdx] % CHILD_GPU_ID_COUNT
+  for (probe in 0u32 until CHILD_GPU_ID_COUNT) {
+    val cand = (CHILD_GPU_ID_BASE + off).truncU16()
+    off = (off + 1u32) % CHILD_GPU_ID_COUNT
+    if (findResourceIdx(resources, kind, cand) >= resources.len) {
+      childMap.cursors[cIdx] = off
+      return cand
+    }
+  }
+  // All 24,576 dense IDs occupied: evict oldest child resource of `kind` and reuse its ID.
+  var victimIdx = resources.len
+  var oldestFrame = 0xFFFFFFFFu32
+  for (i in 0u64 until resources.len) {
+    val r = resources[i]
+    if (r.kind == kind && r.sourceKey != 0u32 && r.charId >= 0x8000u16 && r.charId < 0xE000u16) {
+      if (victimIdx >= resources.len || r.lastFrame < oldestFrame) {
+        oldestFrame = r.lastFrame
+        victimIdx = i
+      }
+    }
+  }
+  if (victimIdx < resources.len) {
+    val victim = resources[victimIdx]
+    if (victim.kind == RES_KIND_SHAPE) { cmdEvictShape(cmd, victim.charId) } else { cmdEvictTex(cmd, victim.charId) }
+    lruBudget = LruBudget(
+      satSubU64(lruBudget.usedBytes, victim.byteSize.toU64()),
+      lruBudget.limitBytes,
+      lruBudget.peakBytes,
+      lruBudget.evictions + 1u32
+    )
+    var nextRes = Buf<CachedResource>.withCapacity(resources.len)
+    for (k in 0u64 until resources.len) {
+      if (k != victimIdx) { nextRes.push(resources[k]) }
+    }
+    resources = nextRes
+    return victim.charId
+  }
+  0x8000u16
+}
+
+const SPRITE_CACHE_HASH_SIZE: U64 = 2048u64
+const SPRITE_CACHE_HASH_MASK: U64 = 2047u64
+
+data ChildSpriteFrameCache(
+  val head: Buf<I32>,
+  val next: Buf<I32>,
+  val keys: Buf<U64>,
+  val nodes: Buf<Buf<ChildDisplayNode>>
+)
+
+fun spriteFrameCacheNew(): ChildSpriteFrameCache {
+  var head = Buf<I32>.withCapacity(SPRITE_CACHE_HASH_SIZE)
+  for (i in 0u64 until SPRITE_CACHE_HASH_SIZE) { head.push(-1i32) }
+  ChildSpriteFrameCache(head, Buf<I32>(), Buf<U64>(), Buf<Buf<ChildDisplayNode>>())
+}
+
+fun spriteFrameCacheKey(slotIdx: U8, charId: U16, targetF: U32): U64 =
+  (slotIdx.toU64() << 48u64) | (charId.toU64() << 32u64) | targetF.toU64()
+
+fun spriteFrameCacheHash(key: U64): U64 {
+  val h = (key ^ (key >> 19u64)) *% 2654435761u64
+  (h ^ (h >> 11u64)) & SPRITE_CACHE_HASH_MASK
+}
+
+fun spriteFrameCacheFind(c: &ChildSpriteFrameCache, key: U64): U64 {
+  val b = spriteFrameCacheHash(key)
+  var cur = c.head[b]
+  var guard = c.keys.len + 1u64
+  while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+    guard = guard - 1u64
+    val cu = cur.truncU32().toU64()
+    if (c.keys[cu] == key) { return cu }
+    cur = c.next[cu]
+  }
+  c.keys.len
+}
+
+fun spriteFrameCachePut(
+  c: &mut ChildSpriteFrameCache,
+  key: U64,
+  resolved: &Buf<ChildDisplayNode>
+): U64 {
+  val b = spriteFrameCacheHash(key)
+  val idx = c.keys.len
+  c.keys.push(key)
+  c.nodes.push(resolved.share())
+  c.next.push(c.head[b])
+  c.head[b] = idx.truncU32().truncI32()
+  idx
+}
+
+data ChildDisplayNode(
+  val depth: U16,
+  val charId: U16,
+  val matrix: Affine2D,
+  val cxform: SwfCxform,
+  val ratio: U16,
+  val clipDepth: U16,
+  val blendMode: U8,
+  val filters: Buf<SwfFilter>,
+  val name: String,
+  val visible: Bool
+)
+
+fun findChildNodeIdx(nodes: &Buf<ChildDisplayNode>, depth: U16): U64 {
+  val n = nodes.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val d = nodes[mid].depth
+    if (d == depth) { return mid }
+    if (d < depth) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+fun upsertChildNode(nodes: &mut Buf<ChildDisplayNode>, node: ChildDisplayNode) {
+  val existing = findChildNodeIdx(nodes, node.depth)
+  if (existing < nodes.len) {
+    nodes[existing] = node
+    return
+  }
+  nodes.push(node)
+  var j = nodes.len - 1u64
+  while (j > 0u64 && nodes[j - 1u64].depth > nodes[j].depth) decreases (j) {
+    val tmp = nodes[j].share()
+    val prev = nodes[j - 1u64].share()
+    nodes[j] = prev
+    nodes[j - 1u64] = tmp
+    j = j - 1u64
+  }
+}
+
+fun removeChildNodeAtDepth(nodes: &mut Buf<ChildDisplayNode>, depth: U16) {
+  val idx = findChildNodeIdx(nodes, depth)
+  if (idx >= nodes.len) { return }
+  val last = nodes.len - 1u64
+  for (i in idx until last) {
+    val nxt = nodes[i + 1u64].share()
+    nodes[i] = nxt
+  }
+  nodes.truncate(last)
+}
+
+// Single-pass O(ops) display-list evaluation for frames 0..targetFrame (ascending depth order).
+fun evalTimelineOpsUpToFrame(ops: &Buf<SwfTimelineOp>, targetFrame: U32): Buf<ChildDisplayNode> {
+  var nodes = Buf<ChildDisplayNode>()
+  for (oi in 0u64 until ops.len) {
+    val op = ops[oi].share()
+    if (op.frameIdx > targetFrame) { break }
+    if (op.kind == OP_REMOVE) {
+      removeChildNodeAtDepth(nodes, op.depth)
+    } else if (op.kind == OP_PLACE) {
+      val hasMove    = (op.flags & 0x01u8) != 0u8
+      val hasChar    = (op.flags & 0x02u8) != 0u8
+      val hasMat     = (op.flags & 0x04u8) != 0u8
+      val hasCx      = (op.flags & 0x08u8) != 0u8
+      val hasName    = (op.flags & 0x10u8) != 0u8
+      val hasClip    = (op.flags & 0x20u8) != 0u8
+      val hasRatio   = (op.flags & 0x40u8) != 0u8
+      val hasFilters = (op.flags2 & 0x01u8) != 0u8
+      val hasBlend   = (op.flags2 & 0x02u8) != 0u8
+      val hasVisible = (op.flags2 & 0x08u8) != 0u8
+      val visibleVal = (op.flags2 & 0x10u8) != 0u8
+
+      val prevIdx = findChildNodeIdx(nodes, op.depth)
+      val hasPrev = prevIdx < nodes.len
+
+      var cid    = if (hasPrev && hasMove) { nodes[prevIdx].charId } else { 0u16 }
+      var mat    = if (hasPrev && hasMove) { nodes[prevIdx].matrix } else { affineIdentity() }
+      var cx     = if (hasPrev && hasMove) { nodes[prevIdx].cxform } else { cxformIdentity() }
+      var ratio  = if (hasPrev && hasMove) { nodes[prevIdx].ratio } else { 0u16 }
+      var clip   = if (hasPrev && hasMove) { nodes[prevIdx].clipDepth } else { 0u16 }
+      var blendM = if (hasPrev && hasMove) { nodes[prevIdx].blendMode } else { 0u8 }
+      var filts  = if (hasPrev && hasMove) { nodes[prevIdx].filters.share() } else { Buf<SwfFilter>() }
+      var nm     = if (hasPrev && hasMove) { nodes[prevIdx].name.share() } else { "" }
+      var vis    = if (hasPrev && hasMove) { nodes[prevIdx].visible } else { true }
+
+      if (hasChar) {
+        cid = op.charId
+        if (!hasMove) {
+          mat = affineIdentity()
+          cx = cxformIdentity()
+          ratio = 0u16
+          clip = 0u16
+          blendM = 0u8
+          filts = Buf<SwfFilter>()
+          nm = ""
+          vis = true
+        }
+      }
+      if (hasMat) { mat = op.matrix }
+      if (hasCx) { cx = op.cxform }
+      if (hasRatio) { ratio = op.ratio }
+      if (hasName) { nm = op.name.share() }
+      if (hasClip) { clip = op.clipDepth }
+      if (hasBlend) { blendM = op.blendMode }
+      if (hasFilters) { filts = op.filters.share() }
+      if (hasVisible) { vis = visibleVal }
+
+      if (cid != 0u16) {
+        upsertChildNode(nodes, ChildDisplayNode(op.depth, cid, mat, cx, ratio, clip, blendM, filts, nm, vis))
+      }
+    }
+  }
+  nodes
+}
+
+
