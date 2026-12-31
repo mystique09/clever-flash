@@ -1,0 +1,805 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+fun avm2BuildGcRoots(vm: &Avm2Vm, minBaseObjCnt: U64): Buf<U64> {
+  var roots = Buf<U64>()
+  val keepBase = if (minBaseObjCnt < vm.heap.objs.len) { minBaseObjCnt } else { vm.heap.objs.len }
+  for (i in 0u64 until keepBase) {
+    if (vm.heap.objs[i].alive) {
+      roots.push(valObj(i.truncU32()))
+    }
+  }
+  if (vm.globalObj != NO_OBJ) { roots.push(valObj(vm.globalObj)) }
+  if (vm.stageObj != NO_OBJ) { roots.push(valObj(vm.stageObj)) }
+  if (vm.rootObj != NO_OBJ) { roots.push(valObj(vm.rootObj)) }
+  if (vm.loaderInfoObj != NO_OBJ) { roots.push(valObj(vm.loaderInfoObj)) }
+  if (vm.appDomainObj != NO_OBJ) { roots.push(valObj(vm.appDomainObj)) }
+  if (vm.focusObj != NO_OBJ) { roots.push(valObj(vm.focusObj)) }
+  if (vm.hasException) { roots.push(vm.lastException) }
+  for (i in 0u64 until vm.classes.len) {
+    roots.push(valObj(vm.classes[i].classObjId))
+    roots.push(valObj(vm.classes[i].protoObjId))
+    for (si in 0u64 until vm.classes[i].capturedScopes.len) {
+      roots.push(vm.classes[i].capturedScopes[si])
+    }
+  }
+  for (i in 0u64 until vm.timers.len) {
+    if (vm.timers[i].alive) {
+      if (vm.timers[i].objId != NO_OBJ) { roots.push(valObj(vm.timers[i].objId)) }
+      roots.push(vm.timers[i].callbackVal)
+      for (ai in 0u64 until vm.timers[i].cbArgs.len) {
+        roots.push(vm.timers[i].cbArgs[ai])
+      }
+    }
+  }
+  for (i in 0u64 until vm.sharedObjs.len) {
+    roots.push(valObj(vm.sharedObjs[i]))
+  }
+  for (i in 0u64 until vm.ioReqs.len) {
+    if (vm.ioReqs[i].ownerObjId != NO_OBJ) { roots.push(valObj(vm.ioReqs[i].ownerObjId)) }
+  }
+  for (i in 0u64 until vm.childSwfLoads.len) {
+    if (vm.childSwfLoads[i].loaderObj != NO_OBJ) { roots.push(valObj(vm.childSwfLoads[i].loaderObj)) }
+  }
+  for (i in 0u64 until vm.heap.listeners.len) {
+    val ln = vm.heap.listeners[i]
+    if (ln.alive && ln.targetObj != NO_OBJ && avm2GetObjDisplayIdx(vm, ln.targetObj) < 0i32) {
+      roots.push(valObj(ln.targetObj))
+      roots.push(ln.callbackVal)
+      roots.push(ln.thisVal)
+    }
+  }
+  roots
+}
+
+fun avm2SyncObjMetaAfterGc(vm: &mut Avm2Vm) {
+  if (vm.propCacheOid.len > 0u64) {
+    for (pi in 0u64 until vm.propCacheOid.len) { vm.propCacheOid[pi] = NO_OBJ }
+  }
+  val objLen = vm.heap.objs.len
+  if (vm.objClassIdx.len > objLen) { vm.objClassIdx.truncate(objLen) }
+  if (vm.objDisplayIdx.len > objLen) { vm.objDisplayIdx.truncate(objLen) }
+  if (vm.objActAbc.len > objLen) { vm.objActAbc.truncate(objLen) }
+  if (vm.objActBody.len > objLen) { vm.objActBody.truncate(objLen) }
+  while (vm.objClassIdx.len < objLen) decreases (objLen - vm.objClassIdx.len) { vm.objClassIdx.push(-1i32) }
+  while (vm.objDisplayIdx.len < objLen) decreases (objLen - vm.objDisplayIdx.len) { vm.objDisplayIdx.push(-1i32) }
+  while (vm.objActAbc.len < objLen) decreases (objLen - vm.objActAbc.len) { vm.objActAbc.push(-1i32) }
+  while (vm.objActBody.len < objLen) decreases (objLen - vm.objActBody.len) { vm.objActBody.push(-1i32) }
+  for (i in 0u64 until objLen) {
+    if (!vm.heap.objs[i].alive) {
+      vm.objClassIdx[i] = -1i32
+      vm.objDisplayIdx[i] = -1i32
+      vm.objActAbc[i] = -1i32
+      vm.objActBody[i] = -1i32
+    }
+  }
+  // Sweep detached display mirrors whose heap object was collected & compact trailing dead slots!
+  for (i in 0u64 until vm.displays.len) {
+    if (vm.displays[i].alive && !vmObjValid(vm.heap, vm.displays[i].objId)) {
+      val deadD = vm.displays[i].share().copy(
+        alive = false,
+        objId = NO_OBJ,
+        parentObj = NO_OBJ,
+        children = Buf<U32>(),
+        frameScripts = Buf<Avm2FrameScript>(),
+        maskObj = NO_OBJ,
+        gfxId = NO_HANDLE,
+        bitmapDataId = NO_HANDLE,
+        tfId = NO_HANDLE
+      )
+      vm.displays[i] = deadD
+    }
+  }
+  while (vm.displays.len > 1u64 && !vm.displays[vm.displays.len - 1u64].alive) decreases (vm.displays.len) {
+    vm.displays.truncate(vm.displays.len - 1u64)
+  }
+}
+
+fun avm2BuildGcEdges(vm: &Avm2Vm, edgeSrc: &mut Buf<U32>, edgeVal: &mut Buf<U64>) {
+  for (i in 0u64 until vm.displays.len) {
+    val d = vm.displays[i].share()
+    if (d.alive && d.objId != NO_OBJ) {
+      if (d.parentObj != NO_OBJ) {
+        edgeSrc.push(d.objId)
+        edgeVal.push(valObj(d.parentObj))
+      }
+      if (d.maskObj != NO_OBJ) {
+        edgeSrc.push(d.objId)
+        edgeVal.push(valObj(d.maskObj))
+      }
+      for (ci in 0u64 until d.children.len) {
+        edgeSrc.push(d.objId)
+        edgeVal.push(valObj(d.children[ci]))
+      }
+      for (fi in 0u64 until d.frameScripts.len) {
+        val cb = d.frameScripts[fi].callbackVal
+        if (valTag(cb) == VAL_TAG_OBJ) {
+          edgeSrc.push(d.objId)
+          edgeVal.push(cb)
+        }
+      }
+    }
+  }
+}
+
+fun avm2CollectGarbageSafe(vm: &mut Avm2Vm, minBaseObjCnt: U64): U32 {
+  val roots = avm2BuildGcRoots(vm, minBaseObjCnt)
+  var edgeSrc = Buf<U32>()
+  var edgeVal = Buf<U64>()
+  avm2BuildGcEdges(vm, edgeSrc, edgeVal)
+  val swept = vmCollectGarbageWithEdges(vm.heap, roots, edgeSrc, edgeVal)
+  val _compacted = vmCompactTrailingDeadObjs(vm.heap, minBaseObjCnt)
+  avm2SyncObjMetaAfterGc(vm)
+  swept
+}
+
+fun avm2CollectGarbage(vm: &mut Avm2Vm): U32 {
+  val roots = avm2BuildGcRoots(vm, 0u64)
+  var edgeSrc = Buf<U32>()
+  var edgeVal = Buf<U64>()
+  avm2BuildGcEdges(vm, edgeSrc, edgeVal)
+  val swept = vmCollectGarbageWithEdges(vm.heap, roots, edgeSrc, edgeVal)
+  avm2SyncObjMetaAfterGc(vm)
+  swept
+}
+
+// ---- 9. Real ABC 46.16 Binary Builder (`avm2BuildDemoAbc`) -----------------
+
+fun abcEmitU30(out: &mut Buf<U8>, vIn: U32) {
+  var v = vIn
+  for (i in 0u32 until 5u32) {
+    var b = (v & 0x7Fu32).truncU8()
+    v = v >> 7u32
+    if (v != 0u32) {
+      out.push(b | 0x80u8)
+    } else {
+      out.push(b)
+      break
+    }
+  }
+}
+
+fun abcEmitS24(out: &mut Buf<U8>, v: I32) {
+  val u = v.truncU32()
+  out.push((u & 0xFFu32).truncU8())
+  out.push(((u >> 8u32) & 0xFFu32).truncU8())
+  out.push(((u >> 16u32) & 0xFFu32).truncU8())
+}
+
+fun abcEmitStr(out: &mut Buf<U8>, s: &String) {
+  val b = s.utf8
+  abcEmitU30(out, b.len.truncU32())
+  for (i in 0u64 until b.len) { out.push(b[i]) }
+}
+
+fun abcEmitF64(out: &mut Buf<U8>, v: F64) {
+  val bits = v.toBits()
+  for (i in 0u64 until 8u64) {
+    out.push(((bits >> (i * 8u64)) & 0xFFu64).truncU8())
+  }
+}
+
+fun abcPatchS24(buf: &mut Buf<U8>, pos: U64, v: I32) {
+  val u = v.truncU32()
+  buf[pos] = (u & 0xFFu32).truncU8()
+  buf[pos + 1u64] = ((u >> 8u32) & 0xFFu32).truncU8()
+  buf[pos + 2u64] = ((u >> 16u32) & 0xFFu32).truncU8()
+}
+
+// Emits a 100% spec-compliant ABC 46.16 binary defining `DemoMain extends MovieClip`
+// that exercises:
+//   - `SymbolClass` document class constructor (`constructsuper`)
+//   - Procedural `Sprite.graphics` (`beginFill`, `drawCircle`, `drawRoundRect`, `endFill`) -> Loop-Blinn!
+//   - `flash.geom.Point` & `flash.geom.Matrix` (`translate`, `transformPoint`)
+//   - `flash.utils.ByteArray` (`writeUTF`, `writeInt`, `position=0`, `readUTF`, `readInt`)
+//   - `Event.ENTER_FRAME` listener bound via `getproperty` + `addEventListener`
+//   - `lookupswitch` branching on frame 1, 5, 10 + default
+//   - `try / catch / throw` exception unwinding inside `onEnterFrame` on frame 3
+//   - `__AS3__.vec::Vector.<int>` via `applytype (0x53)` + `push` + indexed sum on frame 10
+//   - `trace()` verification lines at boot and across 10 frames!
+fun avm2BuildDemoAbc(): Bytes {
+  var out = Buf<U8>()
+  // Version 46.16 (minor=16, major=46)
+  out.push(16u8); out.push(0u8); out.push(46u8); out.push(0u8)
+
+  // ---- Constant Pool ----
+  // ints: [0(implicit), 0xFF6600, 2026]
+  abcEmitU30(out, 3u32)
+  abcEmitU30(out, 0x00FF6600u32) // int 1
+  abcEmitU30(out, 2026u32)       // int 2
+
+  // uints: [0(implicit)]
+  abcEmitU30(out, 0u32)
+
+  // doubles: [NaN(implicit), 1.0, 120.0, 100.0, 45.0, 20.0, 80.0, 50.0, 12.0, 3.0, 4.0, 10.0]
+  abcEmitU30(out, 12u32)
+  abcEmitF64(out, 1.0f64)   // dbl 1
+  abcEmitF64(out, 120.0f64) // dbl 2
+  abcEmitF64(out, 100.0f64) // dbl 3
+  abcEmitF64(out, 45.0f64)  // dbl 4
+  abcEmitF64(out, 20.0f64)  // dbl 5
+  abcEmitF64(out, 80.0f64)  // dbl 6
+  abcEmitF64(out, 50.0f64)  // dbl 7
+  abcEmitF64(out, 12.0f64)  // dbl 8
+  abcEmitF64(out, 3.0f64)   // dbl 9
+  abcEmitF64(out, 4.0f64)   // dbl 10
+  abcEmitF64(out, 10.0f64)  // dbl 11
+
+  // strings (1-based!):
+  // 1:"" 2:"flash.display" 3:"flash.events" 4:"flash.geom" 5:"flash.utils" 6:"__AS3__.vec"
+  // 7:"DemoMain" 8:"MovieClip" 9:"Sprite" 10:"Event" 11:"Point" 12:"Matrix" 13:"ByteArray" 14:"Vector" 15:"int"
+  // 16:"trace" 17:"graphics" 18:"beginFill" 19:"drawCircle" 20:"drawRoundRect" 21:"endFill"
+  // 22:"addChild" 23:"addEventListener" 24:"ENTER_FRAME" 25:"onEnterFrame" 26:"frameCount" 27:"canvas"
+  // 28:"translate" 29:"transformPoint" 30:"x" 31:"y" 32:"writeUTF" 33:"writeInt" 34:"position" 35:"readUTF" 36:"readInt"
+  // 37:"push" 38:"length"
+  // 39:"DemoMain booted" 40:"CleverFlash" 41:"pt=" 42:"," 43:"ba=" 44:":"
+  // 45:"sw=1" 46:"sw=5" 47:"sw=10" 48:"boom" 49:"caught:" 50:"vec_sum="
+  abcEmitU30(out, 51u32)
+  abcEmitStr(out, "");                // 1
+  abcEmitStr(out, "flash.display");   // 2
+  abcEmitStr(out, "flash.events");    // 3
+  abcEmitStr(out, "flash.geom");      // 4
+  abcEmitStr(out, "flash.utils");     // 5
+  abcEmitStr(out, "__AS3__.vec");     // 6
+  abcEmitStr(out, "DemoMain");        // 7
+  abcEmitStr(out, "MovieClip");       // 8
+  abcEmitStr(out, "Sprite");          // 9
+  abcEmitStr(out, "Event");           // 10
+  abcEmitStr(out, "Point");           // 11
+  abcEmitStr(out, "Matrix");          // 12
+  abcEmitStr(out, "ByteArray");       // 13
+  abcEmitStr(out, "Vector");          // 14
+  abcEmitStr(out, "int");             // 15
+  abcEmitStr(out, "trace");           // 16
+  abcEmitStr(out, "graphics");        // 17
+  abcEmitStr(out, "beginFill");       // 18
+  abcEmitStr(out, "drawCircle");      // 19
+  abcEmitStr(out, "drawRoundRect");   // 20
+  abcEmitStr(out, "endFill");         // 21
+  abcEmitStr(out, "addChild");        // 22
+  abcEmitStr(out, "addEventListener");// 23
+  abcEmitStr(out, "ENTER_FRAME");     // 24
+  abcEmitStr(out, "onEnterFrame");    // 25
+  abcEmitStr(out, "frameCount");      // 26
+  abcEmitStr(out, "canvas");          // 27
+  abcEmitStr(out, "translate");       // 28
+  abcEmitStr(out, "transformPoint");  // 29
+  abcEmitStr(out, "x");               // 30
+  abcEmitStr(out, "y");               // 31
+  abcEmitStr(out, "writeUTF");        // 32
+  abcEmitStr(out, "writeInt");        // 33
+  abcEmitStr(out, "position");        // 34
+  abcEmitStr(out, "readUTF");         // 35
+  abcEmitStr(out, "readInt");         // 36
+  abcEmitStr(out, "push");            // 37
+  abcEmitStr(out, "length");          // 38
+  abcEmitStr(out, "DemoMain booted"); // 39
+  abcEmitStr(out, "CleverFlash");     // 40
+  abcEmitStr(out, "pt=");             // 41
+  abcEmitStr(out, ",");               // 42
+  abcEmitStr(out, "ba=");             // 43
+  abcEmitStr(out, ":");               // 44
+  abcEmitStr(out, "sw=1");            // 45
+  abcEmitStr(out, "sw=5");            // 46
+  abcEmitStr(out, "sw=10");           // 47
+  abcEmitStr(out, "boom");            // 48
+  abcEmitStr(out, "caught:");         // 49
+  abcEmitStr(out, "vec_sum=");        // 50
+
+  // namespaces (1-based!):
+  // 1: Package("") 2: Package("flash.display") 3: Package("flash.events")
+  // 4: Package("flash.geom") 5: Package("flash.utils") 6: Package("__AS3__.vec")
+  abcEmitU30(out, 7u32)
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 1u32) // 1
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 2u32) // 2
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 3u32) // 3
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 4u32) // 4
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 5u32) // 5
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 6u32) // 6
+
+  // ns_sets: 1 = [ns 1]
+  abcEmitU30(out, 2u32)
+  abcEmitU30(out, 1u32); abcEmitU30(out, 1u32) // ns_set 1
+
+  // multinames (1-based!):
+  // 1: QName(1, "DemoMain")        2: QName(2, "MovieClip")       3: QName(2, "Sprite")
+  // 4: QName(3, "Event")           5: QName(4, "Point")           6: QName(4, "Matrix")
+  // 7: QName(5, "ByteArray")       8: QName(6, "Vector")          9: QName(1, "int")
+  // 10: QName(1, "trace")          11: QName(1, "graphics")       12: QName(1, "beginFill")
+  // 13: QName(1, "drawCircle")     14: QName(1, "drawRoundRect")  15: QName(1, "endFill")
+  // 16: QName(1, "addChild")       17: QName(1, "addEventListener") 18: QName(1, "ENTER_FRAME")
+  // 19: QName(1, "onEnterFrame")   20: QName(1, "frameCount")     21: QName(1, "canvas")
+  // 22: QName(1, "translate")      23: QName(1, "transformPoint") 24: QName(1, "x")
+  // 25: QName(1, "y")              26: QName(1, "writeUTF")       27: QName(1, "writeInt")
+  // 28: QName(1, "position")       29: QName(1, "readUTF")        30: QName(1, "readInt")
+  // 31: QName(1, "push")           32: QName(1, "length")         33: MultinameL(ns_set 1)
+  abcEmitU30(out, 34u32)
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 7u32)  // 1 DemoMain
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 2u32); abcEmitU30(out, 8u32)  // 2 MovieClip
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 2u32); abcEmitU30(out, 9u32)  // 3 Sprite
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 3u32); abcEmitU30(out, 10u32) // 4 Event
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 4u32); abcEmitU30(out, 11u32) // 5 Point
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 4u32); abcEmitU30(out, 12u32) // 6 Matrix
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 5u32); abcEmitU30(out, 13u32) // 7 ByteArray
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 6u32); abcEmitU30(out, 14u32) // 8 Vector
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 15u32) // 9 int
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 16u32) // 10 trace
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 17u32) // 11 graphics
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 18u32) // 12 beginFill
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 19u32) // 13 drawCircle
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 20u32) // 14 drawRoundRect
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 21u32) // 15 endFill
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 22u32) // 16 addChild
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 23u32) // 17 addEventListener
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 24u32) // 18 ENTER_FRAME
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 25u32) // 19 onEnterFrame
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 26u32) // 20 frameCount
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 27u32) // 21 canvas
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 28u32) // 22 translate
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 29u32) // 23 transformPoint
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 30u32) // 24 x
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 31u32) // 25 y
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 32u32) // 26 writeUTF
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 33u32) // 27 writeInt
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 34u32) // 28 position
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 35u32) // 29 readUTF
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 36u32) // 30 readInt
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 37u32) // 31 push
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 38u32) // 32 length
+  out.push(ABC_CONST_MULTINAME_L); abcEmitU30(out, 1u32)                   // 33 MultinameL
+
+  // ---- Methods (4 methods): 0=sinit, 1=cinit, 2=iinit, 3=onEnterFrame(e:Event) ----
+  abcEmitU30(out, 4u32)
+  // method 0: sinit()
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); out.push(0u8)
+  // method 1: cinit()
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); out.push(0u8)
+  // method 2: iinit()
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 7u32); out.push(0u8)
+  // method 3: onEnterFrame(e:Event)
+  abcEmitU30(out, 1u32); abcEmitU30(out, 0u32); abcEmitU30(out, 4u32); abcEmitU30(out, 25u32); out.push(0u8)
+
+  // ---- Metadata (0) ----
+  abcEmitU30(out, 0u32)
+
+  // ---- Instances (1): DemoMain extends flash.display::MovieClip ----
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, 1u32) // nameIdx: DemoMain
+  abcEmitU30(out, 2u32) // superNameIdx: MovieClip
+  out.push(0u8)         // flags
+  abcEmitU30(out, 0u32) // interfaces: 0
+  abcEmitU30(out, 2u32) // iinit = method 2
+  abcEmitU30(out, 3u32) // 3 instance traits: frameCount slot, canvas slot, onEnterFrame method
+  // trait 0: slot frameCount:int (slot_id 1)
+  abcEmitU30(out, 20u32); out.push(ABC_TRAIT_SLOT); abcEmitU30(out, 1u32); abcEmitU30(out, 9u32); abcEmitU30(out, 0u32)
+  // trait 1: slot canvas:Sprite (slot_id 2)
+  abcEmitU30(out, 21u32); out.push(ABC_TRAIT_SLOT); abcEmitU30(out, 2u32); abcEmitU30(out, 3u32); abcEmitU30(out, 0u32)
+  // trait 2: method onEnterFrame = method 3
+  abcEmitU30(out, 19u32); out.push(ABC_TRAIT_METHOD); abcEmitU30(out, 0u32); abcEmitU30(out, 3u32)
+
+  // ---- Classes (1) ----
+  abcEmitU30(out, 1u32) // cinit = method 1
+  abcEmitU30(out, 0u32) // 0 static traits
+
+  // ---- Scripts (1) ----
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, 0u32) // init = method 0
+  abcEmitU30(out, 1u32) // 1 trait: class DemoMain (slot 1, classIdx 0)
+  abcEmitU30(out, 1u32); out.push(ABC_TRAIT_CLASS); abcEmitU30(out, 1u32); abcEmitU30(out, 0u32)
+
+  // ---- Method Bodies (4) ----
+  abcEmitU30(out, 4u32)
+
+  // Body 0: sinit -> getlocal_0; pushscope; getscopeobject 0; getlex MovieClip; pushscope; getlex MovieClip; newclass 0; popscope; initproperty DemoMain; returnvoid
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8); b0.push(0x65u8); b0.push(0u8)
+  b0.push(0x60u8); abcEmitU30(b0, 2u32); b0.push(0x30u8)
+  b0.push(0x60u8); abcEmitU30(b0, 2u32)
+  b0.push(0x58u8); abcEmitU30(b0, 0u32)
+  b0.push(0x1Du8)
+  b0.push(0x68u8); abcEmitU30(b0, 1u32)
+  b0.push(0x47u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 4u32); abcEmitU30(out, 1u32); abcEmitU30(out, 1u32); abcEmitU30(out, 3u32)
+  abcEmitU30(out, b0.len.truncU32()); for (i in 0u64 until b0.len) { out.push(b0[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+
+  // Body 1: cinit -> getlocal_0; pushscope; returnvoid
+  var b1 = Buf<U8>()
+  b1.push(0xD0u8); b1.push(0x30u8); b1.push(0x47u8)
+  abcEmitU30(out, 1u32); abcEmitU30(out, 2u32); abcEmitU30(out, 1u32); abcEmitU30(out, 2u32); abcEmitU30(out, 3u32)
+  abcEmitU30(out, b1.len.truncU32()); for (i in 0u64 until b1.len) { out.push(b1[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+
+  // Body 2: iinit() — constructsuper, trace, Sprite.graphics drawCircle+drawRoundRect, Point+Matrix, ByteArray, addEventListener
+  var b2 = Buf<U8>()
+  // getlocal_0; pushscope; getlocal_0; constructsuper 0
+  b2.push(0xD0u8); b2.push(0x30u8); b2.push(0xD0u8); b2.push(0x49u8); abcEmitU30(b2, 0u32)
+  // trace("DemoMain booted")
+  b2.push(0x5Du8); abcEmitU30(b2, 10u32); b2.push(0x2Cu8); abcEmitU30(b2, 39u32); b2.push(0x4Fu8); abcEmitU30(b2, 10u32); abcEmitU30(b2, 1u32)
+  // local1 = new Sprite(); this.canvas = local1; this.addChild(local1)
+  b2.push(0x5Du8); abcEmitU30(b2, 3u32); b2.push(0x4Au8); abcEmitU30(b2, 3u32); abcEmitU30(b2, 0u32); b2.push(0xD5u8)
+  b2.push(0xD0u8); b2.push(0xD1u8); b2.push(0x61u8); abcEmitU30(b2, 21u32)
+  b2.push(0xD0u8); b2.push(0xD1u8); b2.push(0x4Fu8); abcEmitU30(b2, 16u32); abcEmitU30(b2, 1u32)
+  // local2 = local1.graphics
+  b2.push(0xD1u8); b2.push(0x66u8); abcEmitU30(b2, 11u32); b2.push(0xD6u8)
+  // local2.beginFill(0xFF6600, 1.0)
+  b2.push(0xD2u8); b2.push(0x2Du8); abcEmitU30(b2, 1u32); b2.push(0x2Fu8); abcEmitU30(b2, 1u32); b2.push(0x4Fu8); abcEmitU30(b2, 12u32); abcEmitU30(b2, 2u32)
+  // local2.drawCircle(120, 100, 45)
+  b2.push(0xD2u8); b2.push(0x2Fu8); abcEmitU30(b2, 2u32); b2.push(0x2Fu8); abcEmitU30(b2, 3u32); b2.push(0x2Fu8); abcEmitU30(b2, 4u32); b2.push(0x4Fu8); abcEmitU30(b2, 13u32); abcEmitU30(b2, 3u32)
+  // local2.drawRoundRect(20, 20, 80, 50, 12)
+  b2.push(0xD2u8); b2.push(0x2Fu8); abcEmitU30(b2, 5u32); b2.push(0x2Fu8); abcEmitU30(b2, 5u32); b2.push(0x2Fu8); abcEmitU30(b2, 6u32); b2.push(0x2Fu8); abcEmitU30(b2, 7u32); b2.push(0x2Fu8); abcEmitU30(b2, 8u32); b2.push(0x4Fu8); abcEmitU30(b2, 14u32); abcEmitU30(b2, 5u32)
+  // local2.endFill()
+  b2.push(0xD2u8); b2.push(0x4Fu8); abcEmitU30(b2, 15u32); abcEmitU30(b2, 0u32)
+  // local3 = new Point(3, 4); local4 = new Matrix(); local4.translate(10, 20); local5 = local4.transformPoint(local3)
+  b2.push(0x5Du8); abcEmitU30(b2, 5u32); b2.push(0x2Fu8); abcEmitU30(b2, 9u32); b2.push(0x2Fu8); abcEmitU30(b2, 10u32); b2.push(0x4Au8); abcEmitU30(b2, 5u32); abcEmitU30(b2, 2u32); b2.push(0xD7u8)
+  b2.push(0x5Du8); abcEmitU30(b2, 6u32); b2.push(0x4Au8); abcEmitU30(b2, 6u32); abcEmitU30(b2, 0u32); b2.push(0x63u8); abcEmitU30(b2, 4u32)
+  b2.push(0x62u8); abcEmitU30(b2, 4u32); b2.push(0x2Fu8); abcEmitU30(b2, 11u32); b2.push(0x2Fu8); abcEmitU30(b2, 5u32); b2.push(0x4Fu8); abcEmitU30(b2, 22u32); abcEmitU30(b2, 2u32)
+  b2.push(0x62u8); abcEmitU30(b2, 4u32); b2.push(0xD3u8); b2.push(0x46u8); abcEmitU30(b2, 23u32); abcEmitU30(b2, 1u32); b2.push(0x63u8); abcEmitU30(b2, 5u32)
+  // trace("pt=" + local5.x + "," + local5.y)
+  b2.push(0x5Du8); abcEmitU30(b2, 10u32)
+  b2.push(0x2Cu8); abcEmitU30(b2, 41u32)
+  b2.push(0x62u8); abcEmitU30(b2, 5u32); b2.push(0x66u8); abcEmitU30(b2, 24u32); b2.push(0xA0u8)
+  b2.push(0x2Cu8); abcEmitU30(b2, 42u32); b2.push(0xA0u8)
+  b2.push(0x62u8); abcEmitU30(b2, 5u32); b2.push(0x66u8); abcEmitU30(b2, 25u32); b2.push(0xA0u8)
+  b2.push(0x4Fu8); abcEmitU30(b2, 10u32); abcEmitU30(b2, 1u32)
+  // local6 = new ByteArray(); local6.writeUTF("CleverFlash"); local6.writeInt(2026); local6.position = 0
+  b2.push(0x5Du8); abcEmitU30(b2, 7u32); b2.push(0x4Au8); abcEmitU30(b2, 7u32); abcEmitU30(b2, 0u32); b2.push(0x63u8); abcEmitU30(b2, 6u32)
+  b2.push(0x62u8); abcEmitU30(b2, 6u32); b2.push(0x2Cu8); abcEmitU30(b2, 40u32); b2.push(0x4Fu8); abcEmitU30(b2, 26u32); abcEmitU30(b2, 1u32)
+  b2.push(0x62u8); abcEmitU30(b2, 6u32); b2.push(0x2Du8); abcEmitU30(b2, 2u32); b2.push(0x4Fu8); abcEmitU30(b2, 27u32); abcEmitU30(b2, 1u32)
+  b2.push(0x62u8); abcEmitU30(b2, 6u32); b2.push(0x24u8); b2.push(0u8); b2.push(0x61u8); abcEmitU30(b2, 28u32)
+  // trace("ba=" + local6.readUTF() + ":" + local6.readInt())
+  b2.push(0x5Du8); abcEmitU30(b2, 10u32)
+  b2.push(0x2Cu8); abcEmitU30(b2, 43u32)
+  b2.push(0x62u8); abcEmitU30(b2, 6u32); b2.push(0x46u8); abcEmitU30(b2, 29u32); abcEmitU30(b2, 0u32); b2.push(0xA0u8)
+  b2.push(0x2Cu8); abcEmitU30(b2, 44u32); b2.push(0xA0u8)
+  b2.push(0x62u8); abcEmitU30(b2, 6u32); b2.push(0x46u8); abcEmitU30(b2, 30u32); abcEmitU30(b2, 0u32); b2.push(0xA0u8)
+  b2.push(0x4Fu8); abcEmitU30(b2, 10u32); abcEmitU30(b2, 1u32)
+  // this.addEventListener(Event.ENTER_FRAME, this.onEnterFrame)
+  b2.push(0xD0u8); b2.push(0x60u8); abcEmitU30(b2, 4u32); b2.push(0x66u8); abcEmitU30(b2, 18u32)
+  b2.push(0xD0u8); b2.push(0x66u8); abcEmitU30(b2, 19u32)
+  b2.push(0x4Fu8); abcEmitU30(b2, 17u32); abcEmitU30(b2, 2u32)
+  b2.push(0x47u8)
+  abcEmitU30(out, 2u32); abcEmitU30(out, 10u32); abcEmitU30(out, 8u32); abcEmitU30(out, 2u32); abcEmitU30(out, 4u32)
+  abcEmitU30(out, b2.len.truncU32()); for (i in 0u64 until b2.len) { out.push(b2[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+
+  // Body 3: onEnterFrame(e:Event) — frameCount++, canvas.x = frameCount * 5, lookupswitch(1,5,10), try/catch/throw on frame 3, Vector.<int> sum on frame 10!
+  var b3 = Buf<U8>()
+  // getlocal_0; pushscope
+  b3.push(0xD0u8); b3.push(0x30u8)
+  // local2 = this.frameCount + 1; this.frameCount = local2
+  b3.push(0xD0u8); b3.push(0x66u8); abcEmitU30(b3, 20u32); b3.push(0xC0u8); b3.push(0xD6u8)
+  b3.push(0xD0u8); b3.push(0xD2u8); b3.push(0x61u8); abcEmitU30(b3, 20u32)
+  // this.canvas.x = local2 * 5
+  b3.push(0xD0u8); b3.push(0x66u8); abcEmitU30(b3, 21u32)
+  b3.push(0xD2u8); b3.push(0x24u8); b3.push(5u8); b3.push(0xC7u8)
+  b3.push(0x61u8); abcEmitU30(b3, 24u32)
+
+  // lookupswitch on local2 (cases 0..10: 1->trace "sw=1", 5->trace "sw=5", 10->trace "sw=10", others->default)
+  b3.push(0xD2u8)
+  val swBase = b3.len
+  b3.push(0x1Bu8) // lookupswitch
+  val swDefPatch = b3.len; abcEmitS24(b3, 0i32)
+  abcEmitU30(b3, 10u32) // case_count = 10 -> 11 offsets (0..10)
+  var swCasePatches = Buf<U64>()
+  for (ci in 0u32 until 11u32) {
+    swCasePatches.push(b3.len)
+    abcEmitS24(b3, 0i32)
+  }
+  val lblCase1 = b3.len
+  b3.push(0x5Du8); abcEmitU30(b3, 10u32); b3.push(0x2Cu8); abcEmitU30(b3, 45u32); b3.push(0x4Fu8); abcEmitU30(b3, 10u32); abcEmitU30(b3, 1u32)
+  b3.push(0x10u8); val jmpEnd1 = b3.len; abcEmitS24(b3, 0i32)
+
+  val lblCase5 = b3.len
+  b3.push(0x5Du8); abcEmitU30(b3, 10u32); b3.push(0x2Cu8); abcEmitU30(b3, 46u32); b3.push(0x4Fu8); abcEmitU30(b3, 10u32); abcEmitU30(b3, 1u32)
+  b3.push(0x10u8); val jmpEnd5 = b3.len; abcEmitS24(b3, 0i32)
+
+  val lblCase10 = b3.len
+  b3.push(0x5Du8); abcEmitU30(b3, 10u32); b3.push(0x2Cu8); abcEmitU30(b3, 47u32); b3.push(0x4Fu8); abcEmitU30(b3, 10u32); abcEmitU30(b3, 1u32)
+  val lblSwDone = b3.len
+
+  // Patch lookupswitch offsets (relative to `swBase`!)
+  abcPatchS24(b3, swDefPatch, (lblSwDone - swBase).truncI32())
+  for (ci in 0u32 until 11u32) {
+    val tgt = if (ci == 1u32) { lblCase1 } else if (ci == 5u32) { lblCase5 } else if (ci == 10u32) { lblCase10 } else { lblSwDone }
+    abcPatchS24(b3, swCasePatches[ci.toU64()], (tgt - swBase).truncI32())
+  }
+  abcPatchS24(b3, jmpEnd1, (lblSwDone - (jmpEnd1 + 3u64)).truncI32())
+  abcPatchS24(b3, jmpEnd5, (lblSwDone - (jmpEnd5 + 3u64)).truncI32())
+
+  // Frame 3: try { throw "boom" } catch (err:*) { trace("caught:" + err) }
+  b3.push(0xD2u8); b3.push(0x24u8); b3.push(3u8); b3.push(0x14u8) // ifne -> skip try
+  val jmpSkipTry = b3.len; abcEmitS24(b3, 0i32)
+  val tryFrom = b3.len
+  b3.push(0x2Cu8); abcEmitU30(b3, 48u32); b3.push(0x03u8) // pushstring "boom"; throw
+  val tryTo = b3.len
+  val catchTarget = b3.len
+  // stack has caught exception; local3 = ex; trace("caught:" + local3)
+  b3.push(0xD7u8)
+  b3.push(0x5Du8); abcEmitU30(b3, 10u32); b3.push(0x2Cu8); abcEmitU30(b3, 49u32); b3.push(0xD3u8); b3.push(0xA0u8)
+  b3.push(0x4Fu8); abcEmitU30(b3, 10u32); abcEmitU30(b3, 1u32)
+  val lblAfterTry = b3.len
+  abcPatchS24(b3, jmpSkipTry, (lblAfterTry - (jmpSkipTry + 3u64)).truncI32())
+
+  // Frame 10: Vector.<int> via applytype(1), push 10, 20, 30, sum in loop, trace("vec_sum=" + sum)
+  b3.push(0xD2u8); b3.push(0x24u8); b3.push(10u8); b3.push(0x14u8) // ifne -> end
+  val jmpSkipVec = b3.len; abcEmitS24(b3, 0i32)
+  // local4 = new (Vector.<int>)()
+  b3.push(0x60u8); abcEmitU30(b3, 8u32); b3.push(0x60u8); abcEmitU30(b3, 9u32); b3.push(0x53u8); abcEmitU30(b3, 1u32)
+  b3.push(0x42u8); abcEmitU30(b3, 0u32); b3.push(0x63u8); abcEmitU30(b3, 4u32)
+  // local4.push(10, 20, 30)
+  b3.push(0x62u8); abcEmitU30(b3, 4u32); b3.push(0x24u8); b3.push(10u8); b3.push(0x24u8); b3.push(20u8); b3.push(0x24u8); b3.push(30u8)
+  b3.push(0x4Fu8); abcEmitU30(b3, 31u32); abcEmitU30(b3, 3u32)
+  // local5 = 0 (sum); local6 = 0 (i)
+  b3.push(0x24u8); b3.push(0u8); b3.push(0x63u8); abcEmitU30(b3, 5u32)
+  b3.push(0x24u8); b3.push(0u8); b3.push(0x63u8); abcEmitU30(b3, 6u32)
+  val lblLoop = b3.len
+  // if (local6 >= local4.length) break
+  b3.push(0x62u8); abcEmitU30(b3, 6u32); b3.push(0x62u8); abcEmitU30(b3, 4u32); b3.push(0x66u8); abcEmitU30(b3, 32u32)
+  b3.push(0x18u8); val jmpLoopDone = b3.len; abcEmitS24(b3, 0i32)
+  // local5 = local5 + local4[local6]
+  b3.push(0x62u8); abcEmitU30(b3, 5u32); b3.push(0x62u8); abcEmitU30(b3, 4u32); b3.push(0x62u8); abcEmitU30(b3, 6u32)
+  b3.push(0x66u8); abcEmitU30(b3, 33u32); b3.push(0xC5u8); b3.push(0x63u8); abcEmitU30(b3, 5u32)
+  // inclocal_i 6; jump lblLoop
+  b3.push(0xC2u8); abcEmitU30(b3, 6u32)
+  b3.push(0x10u8); val jmpBackPos = b3.len; abcEmitS24(b3, 0i32)
+  val lblLoopDone = b3.len
+  abcPatchS24(b3, jmpLoopDone, (lblLoopDone - (jmpLoopDone + 3u64)).truncI32())
+  abcPatchS24(b3, jmpBackPos, (lblLoop.truncI64() - (jmpBackPos + 3u64).truncI64()).truncI32())
+  // trace("vec_sum=" + local5)
+  b3.push(0x5Du8); abcEmitU30(b3, 10u32); b3.push(0x2Cu8); abcEmitU30(b3, 50u32); b3.push(0x62u8); abcEmitU30(b3, 5u32); b3.push(0xA0u8)
+  b3.push(0x4Fu8); abcEmitU30(b3, 10u32); abcEmitU30(b3, 1u32)
+  val lblDone = b3.len
+  abcPatchS24(b3, jmpSkipVec, (lblDone - (jmpSkipVec + 3u64)).truncI32())
+  b3.push(0x47u8) // returnvoid
+
+  abcEmitU30(out, 3u32); abcEmitU30(out, 8u32); abcEmitU30(out, 8u32); abcEmitU30(out, 2u32); abcEmitU30(out, 4u32)
+  abcEmitU30(out, b3.len.truncU32()); for (i in 0u64 until b3.len) { out.push(b3[i]) }
+  // 1 exception entry for try/catch!
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, tryFrom.truncU32())
+  abcEmitU30(out, tryTo.truncU32())
+  abcEmitU30(out, catchTarget.truncU32())
+  abcEmitU30(out, 0u32) // exc_type = *
+  abcEmitU30(out, 0u32) // var_name = none
+  abcEmitU30(out, 0u32) // 0 body traits
+
+  var bytes = Bytes.withCapacity(out.len)
+  for (i in 0u64 until out.len) { bytes.push(out[i]) }
+  bytes
+}
+
+// Self-contained ABC 46.16 unit test verifying package-qualified global functions:
+//   1. `getlex QName("flash.utils", "getTimer"); getglobalscope; call 0` (cold miss + IC_LEX_GLOBAL_SLOT hit)
+//   2. `findpropstrict QName("flash.utils", "getTimer"); callproperty QName("flash.utils", "getTimer") 0` (cold + IC_CALL_GLOBAL_NATIVE hit)
+//   3. `getlex Multiname("getTimer", ["other.pkg", "flash.utils"]); getglobalscope; call 0` (multi-ns fallback)
+//   4. `try { getlex QName("other.pkg", "getTimer") } catch (e) { ... }` throws ReferenceError #1065 (bare global does not mask wrong pkg)
+fun avm2TestPkgQualifiedGetTimer(elapsedMs: U16): Bool {
+  var out = Buf<U8>()
+  // ABC version 46.16
+  out.push(16u8); out.push(0u8); out.push(46u8); out.push(0u8)
+  // ints(0), uints(0), doubles(0)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+  // strings (1..7): "" "flash.utils" "other.pkg" "Object" "PkgTimerTest" "getTimer" "run"
+  abcEmitU30(out, 8u32)
+  abcEmitStr(out, "")             // 1
+  abcEmitStr(out, "flash.utils")  // 2
+  abcEmitStr(out, "other.pkg")    // 3
+  abcEmitStr(out, "Object")       // 4
+  abcEmitStr(out, "PkgTimerTest") // 5
+  abcEmitStr(out, "getTimer")     // 6
+  abcEmitStr(out, "run")          // 7
+  // namespaces (1..3): Package(""), Package("flash.utils"), Package("other.pkg")
+  abcEmitU30(out, 4u32)
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 1u32) // 1
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 2u32) // 2
+  out.push(ABC_CONST_PACKAGE_NS); abcEmitU30(out, 3u32) // 3
+  // ns_sets (1): [ns 3 ("other.pkg"), ns 2 ("flash.utils")]
+  abcEmitU30(out, 2u32)
+  abcEmitU30(out, 2u32); abcEmitU30(out, 3u32); abcEmitU30(out, 2u32)
+  // multinames (1..6)
+  abcEmitU30(out, 7u32)
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 5u32)     // 1 PkgTimerTest
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 4u32)     // 2 Object
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 2u32); abcEmitU30(out, 6u32)     // 3 flash.utils::getTimer
+  out.push(ABC_CONST_MULTINAME); abcEmitU30(out, 6u32); abcEmitU30(out, 1u32) // 4 {other.pkg,flash.utils}::getTimer
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 3u32); abcEmitU30(out, 6u32)     // 5 other.pkg::getTimer
+  out.push(ABC_CONST_QNAME); abcEmitU30(out, 1u32); abcEmitU30(out, 7u32)     // 6 run
+  // methods (4): 0=sinit, 1=cinit, 2=iinit, 3=run
+  abcEmitU30(out, 4u32)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); out.push(0u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); out.push(0u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 5u32); out.push(0u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32); abcEmitU30(out, 7u32); out.push(0u8)
+  // metadata (0)
+  abcEmitU30(out, 0u32)
+  // instances (1): sealed PkgTimerTest extends Object
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, 1u32) // nameIdx = PkgTimerTest
+  abcEmitU30(out, 2u32) // superNameIdx = Object
+  out.push(ABC_CLASS_SEALED)
+  abcEmitU30(out, 0u32) // 0 interfaces
+  abcEmitU30(out, 2u32) // iinit = method 2
+  abcEmitU30(out, 1u32) // 1 trait: method run = method 3
+  abcEmitU30(out, 6u32); out.push(ABC_TRAIT_METHOD); abcEmitU30(out, 0u32); abcEmitU30(out, 3u32)
+  // classes (1)
+  abcEmitU30(out, 1u32) // cinit = method 1
+  abcEmitU30(out, 0u32) // 0 static traits
+  // scripts (1)
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, 0u32) // init = method 0
+  abcEmitU30(out, 1u32) // 1 trait: class PkgTimerTest
+  abcEmitU30(out, 1u32); out.push(ABC_TRAIT_CLASS); abcEmitU30(out, 1u32); abcEmitU30(out, 0u32)
+  // method bodies (4)
+  abcEmitU30(out, 4u32)
+  // Body 0: sinit -> define class PkgTimerTest
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8); b0.push(0x65u8); b0.push(0u8)
+  b0.push(0x60u8); abcEmitU30(b0, 2u32); b0.push(0x30u8)
+  b0.push(0x60u8); abcEmitU30(b0, 2u32)
+  b0.push(0x58u8); abcEmitU30(b0, 0u32)
+  b0.push(0x1Du8)
+  b0.push(0x68u8); abcEmitU30(b0, 1u32)
+  b0.push(0x47u8)
+  abcEmitU30(out, 0u32); abcEmitU30(out, 4u32); abcEmitU30(out, 1u32); abcEmitU30(out, 1u32); abcEmitU30(out, 3u32)
+  abcEmitU30(out, b0.len.truncU32()); for (i in 0u64 until b0.len) { out.push(b0[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+  // Body 1: cinit
+  var b1 = Buf<U8>()
+  b1.push(0xD0u8); b1.push(0x30u8); b1.push(0x47u8)
+  abcEmitU30(out, 1u32); abcEmitU30(out, 2u32); abcEmitU30(out, 1u32); abcEmitU30(out, 2u32); abcEmitU30(out, 3u32)
+  abcEmitU30(out, b1.len.truncU32()); for (i in 0u64 until b1.len) { out.push(b1[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+  // Body 2: iinit -> constructsuper 0; returnvoid
+  var b2 = Buf<U8>()
+  b2.push(0xD0u8); b2.push(0x30u8); b2.push(0xD0u8); b2.push(0x49u8); abcEmitU30(b2, 0u32); b2.push(0x47u8)
+  abcEmitU30(out, 2u32); abcEmitU30(out, 2u32); abcEmitU30(out, 1u32); abcEmitU30(out, 2u32); abcEmitU30(out, 3u32)
+  abcEmitU30(out, b2.len.truncU32()); for (i in 0u64 until b2.len) { out.push(b2[i]) }
+  abcEmitU30(out, 0u32); abcEmitU30(out, 0u32)
+  // Body 3: run() — 2 loop iterations (cold miss + hot IC) of all 3 getTimer paths + negative try/catch
+  var b3 = Buf<U8>()
+  b3.push(0xD0u8); b3.push(0x30u8)             // getlocal_0; pushscope
+  b3.push(0x24u8); b3.push(0u8); b3.push(0xD5u8) // local1 (i) = 0
+  b3.push(0x24u8); b3.push(0u8); b3.push(0xD6u8) // local2 (sum) = 0
+  b3.push(0x24u8); b3.push(0u8); b3.push(0xD7u8) // local3 (caught) = 0
+  val lblLoop = b3.len
+  // (a) getlex QName("flash.utils", "getTimer"); getglobalscope; call 0
+  b3.push(0xD2u8) // getlocal_2
+  b3.push(0x60u8); abcEmitU30(b3, 3u32); b3.push(0x64u8); b3.push(0x41u8); abcEmitU30(b3, 0u32)
+  b3.push(0xC5u8); b3.push(0xD6u8) // add_i; setlocal_2
+  // (b) findpropstrict QName("flash.utils", "getTimer"); callproperty QName("flash.utils", "getTimer") 0
+  b3.push(0xD2u8)
+  b3.push(0x5Du8); abcEmitU30(b3, 3u32); b3.push(0x46u8); abcEmitU30(b3, 3u32); abcEmitU30(b3, 0u32)
+  b3.push(0xC5u8); b3.push(0xD6u8)
+  // (c) getlex Multiname("getTimer", ["other.pkg", "flash.utils"]); getglobalscope; call 0
+  b3.push(0xD2u8)
+  b3.push(0x60u8); abcEmitU30(b3, 4u32); b3.push(0x64u8); b3.push(0x41u8); abcEmitU30(b3, 0u32)
+  b3.push(0xC5u8); b3.push(0xD6u8)
+  // inclocal_i 1; if (local1 < 2) jump lblLoop
+  b3.push(0xC2u8); abcEmitU30(b3, 1u32)
+  b3.push(0xD1u8); b3.push(0x24u8); b3.push(2u8)
+  b3.push(0x15u8); val jmpLoopPatch = b3.len; abcEmitS24(b3, 0i32)
+  abcPatchS24(b3, jmpLoopPatch, (lblLoop.truncI64() - (jmpLoopPatch + 3u64).truncI64()).truncI32())
+  // (d) try { getlex QName("other.pkg", "getTimer") } catch (*) { local3 = 1 }
+  val tryFrom = b3.len
+  b3.push(0x60u8); abcEmitU30(b3, 5u32); b3.push(0x29u8)
+  val tryTo = b3.len
+  b3.push(0x10u8); val jmpAfterCatch = b3.len; abcEmitS24(b3, 0i32)
+  val catchTgt = b3.len
+  b3.push(0x29u8); b3.push(0x24u8); b3.push(1u8); b3.push(0xD7u8) // pop; pushbyte 1; setlocal_3
+  val lblAfterCatch = b3.len
+  abcPatchS24(b3, jmpAfterCatch, (lblAfterCatch - (jmpAfterCatch + 3u64)).truncI32())
+  // if (local3 == 1) return local2 else return -1
+  b3.push(0xD3u8); b3.push(0x24u8); b3.push(1u8); b3.push(0x14u8) // ifne -> fail
+  val jmpFail = b3.len; abcEmitS24(b3, 0i32)
+  b3.push(0xD2u8); b3.push(0x48u8) // returnvalue local2
+  val lblFail = b3.len
+  abcPatchS24(b3, jmpFail, (lblFail - (jmpFail + 3u64)).truncI32())
+  b3.push(0x24u8); b3.push(0xFFu8); b3.push(0x48u8) // returnvalue -1
+
+  abcEmitU30(out, 3u32); abcEmitU30(out, 6u32); abcEmitU30(out, 4u32); abcEmitU30(out, 2u32); abcEmitU30(out, 4u32)
+  abcEmitU30(out, b3.len.truncU32()); for (i in 0u64 until b3.len) { out.push(b3[i]) }
+  abcEmitU30(out, 1u32)
+  abcEmitU30(out, tryFrom.truncU32())
+  abcEmitU30(out, tryTo.truncU32())
+  abcEmitU30(out, catchTgt.truncU32())
+  abcEmitU30(out, 0u32)
+  abcEmitU30(out, 0u32)
+  abcEmitU30(out, 0u32)
+
+  var abcBytes = Bytes.withCapacity(out.len)
+  for (i in 0u64 until out.len) { abcBytes.push(out[i]) }
+  val parsed = abcParseBytes(abcBytes)
+  val abc = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> { return false }
+  }
+  var vm = avm2VmNew()
+  vm = vm.copy(heap = vm.heap.share(), elapsedMs = elapsedMs.toU32())
+  // Verify package-qualified keys are registered on vm.globalObj across flash.utils / flash.net / flash.system
+  val kDef = vmFindStr(vm.heap, "flash.utils::getDefinitionByName")
+  val kNav = vmFindStr(vm.heap, "flash.net::navigateToURL")
+  val kFsc = vmFindStr(vm.heap, "flash.system::fscommand")
+  if (kDef == NO_STR || !vmHasPropOwn(vm.heap, vm.globalObj, kDef, false)) { return false }
+  if (kNav == NO_STR || !vmHasPropOwn(vm.heap, vm.globalObj, kNav, false)) { return false }
+  if (kFsc == NO_STR || !vmHasPropOwn(vm.heap, vm.globalObj, kFsc, false)) { return false }
+  val abcIdx = avm2LoadAbc(vm, abc, -1i32)
+  avm2RunScript(vm, abcBytes, abcIdx, 0u32, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException) { return false }
+  val clsVal = avm2ResolveDefinition(vm, abcBytes, "PkgTimerTest", AVM2_MAX_CALL_DEPTH)
+  if (valTag(clsVal) != VAL_TAG_OBJ) { return false }
+  val instVal = avm2Construct(vm, abcBytes, clsVal, Buf<U64>(), AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException || valTag(instVal) != VAL_TAG_OBJ) { return false }
+  val runRmn = Avm2ResolvedMn("", "run", false, valUndefined(), 0u32, false)
+  val res = avm2CallProperty(vm, abcBytes, instVal, abcIdx, runRmn, Buf<U64>(), false, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException) { return false }
+  vmToInt32(vm.heap, res) == (elapsedMs.toU32() * 6u32).truncI32()
+}
+
+// Unit test covering ECMA-357 E4X numeric coercion (`int`, `uint`, `Number`) on
+// both `XML` and `XMLList` (e.g. `<rm id="1" maxu="20"/>` -> `int(xml.@id) == 1`,
+// `int(xml.@maxu) == 20`, plus `<n>42</n>`, `<f>3.5</f>`, `<bad>abc</bad>`).
+fun avm2TestXmlNumericCoercion(): Bool {
+  var vm = avm2VmNew()
+  val emptyBody = Bytes()
+  val xmlClsVal = avm2ResolveDefinition(vm, emptyBody, "XML", AVM2_MAX_CALL_DEPTH)
+  if (valTag(xmlClsVal) != VAL_TAG_OBJ) { return false }
+
+  // 1. `<rm id="1" maxu="20"/>` attribute XMLLists (`@id`, `@maxu`)
+  var aRm = Buf<U64>()
+  aRm.push(avm2InternVal(vm, "<rm id=\"1\" maxu=\"20\"/>"))
+  val rmXml = avm2Construct(vm, emptyBody, xmlClsVal, aRm, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException || valTag(rmXml) != VAL_TAG_OBJ) { return false }
+
+  val idAttr = avm2GetProp(vm, emptyBody, rmXml, 0u32, Avm2ResolvedMn("", "id", false, valUndefined(), 0u32, true), AVM2_MAX_CALL_DEPTH)
+  val maxuAttr = avm2GetProp(vm, emptyBody, rmXml, 0u32, Avm2ResolvedMn("", "maxu", false, valUndefined(), 0u32, true), AVM2_MAX_CALL_DEPTH)
+  if (valTag(idAttr) != VAL_TAG_OBJ || vmObjKind(vm.heap, valPayloadU32(idAttr)) != OBJ_XMLLIST) { return false }
+  if (valTag(maxuAttr) != VAL_TAG_OBJ || vmObjKind(vm.heap, valPayloadU32(maxuAttr)) != OBJ_XMLLIST) { return false }
+
+  if (vmToInt32(vm.heap, idAttr) != 1i32) { return false }
+  if (vmToUint32(vm.heap, idAttr) != 1u32) { return false }
+  if (vmToF64(vm.heap, idAttr, VM_MODE_AS3) != 1.0f64) { return false }
+
+  if (vmToInt32(vm.heap, maxuAttr) != 20i32) { return false }
+  if (vmToUint32(vm.heap, maxuAttr) != 20u32) { return false }
+  if (vmToF64(vm.heap, maxuAttr, VM_MODE_AS3) != 20.0f64) { return false }
+
+  // 2. Single-node `XML` objects (`<n>42</n>`, `<f>3.5</f>`, `<bad>abc</bad>`)
+  var aN = Buf<U64>(); aN.push(avm2InternVal(vm, "<n>42</n>"))
+  val nXml = avm2Construct(vm, emptyBody, xmlClsVal, aN, AVM2_MAX_CALL_DEPTH)
+  if (valTag(nXml) != VAL_TAG_OBJ || vmObjKind(vm.heap, valPayloadU32(nXml)) != OBJ_XML) { return false }
+  if (vmToInt32(vm.heap, nXml) != 42i32) { return false }
+  if (vmToUint32(vm.heap, nXml) != 42u32) { return false }
+  if (vmToF64(vm.heap, nXml, VM_MODE_AS3) != 42.0f64) { return false }
+
+  var aF = Buf<U64>(); aF.push(avm2InternVal(vm, "<f>3.5</f>"))
+  val fXml = avm2Construct(vm, emptyBody, xmlClsVal, aF, AVM2_MAX_CALL_DEPTH)
+  if (vmToF64(vm.heap, fXml, VM_MODE_AS3) != 3.5f64) { return false }
+  if (vmToInt32(vm.heap, fXml) != 3i32) { return false }
+
+  var aBad = Buf<U64>(); aBad.push(avm2InternVal(vm, "<bad>abc</bad>"))
+  val badXml = avm2Construct(vm, emptyBody, xmlClsVal, aBad, AVM2_MAX_CALL_DEPTH)
+  if (!f64IsNaN(vmToF64(vm.heap, badXml, VM_MODE_AS3))) { return false }
+  if (vmToInt32(vm.heap, badXml) != 0i32) { return false }
+
+  // 3. Also verify `int(v)`, `uint(v)`, `Number(v)` via AVM2 builtin class calls
+  val intCls = avm2ResolveDefinition(vm, emptyBody, "int", AVM2_MAX_CALL_DEPTH)
+  val uintCls = avm2ResolveDefinition(vm, emptyBody, "uint", AVM2_MAX_CALL_DEPTH)
+  val numCls = avm2ResolveDefinition(vm, emptyBody, "Number", AVM2_MAX_CALL_DEPTH)
+  var oneId = Buf<U64>(); oneId.push(idAttr)
+  var oneMaxu = Buf<U64>(); oneMaxu.push(maxuAttr)
+  var oneN = Buf<U64>(); oneN.push(nXml)
+  val ci = avm2CallValue(vm, emptyBody, intCls, valNull(), oneId, AVM2_MAX_CALL_DEPTH)
+  val cu = avm2CallValue(vm, emptyBody, uintCls, valNull(), oneMaxu, AVM2_MAX_CALL_DEPTH)
+  val cn = avm2CallValue(vm, emptyBody, numCls, valNull(), oneN, AVM2_MAX_CALL_DEPTH)
+  if (vm.hasException) { return false }
+  vmToInt32(vm.heap, ci) == 1i32 && vmToUint32(vm.heap, cu) == 20u32 && vmToF64(vm.heap, cn, VM_MODE_AS3) == 42.0f64
+}
+

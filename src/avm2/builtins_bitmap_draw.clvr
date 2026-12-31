@@ -1,0 +1,718 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- BitmapData.draw Recursive DisplayObject + SWF Timeline Rasterizer -----
+
+data Avm2DrawTagSpan(
+  val charId: U16,
+  val tagType: U8,
+  val start: U64,
+  val len: U64,
+  val extraU16: U16
+)
+
+data Avm2DrawSwfCache(
+  val slotIdx: I32,
+  val firstTagPos: U64,
+  val frameCount: U16,
+  val jpegTablesStart: U64,
+  val jpegTablesLen: U64,
+  val tags: Buf<Avm2DrawTagSpan>,
+  val fonts: Buf<SwfFontTag>,
+  val shapeIds: Buf<U16>,
+  val shapes: Buf<CompiledShape>,
+  val bmpIds: Buf<U16>,
+  val bmps: Buf<DecodedSwfBitmap>
+)
+
+data Avm2DrawPlacedNode(
+  val depth: U16,
+  val charId: U16,
+  val matrix: Affine2D,
+  val cxform: SwfCxform,
+  val ratio: U16,
+  val clipDepth: U16,
+  val blendMode: U8,
+  val name: String,
+  val visible: Bool
+)
+
+fun avm2DrawBlendStrToCode(s: &String): U8 {
+  if (avm2StrEqLit(s, b"layer"))      { return 2u8 }
+  if (avm2StrEqLit(s, b"multiply"))   { return 3u8 }
+  if (avm2StrEqLit(s, b"screen"))     { return 4u8 }
+  if (avm2StrEqLit(s, b"lighten"))    { return 5u8 }
+  if (avm2StrEqLit(s, b"darken"))     { return 6u8 }
+  if (avm2StrEqLit(s, b"difference")) { return 7u8 }
+  if (avm2StrEqLit(s, b"add"))        { return 8u8 }
+  if (avm2StrEqLit(s, b"subtract"))   { return 9u8 }
+  if (avm2StrEqLit(s, b"invert"))     { return 10u8 }
+  if (avm2StrEqLit(s, b"alpha"))      { return 11u8 }
+  if (avm2StrEqLit(s, b"erase"))      { return 12u8 }
+  if (avm2StrEqLit(s, b"overlay"))    { return 13u8 }
+  if (avm2StrEqLit(s, b"hardlight"))  { return 14u8 }
+  0u8
+}
+
+fun avm2DrawEffectiveBlend(parentBlend: U8, ownBlend: U8): U8 =
+  if (ownBlend >= 3u8 && ownBlend <= 14u8) { ownBlend } else { parentBlend }
+
+fun avm2DrawClampI16(v: I32): I16 =
+  if (v < -32768i32) { -32768i16 } else if (v > 32767i32) { 32767i16 } else { v.truncI16() }
+
+fun avm2DrawBuildSwfCache(body: &Bytes, slotIdx: I32): Avm2DrawSwfCache {
+  var tags = Buf<Avm2DrawTagSpan>()
+  var fonts = Buf<SwfFontTag>()
+  var jtStart = 0u64
+  var jtLen = 0u64
+  if (body.len < 8u64) {
+    return Avm2DrawSwfCache(slotIdx, 0u64, 1u16, 0u64, 0u64, tags, fonts, Buf<U16>(), Buf<CompiledShape>(), Buf<U16>(), Buf<DecodedSwfBitmap>())
+  }
+  var br = bitReaderAt(0u64)
+  val _rect = brReadRect(body, br)
+  val _fps = brReadU16Le(body, br)
+  val fc = brReadU16Le(body, br)
+  val firstTagPos = br.bytePos
+  var pos = firstTagPos
+  val lim = body.len
+  while (pos + 2u64 <= lim) decreases (lim - pos) {
+    val hdr = u16LeAt(body, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > lim) { break }
+      tagLen = u32LeAt(body, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= lim) { pos + tagLen } else { lim }
+    val actualLen = tagEnd - pos
+    if (tagType == 8u16 && actualLen > 0u64) {
+      jtStart = pos; jtLen = actualLen
+    } else if ((tagType == 2u16 || tagType == 22u16 || tagType == 32u16 || tagType == 83u16 ||
+         tagType == 46u16 || tagType == 84u16 ||
+         tagType == 6u16 || tagType == 20u16 || tagType == 21u16 || tagType == 35u16 || tagType == 36u16 || tagType == 90u16 ||
+         tagType == 7u16 || tagType == 34u16 ||
+         tagType == 11u16 || tagType == 33u16 || tagType == 37u16) && actualLen >= 2u64) {
+      val cid = u16LeAt(body, pos)
+      tags.push(Avm2DrawTagSpan(cid, tagType.truncU8(), pos, actualLen, 0u16))
+    } else if (tagType == 39u16 && actualLen >= 4u64) {
+      val cid = u16LeAt(body, pos)
+      val sfc = u16LeAt(body, pos + 2u64)
+      tags.push(Avm2DrawTagSpan(cid, 39u8, pos + 4u64, actualLen - 4u64, sfc))
+    } else if ((tagType == 10u16 || tagType == 48u16 || tagType == 75u16) && actualLen >= 2u64) {
+      val fid = u16LeAt(body, pos)
+      val ft = SwfFontTag(fid, tagType.truncU8(), pos, actualLen)
+      // Keep fonts sorted by charId for `compileDefineText` / `compileEditTextShape` binary search
+      fonts.push(ft)
+      var k = fonts.len - 1u64
+      while (k > 0u64 && fonts[k - 1u64].charId > fonts[k].charId) decreases (k) {
+        val tmp = fonts[k - 1u64]
+        val curF = fonts[k]
+        fonts[k - 1u64] = curF
+        fonts[k] = tmp
+        k = k - 1u64
+      }
+    }
+    pos = tagEnd
+  }
+  val safeFc = if (fc == 0u16) { 1u16 } else { fc }
+  Avm2DrawSwfCache(slotIdx, firstTagPos, safeFc, jtStart, jtLen, tags, fonts, Buf<U16>(), Buf<CompiledShape>(), Buf<U16>(), Buf<DecodedSwfBitmap>())
+}
+
+fun avm2DrawFindOrBuildCache(
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  body: &Bytes,
+  slotIdx: I32
+): U64 {
+  for (i in 0u64 until caches.len) {
+    if (caches[i].slotIdx == slotIdx) { return i }
+  }
+  val idx = caches.len
+  caches.push(avm2DrawBuildSwfCache(body, slotIdx))
+  idx
+}
+
+fun avm2DrawFindTagSpan(cache: &Avm2DrawSwfCache, charId: U16): U64 {
+  for (i in 0u64 until cache.tags.len) {
+    if (cache.tags[i].charId == charId) { return i }
+  }
+  cache.tags.len
+}
+
+fun avm2DrawEnsureBitmap(
+  cache: &mut Avm2DrawSwfCache,
+  body: &Bytes,
+  charId: U16
+): U64 {
+  for (i in 0u64 until cache.bmpIds.len) {
+    if (cache.bmpIds[i] == charId) { return i }
+  }
+  val ti = avm2DrawFindTagSpan(cache, charId)
+  if (ti >= cache.tags.len) { return cache.bmps.len }
+  val sp = cache.tags[ti]
+  if (sp.tagType != 6u8 && sp.tagType != 20u8 && sp.tagType != 21u8 &&
+      sp.tagType != 35u8 && sp.tagType != 36u8 && sp.tagType != 90u8) {
+    return cache.bmps.len
+  }
+  var tbls = Bytes()
+  if (sp.tagType == 6u8 && cache.jpegTablesLen > 0u64 && cache.jpegTablesStart + cache.jpegTablesLen <= body.len) {
+    tbls.append(body.sub(cache.jpegTablesStart, cache.jpegTablesLen))
+  }
+  val rawDec = decodeSwfBitmapTagWithTables(body, SwfBitmapTag(charId, sp.tagType, sp.start, sp.len), tbls)
+  val dec = decodeSwfBitmapToRgba(rawDec)
+  if (!dec.valid || dec.kind != BMP_KIND_RGBA8) { return cache.bmps.len }
+  val idx = cache.bmps.len
+  cache.bmpIds.push(charId)
+  cache.bmps.push(dec)
+  idx
+}
+
+fun avm2DrawEnsureShape(
+  cache: &mut Avm2DrawSwfCache,
+  body: &Bytes,
+  charId: U16,
+  tagType: U8,
+  start: U64,
+  len: U64
+): U64 {
+  for (i in 0u64 until cache.shapeIds.len) {
+    if (cache.shapeIds[i] == charId) { return i }
+  }
+  val shVer = if (tagType == 2u8) { 1u8 } else if (tagType == 22u8) { 2u8 } else if (tagType == 32u8) { 3u8 } else { 4u8 }
+  val sh = compileDefineShape(body, start, len, shVer)
+  for (li in 0u64 until sh.layers.len) {
+    for (fi in 0u64 until sh.layers[li].fills.len) {
+      val flKind = sh.layers[li].fills[fi].fill.kind
+      val flBmpId = sh.layers[li].fills[fi].fill.bitmapId
+      if (flKind == FILL_BITMAP && flBmpId > 0u16) {
+        val _bi = avm2DrawEnsureBitmap(cache, body, flBmpId)
+      }
+    }
+  }
+  val idx = cache.shapes.len
+  cache.shapeIds.push(charId)
+  cache.shapes.push(sh)
+  idx
+}
+
+fun avm2DrawEvalTimelineOps(
+  ops: &Buf<SwfTimelineOp>,
+  targetFrame: U32
+): Buf<Avm2DrawPlacedNode> {
+  var nodes = Buf<Avm2DrawPlacedNode>()
+  for (oi in 0u64 until ops.len) {
+    val op = ops[oi].share()
+    if (op.frameIdx > targetFrame) { break }
+    if (op.kind == OP_REMOVE) {
+      var found = nodes.len
+      for (i in 0u64 until nodes.len) {
+        if (nodes[i].depth == op.depth) { found = i; break }
+      }
+      if (found < nodes.len) {
+        val last = nodes.len - 1u64
+        for (i in found until last) {
+          val nxt = nodes[i + 1u64].share()
+          nodes[i] = nxt
+        }
+        nodes.truncate(last)
+      }
+    } else if (op.kind == OP_PLACE) {
+      val hasMove    = (op.flags & 0x01u8) != 0u8
+      val hasChar    = (op.flags & 0x02u8) != 0u8
+      val hasMat     = (op.flags & 0x04u8) != 0u8
+      val hasCx      = (op.flags & 0x08u8) != 0u8
+      val hasName    = (op.flags & 0x10u8) != 0u8
+      val hasClip    = (op.flags & 0x20u8) != 0u8
+      val hasRatio   = (op.flags & 0x40u8) != 0u8
+      val hasBlend   = (op.flags2 & 0x02u8) != 0u8
+      val hasVisible = (op.flags2 & 0x08u8) != 0u8
+      val visibleVal = (op.flags2 & 0x10u8) != 0u8
+
+      var prevIdx = nodes.len
+      for (i in 0u64 until nodes.len) {
+        if (nodes[i].depth == op.depth) { prevIdx = i; break }
+      }
+      val hasPrev = prevIdx < nodes.len
+      var cid   = if (hasPrev && hasMove) { nodes[prevIdx].charId } else { 0u16 }
+      var mat   = if (hasPrev && hasMove) { nodes[prevIdx].matrix } else { affineIdentity() }
+      var cx    = if (hasPrev && hasMove) { nodes[prevIdx].cxform } else { cxformIdentity() }
+      var ratio = if (hasPrev && hasMove) { nodes[prevIdx].ratio } else { 0u16 }
+      var clip  = if (hasPrev && hasMove) { nodes[prevIdx].clipDepth } else { 0u16 }
+      var bMode = if (hasPrev && hasMove) { nodes[prevIdx].blendMode } else { 0u8 }
+      var nm    = if (hasPrev && hasMove) { nodes[prevIdx].name.share() } else { "" }
+      var vis   = if (hasPrev && hasMove) { nodes[prevIdx].visible } else { true }
+
+      if (hasChar) {
+        cid = op.charId
+        if (!hasMove) {
+          mat = affineIdentity(); cx = cxformIdentity()
+          ratio = 0u16; clip = 0u16; bMode = 0u8; nm = ""; vis = true
+        }
+      }
+      if (hasMat) { mat = op.matrix }
+      if (hasCx) { cx = op.cxform }
+      if (hasRatio) { ratio = op.ratio }
+      if (hasName) { nm = op.name.share() }
+      if (hasClip) { clip = op.clipDepth }
+      if (hasBlend) { bMode = op.blendMode }
+      if (hasVisible) { vis = visibleVal }
+
+      if (cid != 0u16) {
+        val nd = Avm2DrawPlacedNode(op.depth, cid, mat, cx, ratio, clip, bMode, nm, vis)
+        if (hasPrev) {
+          nodes[prevIdx] = nd
+        } else {
+          nodes.push(nd)
+          var k = nodes.len - 1u64
+          while (k > 0u64 && nodes[k - 1u64].depth > nodes[k].depth) decreases (k) {
+            val tmp = nodes[k - 1u64].share()
+            val curN = nodes[k].share()
+            nodes[k - 1u64] = curN
+            nodes[k] = tmp
+            k = k - 1u64
+          }
+        }
+      }
+    }
+  }
+  nodes
+}
+
+fun avm2DrawParseRemovedNames(vm: &Avm2Vm, objId: U32): Buf<String> {
+  var out = Buf<String>()
+  if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return out }
+  val rv = vmGetPropByName(vm.heap, objId, "__cf_removed_names", false)
+  if (valTag(rv) != VAL_TAG_STR) { return out }
+  val b = vmGetStr(vm.heap, valPayloadU32(rv)).utf8
+  var start = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] == 124u8) {
+      if (i > start) { out.push(fromUtf8Lossy(b.sub(start, i - start))) }
+      start = i + 1u64
+    }
+  }
+  if (start < b.len) { out.push(fromUtf8Lossy(b.sub(start, b.len - start))) }
+  out
+}
+
+fun avm2DrawStrInList(list: &Buf<String>, s: &String): Bool {
+  if (s.utf8.len == 0u64) { return false }
+  for (i in 0u64 until list.len) {
+    if (avm2StrEq(list[i], s)) { return true }
+  }
+  false
+}
+
+fun avm2DrawFindMatchingChild(
+  vm: &Avm2Vm,
+  children: &Buf<U32>,
+  drawnChild: &Buf<Bool>,
+  nd: &Avm2DrawPlacedNode
+): U64 {
+  for (ci in 0u64 until children.len) {
+    if (ci < drawnChild.len && drawnChild[ci]) { continue }
+    val cdi = avm2GetObjDisplayIdx(vm, children[ci])
+    if (cdi < 0i32 || cdi.truncU32().toU64() >= vm.displays.len) { continue }
+    val cd = vm.displays[cdi.truncU32().toU64()].share()
+    if (!cd.alive) { continue }
+    if (nd.name.utf8.len > 0u64 && cd.name.utf8.len > 0u64 && avm2StrEq(cd.name, nd.name)) {
+      return ci
+    }
+    if (nd.name.utf8.len == 0u64 && cd.symbolCharId == nd.charId) {
+      val dv = vmGetPropByName(vm.heap, cd.objId, "__cf_tl_depth", false)
+      if (valTag(dv) == VAL_TAG_INT32 && valPayloadI32(dv) == nd.depth.toI32()) {
+        return ci
+      }
+    }
+  }
+  children.len
+}
+
+fun avm2DrawDisplayChildCx(vm: &Avm2Vm, d: &Avm2DisplayMirror): SwfCxform {
+  val al = if (!(d.alpha > 0.0f32)) { 0.0f32 } else if (d.alpha >= 1.0f32) { 1.0f32 } else { d.alpha }
+  val aMul = avm2DrawClampI16((al * 256.0f32).truncI32())
+  val baseCx = SwfCxform(256i16, 256i16, 256i16, aMul, 0i16, 0i16, 0i16, 0i16)
+  val tv = vmGetPropByName(vm.heap, d.objId, "__transform", false)
+  if (valTag(tv) == VAL_TAG_OBJ) {
+    val cxV = vmGetPropByName(vm.heap, valPayloadU32(tv), "colorTransform", false)
+    if (valTag(cxV) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(cxV)) == OBJ_CXFORM) {
+      val tCx = vmCxToSwfCxform(vmCxRead(vm.heap, valPayloadU32(cxV)))
+      return cxformMul(baseCx, tCx)
+    }
+  }
+  baseCx
+}
+
+fun avm2DrawNodeListWithBody(
+  vm: &mut Avm2Vm,
+  rootSwfBody: &Bytes,
+  body: &Bytes,
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  cacheIdx: U64,
+  effSlot: I32,
+  dstBmpId: U32,
+  nodes: &Buf<Avm2DrawPlacedNode>,
+  mirroredChildren: &Buf<U32>,
+  drawnChild: &mut Buf<Bool>,
+  removedNames: &Buf<String>,
+  parentMat: &Affine2D,
+  parentCx: &SwfCxform,
+  parentBlend: U8,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit <= 1u32) { return }
+  for (ni in 0u64 until nodes.len) {
+    val nd = nodes[ni].share()
+    if (nd.charId == 0u16) { continue }
+    // Skip clip mask definitions so mask geometry never paints opaque over the bitmap
+    if (nd.clipDepth > 0u16) { continue }
+    if (nd.name.utf8.len > 0u64 && avm2DrawStrInList(removedNames, nd.name)) { continue }
+    val effBlend = avm2DrawEffectiveBlend(parentBlend, nd.blendMode)
+    val matchCi = avm2DrawFindMatchingChild(vm, mirroredChildren, drawnChild, nd)
+    if (matchCi < mirroredChildren.len) {
+      if (matchCi < drawnChild.len) { drawnChild[matchCi] = true }
+      avm2DrawDisplayRec(
+        vm, rootSwfBody, caches, dstBmpId, mirroredChildren[matchCi], effSlot,
+        parentMat, parentCx, effBlend, false, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    } else if (nd.visible) {
+      val wm = affineMul(parentMat, nd.matrix)
+      val wcx = cxformMul(parentCx, nd.cxform)
+      var noCh = Buf<U32>()
+      var noDr = Buf<Bool>()
+      var noRm = Buf<String>()
+      avm2DrawSwfCharWithBody(
+        vm, rootSwfBody, body, caches, cacheIdx, effSlot, dstBmpId,
+        nd.charId, nd.ratio, 0u32, noCh, noDr, noRm,
+        wm, wcx, effBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    }
+  }
+}
+
+fun avm2DrawSwfCharWithBody(
+  vm: &mut Avm2Vm,
+  rootSwfBody: &Bytes,
+  body: &Bytes,
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  cacheIdx: U64,
+  effSlot: I32,
+  dstBmpId: U32,
+  charId: U16,
+  ratio: U16,
+  spriteFrame0: U32,
+  mirroredChildren: &Buf<U32>,
+  drawnChild: &mut Buf<Bool>,
+  removedNames: &Buf<String>,
+  worldMat: &Affine2D,
+  worldCx: &SwfCxform,
+  blendMode: U8,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit <= 1u32 || cacheIdx >= caches.len || charId == 0u16) { return }
+  val ti = avm2DrawFindTagSpan(caches[cacheIdx], charId)
+  if (ti >= caches[cacheIdx].tags.len) { return }
+  val sp = caches[cacheIdx].tags[ti]
+
+  if (sp.tagType == 2u8 || sp.tagType == 22u8 || sp.tagType == 32u8 || sp.tagType == 83u8) {
+    var cache = caches[cacheIdx].share()
+    val shIdx = avm2DrawEnsureShape(cache, body, charId, sp.tagType, sp.start, sp.len)
+    val cBmpIds = cache.bmpIds.share()
+    val cBmps = cache.bmps.share()
+    val sh = cache.shapes[shIdx].share()
+    caches[cacheIdx] = cache
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, cBmpIds, cBmps, blendMode)
+    return
+  }
+  if (sp.tagType == 46u8 || sp.tagType == 84u8) {
+    val sh = compileMorphShape(body, SwfMorphTag(charId, sp.tagType, sp.start, sp.len), ratio)
+    val cBmpIds = caches[cacheIdx].bmpIds.share()
+    val cBmps = caches[cacheIdx].bmps.share()
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, cBmpIds, cBmps, blendMode)
+    return
+  }
+  if (sp.tagType == 6u8 || sp.tagType == 20u8 || sp.tagType == 21u8 ||
+      sp.tagType == 35u8 || sp.tagType == 36u8 || sp.tagType == 90u8) {
+    var cache = caches[cacheIdx].share()
+    val bIdx = avm2DrawEnsureBitmap(cache, body, charId)
+    val okB = bIdx < cache.bmps.len
+    if (okB) {
+      val bmp = cache.bmps[bIdx].share()
+      caches[cacheIdx] = cache
+      vmBmpDrawRgbaClipped(
+        vm.heap, dstBmpId, bmp.width.truncI32(), bmp.height.truncI32(), bmp.pixels,
+        worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, blendMode
+      )
+    } else {
+      caches[cacheIdx] = cache
+    }
+    return
+  }
+  if (sp.tagType == 11u8 || sp.tagType == 33u8) {
+    val fonts = caches[cacheIdx].fonts.share()
+    val sh = compileDefineText(body, SwfTextTag(charId, sp.tagType, sp.start, sp.len), fonts)
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, Buf<U16>(), Buf<DecodedSwfBitmap>(), blendMode)
+    return
+  }
+  if (sp.tagType == 37u8) {
+    val fonts = caches[cacheIdx].fonts.share()
+    val meta = parseEditTextMeta(body, SwfEditTextTag(charId, sp.start, sp.len))
+    val initTxt = meta.initialText.share()
+    val sh = compileEditTextShape(body, meta, initTxt, fonts)
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, worldMat, worldCx, hasClip, clipX, clipY, clipW, clipH, Buf<U16>(), Buf<DecodedSwfBitmap>(), blendMode)
+    return
+  }
+  if (sp.tagType == 7u8 || sp.tagType == 34u8) {
+    val btn = parseDefineButton(body, sp.start, sp.len, sp.tagType == 34u8)
+    for (ri in 0u64 until btn.records.len) {
+      val rec = btn.records[ri]
+      if ((rec.stateMask & BTN_STATE_UP) != 0u8 && rec.charId > 0u16) {
+        val rm = affineMul(worldMat, rec.matrix)
+        val rcx = cxformMul(worldCx, rec.cxform)
+        var noCh = Buf<U32>()
+        var noDr = Buf<Bool>()
+        var noRm = Buf<String>()
+        avm2DrawSwfCharWithBody(
+          vm, rootSwfBody, body, caches, cacheIdx, effSlot, dstBmpId,
+          rec.charId, 0u16, 0u32, noCh, noDr, noRm,
+          rm, rcx, blendMode, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+        )
+      }
+    }
+    return
+  }
+  if (sp.tagType == 39u8) {
+    val sfc = if (sp.extraU16 > 0u16) { sp.extraU16.toU32() } else { 1u32 }
+    val targetF = spriteFrame0 % sfc
+    val ops = if (targetF == 0u32) {
+      parseSpriteFrameOps(body, sp.start, sp.start + sp.len, 0u32)
+    } else {
+      parseSpriteTimeline(body, sp.start, sp.start + sp.len, charId, sp.extraU16).ops.share()
+    }
+    val nodes = avm2DrawEvalTimelineOps(ops, targetF)
+    avm2DrawNodeListWithBody(
+      vm, rootSwfBody, body, caches, cacheIdx, effSlot, dstBmpId,
+      nodes, mirroredChildren, drawnChild, removedNames,
+      worldMat, worldCx, blendMode, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+    )
+  }
+}
+
+fun avm2DrawSwfRootWithBody(
+  vm: &mut Avm2Vm,
+  rootSwfBody: &Bytes,
+  body: &Bytes,
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  cacheIdx: U64,
+  effSlot: I32,
+  dstBmpId: U32,
+  curFrame0: U32,
+  mirroredChildren: &Buf<U32>,
+  drawnChild: &mut Buf<Bool>,
+  removedNames: &Buf<String>,
+  worldMat: &Affine2D,
+  worldCx: &SwfCxform,
+  blendMode: U8,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit <= 1u32 || cacheIdx >= caches.len || body.len < 8u64) { return }
+  val firstPos = caches[cacheIdx].firstTagPos
+  val fc = caches[cacheIdx].frameCount
+  val sfc = if (fc > 0u16) { fc.toU32() } else { 1u32 }
+  val targetF = curFrame0 % sfc
+  val ops = if (targetF == 0u32) {
+    parseSpriteFrameOps(body, firstPos, body.len, 0u32)
+  } else {
+    parseSpriteTimeline(body, firstPos, body.len, 0u16, fc).ops.share()
+  }
+  val nodes = avm2DrawEvalTimelineOps(ops, targetF)
+  avm2DrawNodeListWithBody(
+    vm, rootSwfBody, body, caches, cacheIdx, effSlot, dstBmpId,
+    nodes, mirroredChildren, drawnChild, removedNames,
+    worldMat, worldCx, blendMode, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+  )
+}
+
+fun avm2DrawDisplayRec(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  caches: &mut Buf<Avm2DrawSwfCache>,
+  dstBmpId: U32,
+  objId: U32,
+  inheritedSlot: I32,
+  parentMat: &Affine2D,
+  parentCx: &SwfCxform,
+  parentBlend: U8,
+  isRootSource: Bool,
+  hasClip: Bool,
+  clipX: I32,
+  clipY: I32,
+  clipW: I32,
+  clipH: I32,
+  depthLimit: U32
+) decreases (depthLimit) {
+  if (depthLimit <= 1u32 || objId == NO_OBJ) { return }
+  val di = avm2GetObjDisplayIdx(vm, objId)
+  if (di < 0i32 || di.truncU32().toU64() >= vm.displays.len) { return }
+  val d = vm.displays[di.truncU32().toU64()].share()
+  if (!d.alive) { return }
+  if (!isRootSource && (!d.visible || d.tlClipDepth > 0u16)) { return }
+
+  val curMat = if (isRootSource) { parentMat.share() } else { affineMul(parentMat, avm2DisplayToAffine2D(d)) }
+  val curCx = if (isRootSource) { parentCx.share() } else { cxformMul(parentCx, avm2DrawDisplayChildCx(vm, d)) }
+  val curBlend = if (isRootSource) { parentBlend } else { avm2DrawEffectiveBlend(parentBlend, avm2DrawBlendStrToCode(d.blendMode)) }
+  if (!isRootSource && curCx.aMul == 0i16 && curCx.aAdd <= 0i16) { return }
+
+  var effSlot = if (d.childSlotIdx >= 0i32) { d.childSlotIdx } else { inheritedSlot }
+  if (isRootSource && effSlot < 0i32) {
+    var anc = d.parentObj
+    var aGuard = 16u32
+    while (anc != NO_OBJ && aGuard > 0u32) decreases (aGuard) {
+      aGuard = aGuard - 1u32
+      val adi = avm2GetObjDisplayIdx(vm, anc)
+      if (adi < 0i32 || adi.truncU32().toU64() >= vm.displays.len) { break }
+      val ad = vm.displays[adi.truncU32().toU64()].share()
+      if (ad.childSlotIdx >= 0i32) { effSlot = ad.childSlotIdx; break }
+      anc = ad.parentObj
+    }
+  }
+  val kids = d.children.share()
+  var drawnChild = Buf<Bool>.withCapacity(kids.len)
+  for (ki in 0u64 until kids.len) { drawnChild.push(false) }
+  val removedNames = avm2DrawParseRemovedNames(vm, d.objId)
+  val frame0 = if (d.curFrame > 0u32) { d.curFrame - 1u32 } else { 0u32 }
+
+  // 1. SWF Timeline / Symbol content (shapes, bitmaps, nested sprites, with mirrored children in exact z-order)
+  val isLiveTf = d.tfId != NO_HANDLE && d.tfId.toU64() < vm.heap.textFields.len && vm.heap.textFields[d.tfId.toU64()].alive &&
+    (d.dirty || vm.heap.textFields[d.tfId.toU64()].dirty || (d.symbolCharId == 0u16 && vm.heap.textFields[d.tfId.toU64()].text.utf8.len > 0u64))
+  if (!isLiveTf && d.symbolCharId > 0u16) {
+    if (effSlot >= 0i32 && avm2EnsureChildBody(vm, swfBody, effSlot)) {
+      val cb = vm.childBodies[effSlot.truncU32().toU64()].share()
+      if (cb.len >= 8u64) {
+        val cIdx = avm2DrawFindOrBuildCache(caches, cb, effSlot)
+        avm2DrawSwfCharWithBody(
+          vm, swfBody, cb, caches, cIdx, effSlot, dstBmpId,
+          d.symbolCharId, 0u16, frame0, kids, drawnChild, removedNames,
+          curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+        )
+      }
+    } else if (effSlot < 0i32 && vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len >= 8u64) {
+      val pb = vm.parentBodyBuf[0u64].share()
+      val cIdx = avm2DrawFindOrBuildCache(caches, pb, -1i32)
+      avm2DrawSwfCharWithBody(
+        vm, swfBody, pb, caches, cIdx, -1i32, dstBmpId,
+        d.symbolCharId, 0u16, frame0, kids, drawnChild, removedNames,
+        curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    } else if (swfBody.len >= 8u64) {
+      val cIdx = avm2DrawFindOrBuildCache(caches, swfBody, -1i32)
+      avm2DrawSwfCharWithBody(
+        vm, swfBody, swfBody, caches, cIdx, -1i32, dstBmpId,
+        d.symbolCharId, 0u16, frame0, kids, drawnChild, removedNames,
+        curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    }
+  } else if (!isLiveTf && d.symbolCharId == 0u16 &&
+             (d.isChildSwfRoot || d.objId == vm.rootObj)) {
+    if (effSlot >= 0i32 && avm2EnsureChildBody(vm, swfBody, effSlot)) {
+      val cb = vm.childBodies[effSlot.truncU32().toU64()].share()
+      if (cb.len >= 8u64) {
+        val cIdx = avm2DrawFindOrBuildCache(caches, cb, effSlot)
+        avm2DrawSwfRootWithBody(
+          vm, swfBody, cb, caches, cIdx, effSlot, dstBmpId,
+          frame0, kids, drawnChild, removedNames,
+          curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+        )
+      }
+    } else if (effSlot < 0i32 && vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len >= 8u64) {
+      val pb = vm.parentBodyBuf[0u64].share()
+      val cIdx = avm2DrawFindOrBuildCache(caches, pb, -1i32)
+      avm2DrawSwfRootWithBody(
+        vm, swfBody, pb, caches, cIdx, -1i32, dstBmpId,
+        frame0, kids, drawnChild, removedNames,
+        curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    } else if (swfBody.len >= 8u64) {
+      val cIdx = avm2DrawFindOrBuildCache(caches, swfBody, -1i32)
+      avm2DrawSwfRootWithBody(
+        vm, swfBody, swfBody, caches, cIdx, -1i32, dstBmpId,
+        frame0, kids, drawnChild, removedNames,
+        curMat, curCx, curBlend, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    }
+  }
+
+  // 2. Dynamic `Bitmap` backed by `VmBitmapData`
+  if (d.bitmapDataId != NO_HANDLE) {
+    vmBmpDrawBitmapClipped(vm.heap, dstBmpId, d.bitmapDataId, curMat, curCx, hasClip, clipX, clipY, clipW, clipH, curBlend)
+  }
+
+  // 3. Dynamic vector `Graphics`
+  if (d.gfxId != NO_HANDLE && d.gfxId.toU64() < vm.heap.graphics.len &&
+      vm.heap.graphics[d.gfxId.toU64()].alive && vm.heap.graphics[d.gfxId.toU64()].cmds.len > 0u64) {
+    val sh = vmGfxCompile(vm.heap, d.gfxId, 0u16)
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, curMat, curCx, hasClip, clipX, clipY, clipW, clipH, Buf<U16>(), Buf<DecodedSwfBitmap>(), curBlend)
+  }
+
+  // 4. Live `TextField`
+  if (isLiveTf) {
+    avm2EnsureSwfFontsParsed(vm, swfBody)
+    val tf = vm.heap.textFields[d.tfId.toU64()].share()
+    val ss = if (tf.styleSheetIdx != NO_HANDLE && tf.styleSheetIdx.toU64() < vm.heap.styleSheets.len) {
+      vm.heap.styleSheets[tf.styleSheetIdx.toU64()].share()
+    } else {
+      styleSheetNew()
+    }
+    val sh = if (vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len >= 8u64) {
+      val pb = vm.parentBodyBuf[0u64].share()
+      compileVmTextFieldToShapeWithFonts(tf, ss, vm.swfParsedFonts, effSlot, pb, vm.childBodies, 0u16, false)
+    } else {
+      compileVmTextFieldToShapeWithFonts(tf, ss, vm.swfParsedFonts, effSlot, swfBody, vm.childBodies, 0u16, false)
+    }
+    val bminxV = vmGetPropByName(vm.heap, d.objId, "__cf_bminx", false)
+    val bminyV = vmGetPropByName(vm.heap, d.objId, "__cf_bminy", false)
+    val bx = if (vmValIsNumeric(bminxV)) { vmToF64(vm.heap, bminxV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+    val by = if (vmValIsNumeric(bminyV)) { vmToF64(vm.heap, bminyV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+    val tfMat = if (bx != 0.0f32 || by != 0.0f32) {
+      affineMul(curMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, bx, by))
+    } else { curMat }
+    vmBmpDrawShapeEx(vm.heap, dstBmpId, sh, tfMat, curCx, hasClip, clipX, clipY, clipW, clipH, Buf<U16>(), Buf<DecodedSwfBitmap>(), curBlend)
+  }
+
+  // 5. Remaining dynamic / un-drawn child DisplayObjects (`addChild`, etc.)
+  for (ki in 0u64 until kids.len) {
+    if (!drawnChild[ki]) {
+      avm2DrawDisplayRec(
+        vm, swfBody, caches, dstBmpId, kids[ki], effSlot,
+        curMat, curCx, curBlend, false, hasClip, clipX, clipY, clipW, clipH, depthLimit - 1u32
+      )
+    }
+  }
+}
+
+// Dispatches a native method call on `receiver`. Returns `Avm2PropResult(handled, retVal)`.
+

@@ -1,0 +1,794 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- 10. Phase 7 Native Instance Constructors (`avm2InitNativeInstancePh7`) -
+
+fun ph7LocaleDefaults(locName: &String): String {
+  if (locName.utf8.len == 0u64 || avm2StrEqLit(locName, b"i-default")) { return "en-US" }
+  locName.share()
+}
+
+fun ph7LocaleUsesCommaDecimal(locName: &String): Bool {
+  val lo = locName.toLowerAscii()
+  strIndexOf(lo, "de", 0i32) == 0i32 || strIndexOf(lo, "fr", 0i32) == 0i32 ||
+  strIndexOf(lo, "es", 0i32) == 0i32 || strIndexOf(lo, "it", 0i32) == 0i32 ||
+  strIndexOf(lo, "pt", 0i32) == 0i32 || strIndexOf(lo, "nl", 0i32) == 0i32 ||
+  strIndexOf(lo, "ru", 0i32) == 0i32 || strIndexOf(lo, "pl", 0i32) == 0i32
+}
+
+fun ph7InitNumberFormatterFields(vm: &mut Avm2Vm, objId: U32, reqLoc: &String) {
+  val actLoc = ph7LocaleDefaults(reqLoc)
+  val eu = ph7LocaleUsesCommaDecimal(actLoc)
+  avm2SetPropStrVal(vm, objId, "requestedLocaleIDName", reqLoc)
+  avm2SetPropStrVal(vm, objId, "actualLocaleIDName", actLoc)
+  avm2SetPropStrVal(vm, objId, "lastOperationStatus", "noError")
+  avm2SetPropStrVal(vm, objId, "decimalSeparator", if (eu) { "," } else { "." })
+  avm2SetPropStrVal(vm, objId, "groupingSeparator", if (eu) { "." } else { "," })
+  avm2SetPropStrVal(vm, objId, "groupingPattern", "3;*")
+  vmSetPropStr(vm.heap, objId, "fractionalDigits", valInt32(0i32), false)
+  vmSetPropStr(vm.heap, objId, "leadingZero", valBool(true), false)
+  vmSetPropStr(vm.heap, objId, "trailingZeros", valBool(false), false)
+  avm2SetPropStrVal(vm, objId, "negativeSymbol", "-")
+  vmSetPropStr(vm.heap, objId, "negativeNumberFormat", valInt32(1i32), false)
+  vmSetPropStr(vm.heap, objId, "digitsType", avm2ValUint(0x0030u32), false)
+  vmSetPropStr(vm.heap, objId, "useGrouping", valBool(true), false)
+}
+
+fun avm2InitNativeInstancePh7(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  objId: U32,
+  clsIdx: U32,
+  nativeId: U32,
+  args: &Buf<U64>
+) {
+  val _unusedSwfLen = swfBody.len
+  val _unusedCls = clsIdx
+  val a0 = if (args.len > 0u64) { args[0u64] } else { valUndefined() }
+  val a1 = if (args.len > 1u64) { args[1u64] } else { valUndefined() }
+  val a2 = if (args.len > 2u64) { args[2u64] } else { valUndefined() }
+  val a3 = if (args.len > 3u64) { args[3u64] } else { valUndefined() }
+  val a4 = if (args.len > 4u64) { args[4u64] } else { valUndefined() }
+  val a5 = if (args.len > 5u64) { args[5u64] } else { valUndefined() }
+  val a6 = if (args.len > 6u64) { args[6u64] } else { valUndefined() }
+  val a7 = if (args.len > 7u64) { args[7u64] } else { valUndefined() }
+
+  // === All Phase 7 Event subclasses (OBJ_EVENT) ===
+  if ((nativeId >= NCLS_ACTIVITY_EVENT && nativeId <= NCLS_VIDEO_TEX_EVENT) ||
+      nativeId == NCLS_STAGE_CAPTURE_EVENT) {
+    val typ = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "" }
+    val defBub = nativeId == NCLS_GESTURE_EVENT || nativeId == NCLS_PRESS_TAP_EVENT ||
+                 nativeId == NCLS_TRANSFORM_GEST_EVENT || nativeId == NCLS_TOUCH_EVENT
+    val bub = if (args.len >= 2u64) { vmToBool(vm.heap, a1) } else { defBub }
+    val canc = if (args.len >= 3u64) { vmToBool(vm.heap, a2) } else { false }
+    avm2SetPropStrVal(vm, objId, "type", typ)
+    vmSetPropStr(vm.heap, objId, "bubbles", valBool(bub), false)
+    vmSetPropStr(vm.heap, objId, "cancelable", valBool(canc), false)
+    vmSetPropStr(vm.heap, objId, "target", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "currentTarget", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "eventPhase", valInt32(2i32), false)
+
+    if (nativeId == NCLS_ACTIVITY_EVENT) {
+      vmSetPropStr(vm.heap, objId, "activating", valBool(avm2ArgBool(vm.heap, args, 3u64, false)), false)
+    } else if (nativeId == NCLS_NET_DATA_EVENT) {
+      vmSetPropStr(vm.heap, objId, "timestamp", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "info", if (args.len >= 5u64) { a4 } else { valNull() }, false)
+    } else if (nativeId == NCLS_OUTPUT_PROG_EVENT) {
+      vmSetPropStr(vm.heap, objId, "bytesPending", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "bytesTotal", valFromF64(avm2ArgF64(vm.heap, args, 4u64, 0.0f64)), false)
+    } else if (nativeId == NCLS_SAMPLE_DATA_EVENT) {
+      vmSetPropStr(vm.heap, objId, "position", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "data", if (args.len >= 5u64) { a4 } else { valNull() }, false)
+    } else if (nativeId == NCLS_SYNC_EVENT) {
+      vmSetPropStr(vm.heap, objId, "changeList", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+    } else if (nativeId == NCLS_GAME_INPUT_EVENT) {
+      vmSetPropStr(vm.heap, objId, "device", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+    } else if (nativeId == NCLS_GESTURE_EVENT || nativeId == NCLS_PRESS_TAP_EVENT || nativeId == NCLS_TRANSFORM_GEST_EVENT) {
+      vmSetPropStr(vm.heap, objId, "phase", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+      vmSetPropStr(vm.heap, objId, "localX", valFromF64(avm2ArgF64(vm.heap, args, 4u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "localY", valFromF64(avm2ArgF64(vm.heap, args, 5u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "stageX", valFromF64(vm.mouseX.toF64()), false)
+      vmSetPropStr(vm.heap, objId, "stageY", valFromF64(vm.mouseY.toF64()), false)
+      if (nativeId == NCLS_GESTURE_EVENT) {
+        vmSetPropStr(vm.heap, objId, "ctrlKey", valBool(avm2ArgBool(vm.heap, args, 6u64, false)), false)
+        vmSetPropStr(vm.heap, objId, "altKey", valBool(avm2ArgBool(vm.heap, args, 7u64, false)), false)
+        vmSetPropStr(vm.heap, objId, "shiftKey", valBool(avm2ArgBool(vm.heap, args, 8u64, false)), false)
+      } else if (nativeId == NCLS_PRESS_TAP_EVENT) {
+        vmSetPropStr(vm.heap, objId, "tapLocalX", valFromF64(avm2ArgF64(vm.heap, args, 6u64, 0.0f64)), false)
+        vmSetPropStr(vm.heap, objId, "tapLocalY", valFromF64(avm2ArgF64(vm.heap, args, 7u64, 0.0f64)), false)
+        vmSetPropStr(vm.heap, objId, "tapStageX", valFromF64(vm.mouseX.toF64()), false)
+        vmSetPropStr(vm.heap, objId, "tapStageY", valFromF64(vm.mouseY.toF64()), false)
+        vmSetPropStr(vm.heap, objId, "ctrlKey", valBool(avm2ArgBool(vm.heap, args, 8u64, false)), false)
+        vmSetPropStr(vm.heap, objId, "altKey", valBool(avm2ArgBool(vm.heap, args, 9u64, false)), false)
+        vmSetPropStr(vm.heap, objId, "shiftKey", valBool(avm2ArgBool(vm.heap, args, 10u64, false)), false)
+      } else {
+        vmSetPropStr(vm.heap, objId, "scaleX", valFromF64(avm2ArgF64(vm.heap, args, 6u64, 1.0f64)), false)
+        vmSetPropStr(vm.heap, objId, "scaleY", valFromF64(avm2ArgF64(vm.heap, args, 7u64, 1.0f64)), false)
+        vmSetPropStr(vm.heap, objId, "rotation", valFromF64(avm2ArgF64(vm.heap, args, 8u64, 0.0f64)), false)
+        vmSetPropStr(vm.heap, objId, "offsetX", valFromF64(avm2ArgF64(vm.heap, args, 9u64, 0.0f64)), false)
+        vmSetPropStr(vm.heap, objId, "offsetY", valFromF64(avm2ArgF64(vm.heap, args, 10u64, 0.0f64)), false)
+        vmSetPropStr(vm.heap, objId, "ctrlKey", valBool(avm2ArgBool(vm.heap, args, 11u64, false)), false)
+        vmSetPropStr(vm.heap, objId, "altKey", valBool(avm2ArgBool(vm.heap, args, 12u64, false)), false)
+        vmSetPropStr(vm.heap, objId, "shiftKey", valBool(avm2ArgBool(vm.heap, args, 13u64, false)), false)
+      }
+    } else if (nativeId == NCLS_IME_EVENT) {
+      val txt = if (args.len >= 4u64) { vmToString(vm.heap, a3, VM_MODE_AS3) } else { "" }
+      avm2SetPropStrVal(vm, objId, "text", txt)
+      vmSetPropStr(vm.heap, objId, "imeClient", if (args.len >= 5u64) { a4 } else { valNull() }, false)
+    } else if (nativeId == NCLS_SHADER_EVENT) {
+      vmSetPropStr(vm.heap, objId, "bitmapData", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+      vmSetPropStr(vm.heap, objId, "byteArray", if (args.len >= 5u64) { a4 } else { valNull() }, false)
+      vmSetPropStr(vm.heap, objId, "vector", if (args.len >= 6u64) { a5 } else { valNull() }, false)
+    } else if (nativeId == NCLS_SOFT_KB_EVENT) {
+      vmSetPropStr(vm.heap, objId, "relatedObject", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+      val trigV = if (args.len >= 5u64) { a4 } else { avm2InternVal(vm, "userTriggered") }
+      vmSetPropStr(vm.heap, objId, "triggerType", trigV, false)
+    } else if (nativeId == NCLS_STAGE_VID_AVAIL_EVENT) {
+      val availV = if (args.len >= 4u64) { a3 } else { avm2InternVal(vm, "unavailable") }
+      vmSetPropStr(vm.heap, objId, "availability", availV, false)
+      avm2SetPropStrVal(vm, objId, "reason", "unavailable")
+      avm2SetPropStrVal(vm, objId, "driver", "")
+    } else if (nativeId == NCLS_STAGE_VID_EVENT || nativeId == NCLS_VIDEO_TEX_EVENT) {
+      val stV = if (args.len >= 4u64) { a3 } else { avm2InternVal(vm, "software") }
+      val csV = if (args.len >= 5u64) { a4 } else { avm2InternVal(vm, "BT.709") }
+      vmSetPropStr(vm.heap, objId, "status", stV, false)
+      vmSetPropStr(vm.heap, objId, "colorSpace", csV, false)
+      avm2SetPropStrVal(vm, objId, "codecInfo", "")
+    } else if (nativeId == NCLS_TOUCH_EVENT) {
+      vmSetPropStr(vm.heap, objId, "touchPointID", valInt32(avm2ArgI32(vm.heap, args, 3u64, 0i32)), false)
+      vmSetPropStr(vm.heap, objId, "isPrimaryTouchPoint", valBool(avm2ArgBool(vm.heap, args, 4u64, false)), false)
+      vmSetPropStr(vm.heap, objId, "localX", valFromF64(avm2ArgF64(vm.heap, args, 5u64, f64NaN())), false)
+      vmSetPropStr(vm.heap, objId, "localY", valFromF64(avm2ArgF64(vm.heap, args, 6u64, f64NaN())), false)
+      vmSetPropStr(vm.heap, objId, "sizeX", valFromF64(avm2ArgF64(vm.heap, args, 7u64, f64NaN())), false)
+      vmSetPropStr(vm.heap, objId, "sizeY", valFromF64(avm2ArgF64(vm.heap, args, 8u64, f64NaN())), false)
+      vmSetPropStr(vm.heap, objId, "pressure", valFromF64(avm2ArgF64(vm.heap, args, 9u64, f64NaN())), false)
+      vmSetPropStr(vm.heap, objId, "relatedObject", if (args.len >= 11u64) { args[10u64] } else { valNull() }, false)
+      vmSetPropStr(vm.heap, objId, "ctrlKey", valBool(avm2ArgBool(vm.heap, args, 11u64, false)), false)
+      vmSetPropStr(vm.heap, objId, "altKey", valBool(avm2ArgBool(vm.heap, args, 12u64, false)), false)
+      vmSetPropStr(vm.heap, objId, "shiftKey", valBool(avm2ArgBool(vm.heap, args, 13u64, false)), false)
+      vmSetPropStr(vm.heap, objId, "stageX", valFromF64(vm.mouseX.toF64()), false)
+      vmSetPropStr(vm.heap, objId, "stageY", valFromF64(vm.mouseY.toF64()), false)
+    } else if (nativeId == NCLS_VIDEO_EVENT) {
+      val vstV = if (args.len >= 4u64) { a3 } else { avm2InternVal(vm, "software") }
+      vmSetPropStr(vm.heap, objId, "status", vstV, false)
+      avm2SetPropStrVal(vm, objId, "codecInfo", "")
+    } else if (nativeId == NCLS_ACCEL_EVENT) {
+      vmSetPropStr(vm.heap, objId, "timestamp", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "accelerationX", valFromF64(avm2ArgF64(vm.heap, args, 4u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "accelerationY", valFromF64(avm2ArgF64(vm.heap, args, 5u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "accelerationZ", valFromF64(avm2ArgF64(vm.heap, args, 6u64, 0.0f64)), false)
+    } else if (nativeId == NCLS_AUDIO_OUT_EVENT) {
+      vmSetPropStr(vm.heap, objId, "reason", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+    } else if (nativeId == NCLS_GEO_EVENT) {
+      vmSetPropStr(vm.heap, objId, "latitude", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "longitude", valFromF64(avm2ArgF64(vm.heap, args, 4u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "altitude", valFromF64(avm2ArgF64(vm.heap, args, 5u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "horizontalAccuracy", valFromF64(avm2ArgF64(vm.heap, args, 6u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "verticalAccuracy", valFromF64(avm2ArgF64(vm.heap, args, 7u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "speed", valFromF64(avm2ArgF64(vm.heap, args, 8u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "heading", valFromF64(avm2ArgF64(vm.heap, args, 9u64, 0.0f64)), false)
+      vmSetPropStr(vm.heap, objId, "timestamp", valFromF64(avm2ArgF64(vm.heap, args, 10u64, 0.0f64)), false)
+    } else if (nativeId == NCLS_NET_FILTER_EVENT) {
+      vmSetPropStr(vm.heap, objId, "header", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+      vmSetPropStr(vm.heap, objId, "data", if (args.len >= 5u64) { a4 } else { valNull() }, false)
+    } else if (nativeId == NCLS_NET_MONITOR_EVENT) {
+      vmSetPropStr(vm.heap, objId, "netStream", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+    } else if (nativeId == NCLS_DRM_ERR_EVENT) {
+      val txt = if (args.len >= 4u64) { vmToString(vm.heap, a3, VM_MODE_AS3) } else { "" }
+      avm2SetPropStrVal(vm, objId, "text", txt)
+      vmSetPropStr(vm.heap, objId, "errorID", valInt32(avm2ArgI32(vm.heap, args, 4u64, 0i32)), false)
+      vmSetPropStr(vm.heap, objId, "subErrorID", valInt32(avm2ArgI32(vm.heap, args, 5u64, 0i32)), false)
+    } else if (nativeId == NCLS_STAGE_CAPTURE_EVENT) {
+      val urlV = if (args.len >= 4u64) { a3 } else { avm2InternVal(vm, "") }
+      vmSetPropStr(vm.heap, objId, "url", urlV, false)
+      vmSetPropStr(vm.heap, objId, "checksum", avm2ValUint(avm2ArgU32(vm.heap, args, 4u64, 0u32)), false)
+      vmSetPropStr(vm.heap, objId, "pts", valFromF64(avm2ArgF64(vm.heap, args, 5u64, 0.0f64)), false)
+    }
+    return
+  }
+
+  // === flash.errors.DRMManagerError ===
+  if (nativeId == NCLS_DRM_MANAGER_ERROR) {
+    val msg = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "" }
+    avm2SetPropStrVal(vm, objId, "name", "DRMManagerError")
+    avm2SetPropStrVal(vm, objId, "message", msg)
+    vmSetPropStr(vm.heap, objId, "errorID", valInt32(avm2ArgI32(vm.heap, args, 1u64, 0i32)), false)
+    vmSetPropStr(vm.heap, objId, "subErrorID", valInt32(avm2ArgI32(vm.heap, args, 2u64, 0i32)), false)
+    return
+  }
+
+  // === flash.concurrent ===
+  if (nativeId == NCLS_MUTEX) {
+    vmSetPropStr(vm.heap, objId, "__locked", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "__lockCount", valInt32(0i32), false)
+    return
+  }
+  if (nativeId == NCLS_CONDITION) {
+    vmSetPropStr(vm.heap, objId, "mutex", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    return
+  }
+
+  // === flash.desktop.Clipboard ===
+  if (nativeId == NCLS_CLIPBOARD) {
+    val mapObj = avm2AllocInstanceRaw(vm, 0u32)
+    val hObj = avm2AllocInstanceRaw(vm, 0u32)
+    vmSetPropStr(vm.heap, objId, "__formats", valObj(mapObj), false)
+    vmSetPropStr(vm.heap, objId, "__handlers", valObj(hObj), false)
+    return
+  }
+
+  // === flash.system.Worker / MessageChannel / JPEGLoaderContext ===
+  if (nativeId == NCLS_MSG_CHANNEL) {
+    val q = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+    vmSetPropStr(vm.heap, objId, "__queue", valObj(q), false)
+    avm2SetPropStrVal(vm, objId, "state", "open")
+    return
+  }
+  if (nativeId == NCLS_WORKER) {
+    vmSetPropStr(vm.heap, objId, "isPrimordial", valBool(false), false)
+    avm2SetPropStrVal(vm, objId, "state", "new")
+    val sp = avm2AllocInstanceRaw(vm, 0u32)
+    vmSetPropStr(vm.heap, objId, "__sharedProps", valObj(sp), false)
+    return
+  }
+  if (nativeId == NCLS_JPEG_LDR_CTX) {
+    vmSetPropStr(vm.heap, objId, "deblockingFilter", valFromF64(avm2ArgF64(vm.heap, args, 0u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "checkPolicyFile", valBool(avm2ArgBool(vm.heap, args, 1u64, false)), false)
+    vmSetPropStr(vm.heap, objId, "applicationDomain", if (args.len >= 3u64) { a2 } else { valObj(vm.appDomainObj) }, false)
+    return
+  }
+
+  // === flash.display Image Encoders, Pixel Bender Shader*, NativeMenu* ===
+  if (nativeId == NCLS_PNG_ENCODER_OPTS) {
+    vmSetPropStr(vm.heap, objId, "fastCompression", valBool(avm2ArgBool(vm.heap, args, 0u64, false)), false)
+    return
+  }
+  if (nativeId == NCLS_JPEG_ENCODER_OPTS) {
+    vmSetPropStr(vm.heap, objId, "quality", avm2ValUint(avm2ArgU32(vm.heap, args, 0u64, 80u32)), false)
+    return
+  }
+  if (nativeId == NCLS_JPEGXR_ENCODER_OPTS) {
+    vmSetPropStr(vm.heap, objId, "quantization", avm2ValUint(avm2ArgU32(vm.heap, args, 0u64, 20u32)), false)
+    val cs = if (args.len >= 2u64) { vmToString(vm.heap, a1, VM_MODE_AS3) } else { "auto" }
+    avm2SetPropStrVal(vm, objId, "colorSpace", cs)
+    vmSetPropStr(vm.heap, objId, "trimFlexBits", avm2ValUint(avm2ArgU32(vm.heap, args, 2u64, 0u32)), false)
+    return
+  }
+  if (nativeId == NCLS_SHADER_DATA) {
+    if (args.len >= 1u64 && valTag(a0) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(a0)) == OBJ_BYTEARRAY) {
+      val baId = vmObjNativeHandle(vm.heap, valPayloadU32(a0))
+      val _lm = vmBaCheckLazy(vm.heap, baId)
+      val bc = vmBaToBytes(vm.heap, baId)
+      avm2Ph7ParsePbjIntoShaderData(vm, objId, bc)
+    }
+    return
+  }
+  if (nativeId == NCLS_SHADER) {
+    avm2SetPropStrVal(vm, objId, "precisionHint", "full")
+    val sdObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_SHADER_DATA).truncU32())
+    if (args.len >= 1u64 && valTag(a0) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(a0)) == OBJ_BYTEARRAY) {
+      vmSetPropStr(vm.heap, objId, "__byteCode", a0, false)
+      val baId = vmObjNativeHandle(vm.heap, valPayloadU32(a0))
+      val _lm = vmBaCheckLazy(vm.heap, baId)
+      val bc = vmBaToBytes(vm.heap, baId)
+      avm2Ph7ParsePbjIntoShaderData(vm, sdObj, bc)
+    }
+    vmSetPropStr(vm.heap, objId, "data", valObj(sdObj), false)
+    return
+  }
+  if (nativeId == NCLS_SHADER_INPUT) {
+    vmSetPropStr(vm.heap, objId, "channels", valInt32(4i32), false)
+    vmSetPropStr(vm.heap, objId, "width", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "height", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "index", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "input", valNull(), false)
+    return
+  }
+  if (nativeId == NCLS_SHADER_PARAM) {
+    vmSetPropStr(vm.heap, objId, "index", valInt32(0i32), false)
+    avm2SetPropStrVal(vm, objId, "type", "float")
+    val va = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+    vmSetPropStr(vm.heap, objId, "value", valObj(va), false)
+    return
+  }
+  if (nativeId == NCLS_SHADER_JOB) {
+    vmSetPropStr(vm.heap, objId, "shader", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "target", if (args.len >= 2u64) { a1 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "width", valInt32(avm2ArgI32(vm.heap, args, 2u64, 0i32)), false)
+    vmSetPropStr(vm.heap, objId, "height", valInt32(avm2ArgI32(vm.heap, args, 3u64, 0i32)), false)
+    vmSetPropStr(vm.heap, objId, "progress", valFromF64(0.0f64), false)
+    return
+  }
+  if (nativeId == NCLS_GFX_SHADER_FILL) {
+    vmSetPropStr(vm.heap, objId, "shader", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "matrix", if (args.len >= 2u64) { a1 } else { valNull() }, false)
+    return
+  }
+  if (nativeId == NCLS_SHADER_FILTER) {
+    vmSetPropStr(vm.heap, objId, "shader", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "bottomExtension", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "leftExtension", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "rightExtension", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "topExtension", valInt32(0i32), false)
+    return
+  }
+  if (nativeId == NCLS_NATIVE_MENU) {
+    val itArr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+    vmSetPropStr(vm.heap, objId, "items", valObj(itArr), false)
+    vmSetPropStr(vm.heap, objId, "parent", valNull(), false)
+    return
+  }
+  if (nativeId == NCLS_NATIVE_MENU_ITEM) {
+    val lbl = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "" }
+    avm2SetPropStrVal(vm, objId, "label", lbl)
+    vmSetPropStr(vm.heap, objId, "isSeparator", valBool(avm2ArgBool(vm.heap, args, 1u64, false)), false)
+    vmSetPropStr(vm.heap, objId, "checked", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "enabled", valBool(true), false)
+    vmSetPropStr(vm.heap, objId, "data", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "submenu", valNull(), false)
+    return
+  }
+
+  // === flash.globalization ===
+  if (nativeId == NCLS_LOCALE_ID) {
+    val raw = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "i-default" }
+    val eff = ph7LocaleDefaults(raw)
+    avm2SetPropStrVal(vm, objId, "name", eff)
+    avm2SetPropStrVal(vm, objId, "lastOperationStatus", "noError")
+    return
+  }
+  if (nativeId == NCLS_NUMBER_FORMATTER) {
+    val req = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "i-default" }
+    ph7InitNumberFormatterFields(vm, objId, req)
+    vmSetPropStr(vm.heap, objId, "fractionalDigits", valInt32(2i32), false)
+    return
+  }
+  if (nativeId == NCLS_NUMBER_PARSE_RES) {
+    vmSetPropStr(vm.heap, objId, "value", valFromF64(avm2ArgF64(vm.heap, args, 0u64, f64NaN())), false)
+    vmSetPropStr(vm.heap, objId, "startIndex", valInt32(avm2ArgI32(vm.heap, args, 1u64, 0x7FFFFFFFi32)), false)
+    vmSetPropStr(vm.heap, objId, "endIndex", valInt32(avm2ArgI32(vm.heap, args, 2u64, 0x7FFFFFFFi32)), false)
+    return
+  }
+  if (nativeId == NCLS_CURRENCY_FORMATTER) {
+    val req = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "i-default" }
+    ph7InitNumberFormatterFields(vm, objId, req)
+    vmSetPropStr(vm.heap, objId, "fractionalDigits", valInt32(2i32), false)
+    vmSetPropStr(vm.heap, objId, "trailingZeros", valBool(true), false)
+    val lo = ph7LocaleDefaults(req).toLowerAscii()
+    var iso = "USD"
+    var sym = "\$"
+    if (strIndexOf(lo, "gb", 0i32) >= 0i32 || strIndexOf(lo, "en-gb", 0i32) == 0i32) { iso = "GBP"; sym = "£" }
+    else if (strIndexOf(lo, "jp", 0i32) >= 0i32 || strIndexOf(lo, "ja", 0i32) == 0i32) { iso = "JPY"; sym = "¥"; vmSetPropStr(vm.heap, objId, "fractionalDigits", valInt32(0i32), false) }
+    else if (ph7LocaleUsesCommaDecimal(lo)) { iso = "EUR"; sym = "€" }
+    avm2SetPropStrVal(vm, objId, "currencyISOCode", iso)
+    avm2SetPropStrVal(vm, objId, "currencySymbol", sym)
+    vmSetPropStr(vm.heap, objId, "positiveCurrencyFormat", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "negativeCurrencyFormat", valInt32(0i32), false)
+    return
+  }
+  if (nativeId == NCLS_CURRENCY_PARSE_RES) {
+    vmSetPropStr(vm.heap, objId, "value", valFromF64(avm2ArgF64(vm.heap, args, 0u64, f64NaN())), false)
+    val cs = if (args.len >= 2u64) { vmToString(vm.heap, a1, VM_MODE_AS3) } else { "" }
+    avm2SetPropStrVal(vm, objId, "currencyString", cs)
+    return
+  }
+  if (nativeId == NCLS_DATETIME_FORMATTER) {
+    val req = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "i-default" }
+    val dSt = if (args.len >= 2u64) { vmToString(vm.heap, a1, VM_MODE_AS3) } else { "long" }
+    val tSt = if (args.len >= 3u64) { vmToString(vm.heap, a2, VM_MODE_AS3) } else { "long" }
+    avm2SetPropStrVal(vm, objId, "requestedLocaleIDName", req)
+    avm2SetPropStrVal(vm, objId, "actualLocaleIDName", ph7LocaleDefaults(req))
+    avm2SetPropStrVal(vm, objId, "lastOperationStatus", "noError")
+    avm2SetPropStrVal(vm, objId, "__dateStyle", dSt)
+    avm2SetPropStrVal(vm, objId, "__timeStyle", tSt)
+    avm2SetPropStrVal(vm, objId, "__pattern", "yyyy-MM-dd HH:mm:ss")
+    return
+  }
+  if (nativeId == NCLS_COLLATOR) {
+    val req = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "i-default" }
+    val mode = if (args.len >= 2u64) { vmToString(vm.heap, a1, VM_MODE_AS3) } else { "sorting" }
+    val isMatch = avm2StrEqLit(mode, b"matching")
+    avm2SetPropStrVal(vm, objId, "requestedLocaleIDName", req)
+    avm2SetPropStrVal(vm, objId, "actualLocaleIDName", ph7LocaleDefaults(req))
+    avm2SetPropStrVal(vm, objId, "lastOperationStatus", "noError")
+    vmSetPropStr(vm.heap, objId, "ignoreCase", valBool(isMatch), false)
+    vmSetPropStr(vm.heap, objId, "ignoreDiacritics", valBool(isMatch), false)
+    vmSetPropStr(vm.heap, objId, "ignoreKanaType", valBool(isMatch), false)
+    vmSetPropStr(vm.heap, objId, "ignoreSymbols", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "ignoreWidth", valBool(isMatch), false)
+    vmSetPropStr(vm.heap, objId, "numericComparison", valBool(false), false)
+    return
+  }
+  if (nativeId == NCLS_STRING_TOOLS) {
+    val req = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "i-default" }
+    avm2SetPropStrVal(vm, objId, "requestedLocaleIDName", req)
+    avm2SetPropStrVal(vm, objId, "actualLocaleIDName", ph7LocaleDefaults(req))
+    avm2SetPropStrVal(vm, objId, "lastOperationStatus", "noError")
+    return
+  }
+
+  // === flash.text.engine (FTE) ===
+  if (nativeId == NCLS_FTE_FONT_DESC) {
+    avm2SetPropStrVal(vm, objId, "fontName", if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "_serif" })
+    avm2SetPropStrVal(vm, objId, "fontWeight", if (args.len >= 2u64) { vmToString(vm.heap, a1, VM_MODE_AS3) } else { "normal" })
+    avm2SetPropStrVal(vm, objId, "fontPosture", if (args.len >= 3u64) { vmToString(vm.heap, a2, VM_MODE_AS3) } else { "normal" })
+    avm2SetPropStrVal(vm, objId, "fontLookup", if (args.len >= 4u64) { vmToString(vm.heap, a3, VM_MODE_AS3) } else { "device" })
+    avm2SetPropStrVal(vm, objId, "renderingMode", if (args.len >= 5u64) { vmToString(vm.heap, a4, VM_MODE_AS3) } else { "cff" })
+    avm2SetPropStrVal(vm, objId, "cffHinting", if (args.len >= 6u64) { vmToString(vm.heap, a5, VM_MODE_AS3) } else { "horizontalStem" })
+    vmSetPropStr(vm.heap, objId, "locked", valBool(false), false)
+    return
+  }
+  if (nativeId == NCLS_FTE_ELEM_FMT) {
+    val fdVal = if (args.len >= 1u64 && valTag(a0) == VAL_TAG_OBJ) { a0 } else {
+      val fdO = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_FTE_FONT_DESC).truncU32())
+      avm2SetPropStrVal(vm, fdO, "fontName", "_serif")
+      avm2SetPropStrVal(vm, fdO, "fontWeight", "normal")
+      avm2SetPropStrVal(vm, fdO, "fontPosture", "normal")
+      avm2SetPropStrVal(vm, fdO, "fontLookup", "device")
+      avm2SetPropStrVal(vm, fdO, "renderingMode", "cff")
+      avm2SetPropStrVal(vm, fdO, "cffHinting", "horizontalStem")
+      vmSetPropStr(vm.heap, fdO, "locked", valBool(false), false)
+      valObj(fdO)
+    }
+    vmSetPropStr(vm.heap, objId, "fontDescription", fdVal, false)
+    vmSetPropStr(vm.heap, objId, "fontSize", valFromF64(avm2ArgF64(vm.heap, args, 1u64, 12.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "color", avm2ValUint(avm2ArgU32(vm.heap, args, 2u64, 0u32)), false)
+    vmSetPropStr(vm.heap, objId, "alpha", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 1.0f64)), false)
+    avm2SetPropStrVal(vm, objId, "textRotation", if (args.len >= 5u64) { vmToString(vm.heap, a4, VM_MODE_AS3) } else { "auto" })
+    avm2SetPropStrVal(vm, objId, "dominantBaseline", if (args.len >= 6u64) { vmToString(vm.heap, a5, VM_MODE_AS3) } else { "roman" })
+    avm2SetPropStrVal(vm, objId, "alignmentBaseline", if (args.len >= 7u64) { vmToString(vm.heap, a6, VM_MODE_AS3) } else { "useDominantBaseline" })
+    vmSetPropStr(vm.heap, objId, "baselineShift", valFromF64(avm2ArgF64(vm.heap, args, 7u64, 0.0f64)), false)
+    avm2SetPropStrVal(vm, objId, "kerning", if (args.len >= 9u64) { vmToString(vm.heap, args[8u64], VM_MODE_AS3) } else { "on" })
+    vmSetPropStr(vm.heap, objId, "trackingRight", valFromF64(avm2ArgF64(vm.heap, args, 9u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "trackingLeft", valFromF64(avm2ArgF64(vm.heap, args, 10u64, 0.0f64)), false)
+    avm2SetPropStrVal(vm, objId, "locale", if (args.len >= 12u64) { vmToString(vm.heap, args[11u64], VM_MODE_AS3) } else { "en" })
+    avm2SetPropStrVal(vm, objId, "breakOpportunity", if (args.len >= 13u64) { vmToString(vm.heap, args[12u64], VM_MODE_AS3) } else { "auto" })
+    avm2SetPropStrVal(vm, objId, "digitCase", "default")
+    avm2SetPropStrVal(vm, objId, "digitWidth", "default")
+    avm2SetPropStrVal(vm, objId, "ligatureLevel", "common")
+    avm2SetPropStrVal(vm, objId, "typographicCase", "default")
+    vmSetPropStr(vm.heap, objId, "locked", valBool(false), false)
+    return
+  }
+  if (nativeId == NCLS_FTE_FONT_METRICS) {
+    vmSetPropStr(vm.heap, objId, "emBox", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "strikethroughOffset", valFromF64(avm2ArgF64(vm.heap, args, 1u64, -4.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "strikethroughThickness", valFromF64(avm2ArgF64(vm.heap, args, 2u64, 1.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "underlineOffset", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 2.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "underlineThickness", valFromF64(avm2ArgF64(vm.heap, args, 4u64, 1.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "subscriptOffset", valFromF64(avm2ArgF64(vm.heap, args, 5u64, 2.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "subscriptScale", valFromF64(avm2ArgF64(vm.heap, args, 6u64, 0.6f64)), false)
+    vmSetPropStr(vm.heap, objId, "superscriptOffset", valFromF64(avm2ArgF64(vm.heap, args, 7u64, -4.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "superscriptScale", valFromF64(avm2ArgF64(vm.heap, args, 8u64, 0.6f64)), false)
+    vmSetPropStr(vm.heap, objId, "lineGap", valFromF64(avm2ArgF64(vm.heap, args, 9u64, 0.0f64)), false)
+    return
+  }
+  if (nativeId == NCLS_FTE_TAB_STOP) {
+    avm2SetPropStrVal(vm, objId, "alignment", if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "start" })
+    vmSetPropStr(vm.heap, objId, "position", valFromF64(avm2ArgF64(vm.heap, args, 1u64, 0.0f64)), false)
+    avm2SetPropStrVal(vm, objId, "decimalAlignmentToken", if (args.len >= 3u64) { vmToString(vm.heap, a2, VM_MODE_AS3) } else { "" })
+    return
+  }
+  if (nativeId == NCLS_FTE_TEXT_JUSTIFIER || nativeId == NCLS_FTE_SPACE_JUSTIFIER || nativeId == NCLS_FTE_EA_JUSTIFIER) {
+    avm2SetPropStrVal(vm, objId, "locale", if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "en" })
+    avm2SetPropStrVal(vm, objId, "lineJustification", if (args.len >= 2u64) { vmToString(vm.heap, a1, VM_MODE_AS3) } else { "unjustified" })
+    if (nativeId == NCLS_FTE_SPACE_JUSTIFIER) {
+      vmSetPropStr(vm.heap, objId, "letterSpacing", valBool(avm2ArgBool(vm.heap, args, 2u64, false)), false)
+      vmSetPropStr(vm.heap, objId, "minimumSpacing", valFromF64(0.5f64), false)
+      vmSetPropStr(vm.heap, objId, "optimumSpacing", valFromF64(1.0f64), false)
+      vmSetPropStr(vm.heap, objId, "maximumSpacing", valFromF64(1.5f64), false)
+    } else if (nativeId == NCLS_FTE_EA_JUSTIFIER) {
+      avm2SetPropStrVal(vm, objId, "justificationStyle", if (args.len >= 3u64) { vmToString(vm.heap, a2, VM_MODE_AS3) } else { "pushInKinsoku" })
+      vmSetPropStr(vm.heap, objId, "composeTrailingIdeographicSpaces", valBool(false), false)
+    }
+    return
+  }
+  if (nativeId == NCLS_FTE_CONTENT_ELEM) {
+    vmSetPropStr(vm.heap, objId, "elementFormat", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "eventMirror", if (args.len >= 2u64) { a1 } else { valNull() }, false)
+    avm2SetPropStrVal(vm, objId, "textRotation", if (args.len >= 3u64) { vmToString(vm.heap, a2, VM_MODE_AS3) } else { "rotate0" })
+    avm2SetPropStrVal(vm, objId, "rawText", "")
+    avm2SetPropStrVal(vm, objId, "text", "")
+    vmSetPropStr(vm.heap, objId, "groupElement", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textBlock", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textBlockBeginIndex", valInt32(-1i32), false)
+    return
+  }
+  if (nativeId == NCLS_FTE_TEXT_ELEM) {
+    val txt = if (args.len >= 1u64 && valTag(a0) != VAL_TAG_NULL && valTag(a0) != VAL_TAG_UNDEF) {
+      vmToString(vm.heap, a0, VM_MODE_AS3)
+    } else { "" }
+    avm2SetPropStrVal(vm, objId, "text", txt)
+    avm2SetPropStrVal(vm, objId, "rawText", txt)
+    vmSetPropStr(vm.heap, objId, "elementFormat", if (args.len >= 2u64) { a1 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "eventMirror", if (args.len >= 3u64) { a2 } else { valNull() }, false)
+    avm2SetPropStrVal(vm, objId, "textRotation", if (args.len >= 4u64) { vmToString(vm.heap, a3, VM_MODE_AS3) } else { "rotate0" })
+    vmSetPropStr(vm.heap, objId, "groupElement", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textBlock", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textBlockBeginIndex", valInt32(-1i32), false)
+    return
+  }
+  if (nativeId == NCLS_FTE_GRAPHIC_ELEM) {
+    vmSetPropStr(vm.heap, objId, "graphic", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "elementWidth", valFromF64(avm2ArgF64(vm.heap, args, 1u64, 15.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "elementHeight", valFromF64(avm2ArgF64(vm.heap, args, 2u64, 15.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "elementFormat", if (args.len >= 4u64) { a3 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "eventMirror", if (args.len >= 5u64) { a4 } else { valNull() }, false)
+    avm2SetPropStrVal(vm, objId, "textRotation", if (args.len >= 6u64) { vmToString(vm.heap, a5, VM_MODE_AS3) } else { "rotate0" })
+    avm2SetPropStrVal(vm, objId, "rawText", " ")
+    avm2SetPropStrVal(vm, objId, "text", " ")
+    vmSetPropStr(vm.heap, objId, "groupElement", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textBlock", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textBlockBeginIndex", valInt32(-1i32), false)
+    return
+  }
+  if (nativeId == NCLS_FTE_GROUP_ELEM) {
+    val els = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+    if (args.len >= 1u64 && valTag(a0) == VAL_TAG_OBJ) {
+      val srcArr = valPayloadU32(a0)
+      val n = vmArrayLen(vm.heap, srcArr)
+      for (i in 0u32 until n) {
+        val ev = vmGetElem(vm.heap, srcArr, i)
+        if (valTag(ev) == VAL_TAG_OBJ) {
+          vmSetPropStr(vm.heap, valPayloadU32(ev), "groupElement", valObj(objId), false)
+        }
+        val _l = vmArrayPush(vm.heap, els, ev)
+      }
+    }
+    vmSetPropStr(vm.heap, objId, "__elements", valObj(els), false)
+    vmSetPropStr(vm.heap, objId, "elementFormat", if (args.len >= 2u64) { a1 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "eventMirror", if (args.len >= 3u64) { a2 } else { valNull() }, false)
+    avm2SetPropStrVal(vm, objId, "textRotation", if (args.len >= 4u64) { vmToString(vm.heap, a3, VM_MODE_AS3) } else { "rotate0" })
+    vmSetPropStr(vm.heap, objId, "groupElement", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textBlock", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textBlockBeginIndex", valInt32(-1i32), false)
+    return
+  }
+  if (nativeId == NCLS_FTE_TEXT_BLOCK) {
+    vmSetPropStr(vm.heap, objId, "content", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "tabStops", if (args.len >= 2u64) { a1 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "textJustifier", if (args.len >= 3u64) { a2 } else { valNull() }, false)
+    avm2SetPropStrVal(vm, objId, "lineRotation", if (args.len >= 4u64) { vmToString(vm.heap, a3, VM_MODE_AS3) } else { "rotate0" })
+    avm2SetPropStrVal(vm, objId, "baselineZero", if (args.len >= 5u64) { vmToString(vm.heap, a4, VM_MODE_AS3) } else { "roman" })
+    vmSetPropStr(vm.heap, objId, "baselineFontDescription", if (args.len >= 6u64) { a5 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "baselineFontSize", valFromF64(avm2ArgF64(vm.heap, args, 6u64, 12.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "bidiLevel", valInt32(avm2ArgI32(vm.heap, args, 7u64, 0i32)), false)
+    vmSetPropStr(vm.heap, objId, "applyNonLinearFontScaling", valBool(true), false)
+    vmSetPropStr(vm.heap, objId, "firstLine", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "lastLine", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "firstInvalidLine", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "textLineCreationResult", valNull(), false)
+    return
+  }
+
+  // === flash.text (Phase 7) ===
+  if (nativeId == NCLS_TEXT_LINE_METRICS) {
+    vmSetPropStr(vm.heap, objId, "x", valFromF64(avm2ArgF64(vm.heap, args, 0u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "width", valFromF64(avm2ArgF64(vm.heap, args, 1u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "height", valFromF64(avm2ArgF64(vm.heap, args, 2u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "ascent", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "descent", valFromF64(avm2ArgF64(vm.heap, args, 4u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "leading", valFromF64(avm2ArgF64(vm.heap, args, 5u64, 0.0f64)), false)
+    return
+  }
+  if (nativeId == NCLS_CSM_SETTINGS) {
+    vmSetPropStr(vm.heap, objId, "fontSize", valFromF64(avm2ArgF64(vm.heap, args, 0u64, 12.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "insideCutoff", valFromF64(avm2ArgF64(vm.heap, args, 1u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "outsideCutoff", valFromF64(avm2ArgF64(vm.heap, args, 2u64, 0.0f64)), false)
+    return
+  }
+  if (nativeId == NCLS_TEXT_EXTENT) {
+    vmSetPropStr(vm.heap, objId, "width", valFromF64(avm2ArgF64(vm.heap, args, 0u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "height", valFromF64(avm2ArgF64(vm.heap, args, 1u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "textFieldWidth", valFromF64(avm2ArgF64(vm.heap, args, 2u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "textFieldHeight", valFromF64(avm2ArgF64(vm.heap, args, 3u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "ascent", valFromF64(avm2ArgF64(vm.heap, args, 4u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "descent", valFromF64(avm2ArgF64(vm.heap, args, 5u64, 0.0f64)), false)
+    return
+  }
+  if (nativeId == NCLS_TEXT_RUN) {
+    vmSetPropStr(vm.heap, objId, "beginIndex", valInt32(avm2ArgI32(vm.heap, args, 0u64, 0i32)), false)
+    vmSetPropStr(vm.heap, objId, "endIndex", valInt32(avm2ArgI32(vm.heap, args, 1u64, 0i32)), false)
+    vmSetPropStr(vm.heap, objId, "textFormat", if (args.len >= 3u64) { a2 } else { valNull() }, false)
+    return
+  }
+  if (nativeId == NCLS_TEXT_SNAPSHOT) {
+    avm2SetPropStrVal(vm, objId, "__text", "")
+    return
+  }
+  if (nativeId == NCLS_COMP_ATTR_RANGE) {
+    vmSetPropStr(vm.heap, objId, "relativeStart", valInt32(avm2ArgI32(vm.heap, args, 0u64, 0i32)), false)
+    vmSetPropStr(vm.heap, objId, "relativeEnd", valInt32(avm2ArgI32(vm.heap, args, 1u64, 0i32)), false)
+    vmSetPropStr(vm.heap, objId, "selected", valBool(avm2ArgBool(vm.heap, args, 2u64, false)), false)
+    vmSetPropStr(vm.heap, objId, "converted", valBool(avm2ArgBool(vm.heap, args, 3u64, false)), false)
+    return
+  }
+
+  // === flash.media (Video, SoundLoaderContext, ID3Info, VideoStreamSettings) ===
+  if (nativeId == NCLS_VIDEO) {
+    val w = avm2ArgI32(vm.heap, args, 0u64, 320i32)
+    val h = avm2ArgI32(vm.heap, args, 1u64, 240i32)
+    val di = avm2GetObjDisplayIdx(vm, objId)
+    if (di >= 0i32) {
+      val du = di.truncU32().toU64()
+      val upd = vm.displays[du].share().copy(width = w.toF32(), height = h.toF32())
+      vm.displays[du] = upd
+    }
+    vmSetPropStr(vm.heap, objId, "videoWidth", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "videoHeight", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "deblocking", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "smoothing", valBool(false), false)
+    return
+  }
+  if (nativeId == NCLS_SOUND_LOADER_CTX) {
+    vmSetPropStr(vm.heap, objId, "bufferTime", valFromF64(avm2ArgF64(vm.heap, args, 0u64, 1000.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "checkPolicyFile", valBool(avm2ArgBool(vm.heap, args, 1u64, false)), false)
+    return
+  }
+  if (nativeId == NCLS_ID3_INFO) {
+    avm2SetPropStrVal(vm, objId, "album", ""); avm2SetPropStrVal(vm, objId, "artist", "")
+    avm2SetPropStrVal(vm, objId, "comment", ""); avm2SetPropStrVal(vm, objId, "genre", "")
+    avm2SetPropStrVal(vm, objId, "songName", ""); avm2SetPropStrVal(vm, objId, "track", "")
+    avm2SetPropStrVal(vm, objId, "year", "")
+    return
+  }
+  if (nativeId == NCLS_VID_STREAM_SET || nativeId == NCLS_H264_STREAM_SET) {
+    vmSetPropStr(vm.heap, objId, "bandwidth", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, objId, "fps", valFromF64(-1.0f64), false)
+    vmSetPropStr(vm.heap, objId, "width", valInt32(-1i32), false)
+    vmSetPropStr(vm.heap, objId, "height", valInt32(-1i32), false)
+    vmSetPropStr(vm.heap, objId, "keyFrameInterval", valInt32(-1i32), false)
+    vmSetPropStr(vm.heap, objId, "quality", valInt32(-1i32), false)
+    avm2SetPropStrVal(vm, objId, "codec", if (nativeId == NCLS_H264_STREAM_SET) { "H264Avc" } else { "Sorenson" })
+    if (nativeId == NCLS_H264_STREAM_SET) {
+      avm2SetPropStrVal(vm, objId, "profile", "baseline")
+      avm2SetPropStrVal(vm, objId, "level", "2.1")
+    }
+    return
+  }
+
+  // === flash.net (FileFilter, FileReference, FileReferenceList, NetStream, GroupSpecifier, NetGroup, SecureSocket) ===
+  if (nativeId == NCLS_FILE_FILTER) {
+    avm2SetPropStrVal(vm, objId, "description", if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "" })
+    avm2SetPropStrVal(vm, objId, "extension", if (args.len >= 2u64) { vmToString(vm.heap, a1, VM_MODE_AS3) } else { "" })
+    vmSetPropStr(vm.heap, objId, "macType", if (args.len >= 3u64) { a2 } else { valNull() }, false)
+    return
+  }
+  if (nativeId == NCLS_FILE_REF) {
+    vmSetPropStr(vm.heap, objId, "data", valNull(), false)
+    avm2SetPropStrVal(vm, objId, "name", "")
+    avm2SetPropStrVal(vm, objId, "type", "")
+    vmSetPropStr(vm.heap, objId, "size", valFromF64(0.0f64), false)
+    return
+  }
+  if (nativeId == NCLS_FILE_REF_LIST) {
+    val fl = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+    vmSetPropStr(vm.heap, objId, "fileList", valObj(fl), false)
+    return
+  }
+  if (nativeId == NCLS_NET_STREAM) {
+    vmSetPropStr(vm.heap, objId, "__connection", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "bufferLength", valFromF64(0.0f64), false)
+    vmSetPropStr(vm.heap, objId, "bufferTime", valFromF64(0.1f64), false)
+    vmSetPropStr(vm.heap, objId, "bufferTimeMax", valFromF64(0.0f64), false)
+    vmSetPropStr(vm.heap, objId, "bytesLoaded", avm2ValUint(0u32), false)
+    vmSetPropStr(vm.heap, objId, "bytesTotal", avm2ValUint(0u32), false)
+    vmSetPropStr(vm.heap, objId, "checkPolicyFile", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "client", valObj(objId), false)
+    vmSetPropStr(vm.heap, objId, "currentFPS", valFromF64(0.0f64), false)
+    vmSetPropStr(vm.heap, objId, "inBufferSeek", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "liveDelay", valFromF64(0.0f64), false)
+    vmSetPropStr(vm.heap, objId, "objectEncoding", avm2ValUint(3u32), false)
+    vmSetPropStr(vm.heap, objId, "time", valFromF64(0.0f64), false)
+    val stObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_SOUND_TRANSFORM).truncU32())
+    vmSetPropStr(vm.heap, stObj, "volume", valFromF64(1.0f64), false)
+    vmSetPropStr(vm.heap, stObj, "pan", valFromF64(0.0f64), false)
+    vmSetPropStr(vm.heap, objId, "soundTransform", valObj(stObj), false)
+    val infoObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_NET_STREAM_INFO).truncU32())
+    vmSetPropStr(vm.heap, objId, "info", valObj(infoObj), false)
+    val mcastObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_NET_STREAM_MCAST).truncU32())
+    vmSetPropStr(vm.heap, objId, "multicastInfo", valObj(mcastObj), false)
+    return
+  }
+  if (nativeId == NCLS_GROUP_SPEC) {
+    val nm = if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "" }
+    avm2SetPropStrVal(vm, objId, "__name", nm)
+    vmSetPropStr(vm.heap, objId, "ipMulticastMemberUpdatesEnabled", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "multicastEnabled", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "objectReplicationEnabled", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "peerToPeerDisabled", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "postingEnabled", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "routingEnabled", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "serverChannelEnabled", valBool(false), false)
+    return
+  }
+  if (nativeId == NCLS_NET_GROUP) {
+    vmSetPropStr(vm.heap, objId, "__connection", if (args.len >= 1u64) { a0 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "__groupspec", if (args.len >= 2u64) { a1 } else { valNull() }, false)
+    vmSetPropStr(vm.heap, objId, "estimatedMemberCount", valFromF64(0.0f64), false)
+    vmSetPropStr(vm.heap, objId, "neighborCount", valFromF64(0.0f64), false)
+    avm2SetPropStrVal(vm, objId, "receiveMode", "exact")
+    avm2SetPropStrVal(vm, objId, "replicationStrategy", "rarestFirst")
+    val gi = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_NET_GROUP_INFO).truncU32())
+    vmSetPropStr(vm.heap, objId, "info", valObj(gi), false)
+    return
+  }
+  if (nativeId == NCLS_SECURE_SOCKET) {
+    val baCls = avm2FindClassByNativeId(vm, NCLS_BYTEARRAY).truncU32()
+    val outBa = avm2AllocInstanceRaw(vm, baCls)
+    val inBa = avm2AllocInstanceRaw(vm, baCls)
+    vmSetPropStr(vm.heap, objId, "__sockOutBa", valObj(outBa), false)
+    vmSetPropStr(vm.heap, objId, "__sockInBa", valObj(inBa), false)
+    vmSetPropStr(vm.heap, objId, "connected", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "serverCertificate", valNull(), false)
+    avm2SetPropStrVal(vm, objId, "serverCertificateStatus", "unknown")
+    return
+  }
+
+  // === flash.printing / flash.accessibility / flash.automation / flash.ui / flash.sensors / flash.sampler ===
+  if (nativeId == NCLS_PRINT_JOB_OPTS) {
+    vmSetPropStr(vm.heap, objId, "printAsBitmap", valBool(avm2ArgBool(vm.heap, args, 0u64, false)), false)
+    return
+  }
+  if (nativeId == NCLS_ACCESSIBILITY_PROPS) {
+    avm2SetPropStrVal(vm, objId, "name", "")
+    avm2SetPropStrVal(vm, objId, "description", "")
+    avm2SetPropStrVal(vm, objId, "shortcut", "")
+    vmSetPropStr(vm.heap, objId, "silent", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "forceSimple", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "noAutoLabeling", valBool(false), false)
+    return
+  }
+  if (nativeId == NCLS_ACCESSIBILITY_IMPL) {
+    vmSetPropStr(vm.heap, objId, "errno", avm2ValUint(0u32), false)
+    vmSetPropStr(vm.heap, objId, "stub", valBool(false), false)
+    return
+  }
+  if (nativeId == NCLS_KB_AUTO_ACTION) {
+    avm2SetPropStrVal(vm, objId, "type", if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "keyDown" })
+    vmSetPropStr(vm.heap, objId, "keyCode", avm2ValUint(avm2ArgU32(vm.heap, args, 1u64, 0u32)), false)
+    return
+  }
+  if (nativeId == NCLS_MOUSE_AUTO_ACTION) {
+    avm2SetPropStrVal(vm, objId, "type", if (args.len >= 1u64) { vmToString(vm.heap, a0, VM_MODE_AS3) } else { "mouseMove" })
+    vmSetPropStr(vm.heap, objId, "stageX", valFromF64(avm2ArgF64(vm.heap, args, 1u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "stageY", valFromF64(avm2ArgF64(vm.heap, args, 2u64, 0.0f64)), false)
+    vmSetPropStr(vm.heap, objId, "delta", valInt32(avm2ArgI32(vm.heap, args, 3u64, 0i32)), false)
+    return
+  }
+  if (nativeId == NCLS_CTX_CLIP_ITEMS) {
+    vmSetPropStr(vm.heap, objId, "clear", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "copy", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "cut", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "paste", valBool(false), false)
+    vmSetPropStr(vm.heap, objId, "selectAll", valBool(false), false)
+    return
+  }
+  if (nativeId == NCLS_MOUSE_CURSOR_DATA) {
+    vmSetPropStr(vm.heap, objId, "data", valNull(), false)
+    vmSetPropStr(vm.heap, objId, "frameRate", valFromF64(0.0f64), false)
+    val pt = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_POINT).truncU32())
+    vmPointWrite(vm.heap, pt, VmPoint(0.0f64, 0.0f64))
+    vmSetPropStr(vm.heap, objId, "hotSpot", valObj(pt), false)
+    return
+  }
+  if (nativeId == NCLS_ACCELEROMETER || nativeId == NCLS_GEOLOCATION) {
+    vmSetPropStr(vm.heap, objId, "muted", valBool(true), false)
+    return
+  }
+  if (nativeId == NCLS_FONT) {
+    avm2SetPropStrVal(vm, objId, "fontName", "_sans")
+    avm2SetPropStrVal(vm, objId, "fontStyle", "regular")
+    avm2SetPropStrVal(vm, objId, "fontType", "device")
+    return
+  }
+}
+
+

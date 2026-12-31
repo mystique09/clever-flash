@@ -1,0 +1,553 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- 13. Phase 7 Static & Instance Property Getters & Setters --------------
+
+fun avm2GetStaticPropPh7(
+  vm: &mut Avm2Vm,
+  clsObjId: U32,
+  cIdx: U32,
+  nid: U32,
+  propName: &String
+): Avm2PropResult {
+  val _unusedCIdx = cIdx
+  if (nid == NCLS_TELEMETRY && avm2StrEqLit(propName, b"spanMarker")) {
+    return Avm2PropResult(true, valFromF64(vm.elapsedMs.toF64()))
+  }
+  if (nid == NCLS_CAMERA || nid == NCLS_MICROPHONE) {
+    if (avm2StrEqLit(propName, b"names")) {
+      val arr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+      return Avm2PropResult(true, valObj(arr))
+    }
+  }
+  if (nid == NCLS_AUDIO_DEV_MGR && avm2StrEqLit(propName, b"audioDeviceManager")) {
+    val ex = vmGetPropByName(vm.heap, clsObjId, "__singleton", false)
+    if (valTag(ex) == VAL_TAG_OBJ) { return Avm2PropResult(true, ex) }
+    val inst = avm2AllocInstanceRaw(vm, cIdx)
+    val names = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+    vmSetPropStr(vm.heap, inst, "deviceNames", valObj(names), false)
+    vmSetPropStr(vm.heap, inst, "selectedDeviceIndex", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, clsObjId, "__singleton", valObj(inst), false)
+    return Avm2PropResult(true, valObj(inst))
+  }
+  if (nid == NCLS_AUTO_CONFIG) {
+    if (avm2StrEqLit(propName, b"deviceConfiguration") || avm2StrEqLit(propName, b"testAutomationConfiguration")) {
+      return Avm2PropResult(true, avm2InternVal(vm, ""))
+    }
+  }
+  Avm2PropResult(false, valUndefined())
+}
+
+fun avm2SetStaticPropPh7(
+  vm: &mut Avm2Vm,
+  clsObjId: U32,
+  cIdx: U32,
+  nid: U32,
+  propName: &String,
+  val64: U64
+): Bool {
+  val _unusedCIdx = cIdx
+  if (nid == NCLS_IME || nid == NCLS_TEXT_RENDERER || nid == NCLS_MULTITOUCH) {
+    vmSetPropStr(vm.heap, clsObjId, propName, val64, false)
+    return true
+  }
+  false
+}
+
+fun avm2GetNativePropPh7(
+  vm: &mut Avm2Vm,
+  objVal: U64,
+  propName: &String
+): Avm2PropResult {
+  if (valTag(objVal) != VAL_TAG_OBJ) { return Avm2PropResult(false, valUndefined()) }
+  val oid = valPayloadU32(objVal)
+  if (!vmObjValid(vm.heap, oid)) { return Avm2PropResult(false, valUndefined()) }
+  val cIdx = avm2GetObjClassIdx(vm, oid)
+  if (cIdx < 0i32 || cIdx.truncU32().toU64() >= vm.classes.len) { return Avm2PropResult(false, valUndefined()) }
+  val nid = vm.classes[cIdx.truncU32().toU64()].nativeId
+
+  // Clipboard.formats getter
+  if (nid == NCLS_CLIPBOARD && avm2StrEqLit(propName, b"formats")) {
+    val arr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+    val fmV = vmGetPropByName(vm.heap, oid, "__formats", false)
+    if (valTag(fmV) == VAL_TAG_OBJ) {
+      val keys = vmEnumPropKeys(vm.heap, valPayloadU32(fmV), false)
+      for (i in 0u64 until keys.len) {
+        val _l = vmArrayPush(vm.heap, arr, valStr(keys[i]))
+      }
+    }
+    val hmV = vmGetPropByName(vm.heap, oid, "__handlers", false)
+    if (valTag(hmV) == VAL_TAG_OBJ) {
+      val hKeys = vmEnumPropKeys(vm.heap, valPayloadU32(hmV), false)
+      for (i in 0u64 until hKeys.len) {
+        val kStr = vmGetStr(vm.heap, hKeys[i])
+        var dup = false
+        for (j in 0u32 until vmArrayLen(vm.heap, arr)) {
+          if (avm2StrEq(vmToString(vm.heap, vmGetElem(vm.heap, arr, j), VM_MODE_AS3), kStr)) { dup = true; break }
+        }
+        if (!dup) { val _l = vmArrayPush(vm.heap, arr, valStr(hKeys[i])) }
+      }
+    }
+    return Avm2PropResult(true, valObj(arr))
+  }
+
+  // MessageChannel.messageAvailable getter
+  if (nid == NCLS_MSG_CHANNEL && avm2StrEqLit(propName, b"messageAvailable")) {
+    val qv = vmGetPropByName(vm.heap, oid, "__queue", false)
+    val avail = valTag(qv) == VAL_TAG_OBJ && vmArrayLen(vm.heap, valPayloadU32(qv)) > 0u32
+    return Avm2PropResult(true, valBool(avail))
+  }
+
+  // Shader.byteCode getter
+  if (nid == NCLS_SHADER && avm2StrEqLit(propName, b"byteCode")) {
+    val bcV = vmGetPropByName(vm.heap, oid, "__byteCode", false)
+    return Avm2PropResult(true, if (valTag(bcV) == VAL_TAG_UNDEF) { valNull() } else { bcV })
+  }
+
+  // FTE GroupElement computed properties
+  if (nid == NCLS_FTE_GROUP_ELEM) {
+    if (avm2StrEqLit(propName, b"elementCount")) {
+      val elV = vmGetPropByName(vm.heap, oid, "__elements", false)
+      val cnt = if (valTag(elV) == VAL_TAG_OBJ) { vmArrayLen(vm.heap, valPayloadU32(elV)) } else { 0u32 }
+      return Avm2PropResult(true, valInt32(cnt.truncI32()))
+    }
+    if (avm2StrEqLit(propName, b"rawText") || avm2StrEqLit(propName, b"text")) {
+      val flat = ph7FteFlattenContent(vm, oid, 12.0f64)
+      return Avm2PropResult(true, avm2InternVal(vm, flat.text))
+    }
+  }
+
+  // NativeMenu.numItems getter
+  if (nid == NCLS_NATIVE_MENU && avm2StrEqLit(propName, b"numItems")) {
+    val iv = vmGetPropByName(vm.heap, oid, "items", false)
+    val cnt = if (valTag(iv) == VAL_TAG_OBJ) { vmArrayLen(vm.heap, valPayloadU32(iv)) } else { 0u32 }
+    return Avm2PropResult(true, valInt32(cnt.truncI32()))
+  }
+
+  // TextSnapshot.charCount getter
+  if (nid == NCLS_TEXT_SNAPSHOT && avm2StrEqLit(propName, b"charCount")) {
+    val ts = avm2Ph7ReadStrProp(vm.heap, oid, "__text", "")
+    return Avm2PropResult(true, valInt32(strCharLen(ts).truncI32()))
+  }
+
+  // Context3D extra getters (profile, backBufferWidth/Height, maxBackBufferWidth/Height, totalGPUMemory)
+  if (nid == NCLS_CONTEXT3D) {
+    if (avm2StrEqLit(propName, b"profile")) { return Avm2PropResult(true, avm2InternVal(vm, "standard")) }
+    if (avm2StrEqLit(propName, b"backBufferWidth")) {
+      val w = if (vm.s3dBuf.len > 0u64 && vm.s3dBuf[0u64].backBufW > 0u32) { vm.s3dBuf[0u64].backBufW } else { vm.stageW.truncU32() }
+      return Avm2PropResult(true, valInt32(w.truncI32()))
+    }
+    if (avm2StrEqLit(propName, b"backBufferHeight")) {
+      val h = if (vm.s3dBuf.len > 0u64 && vm.s3dBuf[0u64].backBufH > 0u32) { vm.s3dBuf[0u64].backBufH } else { vm.stageH.truncU32() }
+      return Avm2PropResult(true, valInt32(h.truncI32()))
+    }
+    if (avm2StrEqLit(propName, b"maxBackBufferWidth") || avm2StrEqLit(propName, b"maxBackBufferHeight")) {
+      return Avm2PropResult(true, valInt32(4096i32))
+    }
+    if (avm2StrEqLit(propName, b"totalGPUMemory")) {
+      return Avm2PropResult(true, valFromF64(0.0f64))
+    }
+  }
+
+  Avm2PropResult(false, valUndefined())
+}
+
+fun avm2SetNativePropPh7(
+  vm: &mut Avm2Vm,
+  objVal: U64,
+  propName: &String,
+  val64: U64
+): Bool {
+  if (valTag(objVal) != VAL_TAG_OBJ) { return false }
+  val oid = valPayloadU32(objVal)
+  if (!vmObjValid(vm.heap, oid)) { return false }
+  val cIdx = avm2GetObjClassIdx(vm, oid)
+  if (cIdx < 0i32 || cIdx.truncU32().toU64() >= vm.classes.len) { return false }
+  val nid = vm.classes[cIdx.truncU32().toU64()].nativeId
+
+  // Shader.byteCode setter -> re-parse PBJ metadata into ShaderData!
+  if (nid == NCLS_SHADER && avm2StrEqLit(propName, b"byteCode")) {
+    vmSetPropStr(vm.heap, oid, "__byteCode", val64, false)
+    val sdObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_SHADER_DATA).truncU32())
+    if (valTag(val64) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(val64)) == OBJ_BYTEARRAY) {
+      val baId = vmObjNativeHandle(vm.heap, valPayloadU32(val64))
+      val _lm = vmBaCheckLazy(vm.heap, baId)
+      val bc = vmBaToBytes(vm.heap, baId)
+      avm2Ph7ParsePbjIntoShaderData(vm, sdObj, bc)
+    }
+    vmSetPropStr(vm.heap, oid, "data", valObj(sdObj), false)
+    return true
+  }
+
+  // FTE TextElement.text setter -> keep rawText synced!
+  if (nid == NCLS_FTE_TEXT_ELEM && avm2StrEqLit(propName, b"text")) {
+    val s = if (valTag(val64) == VAL_TAG_NULL || valTag(val64) == VAL_TAG_UNDEF) { "" } else { vmToString(vm.heap, val64, VM_MODE_AS3) }
+    avm2SetPropStrVal(vm, oid, "text", s)
+    avm2SetPropStrVal(vm, oid, "rawText", s)
+    return true
+  }
+
+  // LoaderContext dynamic / AIR-extended properties (`allowCodeImport`, `allowLoadBytesCodeExecution`, `parameters`, etc.)
+  if (nid == NCLS_LOADER_CONTEXT) {
+    vmSetPropStr(vm.heap, oid, propName, val64, false)
+    return true
+  }
+
+  false
+}
+
+fun avm2Ph7UrlEncodeComp(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len + 16u64)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    val unreserved = (c >= 48u8 && c <= 57u8) ||
+                     (c >= 65u8 && c <= 90u8) ||
+                     (c >= 97u8 && c <= 122u8) ||
+                     c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+    if (unreserved) {
+      out.push(c)
+    } else {
+      out.push(37u8)
+      out.push(ph7HexUpper((c >> 4u8) & 0x0Fu8))
+      out.push(ph7HexUpper(c & 0x0Fu8))
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+fun avm2Ph7UrlDecodeComp(s: &String): String {
+  val b = s.utf8
+  var plusFixed = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    plusFixed.push(if (b[i] == 43u8) { 32u8 } else { b[i] })
+  }
+  val norm = fromUtf8Lossy(plusFixed)
+  ph7UnescapeMultiByteStr(norm)
+}
+
+fun avm2Ph7UrlVarsDecode(vm: &mut Avm2Vm, oid: U32, src: &String) {
+  if (src.utf8.len == 0u64) { return }
+  val pairs = strSplit(src, "&", 0u32, false)
+  for (i in 0u64 until pairs.len) {
+    val pair = pairs[i].share()
+    if (pair.utf8.len > 0u64) {
+      val eq = strIndexOf(pair, "=", 0i32)
+      if (eq >= 0i32) {
+        val rawK = strSubstring(pair, 0i32, eq, true)
+        val rawV = strSubstring(pair, eq + 1i32, 0i32, false)
+        val k = avm2Ph7UrlDecodeComp(rawK)
+        val v = avm2Ph7UrlDecodeComp(rawV)
+        if (k.utf8.len > 0u64) {
+          avm2SetPropStrVal(vm, oid, k, v)
+        }
+      } else {
+        val k = avm2Ph7UrlDecodeComp(pair)
+        if (k.utf8.len > 0u64) {
+          avm2SetPropStrVal(vm, oid, k, "")
+        }
+      }
+    }
+  }
+}
+
+fun avm2Ph7UrlVarsToString(vm: &Avm2Vm, oid: U32): String {
+  val keys = vmEnumPropKeys(vm.heap, oid, false)
+  if (keys.len == 0u64) { return "" }
+  var sb = stringBuilder()
+  var first = true
+  for (i in 0u64 until keys.len) {
+    val kId = keys[i]
+    val kStr = vmGetStr(vm.heap, kId)
+    if (kStr.utf8.len > 0u64) {
+      val vVal = vmGetPropOwn(vm.heap, oid, kId, false)
+      if (valTag(vVal) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(vVal)) == OBJ_ARRAY) {
+        val arrOid = valPayloadU32(vVal)
+        val n = vmArrayLen(vm.heap, arrOid)
+        for (ai in 0u32 until n) {
+          if (!first) { sb.add("&") }
+          first = false
+          sb.add(avm2Ph7UrlEncodeComp(kStr))
+          sb.add("=")
+          val elemStr = vmValToStrEx(vm.heap, vmGetElem(vm.heap, arrOid, ai), VM_MODE_AS3)
+          sb.add(avm2Ph7UrlEncodeComp(elemStr))
+        }
+      } else {
+        if (!first) { sb.add("&") }
+        first = false
+        sb.add(avm2Ph7UrlEncodeComp(kStr))
+        sb.add("=")
+        val vStr = vmValToStrEx(vm.heap, vVal, VM_MODE_AS3)
+        sb.add(avm2Ph7UrlEncodeComp(vStr))
+      }
+    }
+  }
+  sb.build()
+}
+
+// ---- 14. Phase 7 Static & Instance Method Dispatchers ----------------------
+
+fun avm2Ph7TextFieldGetLineMetrics(
+  vm: &mut Avm2Vm,
+  oid: U32,
+  d: &Avm2DisplayMirror,
+  args: &Buf<U64>
+): U64 {
+  val _unusedOid = oid
+  val lineIdx = avm2ArgI32(vm.heap, args, 0u64, 0i32)
+  var txt = d.text.share()
+  var fSize = 12.0f64
+  if (vmTextFieldValid(vm.heap, d.tfId)) {
+    val tf = vm.heap.textFields[d.tfId.toU64()].share()
+    txt = tf.text.share()
+    if (tf.fontSizePx > 1.0f32) { fSize = tf.fontSizePx.toF64() }
+  }
+  val lines = strSplit(txt, "\n", 0u32, false)
+  val lineStr = if (lineIdx >= 0i32 && lineIdx.truncU32().toU64() < lines.len) {
+    lines[lineIdx.truncU32().toU64()].share()
+  } else { "" }
+  val chars = strCharLen(lineStr).toF64()
+  val w = chars * fSize * 0.6f64
+  val ascent = fSize * 0.85f64
+  val descent = fSize * 0.25f64
+  val leading = 2.0f64
+  val h = ascent + descent + leading
+  val mObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_TEXT_LINE_METRICS).truncU32())
+  vmSetPropStr(vm.heap, mObj, "x", valFromF64(2.0f64), false)
+  vmSetPropStr(vm.heap, mObj, "width", valFromF64(w), false)
+  vmSetPropStr(vm.heap, mObj, "height", valFromF64(h), false)
+  vmSetPropStr(vm.heap, mObj, "ascent", valFromF64(ascent), false)
+  vmSetPropStr(vm.heap, mObj, "descent", valFromF64(descent), false)
+  vmSetPropStr(vm.heap, mObj, "leading", valFromF64(leading), false)
+  valObj(mObj)
+}
+
+fun avm2Ph7SoundMixerComputeSpectrum(vm: &mut Avm2Vm, args: &Buf<U64>) {
+  if (args.len < 1u64 || valTag(args[0u64]) != VAL_TAG_OBJ) { return }
+  val baObj = valPayloadU32(args[0u64])
+  if (vmObjKind(vm.heap, baObj) != OBJ_BYTEARRAY) { return }
+  val baId = vmObjNativeHandle(vm.heap, baObj)
+  vmBaClear(vm.heap, baId)
+  val wasLe = vmBaIsLittleEndian(vm.heap, baId)
+  vmBaSetLittleEndian(vm.heap, baId, false) // Flash computeSpectrum always writes 512 big-endian F32s
+  for (i in 0u32 until 512u32) {
+    vmBaWriteFloat(vm.heap, baId, 0.0f32)
+  }
+  vmBaSetLittleEndian(vm.heap, baId, wasLe)
+  vmBaSetPosition(vm.heap, baId, 0u32)
+}
+
+fun avm2Ph7Context3DCall(
+  vm: &mut Avm2Vm,
+  methodName: &String,
+  args: &Buf<U64>
+): Avm2PropResult {
+  if (avm2StrEqLit(methodName, b"createRectangleTexture")) {
+    val w = avm2ArgU32(vm.heap, args, 0u64, 1u32)
+    val h = avm2ArgU32(vm.heap, args, 1u64, 1u32)
+    val fmtS = if (args.len >= 3u64) { vmToString(vm.heap, args[2u64], VM_MODE_AS3) } else { "bgra" }
+    val fmt = if (avm2StrEqLit(fmtS, b"rgba")) { S3D_TEXFMT_RGBA } else { S3D_TEXFMT_BGRA }
+    var ctx = vm.s3dBuf[0u64].share()
+    val th = s3dCreateTexture(ctx, w, h, fmt)
+    vm.s3dBuf[0u64] = ctx
+    val txObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_RECT_TEX3D).truncU32())
+    vmObjSetNativeHandle(vm.heap, txObj, th)
+    return Avm2PropResult(true, valObj(txObj))
+  }
+  if (avm2StrEqLit(methodName, b"createCubeTexture")) {
+    val sz = avm2ArgU32(vm.heap, args, 0u64, 1u32)
+    val fmtS = if (args.len >= 2u64) { vmToString(vm.heap, args[1u64], VM_MODE_AS3) } else { "bgra" }
+    val fmt = if (avm2StrEqLit(fmtS, b"rgba")) { S3D_TEXFMT_RGBA } else { S3D_TEXFMT_BGRA }
+    var ctx = vm.s3dBuf[0u64].share()
+    val th = s3dCreateTexture(ctx, sz, sz, fmt)
+    vm.s3dBuf[0u64] = ctx
+    val cCls = avm2FindClassExact(vm, "flash.display3D.textures", "CubeTexture")
+    val txObj = avm2AllocInstanceRaw(vm, if (cCls >= 0i32) { cCls.truncU32() } else { avm2FindClassByNativeId(vm, NCLS_TEX3D).truncU32() })
+    vmObjSetNativeHandle(vm.heap, txObj, th)
+    return Avm2PropResult(true, valObj(txObj))
+  }
+  if (avm2StrEqLit(methodName, b"createVideoTexture")) {
+    var ctx = vm.s3dBuf[0u64].share()
+    val th = s3dCreateTexture(ctx, 256u32, 256u32, S3D_TEXFMT_RGBA)
+    vm.s3dBuf[0u64] = ctx
+    val txObj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_VIDEO_TEX3D).truncU32())
+    vmObjSetNativeHandle(vm.heap, txObj, th)
+    vmSetPropStr(vm.heap, txObj, "videoWidth", valInt32(0i32), false)
+    vmSetPropStr(vm.heap, txObj, "videoHeight", valInt32(0i32), false)
+    return Avm2PropResult(true, valObj(txObj))
+  }
+  if (avm2StrEqLit(methodName, b"setStencilActions") || avm2StrEqLit(methodName, b"setStencilReferenceValue") ||
+      avm2StrEqLit(methodName, b"setSamplerStateAt") || avm2StrEqLit(methodName, b"setColorMask") ||
+      avm2StrEqLit(methodName, b"setRenderToTexture") || avm2StrEqLit(methodName, b"setRenderToBackBuffer") ||
+      avm2StrEqLit(methodName, b"drawToBitmapData")) {
+    return Avm2PropResult(true, valUndefined())
+  }
+  Avm2PropResult(false, valUndefined())
+}
+
+fun avm2Ph7Tex3DCall(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  oid: U32,
+  th: U32,
+  methodName: &String,
+  args: &Buf<U64>,
+  depth: U32
+): Avm2PropResult decreases (depth) {
+  if (depth <= 1u32) { return Avm2PropResult(false, valUndefined()) }
+  if (avm2StrEqLit(methodName, b"uploadCompressedTextureFromByteArray") && args.len >= 1u64 && valTag(args[0u64]) == VAL_TAG_OBJ) {
+    val asyncFlg = avm2ArgBool(vm.heap, args, 2u64, false)
+    if (asyncFlg) {
+      avm2EmitSimpleEvent(vm, swfBody, oid, "textureReady", depth - 1u32)
+    }
+    return Avm2PropResult(true, valUndefined())
+  }
+  if (avm2StrEqLit(methodName, b"attachNetStream") || avm2StrEqLit(methodName, b"attachCamera")) {
+    val prop = if (avm2StrEqLit(methodName, b"attachNetStream")) { "__netStream" } else { "__camera" }
+    vmSetPropStr(vm.heap, oid, prop, if (args.len >= 1u64) { args[0u64] } else { valNull() }, false)
+    val evCls = avm2FindClassByNativeId(vm, NCLS_VIDEO_TEX_EVENT)
+    if (evCls >= 0i32 && depth > 2u32) {
+      val evObj = avm2AllocInstanceRaw(vm, evCls.truncU32())
+      avm2SetPropStrVal(vm, evObj, "type", "renderState")
+      avm2SetPropStrVal(vm, evObj, "status", "software")
+      avm2SetPropStrVal(vm, evObj, "colorSpace", "BT.709")
+      val _d = avm2DispatchEvent(vm, swfBody, oid, valObj(evObj), depth - 1u32)
+    }
+    return Avm2PropResult(true, valUndefined())
+  }
+  val _unusedTh = th
+  Avm2PropResult(false, valUndefined())
+}
+
+fun avm2CallStaticMethodPh7(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  clsObjId: U32,
+  cIdx: U32,
+  nid: U32,
+  methodName: &String,
+  args: &Buf<U64>,
+  depth: U32
+): Avm2PropResult {
+  val _unusedSwfLen = swfBody.len
+  val _unusedCIdx = cIdx
+  val _unusedDepth = depth
+
+  if (nid == NCLS_SOUND_MIXER) {
+    if (avm2StrEqLit(methodName, b"computeSpectrum")) {
+      avm2Ph7SoundMixerComputeSpectrum(vm, args)
+      return Avm2PropResult(true, valUndefined())
+    }
+    if (avm2StrEqLit(methodName, b"areSoundsInaccessible")) {
+      return Avm2PropResult(true, valBool(false))
+    }
+  }
+  if (nid == NCLS_MOUSE) {
+    if (avm2StrEqLit(methodName, b"registerCursor") || avm2StrEqLit(methodName, b"unregisterCursor")) {
+      return Avm2PropResult(true, valUndefined())
+    }
+  }
+  if (nid == NCLS_LOCALE_ID && avm2StrEqLit(methodName, b"determinePreferredLocales")) {
+    val out = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+    if (args.len >= 2u64 && valTag(args[0u64]) == VAL_TAG_OBJ && valTag(args[1u64]) == VAL_TAG_OBJ) {
+      val want = valPayloadU32(args[0u64])
+      val have = valPayloadU32(args[1u64])
+      val wn = vmArrayLen(vm.heap, want)
+      val hn = vmArrayLen(vm.heap, have)
+      for (wi in 0u32 until wn) {
+        val wStr = vmToString(vm.heap, vmGetElem(vm.heap, want, wi), VM_MODE_AS3)
+        val wLang = ph7LocaleLang(wStr)
+        for (hi in 0u32 until hn) {
+          val hVal = vmGetElem(vm.heap, have, hi)
+          val hStr = vmToString(vm.heap, hVal, VM_MODE_AS3)
+          if (avm2StrEq(hStr.toLowerAscii(), wStr.toLowerAscii()) || avm2StrEq(ph7LocaleLang(hStr), wLang)) {
+            val _l = vmArrayPush(vm.heap, out, hVal)
+            break
+          }
+        }
+      }
+      if (vmArrayLen(vm.heap, out) == 0u32 && hn > 0u32) {
+        val _l = vmArrayPush(vm.heap, out, vmGetElem(vm.heap, have, 0u32))
+      }
+    }
+    return Avm2PropResult(true, valObj(out))
+  }
+  if ((nid == NCLS_NUMBER_FORMATTER || nid == NCLS_CURRENCY_FORMATTER ||
+       nid == NCLS_DATETIME_FORMATTER || nid == NCLS_COLLATOR || nid == NCLS_STRING_TOOLS) &&
+      avm2StrEqLit(methodName, b"getAvailableLocaleIDNames")) {
+    return Avm2PropResult(true, valObj(ph7AllocAvailLocales(vm)))
+  }
+  if (nid == NCLS_FTE_FONT_DESC) {
+    if (avm2StrEqLit(methodName, b"isFontCompatible") || avm2StrEqLit(methodName, b"isDeviceFontCompatible")) {
+      return Avm2PropResult(true, valBool(true))
+    }
+  }
+  if (nid == NCLS_FTE_TEXT_JUSTIFIER && avm2StrEqLit(methodName, b"getJustifierForLocale")) {
+    val loc = if (args.len >= 1u64) { vmToString(vm.heap, args[0u64], VM_MODE_AS3) } else { "en" }
+    val sj = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_FTE_SPACE_JUSTIFIER).truncU32())
+    avm2SetPropStrVal(vm, sj, "locale", loc)
+    avm2SetPropStrVal(vm, sj, "lineJustification", "unjustified")
+    return Avm2PropResult(true, valObj(sj))
+  }
+  if (nid == NCLS_CAMERA && avm2StrEqLit(methodName, b"getCamera")) {
+    return Avm2PropResult(true, valNull())
+  }
+  if (nid == NCLS_MICROPHONE && (avm2StrEqLit(methodName, b"getMicrophone") || avm2StrEqLit(methodName, b"getEnhancedMicrophone"))) {
+    return Avm2PropResult(true, valNull())
+  }
+  if (nid == NCLS_DRM_MANAGER && avm2StrEqLit(methodName, b"getDRMManager")) {
+    val ex = vmGetPropByName(vm.heap, clsObjId, "__singleton", false)
+    if (valTag(ex) == VAL_TAG_OBJ) { return Avm2PropResult(true, ex) }
+    val mgr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_DRM_MANAGER).truncU32())
+    vmSetPropStr(vm.heap, clsObjId, "__singleton", valObj(mgr), false)
+    return Avm2PropResult(true, valObj(mgr))
+  }
+  if (nid == NCLS_ACCESSIBILITY && (avm2StrEqLit(methodName, b"sendEvent") || avm2StrEqLit(methodName, b"updateProperties"))) {
+    return Avm2PropResult(true, valUndefined())
+  }
+  if (nid == NCLS_IME && (avm2StrEqLit(methodName, b"doConversion") || avm2StrEqLit(methodName, b"setCompositionString") || avm2StrEqLit(methodName, b"compositionAbandoned") || avm2StrEqLit(methodName, b"compositionSelectionChanged"))) {
+    return Avm2PropResult(true, valUndefined())
+  }
+  if (nid == NCLS_TEXT_RENDERER && avm2StrEqLit(methodName, b"setAdvancedAntiAliasingTable")) {
+    return Avm2PropResult(true, valUndefined())
+  }
+  if (nid == NCLS_TELEMETRY) {
+    if (avm2StrEqLit(methodName, b"registerCommandHandler") || avm2StrEqLit(methodName, b"unregisterCommandHandler")) {
+      return Avm2PropResult(true, valBool(false))
+    }
+    if (avm2StrEqLit(methodName, b"sendMetric") || avm2StrEqLit(methodName, b"sendSpanMetric")) {
+      return Avm2PropResult(true, valUndefined())
+    }
+  }
+  if (nid == NCLS_TRACE) {
+    if (avm2StrEqLit(methodName, b"setLevel")) {
+      vmSetPropStr(vm.heap, clsObjId, "__lvl", valInt32(avm2ArgI32(vm.heap, args, 0u64, 0i32)), false)
+      return Avm2PropResult(true, valUndefined())
+    }
+    if (avm2StrEqLit(methodName, b"getLevel")) {
+      val v = vmGetPropByName(vm.heap, clsObjId, "__lvl", false)
+      return Avm2PropResult(true, if (valTag(v) == VAL_TAG_UNDEF) { valInt32(0i32) } else { v })
+    }
+    if (avm2StrEqLit(methodName, b"setListener")) {
+      vmSetPropStr(vm.heap, clsObjId, "__listener", if (args.len >= 1u64) { args[0u64] } else { valNull() }, false)
+      return Avm2PropResult(true, valUndefined())
+    }
+    if (avm2StrEqLit(methodName, b"getListener")) {
+      val v = vmGetPropByName(vm.heap, clsObjId, "__listener", false)
+      return Avm2PropResult(true, if (valTag(v) == VAL_TAG_UNDEF) { valNull() } else { v })
+    }
+  }
+  if (nid == NCLS_GAME_INPUT && avm2StrEqLit(methodName, b"getDeviceAt")) {
+    return Avm2PropResult(true, valNull())
+  }
+  Avm2PropResult(false, valUndefined())
+}
+
+

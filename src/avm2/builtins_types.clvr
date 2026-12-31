@@ -1,0 +1,957 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+
+// ============================================================================
+// CleverFlash — AVM2 (ActionScript 3) Class System, Display Mirror &
+// `flash.*` Standard Library
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Registers 120+ native Top-Level, `__AS3__.vec`, and `flash.*` classes with
+// full inheritance hierarchies, qualified (`pkg::Class` / `pkg.Class`) and
+// short-name resolution, native constructors, getters/setters, methods,
+// `EventDispatcher` closure dispatch, `Graphics -> Loop-Blinn` wiring,
+// `ByteArray`, `BitmapData`, `flash.geom.*`, `Timer`, `TextField`,
+// `SharedObject`, `Dictionary`, `JSON`, `RegExp`, `XML`/`XMLList`, and
+// `Avm2DisplayMirror` + `Avm2HostCmd` sync for DisplayList compositing.
+// ============================================================================
+
+// ---- 1. Host Command & Display Mirror Types --------------------------------
+
+const AVM2_CMD_NONE: U8             = 0u8
+const AVM2_CMD_ADD_CHILD: U8        = 1u8
+const AVM2_CMD_REMOVE_CHILD: U8     = 2u8
+const AVM2_CMD_SET_TRANSFORM: U8    = 3u8
+const AVM2_CMD_GFX_DIRTY: U8        = 4u8
+const AVM2_CMD_GOTO_FRAME: U8       = 5u8
+const AVM2_CMD_PLAY: U8             = 6u8
+const AVM2_CMD_STOP: U8             = 7u8
+const AVM2_CMD_TEXT_CHANGED: U8     = 8u8
+const AVM2_CMD_STAGE_INVALIDATE: U8 = 9u8
+const AVM2_CMD_NAVIGATE_URL: U8     = 10u8
+const AVM2_CMD_START_DRAG: U8       = 11u8
+const AVM2_CMD_STOP_DRAG: U8        = 12u8
+const AVM2_CMD_FSCOMMAND: U8        = 13u8
+const AVM2_CMD_SOUND_PLAY: U8       = 14u8
+const AVM2_CMD_SOUND_STOP_CHAN: U8  = 15u8
+const AVM2_CMD_SOUND_STOP_ALL: U8   = 16u8
+const AVM2_CMD_SOUND_TRANSFORM: U8  = 17u8
+
+const DISP_SCRIPT_TRANSFORM: U8 = 0x01u8
+const DISP_SCRIPT_CXFORM: U8    = 0x02u8
+const DISP_SCRIPT_VISIBLE: U8   = 0x04u8
+
+data Avm2FrameScript(
+  val frame: U32,
+  val callbackVal: U64
+)
+
+data Avm2DisplayMirror(
+  val alive: Bool,
+  val objId: U32,
+  val parentObj: U32,
+  val children: Buf<U32>,
+  val name: String,
+  val x: F32,
+  val y: F32,
+  val scaleX: F32,
+  val scaleY: F32,
+  val rotation: F32,
+  val alpha: F32,
+  val visible: Bool,
+  val width: F32,
+  val height: F32,
+  val curFrame: U32,
+  val totalFrames: U32,
+  val playing: Bool,
+  val gfxId: U32,
+  val bitmapDataId: U32,
+  val text: String,
+  val textColor: U32,
+  val frameScripts: Buf<Avm2FrameScript>,
+  val spriteIdx: U32,
+  val maskObj: U32,
+  val blendMode: String,
+  val mouseEnabled: Bool,
+  val mouseChildren: Bool,
+  val buttonMode: Bool,
+  val useHandCursor: Bool,
+  val tabEnabled: Bool,
+  val enabled: Bool,
+  val dirty: Bool,
+  val childSlotIdx: I32,
+  val symbolCharId: U16,
+  val tfId: U32,
+  val cacheAsBitmap: Bool,
+  val hasScale9Grid: Bool,
+  val s9MinX: F32,
+  val s9MinY: F32,
+  val s9MaxX: F32,
+  val s9MaxY: F32,
+  val scriptFlags: U8,
+  val hasTlMat: Bool,
+  val tlA: F32,
+  val tlB: F32,
+  val tlC: F32,
+  val tlD: F32,
+  val tlClipDepth: U16,
+  val isChildSwfRoot: Bool
+)
+
+data Avm2ChildSwfLoad(
+  val slotIdx: U8,
+  val loaderObj: U32,
+  val url: String,
+  val rawBytes: Bytes,
+  val metaBytes: Bytes,
+  val body: Bytes
+)
+
+data Avm2HostCmd(
+  val kind: U8,
+  val objId: U32,
+  val argObj: U32,
+  val argU32: U32,
+  val argF32A: F32,
+  val argF32B: F32,
+  val argStr: String
+)
+
+data Avm2Timer(
+  val alive: Bool,
+  val objId: U32,
+  val delayMs: F64,
+  val repeatCount: U32,
+  val currentCount: U32,
+  val running: Bool,
+  val accumMs: F64,
+  val isTimeout: Bool,
+  val isInterval: Bool,
+  val callbackVal: U64,
+  val cbArgs: Buf<U64>
+)
+
+data Avm2SlotEntry(
+  val slotId: U32,
+  val nameStr: U32
+)
+
+data Avm2ClassDef(
+  val classIdx: U32,
+  val name: String,
+  val ns: String,
+  val qualifiedName: String,
+  val superClassIdx: I32,
+  val classObjId: U32,
+  val protoObjId: U32,
+  val isNative: Bool,
+  val nativeId: U32,
+  val objKind: U8,
+  val abcIdx: U32,
+  val abcClassIdx: U32,
+  val cinitRun: Bool,
+  val isDisplay: Bool,
+  val hasGraphics: Bool,
+  val isMovieClip: Bool,
+  val isTextField: Bool,
+  val isByteArray: Bool,
+  val isBitmapData: Bool,
+  val isVector: Bool,
+  val vectorElemName: String,
+  val symbolCharId: U16,
+  val childSlotIdx: I32,
+  val capturedScopes: Buf<U64>,
+  val instSlots: Buf<Avm2SlotEntry>,
+  val staticSlots: Buf<Avm2SlotEntry>
+)
+
+data Avm2AliasEntry(
+  val alias: String,
+  val classIdx: U32
+)
+
+data Avm2SymbolLink(
+  val slotIdx: I32,
+  val charId: U16,
+  val name: String,
+  val binStart: U64,
+  val binLen: U64
+)
+
+// ---- 2. Native Class IDs (O(1) Dispatch) -----------------------------------
+
+const NCLS_NONE: U32                    = 0u32
+// Top-level
+const NCLS_OBJECT: U32                  = 1u32
+const NCLS_CLASS: U32                   = 2u32
+const NCLS_FUNCTION: U32                = 3u32
+const NCLS_BOOLEAN: U32                 = 4u32
+const NCLS_NUMBER: U32                  = 5u32
+const NCLS_INT: U32                     = 6u32
+const NCLS_UINT: U32                    = 7u32
+const NCLS_STRING: U32                  = 8u32
+const NCLS_ARRAY: U32                   = 9u32
+const NCLS_VECTOR: U32                  = 10u32
+const NCLS_MATH: U32                    = 11u32
+const NCLS_DATE: U32                    = 12u32
+const NCLS_ERROR: U32                   = 13u32
+const NCLS_TYPE_ERROR: U32              = 14u32
+const NCLS_RANGE_ERROR: U32             = 15u32
+const NCLS_REFERENCE_ERROR: U32         = 16u32
+const NCLS_ARGUMENT_ERROR: U32          = 17u32
+const NCLS_SECURITY_ERROR: U32          = 18u32
+const NCLS_JSON: U32                    = 19u32
+const NCLS_REGEXP: U32                  = 20u32
+const NCLS_QNAME: U32                   = 21u32
+const NCLS_NAMESPACE: U32               = 22u32
+const NCLS_XML: U32                     = 23u32
+const NCLS_XMLLIST: U32                 = 24u32
+// flash.events
+const NCLS_EVENT: U32                   = 30u32
+const NCLS_MOUSE_EVENT: U32             = 31u32
+const NCLS_KEYBOARD_EVENT: U32          = 32u32
+const NCLS_TIMER_EVENT: U32             = 33u32
+const NCLS_PROGRESS_EVENT: U32          = 34u32
+const NCLS_ERROR_EVENT: U32             = 35u32
+const NCLS_IO_ERROR_EVENT: U32          = 36u32
+const NCLS_SEC_ERROR_EVENT: U32         = 37u32
+const NCLS_FOCUS_EVENT: U32             = 38u32
+const NCLS_TEXT_EVENT: U32              = 39u32
+const NCLS_HTTP_STATUS_EVENT: U32       = 40u32
+const NCLS_DATA_EVENT: U32              = 41u32
+const NCLS_EVENT_PHASE: U32             = 42u32
+const NCLS_EVENT_DISPATCHER: U32        = 43u32
+const NCLS_NET_STATUS_EVENT: U32        = 44u32
+const NCLS_ASYNC_ERROR_EVENT: U32       = 45u32
+const NCLS_STATUS_EVENT: U32            = 46u32
+const NCLS_CONTEXT_MENU_EVENT: U32      = 47u32
+const NCLS_FULLSCREEN_EVENT: U32        = 48u32
+const NCLS_UNCAUGHT_ERROR_EVENT: U32    = 49u32
+const NCLS_UNCAUGHT_ERROR_EVENTS: U32   = 50u32
+const NCLS_THROTTLE_EVENT: U32          = 51u32
+// flash.display
+const NCLS_DISPLAY_OBJECT: U32          = 60u32
+const NCLS_INTERACTIVE_OBJECT: U32      = 61u32
+const NCLS_DISPLAY_CONTAINER: U32       = 62u32
+const NCLS_SPRITE: U32                  = 63u32
+const NCLS_MOVIECLIP: U32               = 64u32
+const NCLS_SHAPE: U32                   = 65u32
+const NCLS_SIMPLE_BUTTON: U32           = 66u32
+const NCLS_STAGE: U32                   = 67u32
+const NCLS_GRAPHICS: U32                = 68u32
+const NCLS_BITMAP: U32                  = 69u32
+const NCLS_BITMAP_DATA: U32             = 70u32
+const NCLS_LOADER: U32                  = 71u32
+const NCLS_LOADER_INFO: U32             = 72u32
+const NCLS_FRAME_LABEL: U32             = 73u32
+const NCLS_SCENE: U32                   = 74u32
+const NCLS_ENUM_CONST: U32              = 75u32
+const NCLS_STAGE3D: U32                 = 76u32
+// flash.geom
+const NCLS_POINT: U32                   = 80u32
+const NCLS_RECTANGLE: U32               = 81u32
+const NCLS_MATRIX: U32                  = 82u32
+const NCLS_COLOR_TRANSFORM: U32         = 83u32
+const NCLS_TRANSFORM: U32               = 84u32
+const NCLS_VECTOR3D: U32                = 85u32
+const NCLS_MATRIX3D: U32                = 86u32
+const NCLS_PERSP_PROJ: U32              = 87u32
+const NCLS_UTILS3D: U32                 = 88u32
+// flash.utils
+const NCLS_BYTEARRAY: U32               = 90u32
+const NCLS_DICTIONARY: U32              = 91u32
+const NCLS_TIMER: U32                   = 92u32
+const NCLS_PROXY: U32                   = 93u32
+// flash.text
+const NCLS_TEXTFIELD: U32               = 100u32
+const NCLS_TEXTFORMAT: U32              = 101u32
+const NCLS_FONT: U32                    = 102u32
+const NCLS_STYLESHEET: U32              = 103u32
+// flash.system
+const NCLS_APP_DOMAIN: U32              = 110u32
+const NCLS_SECURITY: U32                = 111u32
+const NCLS_CAPABILITIES: U32            = 112u32
+const NCLS_SYSTEM: U32                  = 113u32
+const NCLS_LOADER_CONTEXT: U32          = 114u32
+// flash.net
+const NCLS_URL_REQUEST: U32             = 120u32
+const NCLS_URL_VARIABLES: U32           = 121u32
+const NCLS_URL_LOADER: U32              = 122u32
+const NCLS_SHARED_OBJECT: U32           = 123u32
+const NCLS_SOCKET: U32                  = 124u32
+const NCLS_LOCAL_CONN: U32              = 125u32
+const NCLS_NET_CONN: U32                = 126u32
+const NCLS_NET_STREAM: U32              = 127u32
+const NCLS_URL_STREAM: U32              = 128u32
+const NCLS_XML_SOCKET: U32              = 129u32
+const NCLS_URL_REQ_HEADER: U32          = 130u32
+const NCLS_FILE_REF: U32                = 131u32
+const NCLS_RESPONDER: U32               = 132u32
+const NCLS_NETWORK_INFO: U32            = 133u32
+const NCLS_NETWORK_INTERFACE: U32       = 134u32
+// flash.media
+const NCLS_SOUND: U32                   = 140u32
+const NCLS_SOUND_CHANNEL: U32           = 141u32
+const NCLS_SOUND_TRANSFORM: U32         = 142u32
+const NCLS_SOUND_MIXER: U32             = 143u32
+const NCLS_VIDEO: U32                   = 144u32
+// flash.ui
+const NCLS_KEYBOARD: U32                = 150u32
+const NCLS_MOUSE: U32                   = 151u32
+const NCLS_CONTEXT_MENU: U32            = 152u32
+const NCLS_CONTEXT_MENU_ITEM: U32       = 153u32
+// flash.filters
+const NCLS_BITMAP_FILTER: U32           = 160u32
+const NCLS_BLUR_FILTER: U32             = 161u32
+const NCLS_GLOW_FILTER: U32             = 162u32
+const NCLS_DROPSHADOW_FILTER: U32       = 163u32
+const NCLS_BEVEL_FILTER: U32            = 164u32
+const NCLS_COLORMATRIX_FILTER: U32      = 165u32
+const NCLS_CONVOLUTION_FILTER: U32      = 166u32
+const NCLS_DISPLACEMENT_FILTER: U32     = 167u32
+const NCLS_GRAD_GLOW_FILTER: U32        = 168u32
+const NCLS_GRAD_BEVEL_FILTER: U32       = 169u32
+// flash.display Graphics Data API
+const NCLS_GFX_SOLID_FILL: U32          = 200u32
+const NCLS_GFX_GRAD_FILL: U32           = 201u32
+const NCLS_GFX_BMP_FILL: U32            = 202u32
+const NCLS_GFX_END_FILL: U32            = 203u32
+const NCLS_GFX_PATH: U32                = 204u32
+const NCLS_GFX_STROKE: U32              = 205u32
+const NCLS_GFX_TRI_PATH: U32            = 206u32
+// flash.external
+const NCLS_EXTERNAL_INTERFACE: U32      = 170u32
+// flash.errors
+const NCLS_IO_ERROR: U32                = 180u32
+const NCLS_EOF_ERROR: U32               = 181u32
+const NCLS_ILLEGAL_OP_ERROR: U32        = 182u32
+const NCLS_MEMORY_ERROR: U32            = 183u32
+// flash.display3D (Stage3D / AGAL)
+const NCLS_CONTEXT3D: U32               = 190u32
+const NCLS_VB3D: U32                    = 191u32
+const NCLS_IB3D: U32                    = 192u32
+const NCLS_PROG3D: U32                  = 193u32
+const NCLS_TEX3D: U32                   = 194u32
+// mx.utils / Flex helpers
+const NCLS_NAME_UTIL: U32               = 210u32
+// flash.xml legacy DOM
+const NCLS_XML_NODE: U32                = 211u32
+const NCLS_XML_DOCUMENT: U32            = 212u32
+const NCLS_XML_NODE_TYPE: U32           = 213u32
+
+// Native global / package function IDs (stored in VmClosure.abcIdx for CLOSURE_NATIVE)
+const NFN_TRACE: U32                    = 1u32
+const NFN_PARSE_INT: U32                = 2u32
+const NFN_PARSE_FLOAT: U32              = 3u32
+const NFN_IS_NAN: U32                   = 4u32
+const NFN_IS_FINITE: U32                = 5u32
+const NFN_ESCAPE: U32                   = 6u32
+const NFN_UNESCAPE: U32                 = 7u32
+const NFN_ENCODE_URI: U32               = 8u32
+const NFN_DECODE_URI: U32               = 9u32
+const NFN_GET_TIMER: U32                = 10u32
+const NFN_GET_QUAL_CLASS_NAME: U32      = 11u32
+const NFN_GET_QUAL_SUPER_NAME: U32      = 12u32
+const NFN_GET_DEF_BY_NAME: U32          = 13u32
+const NFN_SET_TIMEOUT: U32              = 14u32
+const NFN_CLEAR_TIMEOUT: U32            = 15u32
+const NFN_SET_INTERVAL: U32             = 16u32
+const NFN_CLEAR_INTERVAL: U32           = 17u32
+const NFN_NAVIGATE_TO_URL: U32          = 18u32
+const NFN_REGISTER_CLASS_ALIAS: U32     = 19u32
+const NFN_GET_CLASS_BY_ALIAS: U32       = 20u32
+const NFN_FSCOMMAND: U32                = 21u32
+const NFN_DESCRIBE_TYPE: U32            = 22u32
+const NFN_IS_XML_NAME: U32              = 23u32
+const NFN_BOUND_METHOD: U32             = 100u32
+
+// ---- 3. String & Value Helpers ---------------------------------------------
+
+fun avm2StrEq(a: &String, b: &String): Bool {
+  val ba = a.utf8
+  val bb = b.utf8
+  if (ba.len != bb.len) { return false }
+  for (i in 0u64 until ba.len) {
+    if (ba[i] != bb[i]) { return false }
+  }
+  true
+}
+
+fun avm2StrEqLit(a: &String, lit: &Bytes): Bool {
+  val ba = a.utf8
+  if (ba.len != lit.len) { return false }
+  for (i in 0u64 until ba.len) {
+    if (ba[i] != lit[i]) { return false }
+  }
+  true
+}
+
+fun avm2ValUint(u: U32): U64 =
+  if (u <= 0x7FFFFFFFu32) { valInt32(u.truncI32()) } else { valFromF64(u.toF64()) }
+
+fun avm2InternVal(vm: &mut Avm2Vm, s: &String): U64 {
+  val id = vmIntern(vm.heap, s)
+  valStr(id)
+}
+
+fun avm2SetPropStrVal(vm: &mut Avm2Vm, oid: U32, key: &String, s: &String) {
+  val sv = avm2InternVal(vm, s)
+  vmSetPropStr(vm.heap, oid, key, sv, false)
+}
+
+fun avm2FormatQualified(ns: &String, name: &String): String {
+  if (ns.utf8.len == 0u64) { return name.share() }
+  "$ns::$name"
+}
+
+// Checks whether `(ns, name)` matches `"pkg::Cls"`, `"pkg.Cls"`, or `"Cls"`.
+fun avm2MatchClassName(clsNs: &String, clsName: &String, query: &String): Bool {
+  val qb = query.utf8
+  val nb = clsNs.utf8
+  val mb = clsName.utf8
+  if (avm2StrEq(clsName, query)) { return true }
+  if (nb.len == 0u64) {
+    if (qb.len == mb.len + 2u64 && qb[0] == 58u8 && qb[1] == 58u8) {
+      for (i in 0u64 until mb.len) {
+        if (qb[i + 2u64] != mb[i]) { return false }
+      }
+      return true
+    }
+    return false
+  }
+  // Check "ns::name"
+  if (qb.len == nb.len + 2u64 + mb.len && qb[nb.len] == 58u8 && qb[nb.len + 1u64] == 58u8) {
+    var ok = true
+    for (i in 0u64 until nb.len) { if (qb[i] != nb[i]) { ok = false; break } }
+    if (ok) {
+      for (i in 0u64 until mb.len) { if (qb[nb.len + 2u64 + i] != mb[i]) { ok = false; break } }
+    }
+    if (ok) { return true }
+  }
+  // Check "ns.name"
+  if (qb.len == nb.len + 1u64 + mb.len && qb[nb.len] == 46u8) {
+    var ok = true
+    for (i in 0u64 until nb.len) { if (qb[i] != nb[i]) { ok = false; break } }
+    if (ok) {
+      for (i in 0u64 until mb.len) { if (qb[nb.len + 1u64 + i] != mb[i]) { ok = false; break } }
+    }
+    if (ok) { return true }
+  }
+  false
+}
+
+// ---- 4. Object Metadata Table Sync Helpers ---------------------------------
+
+fun avm2SyncObjMeta(vm: &mut Avm2Vm, objId: U32) {
+  val need = objId.toU64() + 1u64
+  while (vm.objClassIdx.len < need) decreases (need - vm.objClassIdx.len) {
+    vm.objClassIdx.push(-1i32)
+  }
+  while (vm.objDisplayIdx.len < need) decreases (need - vm.objDisplayIdx.len) {
+    vm.objDisplayIdx.push(-1i32)
+  }
+  while (vm.objActAbc.len < need) decreases (need - vm.objActAbc.len) {
+    vm.objActAbc.push(-1i32)
+  }
+  while (vm.objActBody.len < need) decreases (need - vm.objActBody.len) {
+    vm.objActBody.push(-1i32)
+  }
+}
+
+fun avm2SetObjClassIdx(vm: &mut Avm2Vm, objId: U32, clsIdx: I32) {
+  avm2SyncObjMeta(vm, objId)
+  vm.objClassIdx[objId.toU64()] = clsIdx
+}
+
+fun avm2GetObjClassIdx(vm: &Avm2Vm, objId: U32): I32 {
+  val u = objId.toU64()
+  if (u < vm.objClassIdx.len) { vm.objClassIdx[u] } else { -1i32 }
+}
+
+fun avm2SetObjDisplayIdx(vm: &mut Avm2Vm, objId: U32, dispIdx: I32) {
+  avm2SyncObjMeta(vm, objId)
+  vm.objDisplayIdx[objId.toU64()] = dispIdx
+}
+
+fun avm2GetObjDisplayIdx(vm: &Avm2Vm, objId: U32): I32 {
+  val u = objId.toU64()
+  if (u < vm.objDisplayIdx.len) { vm.objDisplayIdx[u] } else { -1i32 }
+}
+
+fun avm2PushHostCmd(
+  vm: &mut Avm2Vm,
+  kind: U8,
+  objId: U32,
+  argObj: U32,
+  argU32: U32,
+  fA: F32,
+  fB: F32,
+  s: &String
+) {
+  if (vm.hostCmds.len < 4096u64) {
+    vm.hostCmds.push(Avm2HostCmd(kind, objId, argObj, argU32, fA, fB, s.share()))
+  }
+}
+
+// ---- 5. Class Registry & Inheritance Queries (O(1) Hash-Indexed!) ----------
+
+fun avm2StrHashU32(s: &String): U32 {
+  val b = s.utf8
+  var h = 2166136261u32
+  for (i in 0u64 until b.len) {
+    h = (h ^ b[i].toU32()) *% 16777619u32
+  }
+  h
+}
+
+fun avm2NextPow2U64(n: U64): U64 {
+  var cap = 16u64
+  while (cap < n && cap < 1048576u64) decreases (1048576u64 - cap) {
+    cap = cap << 1u64
+  }
+  cap
+}
+
+// Rebuilds `vm.nativeClassMap` and `vm.classHashHead`/`vm.classHashNext` (newest-first!).
+fun avm2RebuildClassIndex(vm: &mut Avm2Vm) {
+  while (vm.nativeClassMap.len < 512u64) decreases (512u64 - vm.nativeClassMap.len) {
+    vm.nativeClassMap.push(-1i32)
+  }
+  for (ni in 0u64 until vm.nativeClassMap.len) {
+    vm.nativeClassMap[ni] = -1i32
+  }
+  val cnt = vm.classes.len
+  val cap = avm2NextPow2U64(cnt * 2u64 + 16u64)
+  val mask = (cap - 1u64).truncU32()
+  vm.classHashHead.clear()
+  for (bi in 0u64 until cap) { vm.classHashHead.push(-1i32) }
+  vm.classHashNext.clear()
+  for (ci in 0u64 until cnt) {
+    val nid = vm.classes[ci].nativeId
+    if (vm.classes[ci].isNative && nid.toU64() < vm.nativeClassMap.len && vm.nativeClassMap[nid.toU64()] < 0i32) {
+      vm.nativeClassMap[nid.toU64()] = ci.truncI32()
+    }
+    val h = (avm2StrHashU32(vm.classes[ci].name) & mask).toU64()
+    vm.classHashNext.push(vm.classHashHead[h])
+    vm.classHashHead[h] = ci.truncI32()
+  }
+  if (vm.classHashMeta.len == 0u64) { vm.classHashMeta.push(cnt.truncU32()) }
+  else { vm.classHashMeta[0u64] = cnt.truncU32() }
+}
+
+// Incrementally indexes a newly appended `vm.classes[classIdx]` in O(1) amortized time!
+fun avm2IndexClass(vm: &mut Avm2Vm, classIdx: U32) {
+  val cu = classIdx.toU64()
+  if (cu >= vm.classes.len) { return }
+  val indexed = if (vm.classHashMeta.len > 0u64) { vm.classHashMeta[0u64].toU64() } else { 0u64 }
+  if (vm.classHashHead.len == 0u64 || indexed != cu || vm.classes.len * 3u64 > vm.classHashHead.len * 2u64) {
+    avm2RebuildClassIndex(vm)
+    return
+  }
+  val nid = vm.classes[cu].nativeId
+  while (vm.nativeClassMap.len < 512u64) decreases (512u64 - vm.nativeClassMap.len) {
+    vm.nativeClassMap.push(-1i32)
+  }
+  if (vm.classes[cu].isNative && nid.toU64() < vm.nativeClassMap.len && vm.nativeClassMap[nid.toU64()] < 0i32) {
+    vm.nativeClassMap[nid.toU64()] = classIdx.truncI32()
+  }
+  val mask = (vm.classHashHead.len - 1u64).truncU32()
+  val h = (avm2StrHashU32(vm.classes[cu].name) & mask).toU64()
+  while (vm.classHashNext.len < cu) decreases (cu - vm.classHashNext.len) {
+    vm.classHashNext.push(-1i32)
+  }
+  if (vm.classHashNext.len == cu) {
+    vm.classHashNext.push(vm.classHashHead[h])
+  } else {
+    vm.classHashNext[cu] = vm.classHashHead[h]
+  }
+  vm.classHashHead[h] = classIdx.truncI32()
+  vm.classHashMeta[0u64] = vm.classes.len.truncU32()
+}
+
+fun avm2ClassIndexValid(vm: &Avm2Vm): Bool {
+  vm.classHashHead.len > 0u64 &&
+  vm.classHashMeta.len > 0u64 &&
+  vm.classHashMeta[0u64].toU64() == vm.classes.len &&
+  vm.classHashNext.len == vm.classes.len
+}
+
+const AVM2_SLOT_ANY: I32 = -2i32
+
+fun avm2FindClassExact(vm: &Avm2Vm, ns: &String, name: &String): I32 {
+  if (avm2ClassIndexValid(vm)) {
+    val mask = (vm.classHashHead.len - 1u64).truncU32()
+    val h = (avm2StrHashU32(name) & mask).toU64()
+    var cur = vm.classHashHead[h]
+    var guard = vm.classes.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.classes.len) { break }
+      if (avm2StrEq(vm.classes[cu].name, name) && avm2StrEq(vm.classes[cu].ns, ns)) {
+        return cur
+      }
+      cur = vm.classHashNext[cu]
+    }
+    return -1i32
+  }
+  var i = vm.classes.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (avm2StrEq(vm.classes[i].name, name) && avm2StrEq(vm.classes[i].ns, ns)) {
+      return i.truncI32()
+    }
+  }
+  -1i32
+}
+
+fun avm2FindClassExactInSlot(vm: &Avm2Vm, ns: &String, name: &String, targetSlotIdx: I32): I32 {
+  if (targetSlotIdx == AVM2_SLOT_ANY) { return avm2FindClassExact(vm, ns, name) }
+  if (avm2ClassIndexValid(vm)) {
+    val mask = (vm.classHashHead.len - 1u64).truncU32()
+    val h = (avm2StrHashU32(name) & mask).toU64()
+    var cur = vm.classHashHead[h]
+    var guard = vm.classes.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.classes.len) { break }
+      if (vm.classes[cu].childSlotIdx == targetSlotIdx &&
+          avm2StrEq(vm.classes[cu].name, name) && avm2StrEq(vm.classes[cu].ns, ns)) {
+        return cur
+      }
+      cur = vm.classHashNext[cu]
+    }
+    return -1i32
+  }
+  var i = vm.classes.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (vm.classes[i].childSlotIdx == targetSlotIdx &&
+        avm2StrEq(vm.classes[i].name, name) && avm2StrEq(vm.classes[i].ns, ns)) {
+      return i.truncI32()
+    }
+  }
+  -1i32
+}
+
+fun avm2FindClassInSlot(vm: &Avm2Vm, query: &String, targetSlotIdx: I32): I32 {
+  if (targetSlotIdx == AVM2_SLOT_ANY) { return avm2FindClass(vm, query) }
+  val col = strLastIndexOf(query, "::", 0i32, false)
+  var shortNm = query.share()
+  var qNs = ""
+  var hasNs = false
+  if (col >= 0i32) {
+    qNs = strSubstring(query, 0i32, col, true)
+    shortNm = strSubstring(query, col + 2i32, 0i32, false)
+    hasNs = true
+  } else {
+    val dot = strLastIndexOf(query, ".", 0i32, false)
+    if (dot >= 0i32) {
+      qNs = strSubstring(query, 0i32, dot, true)
+      shortNm = strSubstring(query, dot + 1i32, 0i32, false)
+      hasNs = true
+    }
+  }
+  if (hasNs) {
+    return avm2FindClassExactInSlot(vm, qNs, shortNm, targetSlotIdx)
+  }
+  val top = avm2FindClassExactInSlot(vm, "", shortNm, targetSlotIdx)
+  if (top >= 0i32) { return top }
+  if (avm2ClassIndexValid(vm)) {
+    val mask = (vm.classHashHead.len - 1u64).truncU32()
+    val h = (avm2StrHashU32(shortNm) & mask).toU64()
+    var cur = vm.classHashHead[h]
+    var guard = vm.classes.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.classes.len) { break }
+      if (vm.classes[cu].childSlotIdx == targetSlotIdx && avm2StrEq(vm.classes[cu].name, shortNm)) {
+        return cur
+      }
+      cur = vm.classHashNext[cu]
+    }
+    return -1i32
+  }
+  var i = vm.classes.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (vm.classes[i].childSlotIdx == targetSlotIdx && avm2StrEq(vm.classes[i].name, shortNm)) {
+      return i.truncI32()
+    }
+  }
+  -1i32
+}
+
+fun avm2FindClass(vm: &Avm2Vm, query: &String): I32 {
+  if (avm2ClassIndexValid(vm)) {
+    val col = strLastIndexOf(query, "::", 0i32, false)
+    var shortNm = query.share()
+    var qNs = ""
+    var hasNs = false
+    if (col >= 0i32) {
+      qNs = strSubstring(query, 0i32, col, true)
+      shortNm = strSubstring(query, col + 2i32, 0i32, false)
+      hasNs = true
+    } else {
+      val dot = strLastIndexOf(query, ".", 0i32, false)
+      if (dot >= 0i32) {
+        qNs = strSubstring(query, 0i32, dot, true)
+        shortNm = strSubstring(query, dot + 1i32, 0i32, false)
+        hasNs = true
+      }
+    }
+    val mask = (vm.classHashHead.len - 1u64).truncU32()
+    val h = (avm2StrHashU32(shortNm) & mask).toU64()
+    // Pass 1: exact qualified match (newest wins)
+    var cur = vm.classHashHead[h]
+    var guard = vm.classes.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.classes.len) { break }
+      if (avm2StrEq(vm.classes[cu].name, shortNm)) {
+        if (hasNs) {
+          if (avm2StrEq(vm.classes[cu].ns, qNs)) { return cur }
+        } else if (vm.classes[cu].ns.utf8.len == 0u64) {
+          return cur
+        }
+      }
+      cur = vm.classHashNext[cu]
+    }
+    // Pass 2: short name match across packages (when query had no namespace)
+    if (!hasNs) {
+      var cur2 = vm.classHashHead[h]
+      var guard2 = vm.classes.len + 1u64
+      while (cur2 >= 0i32 && guard2 > 0u64) decreases (guard2) {
+        guard2 = guard2 - 1u64
+        val cu = cur2.truncU32().toU64()
+        if (cu >= vm.classes.len) { break }
+        if (avm2StrEq(vm.classes[cu].name, shortNm)) { return cur2 }
+        cur2 = vm.classHashNext[cu]
+      }
+    }
+    return -1i32
+  }
+  // Fallback linear scan if index not yet built
+  var i = vm.classes.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    val c = vm.classes[i].share()
+    if (avm2StrEq(c.qualifiedName, query)) { return i.truncI32() }
+  }
+  var j = vm.classes.len
+  while (j > 0u64) decreases (j) {
+    j = j - 1u64
+    val c = vm.classes[j].share()
+    if (avm2MatchClassName(c.ns, c.name, query)) { return j.truncI32() }
+  }
+  -1i32
+}
+
+fun avm2FindClassByNsOrShort(vm: &Avm2Vm, ns: &String, name: &String): I32 {
+  if (avm2ClassIndexValid(vm)) {
+    val mask = (vm.classHashHead.len - 1u64).truncU32()
+    val h = (avm2StrHashU32(name) & mask).toU64()
+    var firstShort = -1i32
+    var cur = vm.classHashHead[h]
+    var guard = vm.classes.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.classes.len) { break }
+      if (avm2StrEq(vm.classes[cu].name, name)) {
+        if (avm2StrEq(vm.classes[cu].ns, ns)) { return cur }
+        if (firstShort < 0i32) { firstShort = cur }
+      }
+      cur = vm.classHashNext[cu]
+    }
+    return firstShort
+  }
+  if (ns.utf8.len > 0u64) {
+    val ex = avm2FindClassExact(vm, ns, name)
+    if (ex >= 0i32) { return ex }
+  }
+  if (ns.utf8.len == 0u64) {
+    val top = avm2FindClassExact(vm, "", name)
+    if (top >= 0i32) { return top }
+  }
+  var i = vm.classes.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (avm2StrEq(vm.classes[i].name, name)) { return i.truncI32() }
+  }
+  -1i32
+}
+
+fun avm2FindClassByNativeId(vm: &Avm2Vm, nativeId: U32): I32 {
+  val nu = nativeId.toU64()
+  if (nu < vm.nativeClassMap.len) {
+    val cached = vm.nativeClassMap[nu]
+    if (cached >= 0i32 && cached.truncU32().toU64() < vm.classes.len &&
+        vm.classes[cached.truncU32().toU64()].isNative &&
+        vm.classes[cached.truncU32().toU64()].nativeId == nativeId) {
+      return cached
+    }
+  }
+  for (i in 0u64 until vm.classes.len) {
+    if (vm.classes[i].isNative && vm.classes[i].nativeId == nativeId) {
+      return i.truncI32()
+    }
+  }
+  -1i32
+}
+
+fun avm2ClassInheritsFrom(vm: &Avm2Vm, subIdx: I32, superIdx: I32): Bool {
+  if (subIdx < 0i32 || superIdx < 0i32) { return false }
+  var cur = subIdx
+  var guard = 32u32
+  while (cur >= 0i32 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    if (cur == superIdx) { return true }
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { return false }
+    cur = vm.classes[cu].superClassIdx
+  }
+  false
+}
+
+fun avm2ClassInheritsNative(vm: &Avm2Vm, clsIdx: I32, nativeId: U32): Bool {
+  var cur = clsIdx
+  var guard = 32u32
+  while (cur >= 0i32 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { return false }
+    if (vm.classes[cu].isNative && vm.classes[cu].nativeId == nativeId) { return true }
+    cur = vm.classes[cu].superClassIdx
+  }
+  false
+}
+
+fun avm2NearestNativeId(vm: &Avm2Vm, clsIdx: I32): U32 {
+  var cur = clsIdx
+  var guard = 32u32
+  while (cur >= 0i32 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { return NCLS_OBJECT }
+    if (vm.classes[cu].isNative) { return vm.classes[cu].nativeId }
+    cur = vm.classes[cu].superClassIdx
+  }
+  NCLS_OBJECT
+}
+
+// Registers a native class in `vm.classes`, links its prototype chain, and exposes
+// top-level classes directly on `vm.globalObj`.
+fun avm2RegisterNativeClass(
+  vm: &mut Avm2Vm,
+  ns: &String,
+  name: &String,
+  superIdx: I32,
+  nativeId: U32,
+  objKind: U8
+): U32 {
+  val classIdx = vm.classes.len.truncU32()
+  val qname = avm2FormatQualified(ns, name)
+  val clsStrId = vmIntern(vm.heap, name)
+  val superProto = if (superIdx >= 0i32 && superIdx.truncU32().toU64() < vm.classes.len) {
+    vm.classes[superIdx.truncU32().toU64()].protoObjId
+  } else {
+    NO_OBJ
+  }
+  val protoObj = vmAllocObj(vm.heap, OBJ_PLAIN, superProto, clsStrId, NO_HANDLE)
+  val clsProtoObj = if (vm.classes.len > 1u64) { vm.classes[1u64].protoObjId } else { NO_OBJ }
+  val classObj = vmAllocObj(vm.heap, OBJ_CLASS, clsProtoObj, clsStrId, classIdx)
+  avm2SetObjClassIdx(vm, protoObj, classIdx.truncI32())
+  avm2SetObjClassIdx(vm, classObj, classIdx.truncI32())
+  vmSetPropStr(vm.heap, classObj, "prototype", valObj(protoObj), false)
+
+  val isDisp = nativeId == NCLS_DISPLAY_OBJECT ||
+               (superIdx >= 0i32 && superIdx.truncU32().toU64() < vm.classes.len && vm.classes[superIdx.truncU32().toU64()].isDisplay)
+  val hasGfx = nativeId == NCLS_SPRITE || nativeId == NCLS_MOVIECLIP || nativeId == NCLS_SHAPE ||
+               (superIdx >= 0i32 && superIdx.truncU32().toU64() < vm.classes.len && vm.classes[superIdx.truncU32().toU64()].hasGraphics)
+  val isMc = nativeId == NCLS_MOVIECLIP ||
+             (superIdx >= 0i32 && superIdx.truncU32().toU64() < vm.classes.len && vm.classes[superIdx.truncU32().toU64()].isMovieClip)
+  val isTf = nativeId == NCLS_TEXTFIELD ||
+             (superIdx >= 0i32 && superIdx.truncU32().toU64() < vm.classes.len && vm.classes[superIdx.truncU32().toU64()].isTextField)
+  val isBa = nativeId == NCLS_BYTEARRAY ||
+             (superIdx >= 0i32 && superIdx.truncU32().toU64() < vm.classes.len && vm.classes[superIdx.truncU32().toU64()].isByteArray)
+  val isBmp = nativeId == NCLS_BITMAP_DATA ||
+              (superIdx >= 0i32 && superIdx.truncU32().toU64() < vm.classes.len && vm.classes[superIdx.truncU32().toU64()].isBitmapData)
+  val isVec = nativeId == NCLS_VECTOR
+
+  vm.classes.push(Avm2ClassDef(
+    classIdx, name.share(), ns.share(), qname, superIdx, classObj, protoObj,
+    true, nativeId, objKind, 0u32, 0u32, true,
+    isDisp, hasGfx, isMc, isTf, isBa, isBmp, isVec, "*", 0u16, -1i32,
+    Buf<U64>(), Buf<Avm2SlotEntry>(), Buf<Avm2SlotEntry>()
+  ))
+  avm2IndexClass(vm, classIdx)
+
+  // Expose top-level classes directly on globalObj; also index qualified name on globalObj
+  if (ns.utf8.len == 0u64) {
+    vmSetPropStr(vm.heap, vm.globalObj, name, valObj(classObj), false)
+  }
+  classIdx
+}
+
+fun setClsConstStr(vm: &mut Avm2Vm, clsIdx: U32, prop: &String, v: &String) {
+  val obj = vm.classes[clsIdx.toU64()].classObjId
+  val sv = avm2InternVal(vm, v)
+  vmSetPropStr(vm.heap, obj, prop, sv, false)
+}
+
+fun setClsConstInt(vm: &mut Avm2Vm, clsIdx: U32, prop: &String, v: I32) {
+  val obj = vm.classes[clsIdx.toU64()].classObjId
+  vmSetPropStr(vm.heap, obj, prop, valInt32(v), false)
+}
+
+fun setClsConstUint(vm: &mut Avm2Vm, clsIdx: U32, prop: &String, v: U32) {
+  val obj = vm.classes[clsIdx.toU64()].classObjId
+  vmSetPropStr(vm.heap, obj, prop, avm2ValUint(v), false)
+}
+
+fun setClsConstF64(vm: &mut Avm2Vm, clsIdx: U32, prop: &String, v: F64) {
+  val obj = vm.classes[clsIdx.toU64()].classObjId
+  vmSetPropStr(vm.heap, obj, prop, valFromF64(v), false)
+}
+
+fun setClsConstBool(vm: &mut Avm2Vm, clsIdx: U32, prop: &String, v: Bool) {
+  val obj = vm.classes[clsIdx.toU64()].classObjId
+  vmSetPropStr(vm.heap, obj, prop, valBool(v), false)
+}
+
+fun avm2RegisterGlobalNativeFn(vm: &mut Avm2Vm, name: &String, fnId: U32) {
+  val nameId = vmIntern(vm.heap, name)
+  val clId = vmAllocClosure(vm.heap, vmMakeNativeClosure(fnId, 0u32, nameId, valUndefined()))
+  val fnObj = vmAllocObj(vm.heap, OBJ_FUNCTION, NO_OBJ, nameId, clId)
+  avm2SyncObjMeta(vm, fnObj)
+  vmSetProp(vm.heap, vm.globalObj, nameId, valObj(fnObj), false)
+}
+
+fun avm2RegisterPkgNativeFn(vm: &mut Avm2Vm, pkg: &String, name: &String, fnId: U32) {
+  val nameId = vmIntern(vm.heap, name)
+  val clId = vmAllocClosure(vm.heap, vmMakeNativeClosure(fnId, 0u32, nameId, valUndefined()))
+  val fnObj = vmAllocObj(vm.heap, OBJ_FUNCTION, NO_OBJ, nameId, clId)
+  avm2SyncObjMeta(vm, fnObj)
+  vmSetProp(vm.heap, vm.globalObj, nameId, valObj(fnObj), false)
+  if (pkg.utf8.len > 0u64) {
+    val qColon = "$pkg::$name"
+    val qDot = "$pkg.$name"
+    val qcId = vmIntern(vm.heap, qColon)
+    val qdId = vmIntern(vm.heap, qDot)
+    vmSetPropForce(vm.heap, vm.globalObj, qcId, valObj(fnObj), PROP_DONT_ENUM, false)
+    vmSetPropForce(vm.heap, vm.globalObj, qdId, valObj(fnObj), PROP_DONT_ENUM, false)
+  }
+}
+
+

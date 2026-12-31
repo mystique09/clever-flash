@@ -1,0 +1,327 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- 8. Instance Allocation & Native Constructors --------------------------
+
+fun avm2AllocInstanceRaw(vm: &mut Avm2Vm, clsIdx: U32): U32 {
+  val cu = clsIdx.toU64()
+  if (cu >= vm.classes.len) {
+    val objS = vmIntern(vm.heap, "Object")
+    val oid = vmAllocObj(vm.heap, OBJ_PLAIN, NO_OBJ, objS, NO_HANDLE)
+    avm2SetObjClassIdx(vm, oid, 0i32)
+    return oid
+  }
+  val c = vm.classes[cu].share()
+  val clsNameStr = vmIntern(vm.heap, c.name)
+  var nativeH = NO_HANDLE
+  if (c.isByteArray) {
+    nativeH = vmAllocByteArray(vm.heap)
+  } else if (c.nativeId == NCLS_GRAPHICS) {
+    nativeH = vmAllocGraphics(vm.heap)
+  } else if (c.isBitmapData) {
+    nativeH = vmAllocBitmapData(vm.heap, 1u32, 1u32, true, 0u32)
+  } else if (c.nativeId == NCLS_STYLESHEET) {
+    nativeH = vmAllocStyleSheet(vm.heap)
+  }
+  val oid = vmAllocObj(vm.heap, c.objKind, c.protoObjId, clsNameStr, nativeH)
+  avm2SetObjClassIdx(vm, oid, clsIdx.truncI32())
+  if (c.isDisplay) {
+    val _di = avm2AllocDisplayMirror(vm, oid, clsIdx)
+  }
+  oid
+}
+
+// Scans `swfBody` tag headers lazily (O(tags), zero decompression) if `vm.bitmapTags` is empty.
+fun avm2EnsureBitmapTagsScanned(vm: &mut Avm2Vm, swfBody: &Bytes) {
+  if (vm.bitmapTagsMeta.len > 0u64 && vm.bitmapTagsMeta[0u64] != 0u32) { return }
+  if (vm.bitmapTagsMeta.len == 0u64) { vm.bitmapTagsMeta.push(1u32) } else { vm.bitmapTagsMeta[0u64] = 1u32 }
+  if (vm.bitmapTags.len > 0u64 || swfBody.len < 12u64) { return }
+  val nbits = (swfBody[0u64] >> 3u8).toU64()
+  val rectBytes = (5u64 + 4u64 * nbits + 7u64) / 8u64
+  var pos = rectBytes + 4u64
+  while (pos + 2u64 <= swfBody.len) decreases (swfBody.len - pos) {
+    val tc = u16LeAt(swfBody, pos)
+    pos = pos + 2u64
+    val tid = tc >> 6u16
+    var tlen = (tc & 0x3Fu16).toU64()
+    if (tlen == 0x3Fu64) {
+      if (pos + 4u64 > swfBody.len) { break }
+      tlen = u32LeAt(swfBody, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tlen > swfBody.len - pos) { break }
+    if ((tid == 6u16 || tid == 20u16 || tid == 21u16 || tid == 35u16 || tid == 36u16 || tid == 90u16) && tlen >= 2u64) {
+      val cid = u16LeAt(swfBody, pos)
+      vm.bitmapTags.push(SwfBitmapTag(cid, tid.truncU8(), pos, tlen))
+    }
+    pos = pos + tlen
+    if (tid == 0u16) { break }
+  }
+}
+
+fun avm2DecodeEmbeddedBitmapTag(
+  vm: &mut Avm2Vm,
+  body: &Bytes,
+  tag: SwfBitmapTag
+): U32 {
+  val dec = decodeSwfBitmapTag(body, tag)
+  if (dec.valid && dec.width > 0u32 && dec.height > 0u32) {
+    val w = if (dec.width > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { dec.width }
+    val h = if (dec.height > VM_MAX_BITMAP_DIM) { VM_MAX_BITMAP_DIM } else { dec.height }
+    val needBytes = w.toU64() * h.toU64() * 4u64
+    if (dec.kind == BMP_KIND_RGBA8 && dec.pixels.len >= needBytes && needBytes <= 16777216u64) {
+      val bid = vmAllocBitmapData(vm.heap, 1u32, 1u32, true, 0u32)
+      val bu = bid.toU64()
+      if (bu < vm.heap.bitmapDatas.len) {
+        val px = if (dec.pixels.len == needBytes) {
+          dec.pixels.share()
+        } else {
+          var sub = Buf<U8>.withCapacity(needBytes)
+          sub.append(dec.pixels.sub(0u64, needBytes))
+          sub
+        }
+        val upd = vm.heap.bitmapDatas[bu].share().copy(width = w, height = h, transparent = true, pixels = px, dirty = true)
+        vm.heap.bitmapDatas[bu] = upd
+      }
+      return bid
+    }
+    return vmAllocBitmapData(vm.heap, w, h, true, 0xFF808080u32)
+  }
+  NO_HANDLE
+}
+
+// Decodes an embedded SWF bitmap tag (`DefineBitsLossless/2` or `DefineBitsJPEG*`) into a live `VmBitmapData`.
+fun avm2LoadEmbeddedBitmap(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  charId: U16,
+  childSlotIdx: I32
+): U32 {
+  if (charId == 0u16) { return NO_HANDLE }
+  if (childSlotIdx >= 0i32 && avm2EnsureChildBody(vm, swfBody, childSlotIdx)) {
+    val childBody = vm.childBodies[childSlotIdx.truncU32().toU64()].share()
+    if (childBody.len >= 12u64) {
+      val nbits = (childBody[0u64] >> 3u8).toU64()
+      val rectBytes = (5u64 + 4u64 * nbits + 7u64) / 8u64
+      var pos = rectBytes + 4u64
+      while (pos + 2u64 <= childBody.len) decreases (childBody.len - pos) {
+        val tc = u16LeAt(childBody, pos)
+        pos = pos + 2u64
+        val tid = tc >> 6u16
+        var tlen = (tc & 0x3Fu16).toU64()
+        if (tlen == 0x3Fu64) {
+          if (pos + 4u64 > childBody.len) { break }
+          tlen = u32LeAt(childBody, pos).toU64()
+          pos = pos + 4u64
+        }
+        if (tlen > childBody.len - pos) { break }
+        if ((tid == 6u16 || tid == 20u16 || tid == 21u16 || tid == 35u16 || tid == 36u16 || tid == 90u16) && tlen >= 2u64) {
+          val cid = u16LeAt(childBody, pos)
+          if (cid == charId) {
+            return avm2DecodeEmbeddedBitmapTag(vm, childBody, SwfBitmapTag(cid, tid.truncU8(), pos, tlen))
+          }
+        }
+        pos = pos + tlen
+        if (tid == 0u16) { break }
+      }
+    }
+    return NO_HANDLE
+  }
+  if (vm.parentBodyBuf.len > 0u64) {
+    val pBody = vm.parentBodyBuf[0u64].share()
+    avm2EnsureBitmapTagsScanned(vm, pBody)
+    for (i in 0u64 until vm.bitmapTags.len) {
+      if (vm.bitmapTags[i].charId == charId) {
+        return avm2DecodeEmbeddedBitmapTag(vm, pBody, vm.bitmapTags[i])
+      }
+    }
+    return NO_HANDLE
+  }
+  avm2EnsureBitmapTagsScanned(vm, swfBody)
+  for (i in 0u64 until vm.bitmapTags.len) {
+    if (vm.bitmapTags[i].charId == charId) {
+      return avm2DecodeEmbeddedBitmapTag(vm, swfBody, vm.bitmapTags[i])
+    }
+  }
+  NO_HANDLE
+}
+
+// Initializes a newly allocated instance for a native class (or native superclass during `constructsuper`).
+fun avm2DateCivilToEpochMs(
+  yrIn: I64,
+  m0In: I64,
+  day: I64,
+  hr: I64,
+  min: I64,
+  sec: I64,
+  ms: I64
+): F64 {
+  var nYr = yrIn
+  var nM0 = m0In
+  if (nM0 < 0i64) {
+    val q = (0i64 - nM0 + 11i64) / 12i64
+    nYr = nYr - q
+    nM0 = nM0 + q * 12i64
+  } else if (nM0 >= 12i64) {
+    val q = nM0 / 12i64
+    nYr = nYr + q
+    nM0 = nM0 - q * 12i64
+  }
+  val nm1 = nM0 + 1i64
+  val yAdj = if (nm1 <= 2i64) { nYr - 1i64 } else { nYr }
+  val nEra = (if (yAdj >= 0i64) { yAdj } else { yAdj - 399i64 }) / 400i64
+  val nYoe = yAdj - nEra * 400i64
+  val nMp = if (nm1 > 2i64) { nm1 - 3i64 } else { nm1 + 9i64 }
+  val nDoy = (153i64 * nMp + 2i64) / 5i64
+  val nDoe = nYoe * 365i64 + nYoe / 4i64 - nYoe / 100i64 + nDoy
+  val epochDays = nEra * 146097i64 + nDoe - 719468i64 + (day - 1i64)
+  val totalMs = epochDays * 86400000i64 + hr * 3600000i64 + min * 60000i64 + sec * 1000i64 + ms
+  totalMs.toF64()
+}
+
+fun avm2DateMonthNameToIdx(tok: &String): I64 {
+  val lo = strToLower(tok)
+  if (strIndexOf(lo, "jan", 0i32) == 0i32) { return 0i64 }
+  if (strIndexOf(lo, "feb", 0i32) == 0i32) { return 1i64 }
+  if (strIndexOf(lo, "mar", 0i32) == 0i32) { return 2i64 }
+  if (strIndexOf(lo, "apr", 0i32) == 0i32) { return 3i64 }
+  if (strIndexOf(lo, "may", 0i32) == 0i32) { return 4i64 }
+  if (strIndexOf(lo, "jun", 0i32) == 0i32) { return 5i64 }
+  if (strIndexOf(lo, "jul", 0i32) == 0i32) { return 6i64 }
+  if (strIndexOf(lo, "aug", 0i32) == 0i32) { return 7i64 }
+  if (strIndexOf(lo, "sep", 0i32) == 0i32) { return 8i64 }
+  if (strIndexOf(lo, "oct", 0i32) == 0i32) { return 9i64 }
+  if (strIndexOf(lo, "nov", 0i32) == 0i32) { return 10i64 }
+  if (strIndexOf(lo, "dec", 0i32) == 0i32) { return 11i64 }
+  -1i64
+}
+
+// Parses ISO-8601 (`YYYY-MM-DD[T ]HH:MM:SS[.mmm][Z|+-HH:MM]`), `YYYY/MM/DD`,
+// `MM/DD/YYYY`, and Flash/RFC strings (`Mon Dec 31 2026 08:30:00 GMT+0000`) into UTC epoch ms.
+fun avm2DateParseString(raw: &String): F64 {
+  val b = raw.utf8
+  if (b.len == 0u64) { return 0.0f64 / 0.0f64 }
+  // Extract integer runs and alpha runs
+  var nums = Buf<I64>()
+  var numSeps = Buf<U8>()
+  var monthFromWord = -1i64
+  var tzSign = 0i64
+  var tzOffMin = 0i64
+  var hasPm = false
+  var hasAm = false
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (c >= 48u8 && c <= 57u8) {
+      val sepBefore = if (i > 0u64) { b[i - 1u64] } else { 0u8 }
+      var acc = 0i64
+      var digs = 0u32
+      while (i < b.len && b[i] >= 48u8 && b[i] <= 57u8) decreases (b.len - i) {
+        if (digs < 9u32) { acc = acc * 10i64 + (b[i] - 48u8).toI64() }
+        digs = digs + 1u32
+        i = i + 1u64
+      }
+      // Check timezone offset after '+' or '-' when we already have a time (at least 4 nums)
+      if ((sepBefore == 43u8 || sepBefore == 45u8) && nums.len >= 4u64 && (digs == 2u32 || digs == 4u32)) {
+        val sign = if (sepBefore == 43u8) { 1i64 } else { -1i64 }
+        tzSign = sign
+        if (digs == 4u32) {
+          tzOffMin = (acc / 100i64) * 60i64 + (acc % 100i64)
+        } else {
+          var mm = 0i64
+          if (i + 2u64 < b.len && b[i] == 58u8 && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8) {
+            i = i + 1u64
+            while (i < b.len && b[i] >= 48u8 && b[i] <= 57u8) decreases (b.len - i) {
+              mm = mm * 10i64 + (b[i] - 48u8).toI64()
+              i = i + 1u64
+            }
+          }
+          tzOffMin = acc * 60i64 + mm
+        }
+      } else {
+        nums.push(acc)
+        numSeps.push(sepBefore)
+      }
+    } else if ((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) {
+      val st = i
+      while (i < b.len && ((b[i] >= 65u8 && b[i] <= 90u8) || (b[i] >= 97u8 && b[i] <= 122u8))) decreases (b.len - i) {
+        i = i + 1u64
+      }
+      val tok = fromUtf8Lossy(b.sub(st, i - st))
+      val mIdx = avm2DateMonthNameToIdx(tok)
+      if (mIdx >= 0i64 && monthFromWord < 0i64) { monthFromWord = mIdx }
+      else if (avm2StrEqLit(strToLower(tok), b"pm")) { hasPm = true }
+      else if (avm2StrEqLit(strToLower(tok), b"am")) { hasAm = true }
+    } else {
+      i = i + 1u64
+    }
+  }
+  if (nums.len == 0u64) { return 0.0f64 / 0.0f64 }
+  var yr = 1970i64
+  var m0 = 0i64
+  var day = 1i64
+  var hr = 0i64
+  var min = 0i64
+  var sec = 0i64
+  var ms = 0i64
+  if (monthFromWord >= 0i64) {
+    // Word month format: e.g. "Dec 31 2026 08:30:00" or "31 Dec 2026 08:30:00"
+    m0 = monthFromWord
+    var timeStart = 2u64
+    if (nums.len >= 2u64) {
+      if (nums[0u64] > 31i64) {
+        yr = nums[0u64]; day = nums[1u64]
+      } else if (nums[1u64] > 31i64) {
+        day = nums[0u64]; yr = nums[1u64]
+      } else {
+        // e.g. "Mon Dec 31 08:30:00 GMT 2026"
+        day = nums[0u64]
+        if (nums.len >= 5u64 && nums[4u64] > 31i64) {
+          yr = nums[4u64]; hr = nums[1u64]; min = nums[2u64]; sec = nums[3u64]; timeStart = 99u64
+        } else {
+          yr = nums[1u64]
+        }
+      }
+      if (timeStart < nums.len) { hr = nums[timeStart] }
+      if (timeStart + 1u64 < nums.len) { min = nums[timeStart + 1u64] }
+      if (timeStart + 2u64 < nums.len) { sec = nums[timeStart + 2u64] }
+      if (timeStart + 3u64 < nums.len && numSeps[timeStart + 3u64] == 46u8) { ms = nums[timeStart + 3u64] }
+    } else {
+      return 0.0f64 / 0.0f64
+    }
+  } else if (nums.len >= 3u64) {
+    if (nums[0u64] >= 1000i64) {
+      // ISO: YYYY-MM-DD [HH:MM:SS[.mmm]]
+      yr = nums[0u64]; m0 = nums[1u64] - 1i64; day = nums[2u64]
+    } else if (nums[2u64] >= 1000i64) {
+      // US: MM/DD/YYYY [HH:MM:SS]
+      m0 = nums[0u64] - 1i64; day = nums[1u64]; yr = nums[2u64]
+    } else {
+      yr = nums[0u64]; m0 = nums[1u64] - 1i64; day = nums[2u64]
+    }
+    if (nums.len >= 4u64) { hr = nums[3u64] }
+    if (nums.len >= 5u64) { min = nums[4u64] }
+    if (nums.len >= 6u64) { sec = nums[5u64] }
+    if (nums.len >= 7u64 && numSeps[6u64] == 46u8) { ms = nums[6u64] }
+  } else {
+    return 0.0f64 / 0.0f64
+  }
+  if (yr >= 0i64 && yr <= 99i64) { yr = 1900i64 + yr }
+  if (hasPm && hr < 12i64) { hr = hr + 12i64 }
+  if (hasAm && hr == 12i64) { hr = 0i64 }
+  val utcMs = avm2DateCivilToEpochMs(yr, m0, day, hr, min, sec, ms)
+  if (tzSign != 0i64) {
+    utcMs - (tzSign * tzOffMin * 60000i64).toF64()
+  } else {
+    utcMs
+  }
+}
+
+

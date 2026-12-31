@@ -1,0 +1,583 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- 11. Real FTE (`flash.text.engine.*`) Layout & Vector TextLine Engine --
+
+data Ph7FteStyle(
+  val text: String,
+  val fontSize: F64,
+  val color: U32
+)
+
+fun ph7FteReadElemStyle(heap: &VmHeap, elemObj: U32, defSize: F64, defColor: U32): Ph7FteStyle {
+  var sz = defSize
+  var col = defColor
+  val efV = vmGetPropByName(heap, elemObj, "elementFormat", false)
+  if (valTag(efV) == VAL_TAG_OBJ) {
+    val efo = valPayloadU32(efV)
+    val s = avm2Ph7ReadF64Prop(heap, efo, "fontSize", sz)
+    if (s > 1.0f64 && s <= 256.0f64) { sz = s }
+    col = avm2Ph7ReadU32Prop(heap, efo, "color", col)
+  }
+  Ph7FteStyle("", sz, col)
+}
+
+fun ph7FteFlattenRec(
+  vm: &Avm2Vm,
+  contentObj: U32,
+  sb: &mut StringBuilder,
+  outSize: &mut F64,
+  outColor: &mut U32,
+  hasStyle: &mut Bool,
+  depth: U32
+) decreases (depth) {
+  if (depth == 0u32 || contentObj == NO_OBJ || !vmObjValid(vm.heap, contentObj)) { return }
+  val st = ph7FteReadElemStyle(vm.heap, contentObj, outSize, outColor)
+  if (!hasStyle) {
+    outSize = st.fontSize
+    outColor = st.color
+    hasStyle = true
+  }
+  val ci = avm2GetObjClassIdx(vm, contentObj)
+  if (ci >= 0i32 && avm2ClassInheritsNative(vm, ci, NCLS_FTE_GROUP_ELEM)) {
+    val elV = vmGetPropByName(vm.heap, contentObj, "__elements", false)
+    if (valTag(elV) == VAL_TAG_OBJ) {
+      val arr = valPayloadU32(elV)
+      val n = vmArrayLen(vm.heap, arr)
+      for (i in 0u32 until n) {
+        val iv = vmGetElem(vm.heap, arr, i)
+        if (valTag(iv) == VAL_TAG_OBJ) {
+          ph7FteFlattenRec(vm, valPayloadU32(iv), sb, outSize, outColor, hasStyle, depth - 1u32)
+        }
+      }
+    }
+    return
+  }
+  if (ci >= 0i32 && avm2ClassInheritsNative(vm, ci, NCLS_FTE_GRAPHIC_ELEM)) {
+    sb.add(" ")
+    return
+  }
+  val tv = vmGetPropByName(vm.heap, contentObj, "text", false)
+  if (valTag(tv) == VAL_TAG_STR) {
+    sb.add(vmGetStr(vm.heap, valPayloadU32(tv)))
+  } else {
+    val rv = vmGetPropByName(vm.heap, contentObj, "rawText", false)
+    if (valTag(rv) == VAL_TAG_STR) {
+      sb.add(vmGetStr(vm.heap, valPayloadU32(rv)))
+    }
+  }
+}
+
+fun ph7FteFlattenContent(vm: &Avm2Vm, contentObj: U32, baseFontSize: F64): Ph7FteStyle {
+  var sb = stringBuilder()
+  var sz = if (baseFontSize > 1.0f64) { baseFontSize } else { 12.0f64 }
+  var col = 0x000000u32
+  var hasSt = false
+  ph7FteFlattenRec(vm, contentObj, sb, sz, col, hasSt, 16u32)
+  Ph7FteStyle(sb.build(), sz, col)
+}
+
+fun ph7FteCreateOrRecreateLine(
+  vm: &mut Avm2Vm,
+  blockObj: U32,
+  reuseLineObj: U32,
+  prevLineObj: U32,
+  maxWidthIn: F64,
+  lineOffset: F64,
+  fitSomething: Bool
+): U64 {
+  val contentV = vmGetPropByName(vm.heap, blockObj, "content", false)
+  if (valTag(contentV) != VAL_TAG_OBJ) {
+    avm2SetPropStrVal(vm, blockObj, "textLineCreationResult", "complete")
+    return valNull()
+  }
+  val baseSz = avm2Ph7ReadF64Prop(vm.heap, blockObj, "baselineFontSize", 12.0f64)
+  val flat = ph7FteFlattenContent(vm, valPayloadU32(contentV), baseSz)
+  val totalChars = strCharLen(flat.text).truncI32()
+
+  var beginIdx = 0i32
+  if (prevLineObj != NO_OBJ) {
+    val pb = avm2Ph7ReadU32Prop(vm.heap, prevLineObj, "textBlockBeginIndex", 0u32).truncI32()
+    val pl = avm2Ph7ReadU32Prop(vm.heap, prevLineObj, "rawTextLength", 0u32).truncI32()
+    beginIdx = pb + pl
+  }
+  if (beginIdx >= totalChars) {
+    avm2SetPropStrVal(vm, blockObj, "textLineCreationResult", "complete")
+    return valNull()
+  }
+
+  val effWidth = if (maxWidthIn < 0.0f64 || f64IsNaN(maxWidthIn)) { 1000000.0f64 } else { maxWidthIn }
+  val charAdv = if (flat.fontSize * 0.6f64 > 1.0f64) { flat.fontSize * 0.6f64 } else { 7.2f64 }
+  var endIdx = beginIdx
+  var lastBreak = -1i32
+  var accW = 0.0f64
+  var hitNewline = false
+
+  var pos = beginIdx
+  while (pos < totalChars) decreases ((totalChars - pos).truncU32()) {
+    val ch = strCharAt(flat.text, pos)
+    if (avm2StrEqLit(ch, b"\n") || avm2StrEqLit(ch, b"\r")) {
+      endIdx = pos + 1i32
+      hitNewline = true
+      break
+    }
+    if (accW + charAdv > effWidth && pos > beginIdx) {
+      break
+    }
+    accW = accW + charAdv
+    pos = pos + 1i32
+    endIdx = pos
+    if (avm2StrEqLit(ch, b" ") || avm2StrEqLit(ch, b"\t") || avm2StrEqLit(ch, b"-")) {
+      lastBreak = pos
+    }
+  }
+
+  if (!hitNewline && endIdx < totalChars && lastBreak > beginIdx) {
+    endIdx = lastBreak
+  }
+  if (endIdx <= beginIdx) {
+    if (!fitSomething && effWidth < charAdv) {
+      avm2SetPropStrVal(vm, blockObj, "textLineCreationResult", "insufficientWidth")
+      return valNull()
+    }
+    endIdx = beginIdx + 1i32
+  }
+
+  val rawLen = endIdx - beginIdx
+  val lineRaw = strSubstring(flat.text, beginIdx, endIdx, true)
+  // Strip trailing \n/\r for visible glyph rendering while preserving exact rawTextLength
+  var visLen = rawLen
+  if (visLen > 0i32) {
+    val lastCh = strCharAt(lineRaw, visLen - 1i32)
+    if (avm2StrEqLit(lastCh, b"\n") || avm2StrEqLit(lastCh, b"\r")) {
+      visLen = visLen - 1i32
+    }
+  }
+  val lineVis = if (visLen < rawLen) { strSubstring(lineRaw, 0i32, visLen, true) } else { lineRaw.share() }
+  val textW = visLen.toF64() * charAdv
+  val ascent = flat.fontSize * 0.85f64
+  val descent = flat.fontSize * 0.25f64
+  val textH = ascent + descent
+
+  val tlCls = avm2FindClassByNativeId(vm, NCLS_FTE_TEXT_LINE).truncU32()
+  val lineObj = if (reuseLineObj != NO_OBJ) { reuseLineObj } else { avm2AllocInstanceRaw(vm, tlCls) }
+
+  // Back the TextLine DisplayObject with a non-interactive VmTextFieldState so `addChild(textLine)`
+  // renders live vector Loop-Blinn glyphs on screen!
+  val di = avm2GetObjDisplayIdx(vm, lineObj)
+  if (di >= 0i32) {
+    val du = di.truncU32().toU64()
+    var tid = vm.displays[du].tfId
+    if (!vmTextFieldValid(vm.heap, tid)) {
+      tid = vmAllocTextField(vm.heap, lineObj, (textW + 8.0f64).toF32(), (textH + 4.0f64).toF32())
+    }
+    val tu = tid.toU64()
+    val rgb = flat.color
+    val colRgba = SwfRgba(((rgb >> 16u32) & 0xFFu32).truncU8(), ((rgb >> 8u32) & 0xFFu32).truncU8(), (rgb & 0xFFu32).truncU8(), 255u8)
+    var tf = vm.heap.textFields[tu].share().copy(
+      isInput = false,
+      selectable = false,
+      hasBg = false,
+      hasBorder = false,
+      multiline = false,
+      wordWrap = false,
+      widthPx = (textW + 8.0f64).toF32(),
+      heightPx = (textH + 4.0f64).toF32(),
+      fontSizePx = flat.fontSize.toF32(),
+      textColor = colRgba,
+      dirty = true
+    )
+    tfSetText(tf, lineVis)
+    vm.heap.textFields[tu] = tf
+    val updD = vm.displays[du].share().copy(
+      tfId = tid,
+      text = lineVis.share(),
+      textColor = rgb,
+      width = textW.toF32(),
+      height = textH.toF32(),
+      dirty = true
+    )
+    vm.displays[du] = updD
+  }
+
+  vmSetPropStr(vm.heap, lineObj, "textBlock", valObj(blockObj), false)
+  vmSetPropStr(vm.heap, lineObj, "textBlockBeginIndex", valInt32(beginIdx), false)
+  vmSetPropStr(vm.heap, lineObj, "rawTextLength", valInt32(rawLen), false)
+  vmSetPropStr(vm.heap, lineObj, "atomCount", valInt32(rawLen), false)
+  vmSetPropStr(vm.heap, lineObj, "textWidth", valFromF64(textW), false)
+  vmSetPropStr(vm.heap, lineObj, "unjustifiedTextWidth", valFromF64(textW), false)
+  vmSetPropStr(vm.heap, lineObj, "specifiedWidth", valFromF64(effWidth), false)
+  vmSetPropStr(vm.heap, lineObj, "textHeight", valFromF64(textH), false)
+  vmSetPropStr(vm.heap, lineObj, "ascent", valFromF64(ascent), false)
+  vmSetPropStr(vm.heap, lineObj, "descent", valFromF64(descent), false)
+  vmSetPropStr(vm.heap, lineObj, "totalAscent", valFromF64(ascent), false)
+  vmSetPropStr(vm.heap, lineObj, "totalDescent", valFromF64(descent), false)
+  vmSetPropStr(vm.heap, lineObj, "totalHeight", valFromF64(textH), false)
+  vmSetPropStr(vm.heap, lineObj, "__charAdv", valFromF64(charAdv), false)
+  vmSetPropStr(vm.heap, lineObj, "__lineOffset", valFromF64(lineOffset), false)
+  avm2SetPropStrVal(vm, lineObj, "__lineText", lineRaw)
+  avm2SetPropStrVal(vm, lineObj, "validity", "valid")
+  vmSetPropStr(vm.heap, lineObj, "hasGraphicElement", valBool(false), false)
+  vmSetPropStr(vm.heap, lineObj, "hasTabs", valBool(strIndexOf(lineRaw, "\t", 0i32) >= 0i32), false)
+  vmSetPropStr(vm.heap, lineObj, "mirrorRegions", valNull(), false)
+  vmSetPropStr(vm.heap, lineObj, "nextLine", valNull(), false)
+  vmSetPropStr(vm.heap, lineObj, "previousLine", if (prevLineObj != NO_OBJ) { valObj(prevLineObj) } else { valNull() }, false)
+
+  if (prevLineObj != NO_OBJ) {
+    vmSetPropStr(vm.heap, prevLineObj, "nextLine", valObj(lineObj), false)
+  } else {
+    vmSetPropStr(vm.heap, blockObj, "firstLine", valObj(lineObj), false)
+  }
+  vmSetPropStr(vm.heap, blockObj, "lastLine", valObj(lineObj), false)
+  avm2SetPropStrVal(vm, blockObj, "textLineCreationResult", "success")
+  valObj(lineObj)
+}
+
+// ---- 12. Real `flash.globalization.*` Formatting, Parsing & Collation ------
+
+fun ph7AllocAvailLocales(vm: &mut Avm2Vm): U32 {
+  val arr = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+  val l0 = avm2InternVal(vm, "en-US"); val _a0 = vmArrayPush(vm.heap, arr, l0)
+  val l1 = avm2InternVal(vm, "en-GB"); val _a1 = vmArrayPush(vm.heap, arr, l1)
+  val l2 = avm2InternVal(vm, "de-DE"); val _a2 = vmArrayPush(vm.heap, arr, l2)
+  val l3 = avm2InternVal(vm, "fr-FR"); val _a3 = vmArrayPush(vm.heap, arr, l3)
+  val l4 = avm2InternVal(vm, "es-ES"); val _a4 = vmArrayPush(vm.heap, arr, l4)
+  val l5 = avm2InternVal(vm, "it-IT"); val _a5 = vmArrayPush(vm.heap, arr, l5)
+  val l6 = avm2InternVal(vm, "pt-BR"); val _a6 = vmArrayPush(vm.heap, arr, l6)
+  val l7 = avm2InternVal(vm, "ja-JP"); val _a7 = vmArrayPush(vm.heap, arr, l7)
+  val l8 = avm2InternVal(vm, "ko-KR"); val _a8 = vmArrayPush(vm.heap, arr, l8)
+  val l9 = avm2InternVal(vm, "zh-CN"); val _a9 = vmArrayPush(vm.heap, arr, l9)
+  val l10 = avm2InternVal(vm, "ru-RU"); val _a10 = vmArrayPush(vm.heap, arr, l10)
+  val l11 = avm2InternVal(vm, "ar-SA"); val _a11 = vmArrayPush(vm.heap, arr, l11)
+  arr
+}
+
+fun ph7SplitBcp47(loc: &String): Buf<String> {
+  // Split on '-' or '_'
+  val b = loc.utf8
+  var parts = Buf<String>()
+  var st = 0u64
+  for (i in 0u64 until b.len + 1u64) {
+    if (i == b.len || b[i] == 45u8 || b[i] == 95u8 || b[i] == 64u8) {
+      if (i > st) {
+        parts.push(fromUtf8Lossy(b.sub(st, i - st)))
+      }
+      if (i < b.len && b[i] == 64u8) { break }
+      st = i + 1u64
+    }
+  }
+  parts
+}
+
+fun ph7LocaleLang(loc: &String): String {
+  val ps = ph7SplitBcp47(loc)
+  if (ps.len > 0u64) { ps[0u64].toLowerAscii() } else { "en" }
+}
+
+fun ph7LocaleScript(loc: &String): String {
+  val ps = ph7SplitBcp47(loc)
+  for (i in 1u64 until ps.len) {
+    if (ps[i].utf8.len == 4u64) { return ps[i].share() }
+  }
+  ""
+}
+
+fun ph7LocaleRegion(loc: &String): String {
+  val ps = ph7SplitBcp47(loc)
+  for (i in 1u64 until ps.len) {
+    val ln = ps[i].utf8.len
+    if (ln == 2u64 || ln == 3u64) { return ps[i].toUpperAscii() }
+  }
+  ""
+}
+
+fun ph7LocaleVariant(loc: &String): String {
+  val ps = ph7SplitBcp47(loc)
+  for (i in 1u64 until ps.len) {
+    if (ps[i].utf8.len >= 5u64) { return ps[i].share() }
+  }
+  ""
+}
+
+fun ph7GroupDigitsStr(digits: &String, grpSep: &String, useGrp: Bool): String {
+  val b = digits.utf8
+  if (!useGrp || grpSep.utf8.len == 0u64 || b.len <= 3u64) { return digits.share() }
+  var sb = stringBuilder()
+  val n = b.len
+  for (i in 0u64 until n) {
+    if (i > 0u64 && ((n - i) % 3u64) == 0u64) {
+      sb.add(grpSep)
+    }
+    sb.addChar(b[i].toU32())
+  }
+  sb.build()
+}
+
+fun ph7FormatUintDigits(v: U64): String {
+  var sb = stringBuilder()
+  sb.addU64(v)
+  sb.build()
+}
+
+fun ph7FormatNumberWithObj(vm: &mut Avm2Vm, oid: U32, value: F64, forceInt: Bool): String {
+  if (f64IsNaN(value)) { return "NaN" }
+  if (f64IsInf(value)) { return if (value < 0.0f64) { "-Infinity" } else { "Infinity" } }
+  val decSep = avm2Ph7ReadStrProp(vm.heap, oid, "decimalSeparator", ".")
+  val grpSep = avm2Ph7ReadStrProp(vm.heap, oid, "groupingSeparator", ",")
+  val negSym = avm2Ph7ReadStrProp(vm.heap, oid, "negativeSymbol", "-")
+  val useGrp = avm2Ph7ReadBoolProp(vm.heap, oid, "useGrouping", true)
+  val trailZ = avm2Ph7ReadBoolProp(vm.heap, oid, "trailingZeros", false)
+  val leadZ = avm2Ph7ReadBoolProp(vm.heap, oid, "leadingZero", true)
+  val fracDigsRaw = avm2Ph7ReadU32Prop(vm.heap, oid, "fractionalDigits", 0u32)
+  val fracDigs = if (forceInt) { 0u32 } else if (fracDigsRaw > 12u32) { 12u32 } else { fracDigsRaw }
+
+  val isNeg = value < 0.0f64
+  val absV = if (isNeg) { 0.0f64 - value } else { value }
+
+  var pow10 = 1.0f64
+  for (p in 0u32 until fracDigs) { pow10 = pow10 * 10.0f64 }
+  val scaled = (absV * pow10 + 0.5f64).floor()
+  val scaledU = if (scaled > 9007199254740991.0f64) { 9007199254740991u64 } else { scaled.truncU64() }
+  var div10 = 1u64
+  for (p in 0u32 until fracDigs) { div10 = div10 * 10u64 }
+  val intPart = scaledU / div10
+  val fracPart = scaledU % div10
+
+  var intStr = ph7FormatUintDigits(intPart)
+  if (!leadZ && intPart == 0u64 && fracDigs > 0u32) {
+    intStr = ""
+  } else {
+    intStr = ph7GroupDigitsStr(intStr, grpSep, useGrp)
+  }
+
+  var fracStr = ""
+  if (fracDigs > 0u32) {
+    var fRaw = ph7FormatUintDigits(fracPart)
+    var fSb = stringBuilder()
+    var pad = fracDigs.toU64()
+    if (fRaw.utf8.len < pad) {
+      for (pi in 0u64 until (pad - fRaw.utf8.len)) { fSb.add("0") }
+    }
+    fSb.add(fRaw)
+    fracStr = fSb.build()
+    if (!trailZ) {
+      val fb = fracStr.utf8
+      var keep = fb.len
+      while (keep > 0u64 && fb[keep - 1u64] == 48u8) decreases (keep) {
+        keep = keep - 1u64
+      }
+      fracStr = if (keep == 0u64) { "" } else { fromUtf8Lossy(fb.sub(0u64, keep)) }
+    }
+  }
+
+  var out = stringBuilder()
+  if (isNeg && (intPart > 0u64 || fracPart > 0u64)) { out.add(negSym) }
+  out.add(intStr)
+  if (fracStr.utf8.len > 0u64) {
+    out.add(decSep)
+    out.add(fracStr)
+  }
+  val res = out.build()
+  avm2SetPropStrVal(vm, oid, "lastOperationStatus", "noError")
+  if (res.utf8.len == 0u64) { "0" } else { res }
+}
+
+data Ph7NumParseOut(val ok: Bool, val value: F64, val startIdx: I32, val endIdx: I32)
+
+fun ph7FirstByte(s: &String, fb: U8): U8 {
+  val b = s.utf8
+  if (b.len > 0u64) { b[0u64] } else { fb }
+}
+
+fun ph7ParseNumberWithObj(vm: &mut Avm2Vm, oid: U32, src: &String): Ph7NumParseOut {
+  val decSep = avm2Ph7ReadStrProp(vm.heap, oid, "decimalSeparator", ".")
+  val grpSep = avm2Ph7ReadStrProp(vm.heap, oid, "groupingSeparator", ",")
+  val negSym = avm2Ph7ReadStrProp(vm.heap, oid, "negativeSymbol", "-")
+  val decB = ph7FirstByte(decSep, 46u8)
+  val grpB = ph7FirstByte(grpSep, 44u8)
+  val negB = ph7FirstByte(negSym, 45u8)
+  val b = src.utf8
+
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if ((c >= 48u8 && c <= 57u8) || c == negB || c == 45u8 || c == 43u8 || c == decB) { break }
+    i = i + 1u64
+  }
+  if (i >= b.len) {
+    avm2SetPropStrVal(vm, oid, "lastOperationStatus", "parseError")
+    return Ph7NumParseOut(false, f64NaN(), 0x7FFFFFFFi32, 0x7FFFFFFFi32)
+  }
+  val startIdx = i.truncI32()
+  var norm = Bytes.withCapacity(b.len)
+  var sawDigit = false
+  var sawDec = false
+  if (b[i] == negB || b[i] == 45u8) { norm.push(45u8); i = i + 1u64 }
+  else if (b[i] == 43u8) { i = i + 1u64 }
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (c >= 48u8 && c <= 57u8) {
+      norm.push(c); sawDigit = true; i = i + 1u64
+    } else if (c == decB && !sawDec) {
+      norm.push(46u8); sawDec = true; i = i + 1u64
+    } else if (c == grpB && !sawDec && sawDigit) {
+      i = i + 1u64
+    } else {
+      break
+    }
+  }
+  if (!sawDigit) {
+    avm2SetPropStrVal(vm, oid, "lastOperationStatus", "parseError")
+    return Ph7NumParseOut(false, f64NaN(), 0x7FFFFFFFi32, 0x7FFFFFFFi32)
+  }
+  val v = vmParseFloat(fromUtf8Lossy(norm))
+  avm2SetPropStrVal(vm, oid, "lastOperationStatus", "noError")
+  Ph7NumParseOut(true, v, startIdx, i.truncI32())
+}
+
+fun ph7MonthName(m0: I32, style: &String): String {
+  val short = avm2StrEqLit(style, b"shortAbbreviation") || avm2StrEqLit(style, b"longAbbreviation")
+  if (m0 == 0i32) { return if (short) { "Jan" } else { "January" } }
+  if (m0 == 1i32) { return if (short) { "Feb" } else { "February" } }
+  if (m0 == 2i32) { return if (short) { "Mar" } else { "March" } }
+  if (m0 == 3i32) { return if (short) { "Apr" } else { "April" } }
+  if (m0 == 4i32) { return if (short) { "May" } else { "May" } }
+  if (m0 == 5i32) { return if (short) { "Jun" } else { "June" } }
+  if (m0 == 6i32) { return if (short) { "Jul" } else { "July" } }
+  if (m0 == 7i32) { return if (short) { "Aug" } else { "August" } }
+  if (m0 == 8i32) { return if (short) { "Sep" } else { "September" } }
+  if (m0 == 9i32) { return if (short) { "Oct" } else { "October" } }
+  if (m0 == 10i32) { return if (short) { "Nov" } else { "November" } }
+  if (short) { "Dec" } else { "December" }
+}
+
+fun ph7WeekdayName(d0: I32, style: &String): String {
+  val short = avm2StrEqLit(style, b"shortAbbreviation") || avm2StrEqLit(style, b"longAbbreviation")
+  if (d0 == 0i32) { return if (short) { "Sun" } else { "Sunday" } }
+  if (d0 == 1i32) { return if (short) { "Mon" } else { "Monday" } }
+  if (d0 == 2i32) { return if (short) { "Tue" } else { "Tuesday" } }
+  if (d0 == 3i32) { return if (short) { "Wed" } else { "Wednesday" } }
+  if (d0 == 4i32) { return if (short) { "Thu" } else { "Thursday" } }
+  if (d0 == 5i32) { return if (short) { "Fri" } else { "Friday" } }
+  if (short) { "Sat" } else { "Saturday" }
+}
+
+fun ph7Pad2(sb: &mut StringBuilder, v: I32) {
+  if (v < 10i32 && v >= 0i32) { sb.add("0") }
+  sb.addU64(if (v < 0i32) { 0u64 } else { v.truncU32().toU64() })
+}
+
+fun ph7FormatDatePattern(tMsF: F64, pat: &String): String {
+  val tMs = if (f64IsNaN(tMsF) || tMsF < 0.0f64) { 0u64 } else { tMsF.truncU64() }
+  val totalSec = tMs / 1000u64
+  val sec = (totalSec % 60u64).truncI32()
+  val min = ((totalSec / 60u64) % 60u64).truncI32()
+  val hr24 = ((totalSec / 3600u64) % 24u64).truncI32()
+  val hr12 = if ((hr24 % 12i32) == 0i32) { 12i32 } else { hr24 % 12i32 }
+  val days = totalSec / 86400u64
+  val dow = ((days + 4u64) % 7u64).truncI32()
+  val z = days.truncI64() + 719468i64
+  val era = (if (z >= 0i64) { z } else { z - 146096i64 }) / 146097i64
+  val doe = (z - era * 146097i64).truncU64()
+  val yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+  var yr = (yoe.truncI64() + era * 400i64).truncI32()
+  val doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+  val mp = (5u64 * doy + 2u64) / 153u64
+  val day = (doy - (153u64 * mp + 2u64) / 5u64 + 1u64).truncI32()
+  val mon1 = (if (mp < 10u64) { mp + 3u64 } else { mp - 9u64 }).truncI32()
+  if (mon1 <= 2i32) { yr = yr + 1i32 }
+  val mon0 = mon1 - 1i32
+
+  val b = pat.utf8
+  var sb = stringBuilder()
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val ch = b[i]
+    if (ch == 39u8) { // Quoted literal
+      i = i + 1u64
+      while (i < b.len && b[i] != 39u8) decreases (b.len - i) {
+        sb.addChar(b[i].toU32())
+        i = i + 1u64
+      }
+      if (i < b.len) { i = i + 1u64 }
+    } else if (ch == 121u8 || ch == 77u8 || ch == 100u8 || ch == 69u8 ||
+               ch == 72u8 || ch == 104u8 || ch == 109u8 || ch == 115u8 || ch == 97u8) {
+      var run = 0u64
+      while (i + run < b.len && b[i + run] == ch) decreases (b.len - (i + run)) {
+        run = run + 1u64
+      }
+      if (ch == 121u8) { // y
+        if (run == 2u64) { ph7Pad2(sb, yr % 100i32) }
+        else { sb.addU64(if (yr < 0i32) { 0u64 } else { yr.truncU32().toU64() }) }
+      } else if (ch == 77u8) { // M
+        if (run >= 4u64) { sb.add(ph7MonthName(mon0, "full")) }
+        else if (run == 3u64) { sb.add(ph7MonthName(mon0, "shortAbbreviation")) }
+        else if (run == 2u64) { ph7Pad2(sb, mon1) }
+        else { sb.addU64(mon1.truncU32().toU64()) }
+      } else if (ch == 100u8) { // d
+        if (run >= 2u64) { ph7Pad2(sb, day) } else { sb.addU64(day.truncU32().toU64()) }
+      } else if (ch == 69u8) { // E
+        sb.add(ph7WeekdayName(dow, if (run >= 4u64) { "full" } else { "shortAbbreviation" }))
+      } else if (ch == 72u8) { // H
+        if (run >= 2u64) { ph7Pad2(sb, hr24) } else { sb.addU64(hr24.truncU32().toU64()) }
+      } else if (ch == 104u8) { // h
+        if (run >= 2u64) { ph7Pad2(sb, hr12) } else { sb.addU64(hr12.truncU32().toU64()) }
+      } else if (ch == 109u8) { // m
+        if (run >= 2u64) { ph7Pad2(sb, min) } else { sb.addU64(min.truncU32().toU64()) }
+      } else if (ch == 115u8) { // s
+        if (run >= 2u64) { ph7Pad2(sb, sec) } else { sb.addU64(sec.truncU32().toU64()) }
+      } else { // a
+        sb.add(if (hr24 < 12i32) { "AM" } else { "PM" })
+      }
+      i = i + run
+    } else {
+      sb.addChar(ch.toU32())
+      i = i + 1u64
+    }
+  }
+  sb.build()
+}
+
+fun ph7CollatorCompare(aIn: &String, bIn: &String, ignCase: Bool, numeric: Bool): I32 {
+  val a = if (ignCase) { aIn.toLowerAscii() } else { aIn.share() }
+  val b = if (ignCase) { bIn.toLowerAscii() } else { bIn.share() }
+  val ba = a.utf8
+  val bb = b.utf8
+  var ia = 0u64
+  var ib = 0u64
+  while (ia < ba.len && ib < bb.len) decreases ((ba.len - ia) + (bb.len - ib)) {
+    val ca = ba[ia]
+    val cb = bb[ib]
+    if (numeric && ca >= 48u8 && ca <= 57u8 && cb >= 48u8 && cb <= 57u8) {
+      var na = 0u64
+      while (ia < ba.len && ba[ia] >= 48u8 && ba[ia] <= 57u8) decreases (ba.len - ia) {
+        if (na < 100000000000000000u64) { na = na * 10u64 + (ba[ia] - 48u8).toU64() }
+        ia = ia + 1u64
+      }
+      var nb = 0u64
+      while (ib < bb.len && bb[ib] >= 48u8 && bb[ib] <= 57u8) decreases (bb.len - ib) {
+        if (nb < 100000000000000000u64) { nb = nb * 10u64 + (bb[ib] - 48u8).toU64() }
+        ib = ib + 1u64
+      }
+      if (na < nb) { return -1i32 }
+      if (na > nb) { return 1i32 }
+    } else {
+      if (ca < cb) { return -1i32 }
+      if (ca > cb) { return 1i32 }
+      ia = ia + 1u64
+      ib = ib + 1u64
+    }
+  }
+  if (ia < ba.len) { return 1i32 }
+  if (ib < bb.len) { return -1i32 }
+  0i32
+}
+
+

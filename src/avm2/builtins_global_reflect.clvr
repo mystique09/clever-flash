@@ -1,0 +1,1050 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- 9. URL Encoding / Decoding & JSON Helpers -----------------------------
+
+fun hexDigitUpper(n: U8): U8 =
+  if (n < 10u8) { 48u8 + n } else { 55u8 + n }
+
+fun hexVal(c: U8): I32 {
+  if (c >= 48u8 && c <= 57u8) { return (c - 48u8).toI32() }
+  if (c >= 65u8 && c <= 70u8) { return (c - 55u8).toI32() }
+  if (c >= 97u8 && c <= 102u8) { return (c - 87u8).toI32() }
+  -1i32
+}
+
+fun isUriSafe(c: U8, keepUriPunct: Bool): Bool {
+  if ((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)) { return true }
+  if (c == 45u8 || c == 95u8 || c == 46u8 || c == 33u8 || c == 126u8 || c == 42u8 || c == 39u8 || c == 40u8 || c == 41u8) { return true }
+  if (keepUriPunct) {
+    if (c == 59u8 || c == 47u8 || c == 63u8 || c == 58u8 || c == 64u8 || c == 38u8 || c == 61u8 || c == 43u8 || c == 36u8 || c == 44u8 || c == 35u8) {
+      return true
+    }
+  }
+  false
+}
+
+fun avm2PercentEncode(s: &String, keepUriPunct: Bool): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len + 16u64)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (isUriSafe(c, keepUriPunct)) {
+      out.push(c)
+    } else {
+      out.push(37u8) // '%'
+      out.push(hexDigitUpper((c >> 4u8) & 0x0Fu8))
+      out.push(hexDigitUpper(c & 0x0Fu8))
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+fun avm2PercentDecode(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len)
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    if (b[i] == 37u8 && i + 2u64 < b.len) {
+      val hi = hexVal(b[i + 1u64])
+      val lo = hexVal(b[i + 2u64])
+      if (hi >= 0i32 && lo >= 0i32) {
+        out.push(((hi << 4u32) | lo).truncU8())
+        i = i + 3u64
+      } else {
+        out.push(b[i])
+        i = i + 1u64
+      }
+    } else {
+      out.push(b[i])
+      i = i + 1u64
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+fun jsonAppendEscapedStr(sb: &mut StringBuilder, s: &String) {
+  sb.add("\"")
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 34u8) { sb.add("\\\"") }
+    else if (c == 92u8) { sb.add("\\\\") }
+    else if (c == 10u8) { sb.add("\\n") }
+    else if (c == 13u8) { sb.add("\\r") }
+    else if (c == 9u8) { sb.add("\\t") }
+    else { sb.addChar(c.toU32()) }
+  }
+  sb.add("\"")
+}
+
+fun avm2JsonStringifyRec(heap: &VmHeap, v: U64, depth: U32): String decreases (depth) {
+  if (depth == 0u32) { return "null" }
+  val t = valTag(v)
+  if (t == VAL_TAG_NULL || t == VAL_TAG_UNDEF) { return "null" }
+  if (t == VAL_TAG_BOOL) { return if (valPayloadBool(v)) { "true" } else { "false" } }
+  if (t == VAL_TAG_INT32) { return vmToString(heap, v, VM_MODE_AS3) }
+  if (t == VAL_TAG_NUM) {
+    val x = valAsF64(v)
+    return if (f64IsFinite(x)) { vmF64ToString(x) } else { "null" }
+  }
+  if (t == VAL_TAG_STR) {
+    var sb = stringBuilder()
+    jsonAppendEscapedStr(sb, vmGetStr(heap, valPayloadU32(v)))
+    return sb.build()
+  }
+  if (t == VAL_TAG_OBJ) {
+    val oid = valPayloadU32(v)
+    if (!vmObjValid(heap, oid)) { return "null" }
+    val kind = vmObjKind(heap, oid)
+    if (kind == OBJ_ARRAY || kind == OBJ_VECTOR) {
+      var sb = stringBuilder()
+      sb.add("[")
+      val n = vmArrayLen(heap, oid)
+      for (i in 0u32 until n) {
+        if (i > 0u32) { sb.add(",") }
+        sb.add(avm2JsonStringifyRec(heap, vmGetElem(heap, oid, i), depth - 1u32))
+      }
+      sb.add("]")
+      return sb.build()
+    }
+    var sb = stringBuilder()
+    sb.add("{")
+    val keys = vmEnumPropKeys(heap, oid, false)
+    var first = true
+    for (i in 0u64 until keys.len) {
+      val k = vmGetStr(heap, keys[i])
+      val pv = vmGetPropOwn(heap, oid, keys[i], false)
+      val pt = valTag(pv)
+      if (pt != VAL_TAG_UNDEF) {
+        if (!first) { sb.add(",") }
+        first = false
+        jsonAppendEscapedStr(sb, k)
+        sb.add(":")
+        sb.add(avm2JsonStringifyRec(heap, pv, depth - 1u32))
+      }
+    }
+    sb.add("}")
+    return sb.build()
+  }
+  "null"
+}
+
+fun jsonSkipWs(b: &Bytes, pos: &mut U64) {
+  while (pos < b.len) decreases (b.len - pos) {
+    val c = b[pos]
+    if (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8) { pos = pos + 1u64 } else { break }
+  }
+}
+
+fun jsonParseString(b: &Bytes, pos: &mut U64): String {
+  if (pos >= b.len || b[pos] != 34u8) { return "" }
+  pos = pos + 1u64
+  var out = Bytes()
+  while (pos < b.len) decreases (b.len - pos) {
+    val c = b[pos]
+    pos = pos + 1u64
+    if (c == 34u8) { break }
+    if (c == 92u8 && pos < b.len) {
+      val esc = b[pos]
+      pos = pos + 1u64
+      if (esc == 110u8) { out.push(10u8) }
+      else if (esc == 114u8) { out.push(13u8) }
+      else if (esc == 116u8) { out.push(9u8) }
+      else { out.push(esc) }
+    } else {
+      out.push(c)
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+fun avm2JsonParseVal(vm: &mut Avm2Vm, b: &Bytes, pos: &mut U64, depth: U32): U64 decreases (depth) {
+  jsonSkipWs(b, pos)
+  if (depth == 0u32 || pos >= b.len) { return valNull() }
+  val c = b[pos]
+  if (c == 34u8) {
+    val s = jsonParseString(b, pos)
+    return avm2InternVal(vm, s)
+  }
+  if (c == 123u8) { // '{'
+    pos = pos + 1u64
+    val obj = avm2AllocInstanceRaw(vm, 0u32)
+    jsonSkipWs(b, pos)
+    if (pos < b.len && b[pos] == 125u8) { pos = pos + 1u64; return valObj(obj) }
+    var guard = 1024u32
+    while (pos < b.len && guard > 0u32) decreases (guard) {
+      guard = guard - 1u32
+      jsonSkipWs(b, pos)
+      if (pos >= b.len || b[pos] != 34u8) { break }
+      val key = jsonParseString(b, pos)
+      jsonSkipWs(b, pos)
+      if (pos < b.len && b[pos] == 58u8) { pos = pos + 1u64 }
+      val v = avm2JsonParseVal(vm, b, pos, depth - 1u32)
+      vmSetPropStr(vm.heap, obj, key, v, false)
+      jsonSkipWs(b, pos)
+      if (pos < b.len && b[pos] == 44u8) { pos = pos + 1u64 }
+      else {
+        if (pos < b.len && b[pos] == 125u8) { pos = pos + 1u64 }
+        break
+      }
+    }
+    return valObj(obj)
+  }
+  if (c == 91u8) { // '['
+    pos = pos + 1u64
+    val arrCls = avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32()
+    val arr = avm2AllocInstanceRaw(vm, arrCls)
+    jsonSkipWs(b, pos)
+    if (pos < b.len && b[pos] == 93u8) { pos = pos + 1u64; return valObj(arr) }
+    var guard = 4096u32
+    while (pos < b.len && guard > 0u32) decreases (guard) {
+      guard = guard - 1u32
+      val v = avm2JsonParseVal(vm, b, pos, depth - 1u32)
+      val _l = vmArrayPush(vm.heap, arr, v)
+      jsonSkipWs(b, pos)
+      if (pos < b.len && b[pos] == 44u8) { pos = pos + 1u64 }
+      else {
+        if (pos < b.len && b[pos] == 93u8) { pos = pos + 1u64 }
+        break
+      }
+    }
+    return valObj(arr)
+  }
+  if (c == 116u8 && pos + 4u64 <= b.len) { pos = pos + 4u64; return valBool(true) }
+  if (c == 102u8 && pos + 5u64 <= b.len) { pos = pos + 5u64; return valBool(false) }
+  if (c == 110u8 && pos + 4u64 <= b.len) { pos = pos + 4u64; return valNull() }
+  // Number
+  val start = pos
+  while (pos < b.len) decreases (b.len - pos) {
+    val ch = b[pos]
+    if ((ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 43u8 || ch == 46u8 || ch == 101u8 || ch == 69u8) {
+      pos = pos + 1u64
+    } else {
+      break
+    }
+  }
+  if (pos > start) {
+    val ns = fromUtf8Lossy(b.sub(start, pos - start))
+    return valFromF64(vmParseFloat(ns))
+  }
+  valNull()
+}
+
+fun avm2ParseJsonText(vm: &mut Avm2Vm, s: &String): U64 {
+  var pos = 0u64
+  avm2JsonParseVal(vm, s.utf8, pos, 16u32)
+}
+
+fun avm2InvokeExtCallback(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  fnName: &String,
+  argsJson: &String
+) {
+  val extCls = avm2FindClassByNativeId(vm, NCLS_EXTERNAL_INTERFACE)
+  if (extCls < 0i32 || extCls.truncU32().toU64() >= vm.classes.len) { return }
+  val extClsObj = vm.classes[extCls.truncU32().toU64()].classObjId
+  var sb = stringBuilder()
+  sb.add("__extCb_")
+  sb.add(fnName)
+  val cbVal = vmGetPropByName(vm.heap, extClsObj, sb.build(), false)
+  if (valTag(cbVal) != VAL_TAG_OBJ) { return }
+  var callArgs = Buf<U64>()
+  if (argsJson.utf8.len > 0u64) {
+    val parsed = avm2ParseJsonText(vm, argsJson)
+    if (valTag(parsed) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(parsed)) == OBJ_ARRAY) {
+      val arrOid = valPayloadU32(parsed)
+      val n = vmArrayLen(vm.heap, arrOid)
+      for (i in 0u32 until n) {
+        callArgs.push(vmGetElem(vm.heap, arrOid, i))
+      }
+    } else {
+      callArgs.push(parsed)
+    }
+  }
+  val _r = avm2CallValue(vm, swfBody, cbVal, valNull(), callArgs, AVM2_MAX_CALL_DEPTH)
+}
+
+fun avm2B64Sextet(c: U8): I32 {
+  if (c >= 65u8 && c <= 90u8) { return (c - 65u8).toI32() }
+  if (c >= 97u8 && c <= 122u8) { return (c - 97u8 + 26u8).toI32() }
+  if (c >= 48u8 && c <= 57u8) { return (c - 48u8 + 52u8).toI32() }
+  if (c == 43u8 || c == 45u8) { return 62i32 }
+  if (c == 47u8 || c == 95u8) { return 63i32 }
+  -1i32
+}
+
+fun avm2DecodeBase64ToBytes(b64: &String): Bytes {
+  val b = b64.utf8
+  if (b.len == 0u64) { return Bytes() }
+  var out = Bytes.withCapacity((b.len * 3u64) / 4u64 + 4u64)
+  var q0 = 0i32; var q1 = 0i32; var q2 = 0i32; var q3 = 0i32
+  var qCnt = 0u32
+  var padCnt = 0u32
+  for (i in 0u64 until b.len) {
+    val ch = b[i]
+    if (ch == 61u8) { // '='
+      if (qCnt == 2u32) { q2 = 0i32; qCnt = 3u32; padCnt = 1u32 }
+      else if (qCnt == 3u32) { q3 = 0i32; qCnt = 4u32; padCnt = padCnt + 1u32 }
+    } else {
+      val v = avm2B64Sextet(ch)
+      if (v >= 0i32) {
+        if (qCnt == 0u32) { q0 = v; qCnt = 1u32 }
+        else if (qCnt == 1u32) { q1 = v; qCnt = 2u32 }
+        else if (qCnt == 2u32) { q2 = v; qCnt = 3u32 }
+        else { q3 = v; qCnt = 4u32 }
+      }
+    }
+    if (qCnt == 4u32) {
+      out.push((((q0 << 2u32) | (q1 >> 4u32)) & 0xFFi32).truncU8())
+      if (padCnt < 2u32) {
+        out.push((((q1 << 4u32) | (q2 >> 2u32)) & 0xFFi32).truncU8())
+      }
+      if (padCnt == 0u32) {
+        out.push((((q2 << 6u32) | q3) & 0xFFi32).truncU8())
+      }
+      qCnt = 0u32
+      padCnt = 0u32
+    }
+  }
+  if (qCnt == 2u32) {
+    out.push((((q0 << 2u32) | (q1 >> 4u32)) & 0xFFi32).truncU8())
+  } else if (qCnt == 3u32) {
+    out.push((((q0 << 2u32) | (q1 >> 4u32)) & 0xFFi32).truncU8())
+    out.push((((q1 << 4u32) | (q2 >> 2u32)) & 0xFFi32).truncU8())
+  }
+  out
+}
+
+fun avm2ApplyHostEnvInit(vm: &mut Avm2Vm, envJson: &String) {
+  if (envJson.utf8.len == 0u64) { return }
+  val rootVal = avm2ParseJsonText(vm, envJson)
+  if (valTag(rootVal) != VAL_TAG_OBJ) { return }
+  val envObj = valPayloadU32(rootVal)
+
+  // 1. Capabilities.playerType (e.g. "PlugIn" in browser WASM vs "StandAlone" on desktop)
+  val ptVal = vmGetPropByName(vm.heap, envObj, "playerType", false)
+  if (valTag(ptVal) == VAL_TAG_STR) {
+    val ptStr = vmGetStr(vm.heap, valPayloadU32(ptVal))
+    if (ptStr.utf8.len > 0u64) {
+      val capCls = avm2FindClassByNativeId(vm, NCLS_CAPABILITIES)
+      if (capCls >= 0i32 && capCls.truncU32().toU64() < vm.classes.len) {
+        avm2SetPropStrVal(vm, vm.classes[capCls.truncU32().toU64()].classObjId, "playerType", ptStr)
+      }
+    }
+  }
+
+  // 2. Security.sandboxType (e.g. "remote" when served over HTTP/HTTPS)
+  val sbVal = vmGetPropByName(vm.heap, envObj, "sandboxType", false)
+  if (valTag(sbVal) == VAL_TAG_STR) {
+    val sbStr = vmGetStr(vm.heap, valPayloadU32(sbVal))
+    if (sbStr.utf8.len > 0u64) {
+      val secCls = avm2FindClassByNativeId(vm, NCLS_SECURITY)
+      if (secCls >= 0i32 && secCls.truncU32().toU64() < vm.classes.len) {
+        avm2SetPropStrVal(vm, vm.classes[secCls.truncU32().toU64()].classObjId, "sandboxType", sbStr)
+      }
+    }
+  }
+
+  // 3. Explicit SWF URL (`vm.swfUrl` + `root.loaderInfo.url` + `loaderURL`)
+  val urlVal = vmGetPropByName(vm.heap, envObj, "url", false)
+  if (valTag(urlVal) == VAL_TAG_STR) {
+    val uStr = vmGetStr(vm.heap, valPayloadU32(urlVal))
+    if (uStr.utf8.len > 0u64) {
+      vm = vm.copy(heap = vm.heap.share(), swfUrl = uStr.share())
+      if (vm.loaderInfoObj != NO_OBJ) {
+        avm2SetPropStrVal(vm, vm.loaderInfoObj, "url", uStr)
+        avm2SetPropStrVal(vm, vm.loaderInfoObj, "loaderURL", uStr)
+      }
+    }
+  }
+
+  // 4. AQWCodecBridge readiness flag & pre-decoded embedded BootBlob base64 (for synchronous ExternalInterface.call in Loader3.swf!)
+  val crVal = vmGetPropByName(vm.heap, envObj, "aqwCodecReady", false)
+  if (valTag(crVal) == VAL_TAG_BOOL) {
+    vmSetPropStr(vm.heap, vm.globalObj, "__aqwCodecReady", crVal, false)
+  }
+  val bbVal = vmGetPropByName(vm.heap, envObj, "bootCoreBase64", false)
+  if (valTag(bbVal) == VAL_TAG_STR) {
+    val bbStr = vmGetStr(vm.heap, valPayloadU32(bbVal))
+    if (bbStr.utf8.len > 0u64) {
+      vmSetPropStr(vm.heap, vm.globalObj, "__aqwBootCoreB64", bbVal, false)
+      vmSetPropStr(vm.heap, vm.globalObj, "__aqwCodecReady", valBool(true), false)
+      val rawBootBytes = avm2DecodeBase64ToBytes(bbStr)
+      if (rawBootBytes.len >= 8u64) {
+        val baCls = avm2FindClassByNativeId(vm, NCLS_BYTEARRAY)
+        if (baCls >= 0i32) {
+          val rawBaObj = avm2AllocInstanceRaw(vm, baCls.truncU32())
+          vmBaLoadBytes(vm.heap, vmObjNativeHandle(vm.heap, rawBaObj), rawBootBytes)
+          vmSetPropStr(vm.heap, vm.globalObj, "__aqwBootCoreRawBa", valObj(rawBaObj), false)
+        }
+      }
+    }
+  }
+
+  // 5. FlashVars -> `root.loaderInfo.parameters`
+  val fvVal = vmGetPropByName(vm.heap, envObj, "parameters", false)
+  if (valTag(fvVal) == VAL_TAG_OBJ && vm.loaderInfoObj != NO_OBJ) {
+    val srcParams = valPayloadU32(fvVal)
+    val exP = vmGetPropByName(vm.heap, vm.loaderInfoObj, "parameters", false)
+    val dstParams = if (valTag(exP) == VAL_TAG_OBJ) {
+      valPayloadU32(exP)
+    } else {
+      val po = avm2AllocInstanceRaw(vm, 0u32)
+      vmSetPropStr(vm.heap, vm.loaderInfoObj, "parameters", valObj(po), false)
+      po
+    }
+    val keys = vmEnumPropKeys(vm.heap, srcParams, false)
+    for (ki in 0u64 until keys.len) {
+      val kId = keys[ki]
+      val pv = vmGetPropOwn(vm.heap, srcParams, kId, false)
+      val pvStr = avm2ValToStrAvm2(vm, pv)
+      val iv = avm2InternVal(vm, pvStr)
+      vmSetProp(vm.heap, dstParams, kId, iv, false)
+    }
+  }
+}
+
+// ---- 10. Global / Package-Level Native Function Execution ------------------
+
+fun avm2ExecGlobalNativeFn(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  fnId: U32,
+  args: &Buf<U64>,
+  depth: U32
+): U64 decreases (depth) {
+  if (depth == 0u32) { return valUndefined() }
+  if (fnId == NFN_TRACE) {
+    var sb = stringBuilder()
+    for (i in 0u64 until args.len) {
+      if (i > 0u64) { sb.add(" ") }
+      sb.add(vmValToStrEx(vm.heap, args[i], VM_MODE_AS3))
+    }
+    vmTrace(vm.heap, sb.build())
+    return valUndefined()
+  }
+  val a0 = if (args.len > 0u64) { args[0u64] } else { valUndefined() }
+  val a1 = if (args.len > 1u64) { args[1u64] } else { valUndefined() }
+  if (fnId == NFN_PARSE_INT) {
+    val s = vmToString(vm.heap, a0, VM_MODE_AS3)
+    val rad = if (args.len >= 2u64) { vmToInt32(vm.heap, a1) } else { 0i32 }
+    return valFromF64(vmParseInt(s, rad))
+  }
+  if (fnId == NFN_PARSE_FLOAT) {
+    return valFromF64(vmParseFloat(vmToString(vm.heap, a0, VM_MODE_AS3)))
+  }
+  if (fnId == NFN_IS_NAN) {
+    return valBool(f64IsNaN(vmToF64(vm.heap, a0, VM_MODE_AS3)))
+  }
+  if (fnId == NFN_IS_FINITE) {
+    return valBool(f64IsFinite(vmToF64(vm.heap, a0, VM_MODE_AS3)))
+  }
+  if (fnId == NFN_ESCAPE || fnId == NFN_ENCODE_URI) {
+    return avm2InternVal(vm, avm2PercentEncode(vmToString(vm.heap, a0, VM_MODE_AS3), fnId == NFN_ENCODE_URI))
+  }
+  if (fnId == NFN_UNESCAPE || fnId == NFN_DECODE_URI) {
+    return avm2InternVal(vm, avm2PercentDecode(vmToString(vm.heap, a0, VM_MODE_AS3)))
+  }
+  if (fnId == NFN_GET_TIMER) {
+    return valInt32(vm.elapsedMs.truncI32())
+  }
+  if (fnId == NFN_GET_QUAL_CLASS_NAME) {
+    val t = valTag(a0)
+    if (t == VAL_TAG_UNDEF || t == VAL_TAG_NULL) { return avm2InternVal(vm, "void") }
+    if (t == VAL_TAG_BOOL) { return avm2InternVal(vm, "Boolean") }
+    if (t == VAL_TAG_INT32) { return avm2InternVal(vm, "int") }
+    if (t == VAL_TAG_NUM) { return avm2InternVal(vm, "Number") }
+    if (t == VAL_TAG_STR) { return avm2InternVal(vm, "String") }
+    if (t == VAL_TAG_OBJ) {
+      val oid = valPayloadU32(a0)
+      val cIdx = if (vmObjKind(vm.heap, oid) == OBJ_CLASS) {
+        vmObjNativeHandle(vm.heap, oid).truncI32()
+      } else {
+        avm2GetObjClassIdx(vm, oid)
+      }
+      if (cIdx >= 0i32 && cIdx.truncU32().toU64() < vm.classes.len) {
+        val qn = vm.classes[cIdx.truncU32().toU64()].qualifiedName.share()
+        return avm2InternVal(vm, qn)
+      }
+    }
+    return avm2InternVal(vm, "Object")
+  }
+  if (fnId == NFN_GET_QUAL_SUPER_NAME) {
+    if (valTag(a0) == VAL_TAG_OBJ) {
+      val oid = valPayloadU32(a0)
+      val cIdx = if (vmObjKind(vm.heap, oid) == OBJ_CLASS) {
+        vmObjNativeHandle(vm.heap, oid).truncI32()
+      } else {
+        avm2GetObjClassIdx(vm, oid)
+      }
+      if (cIdx >= 0i32 && cIdx.truncU32().toU64() < vm.classes.len) {
+        val sup = vm.classes[cIdx.truncU32().toU64()].superClassIdx
+        if (sup >= 0i32 && sup.truncU32().toU64() < vm.classes.len) {
+          val sqn = vm.classes[sup.truncU32().toU64()].qualifiedName.share()
+          return avm2InternVal(vm, sqn)
+        }
+      }
+    }
+    return valNull()
+  }
+  if (fnId == NFN_GET_DEF_BY_NAME) {
+    val nm = vmToString(vm.heap, a0, VM_MODE_AS3)
+    val res = avm2ResolveDefinition(vm, swfBody, nm, depth - 1u32)
+    if (!vm.hasException && (valTag(res) == VAL_TAG_UNDEF || valTag(res) == VAL_TAG_NULL)) {
+      var msgSb = stringBuilder()
+      msgSb.add("Error #1065: Variable ")
+      msgSb.add(nm)
+      msgSb.add(" is not defined.")
+      val msg = msgSb.build()
+      avm2ThrowReferenceError(vm, msg)
+      return valUndefined()
+    }
+    return res
+  }
+  if (fnId == NFN_SET_TIMEOUT || fnId == NFN_SET_INTERVAL) {
+    val delay = if (args.len >= 2u64) { vmToF64(vm.heap, a1, VM_MODE_AS3) } else { 1.0f64 }
+    var cbArgs = Buf<U64>()
+    for (i in 2u64 until args.len) { cbArgs.push(args[i]) }
+    val tid = vm.timers.len.truncU32() + 1u32
+    vm.timers.push(Avm2Timer(
+      true, NO_OBJ, if (delay < 1.0f64) { 1.0f64 } else { delay },
+      if (fnId == NFN_SET_TIMEOUT) { 1u32 } else { 0u32 },
+      0u32, true, 0.0f64,
+      fnId == NFN_SET_TIMEOUT, fnId == NFN_SET_INTERVAL, a0, cbArgs
+    ))
+    return avm2ValUint(tid)
+  }
+  if (fnId == NFN_CLEAR_TIMEOUT || fnId == NFN_CLEAR_INTERVAL) {
+    val tid = vmToUint32(vm.heap, a0)
+    if (tid > 0u32 && (tid - 1u32).toU64() < vm.timers.len) {
+      val tu = (tid - 1u32).toU64()
+      val upd = vm.timers[tu].share().copy(alive = false, running = false)
+      vm.timers[tu] = upd
+    }
+    return valUndefined()
+  }
+  if (fnId == NFN_NAVIGATE_TO_URL) {
+    var url = ""
+    if (valTag(a0) == VAL_TAG_OBJ) {
+      val uv = vmGetPropByName(vm.heap, valPayloadU32(a0), "url", false)
+      url = vmToString(vm.heap, uv, VM_MODE_AS3)
+    } else if (valTag(a0) == VAL_TAG_STR) {
+      url = vmGetStr(vm.heap, valPayloadU32(a0))
+    }
+    val win = if (args.len >= 2u64 && valTag(a1) != VAL_TAG_UNDEF && valTag(a1) != VAL_TAG_NULL) {
+      vmToString(vm.heap, a1, VM_MODE_AS3)
+    } else { "_blank" }
+    avm2PushHostCmd(vm, AVM2_CMD_NAVIGATE_URL, NO_OBJ, NO_OBJ, 0u32, 0.0f32, 0.0f32, url.share())
+    avm2PushIoReq(vm, hostIoReqNavUrl(url, win))
+    return valUndefined()
+  }
+  if (fnId == NFN_REGISTER_CLASS_ALIAS) {
+    val alias = vmToString(vm.heap, a0, VM_MODE_AS3)
+    if (valTag(a1) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(a1)) == OBJ_CLASS) {
+      val cIdx = vmObjNativeHandle(vm.heap, valPayloadU32(a1))
+      vm.classAliases.push(Avm2AliasEntry(alias, cIdx))
+    }
+    return valUndefined()
+  }
+  if (fnId == NFN_GET_CLASS_BY_ALIAS) {
+    val alias = vmToString(vm.heap, a0, VM_MODE_AS3)
+    for (i in 0u64 until vm.classAliases.len) {
+      if (avm2StrEq(vm.classAliases[i].alias, alias)) {
+        val cu = vm.classAliases[i].classIdx.toU64()
+        if (cu < vm.classes.len) { return valObj(vm.classes[cu].classObjId) }
+      }
+    }
+    return valNull()
+  }
+  if (fnId == NFN_FSCOMMAND) {
+    val cmd = vmToString(vm.heap, a0, VM_MODE_AS3)
+    val argStr = if (args.len >= 2u64 && valTag(a1) != VAL_TAG_UNDEF && valTag(a1) != VAL_TAG_NULL) {
+      vmToString(vm.heap, a1, VM_MODE_AS3)
+    } else { "" }
+    val fullCmd = if (argStr.utf8.len > 0u64) { "$cmd $argStr" } else { cmd }
+    avm2PushHostCmd(vm, AVM2_CMD_FSCOMMAND, NO_OBJ, NO_OBJ, 0u32, 0.0f32, 0.0f32, fullCmd)
+    return valUndefined()
+  }
+  if (fnId == NFN_DESCRIBE_TYPE) {
+    return avm2DescribeTypeXml(vm, swfBody, a0)
+  }
+  if (fnId == NFN_IS_XML_NAME) {
+    val s = vmToString(vm.heap, a0, VM_MODE_AS3)
+    return valBool(xmlIsValidName(s))
+  }
+  avm2ExecGlobalNativeFnPh7(vm, swfBody, fnId, args, depth)
+}
+
+// ---- 10b. Flash Reflection (`flash.utils.describeType`) & O(1) ASCII Strings --
+
+fun avm2AbcTypeQName(abc: &AbcFile, mnIdx: U32): String {
+  if (mnIdx == 0u32) { return "*" }
+  val nm = abcMultinameName(abc, mnIdx)
+  if (nm.utf8.len == 0u64) { return "*" }
+  val ns = abcMultinameNs(abc, mnIdx)
+  if (ns.utf8.len > 0u64) { return "$ns::$nm" }
+  nm
+}
+
+fun avm2AbcTraitIsPublic(abc: &AbcFile, nameIdx: U32): Bool {
+  val mi = nameIdx.toU64()
+  if (mi == 0u64 || mi >= abc.cpool.multinames.len) { return false }
+  val mk = abc.cpool.multinames[mi].kind
+  if (mk == ABC_CONST_QNAME || mk == ABC_CONST_QNAME_A) {
+    val nsi = abc.cpool.multinames[mi].nsIdx.toU64()
+    if (nsi < abc.cpool.namespaces.len) {
+      val nk = abc.cpool.namespaces[nsi].kind
+      if (nk == ABC_CONST_PRIVATE_NS || nk == ABC_CONST_PROTECTED_NS ||
+          nk == ABC_CONST_STATIC_PROT_NS || nk == ABC_CONST_PACKAGE_INTERNAL) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fun avm2StrBufContains(buf: &Buf<String>, needle: &String): Bool {
+  for (i in 0u64 until buf.len) {
+    if (avm2StrEq(buf[i], needle)) { return true }
+  }
+  false
+}
+
+fun avm2DescribeAppendTraits(
+  vm: &Avm2Vm,
+  sb: &mut StringBuilder,
+  startClsIdx: I32,
+  isStatic: Bool
+) {
+  var seenVars = Buf<String>()
+  var seenConsts = Buf<String>()
+  var seenMethods = Buf<String>()
+  var accNames = Buf<String>()
+  var accTypes = Buf<String>()
+  var accDecls = Buf<String>()
+  var accModes = Buf<U8>() // bit 0 = get, bit 1 = set
+
+  var cur = startClsIdx
+  var hops = 32u32
+  while (cur >= 0i32 && hops > 0u32) decreases (hops) {
+    hops = hops - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { break }
+    val cDef = vm.classes[cu].share()
+    if (!cDef.isNative && cDef.abcIdx.toU64() < vm.abcs.len) {
+      val au = cDef.abcIdx.toU64()
+      val aci = cDef.abcClassIdx.toU64()
+      val declEsc = xmlEscapeAttr(cDef.qualifiedName)
+      val hasTraits = if (isStatic) { aci < vm.abcs[au].classes.len } else { aci < vm.abcs[au].instances.len }
+      if (hasTraits) {
+        val traits = if (isStatic) {
+          vm.abcs[au].classes[aci].traits.share()
+        } else {
+          vm.abcs[au].instances[aci].traits.share()
+        }
+        for (ti in 0u64 until traits.len) {
+          val tr = traits[ti]
+          if (avm2AbcTraitIsPublic(vm.abcs[au], tr.nameIdx)) {
+            val tName = abcMultinameName(vm.abcs[au], tr.nameIdx)
+            if (tName.utf8.len > 0u64) {
+              val nEsc = xmlEscapeAttr(tName)
+              if (tr.kind == ABC_TRAIT_CONST) {
+                if (!avm2StrBufContains(seenConsts, tName)) {
+                  seenConsts.push(tName)
+                  val tEsc = xmlEscapeAttr(avm2AbcTypeQName(vm.abcs[au], tr.typeNameIdx))
+                  sb.add("<constant name=\"")
+                  sb.add(nEsc)
+                  sb.add("\" type=\"")
+                  sb.add(tEsc)
+                  sb.add("\"/>")
+                }
+              } else if (tr.kind == ABC_TRAIT_SLOT) {
+                if (!avm2StrBufContains(seenVars, tName)) {
+                  seenVars.push(tName)
+                  val tEsc = xmlEscapeAttr(avm2AbcTypeQName(vm.abcs[au], tr.typeNameIdx))
+                  sb.add("<variable name=\"")
+                  sb.add(nEsc)
+                  sb.add("\" type=\"")
+                  sb.add(tEsc)
+                  sb.add("\"/>")
+                }
+              } else if (tr.kind == ABC_TRAIT_GETTER || tr.kind == ABC_TRAIT_SETTER) {
+                val bit = if (tr.kind == ABC_TRAIT_GETTER) { 1u8 } else { 2u8 }
+                var aType = "*"
+                val mi = tr.index.toU64()
+                if (mi < vm.abcs[au].methods.len) {
+                  if (tr.kind == ABC_TRAIT_GETTER) {
+                    aType = avm2AbcTypeQName(vm.abcs[au], vm.abcs[au].methods[mi].returnType)
+                  } else if (vm.abcs[au].methods[mi].paramTypes.len > 0u64) {
+                    aType = avm2AbcTypeQName(vm.abcs[au], vm.abcs[au].methods[mi].paramTypes[0u64])
+                  }
+                }
+                var foundIdx = -1i32
+                for (ai in 0u64 until accNames.len) {
+                  if (avm2StrEq(accNames[ai], tName)) { foundIdx = ai.truncI32(); break }
+                }
+                if (foundIdx >= 0i32) {
+                  val fu = foundIdx.truncU32().toU64()
+                  accModes[fu] = accModes[fu] | bit
+                  if (avm2StrEqLit(accTypes[fu], b"*") && !avm2StrEqLit(aType, b"*")) {
+                    accTypes[fu] = aType
+                  }
+                } else {
+                  accNames.push(tName)
+                  accTypes.push(aType)
+                  accDecls.push(declEsc.share())
+                  accModes.push(bit)
+                }
+              } else if (tr.kind == ABC_TRAIT_METHOD) {
+                if (!avm2StrBufContains(seenMethods, tName)) {
+                  seenMethods.push(tName)
+                  var retStr = "*"
+                  val mi = tr.index.toU64()
+                  if (mi < vm.abcs[au].methods.len) {
+                    retStr = avm2AbcTypeQName(vm.abcs[au], vm.abcs[au].methods[mi].returnType)
+                  }
+                  val rEsc = xmlEscapeAttr(retStr)
+                  sb.add("<method name=\"")
+                  sb.add(nEsc)
+                  sb.add("\" declaredBy=\"")
+                  sb.add(declEsc)
+                  sb.add("\" returnType=\"")
+                  sb.add(rEsc)
+                  sb.add("\"/>")
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (cDef.isNative && isStatic && cDef.classObjId != NO_OBJ && vmObjValid(vm.heap, cDef.classObjId)) {
+      val props = vm.heap.objs[cDef.classObjId.toU64()].props.share()
+      for (pi in 0u64 until props.len) {
+        val pr = props[pi]
+        val pName = vmGetStr(vm.heap, pr.keyStr)
+        val pb = pName.utf8
+        val pLen = pb.len
+        val isInternal = pLen == 0u64 ||
+          (pLen >= 5u64 && pb[0u64] == 95u8 && pb[1u64] == 95u8 &&
+           pb[2u64] == 99u8 && pb[3u64] == 102u8 && pb[4u64] == 95u8) ||
+          avm2StrEqLit(pName, b"prototype") || avm2StrEqLit(pName, b"constructor") ||
+          avm2StrEqLit(pName, b"length")
+        if (!isInternal && !avm2StrBufContains(seenConsts, pName)) {
+          val vt = valTag(pr.val64)
+          var skipVal = false
+          var typeStr = "*"
+          if (vt == VAL_TAG_INT32) {
+            typeStr = if (valPayloadI32(pr.val64) >= 0i32) { "uint" } else { "int" }
+          } else if (vt == VAL_TAG_NUM) {
+            typeStr = "Number"
+          } else if (vt == VAL_TAG_STR) {
+            typeStr = "String"
+          } else if (vt == VAL_TAG_BOOL) {
+            typeStr = "Boolean"
+          } else if (vt == VAL_TAG_OBJ) {
+            val vOid = valPayloadU32(pr.val64)
+            if (vmObjValid(vm.heap, vOid) && vmObjKind(vm.heap, vOid) == OBJ_FUNCTION) {
+              skipVal = true
+            }
+          } else if (vt == VAL_TAG_UNDEF || vt == VAL_TAG_NULL) {
+            skipVal = true
+          }
+          if (!skipVal) {
+            seenConsts.push(pName.share())
+            sb.add("<constant name=\"")
+            sb.add(xmlEscapeAttr(pName))
+            sb.add("\" type=\"")
+            sb.add(typeStr)
+            sb.add("\"/>")
+          }
+        }
+      }
+    }
+    if (isStatic) { break }
+    cur = cDef.superClassIdx
+  }
+
+  for (ai in 0u64 until accNames.len) {
+    val mode = accModes[ai]
+    val accStr = if (mode == 3u8) { "readwrite" } else if (mode == 1u8) { "readonly" } else { "writeonly" }
+    sb.add("<accessor name=\"")
+    sb.add(xmlEscapeAttr(accNames[ai]))
+    sb.add("\" access=\"")
+    sb.add(accStr)
+    sb.add("\" type=\"")
+    sb.add(xmlEscapeAttr(accTypes[ai]))
+    sb.add("\" declaredBy=\"")
+    sb.add(accDecls[ai])
+    sb.add("\"/>")
+  }
+}
+
+fun avm2DescribeAppendSupersAndIfaces(
+  vm: &Avm2Vm,
+  sb: &mut StringBuilder,
+  clsIdx: I32
+) {
+  var seenIfaces = Buf<String>()
+  var cur = clsIdx
+  var first = true
+  var hops = 32u32
+  while (cur >= 0i32 && hops > 0u32) decreases (hops) {
+    hops = hops - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { break }
+    val cDef = vm.classes[cu].share()
+    if (!first) {
+      sb.add("<extendsClass type=\"")
+      sb.add(xmlEscapeAttr(cDef.qualifiedName))
+      sb.add("\"/>")
+    }
+    first = false
+    if (!cDef.isNative && cDef.abcIdx.toU64() < vm.abcs.len) {
+      val au = cDef.abcIdx.toU64()
+      val aci = cDef.abcClassIdx.toU64()
+      if (aci < vm.abcs[au].instances.len) {
+        val ifaces = vm.abcs[au].instances[aci].interfaces.share()
+        for (ii in 0u64 until ifaces.len) {
+          val iqn = avm2AbcTypeQName(vm.abcs[au], ifaces[ii])
+          if (iqn.utf8.len > 0u64 && !avm2StrBufContains(seenIfaces, iqn)) {
+            seenIfaces.push(iqn.share())
+            sb.add("<implementsInterface type=\"")
+            sb.add(xmlEscapeAttr(iqn))
+            sb.add("\"/>")
+          }
+        }
+      }
+    }
+    cur = cDef.superClassIdx
+  }
+}
+
+fun avm2DescribeTypeXml(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  targetVal: U64
+): U64 {
+  var isClsObj = false
+  var cIdx = -1i32
+  var qns = "Object"
+  val t = valTag(targetVal)
+  if (t == VAL_TAG_UNDEF || t == VAL_TAG_NULL) {
+    qns = "void"
+  } else if (t == VAL_TAG_BOOL) {
+    qns = "Boolean"
+    cIdx = avm2FindClassByNativeId(vm, NCLS_BOOLEAN)
+  } else if (t == VAL_TAG_INT32) {
+    qns = "int"
+    cIdx = avm2FindClassByNativeId(vm, NCLS_INT)
+  } else if (t == VAL_TAG_NUM) {
+    qns = "Number"
+    cIdx = avm2FindClassByNativeId(vm, NCLS_NUMBER)
+  } else if (t == VAL_TAG_STR) {
+    qns = "String"
+    cIdx = avm2FindClassByNativeId(vm, NCLS_STRING)
+  } else if (t == VAL_TAG_OBJ) {
+    val oid = valPayloadU32(targetVal)
+    if (vmObjValid(vm.heap, oid)) {
+      if (vmObjKind(vm.heap, oid) == OBJ_CLASS) {
+        isClsObj = true
+        cIdx = vmObjNativeHandle(vm.heap, oid).truncI32()
+      } else {
+        cIdx = avm2GetObjClassIdx(vm, oid)
+      }
+      if (cIdx >= 0i32 && cIdx.truncU32().toU64() < vm.classes.len) {
+        qns = vm.classes[cIdx.truncU32().toU64()].qualifiedName.share()
+      }
+    }
+  }
+
+  // O(1) cache hit per `(cIdx, isClsObj)` stored as a GC-rooted hidden property on `classObjId`
+  if (cIdx >= 0i32 && cIdx.truncU32().toU64() < vm.classes.len) {
+    val clsObjId = vm.classes[cIdx.truncU32().toU64()].classObjId
+    if (clsObjId != NO_OBJ && vmObjValid(vm.heap, clsObjId)) {
+      val ck = vmIntern(vm.heap, if (isClsObj) { "__cf_dt_cls" } else { "__cf_dt_inst" })
+      val cachedV = vmGetPropOwn(vm.heap, clsObjId, ck, false)
+      if (valTag(cachedV) == VAL_TAG_OBJ) {
+        val cOid = valPayloadU32(cachedV)
+        if (vmObjValid(vm.heap, cOid) && vmObjKind(vm.heap, cOid) == OBJ_XML) {
+          val cNid = vmObjNativeHandle(vm.heap, cOid)
+          if (cNid != NO_HANDLE && cNid != XML_NO_NODE && xmlNodeValid(vmGetXmlStore(vm.heap), cNid)) {
+            return cachedV
+          }
+        }
+      }
+    }
+  }
+
+  if (cIdx >= 0i32) {
+    avm2EnsureClassChainAbcsParsed(vm, swfBody, cIdx)
+  }
+  val xmlCls = avm2FindClassByNativeId(vm, NCLS_XML).truncU32()
+  val xObj = avm2AllocInstanceRaw(vm, xmlCls)
+  val qnsEsc = xmlEscapeAttr(qns)
+  var sb = stringBuilder()
+  if (isClsObj) {
+    sb.add("<type name=\"")
+    sb.add(qnsEsc)
+    sb.add("\" base=\"Class\" isDynamic=\"true\" isFinal=\"true\" isStatic=\"true\">")
+    sb.add("<extendsClass type=\"Class\"/><extendsClass type=\"Object\"/>")
+    if (cIdx >= 0i32) {
+      avm2DescribeAppendTraits(vm, sb, cIdx, true)
+      sb.add("<factory type=\"")
+      sb.add(qnsEsc)
+      sb.add("\">")
+      avm2DescribeAppendSupersAndIfaces(vm, sb, cIdx)
+      avm2DescribeAppendTraits(vm, sb, cIdx, false)
+      sb.add("</factory>")
+    }
+    sb.add("</type>")
+  } else {
+    var baseName = "Object"
+    var isDyn = "true"
+    var isFin = "false"
+    if (cIdx >= 0i32 && cIdx.truncU32().toU64() < vm.classes.len) {
+      val supIdx = vm.classes[cIdx.truncU32().toU64()].superClassIdx
+      if (supIdx >= 0i32 && supIdx.truncU32().toU64() < vm.classes.len) {
+        baseName = vm.classes[supIdx.truncU32().toU64()].qualifiedName.share()
+      } else if (avm2StrEqLit(vm.classes[cIdx.truncU32().toU64()].qualifiedName, b"Object")) {
+        baseName = ""
+      }
+      val isNat = vm.classes[cIdx.truncU32().toU64()].isNative
+      val cAbc = vm.classes[cIdx.truncU32().toU64()].abcIdx.toU64()
+      val cAci = vm.classes[cIdx.truncU32().toU64()].abcClassIdx.toU64()
+      if (!isNat && cAbc < vm.abcs.len && cAci < vm.abcs[cAbc].instances.len) {
+        val fl = vm.abcs[cAbc].instances[cAci].flags
+        isDyn = if ((fl & ABC_CLASS_SEALED) == 0u8) { "true" } else { "false" }
+        isFin = if ((fl & ABC_CLASS_FINAL) != 0u8) { "true" } else { "false" }
+      }
+    }
+    sb.add("<type name=\"")
+    sb.add(qnsEsc)
+    sb.add("\" base=\"")
+    sb.add(xmlEscapeAttr(baseName))
+    sb.add("\" isDynamic=\"")
+    sb.add(isDyn)
+    sb.add("\" isFinal=\"")
+    sb.add(isFin)
+    sb.add("\" isStatic=\"false\">")
+    if (cIdx >= 0i32) {
+      avm2DescribeAppendSupersAndIfaces(vm, sb, cIdx)
+      avm2DescribeAppendTraits(vm, sb, cIdx, false)
+    }
+    sb.add("</type>")
+  }
+  val xmlStr = sb.build()
+  val nid = vmXmlParseOrText(vm.heap, xmlStr, true)
+  vmObjSetNativeHandle(vm.heap, xObj, nid)
+  val resVal = valObj(xObj)
+  if (cIdx >= 0i32 && cIdx.truncU32().toU64() < vm.classes.len) {
+    val clsObjId = vm.classes[cIdx.truncU32().toU64()].classObjId
+    if (clsObjId != NO_OBJ && vmObjValid(vm.heap, clsObjId)) {
+      val ck = vmIntern(vm.heap, if (isClsObj) { "__cf_dt_cls" } else { "__cf_dt_inst" })
+      vmSetPropForce(vm.heap, clsObjId, ck, resVal, PROP_DONT_ENUM, false)
+    }
+  }
+  resVal
+}
+
+fun avm2StrByteAt(s: &String, idx: U64): U8 {
+  val b = s.utf8
+  if (idx < b.len) { b[idx] } else { 0u8 }
+}
+
+fun avm2StrIsAscii(s: &String): Bool {
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    if (b[i] >= 128u8) { return false }
+  }
+  true
+}
+
+// Returns >= 0 (byte == char length) if interned string `strId` is pure ASCII, or -1 if non-ASCII.
+// Cached O(1) per `strId` so hot AS3 string loops (charCodeAt/charAt/substring/indexOf/length)
+// run in O(1)/O(sliceLen) instead of O(N) full-string UTF-8 decoding!
+fun avm2GetStrAsciiLen(vm: &mut Avm2Vm, strId: U32): I32 {
+  val u = strId.toU64()
+  if (u < vm.strAsciiLen.len) {
+    val cached = vm.strAsciiLen[u]
+    if (cached >= -1i32) { return cached }
+  } else {
+    val need = u + 1u64
+    while (vm.strAsciiLen.len < need) decreases (need - vm.strAsciiLen.len) {
+      vm.strAsciiLen.push(-2i32)
+    }
+  }
+  val s = vmGetStr(vm.heap, strId)
+  val res = if (avm2StrIsAscii(s)) { s.utf8.len.truncI32() } else { -1i32 }
+  vm.strAsciiLen[u] = res
+  res
+}
+
+fun avm2AsciiSliceVal(vm: &mut Avm2Vm, s: &String, startI: I32, endI: I32): U64 {
+  if (endI <= startI) { return valStr(STR_EMPTY) }
+  val su = startI.truncU32().toU64()
+  val eu = endI.truncU32().toU64()
+  val b = s.utf8
+  if (su == 0u64 && eu == b.len) { return avm2InternVal(vm, s) }
+  var out = Bytes.withCapacity(eu - su)
+  for (i in su until eu) { out.push(b[i]) }
+  avm2InternVal(vm, fromUtf8Lossy(out))
+}
+
+fun avm2AsciiIndexOf(s: &String, needle: &String, fromIdx: I32): I32 {
+  val hb = s.utf8
+  val nb = needle.utf8
+  val hLen = hb.len.truncI32()
+  val nLen = nb.len.truncI32()
+  val st = if (fromIdx < 0i32) { 0i32 } else if (fromIdx > hLen) { hLen } else { fromIdx }
+  if (nLen == 0i32) { return st }
+  if (st + nLen > hLen) { return -1i32 }
+  val firstB = nb[0u64]
+  val last = (hLen - nLen).truncU32().toU64()
+  for (i in st.truncU32().toU64() until last + 1u64) {
+    if (hb[i] == firstB) {
+      var ok = true
+      for (j in 1u64 until nb.len) {
+        if (hb[i + j] != nb[j]) { ok = false; break }
+      }
+      if (ok) { return i.truncI32() }
+    }
+  }
+  -1i32
+}
+
+fun avm2AsciiLastIndexOf(s: &String, needle: &String, fromIdx: I32, hasFrom: Bool): I32 {
+  val hb = s.utf8
+  val nb = needle.utf8
+  val hLen = hb.len.truncI32()
+  val nLen = nb.len.truncI32()
+  if (nLen > hLen) { return -1i32 }
+  val maxStart = hLen - nLen
+  val st = if (!hasFrom) { maxStart } else if (fromIdx > maxStart) { maxStart } else { fromIdx }
+  if (st < 0i32) { return -1i32 }
+  if (nLen == 0i32) { return st }
+  val firstB = nb[0u64]
+  var i = st
+  while (i >= 0i32) decreases ((i + 1i32).truncU32()) {
+    val iu = i.truncU32().toU64()
+    if (hb[iu] == firstB) {
+      var ok = true
+      for (j in 1u64 until nb.len) {
+        if (hb[iu + j] != nb[j]) { ok = false; break }
+      }
+      if (ok) { return i }
+    }
+    i = i - 1i32
+  }
+  -1i32
+}
+
+

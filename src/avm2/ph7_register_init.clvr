@@ -1,0 +1,433 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+fun avm2InitBuiltinsPh7(vm: &mut Avm2Vm) {
+  val cObject = avm2FindClassByNativeId(vm, NCLS_OBJECT)
+  val cErr = avm2FindClassByNativeId(vm, NCLS_ERROR)
+  val cEvtI = avm2FindClassByNativeId(vm, NCLS_EVENT)
+  val cTextEvtI = avm2FindClassByNativeId(vm, NCLS_TEXT_EVENT)
+  val cErrEvtI = avm2FindClassByNativeId(vm, NCLS_ERROR_EVENT)
+  val cEvtDisp = avm2FindClassByNativeId(vm, NCLS_EVENT_DISPATCHER)
+  val cDispCont = avm2FindClassByNativeId(vm, NCLS_DISPLAY_CONTAINER)
+  val cLoader = avm2FindClassByNativeId(vm, NCLS_LOADER)
+  val cFilt = avm2FindClassByNativeId(vm, NCLS_BITMAP_FILTER)
+  val cTexBase3d = avm2FindClassExact(vm, "flash.display3D.textures", "TextureBase")
+  val cLdrCtx = avm2FindClassByNativeId(vm, NCLS_LOADER_CONTEXT)
+
+  // 1. All 25 missing + 2 upgraded package-level functions
+  avm2Ph7InitPkgFunctions(vm)
+
+  // 2. flash.accessibility (5 types)
+  val cAcc = avm2RegisterNativeClass(vm, "flash.accessibility", "Accessibility", cObject, NCLS_ACCESSIBILITY, OBJ_PLAIN)
+  setClsConstBool(vm, cAcc, "active", false)
+  val _cAccImpl = avm2RegisterNativeClass(vm, "flash.accessibility", "AccessibilityImplementation", cObject, NCLS_ACCESSIBILITY_IMPL, OBJ_PLAIN)
+  val _cAccProps = avm2RegisterNativeClass(vm, "flash.accessibility", "AccessibilityProperties", cObject, NCLS_ACCESSIBILITY_PROPS, OBJ_PLAIN)
+  val _cISearch = avm2RegisterNativeClass(vm, "flash.accessibility", "ISearchableText", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  val _cISimple = avm2RegisterNativeClass(vm, "flash.accessibility", "ISimpleTextSelection", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+
+  // 3. flash.automation (7 types)
+  val _cActGen = avm2RegisterNativeClass(vm, "flash.automation", "ActionGenerator", cObject, NCLS_ACTION_GENERATOR, OBJ_PLAIN)
+  val cAutoAct = avm2RegisterNativeClass(vm, "flash.automation", "AutomationAction", cObject, NCLS_AUTOMATION_ACTION, OBJ_PLAIN).truncI32()
+  val _cAutoCfg = avm2RegisterNativeClass(vm, "flash.automation", "Configuration", cObject, NCLS_AUTO_CONFIG, OBJ_PLAIN)
+  val cKbAuto = avm2RegisterNativeClass(vm, "flash.automation", "KeyboardAutomationAction", cAutoAct, NCLS_KB_AUTO_ACTION, OBJ_PLAIN)
+  setClsConstStr(vm, cKbAuto, "KEY_DOWN", "keyDown")
+  setClsConstStr(vm, cKbAuto, "KEY_UP", "keyUp")
+  val cMsAuto = avm2RegisterNativeClass(vm, "flash.automation", "MouseAutomationAction", cAutoAct, NCLS_MOUSE_AUTO_ACTION, OBJ_PLAIN)
+  setClsConstStr(vm, cMsAuto, "MOUSE_DOWN", "mouseDown")
+  setClsConstStr(vm, cMsAuto, "MOUSE_MOVE", "mouseMove")
+  setClsConstStr(vm, cMsAuto, "MOUSE_UP", "mouseUp")
+  setClsConstStr(vm, cMsAuto, "MIDDLE_MOUSE_DOWN", "middleMouseDown")
+  setClsConstStr(vm, cMsAuto, "MIDDLE_MOUSE_UP", "middleMouseUp")
+  setClsConstStr(vm, cMsAuto, "RIGHT_MOUSE_DOWN", "rightMouseDown")
+  setClsConstStr(vm, cMsAuto, "RIGHT_MOUSE_UP", "rightMouseUp")
+  setClsConstStr(vm, cMsAuto, "MOUSE_WHEEL", "mouseWheel")
+  val cStCap = avm2RegisterNativeClass(vm, "flash.automation", "StageCapture", cEvtDisp, NCLS_STAGE_CAPTURE, OBJ_PLAIN)
+  setClsConstStr(vm, cStCap, "CURRENT", "current")
+  setClsConstStr(vm, cStCap, "MULTIPLE", "multiple")
+  setClsConstStr(vm, cStCap, "NEXT", "next")
+  setClsConstStr(vm, cStCap, "RASTER", "raster")
+  setClsConstStr(vm, cStCap, "STAGE", "stage")
+  val cStCapEvt = avm2RegisterNativeClass(vm, "flash.automation", "StageCaptureEvent", cEvtI, NCLS_STAGE_CAPTURE_EVENT, OBJ_EVENT)
+  setClsConstStr(vm, cStCapEvt, "CAPTURE", "capture")
+
+  // 4. flash.concurrent (2 types)
+  val cMutex = avm2RegisterNativeClass(vm, "flash.concurrent", "Mutex", cObject, NCLS_MUTEX, OBJ_PLAIN)
+  setClsConstBool(vm, cMutex, "isSupported", true)
+  val cCond = avm2RegisterNativeClass(vm, "flash.concurrent", "Condition", cObject, NCLS_CONDITION, OBJ_PLAIN)
+  setClsConstBool(vm, cCond, "isSupported", true)
+
+  // 5. flash.desktop (3 types)
+  val cClip = avm2RegisterNativeClass(vm, "flash.desktop", "Clipboard", cObject, NCLS_CLIPBOARD, OBJ_PLAIN)
+  val cClipFmt = avm2RegisterNativeClass(vm, "flash.desktop", "ClipboardFormats", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cClipFmt, "BITMAP_FORMAT", "air:bitmap")
+  setClsConstStr(vm, cClipFmt, "FILE_LIST_FORMAT", "air:file list")
+  setClsConstStr(vm, cClipFmt, "FILE_PROMISE_LIST_FORMAT", "air:file promise list")
+  setClsConstStr(vm, cClipFmt, "HTML_FORMAT", "air:html")
+  setClsConstStr(vm, cClipFmt, "RICH_TEXT_FORMAT", "air:rtf")
+  setClsConstStr(vm, cClipFmt, "TEXT_FORMAT", "air:text")
+  setClsConstStr(vm, cClipFmt, "URL_FORMAT", "air:url")
+  val cClipTm = avm2RegisterNativeClass(vm, "flash.desktop", "ClipboardTransferMode", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cClipTm, "CLONE_ONLY", "cloneOnly")
+  setClsConstStr(vm, cClipTm, "CLONE_PREFERRED", "clonePreferred")
+  setClsConstStr(vm, cClipTm, "ORIGINAL_ONLY", "originalOnly")
+  setClsConstStr(vm, cClipTm, "ORIGINAL_PREFERRED", "originalPreferred")
+  // Pre-create generalClipboard singleton
+  val genClip = avm2AllocInstanceRaw(vm, cClip)
+  val clipMap = avm2AllocInstanceRaw(vm, 0u32)
+  val clipHandlers = avm2AllocInstanceRaw(vm, 0u32)
+  vmSetPropStr(vm.heap, genClip, "__formats", valObj(clipMap), false)
+  vmSetPropStr(vm.heap, genClip, "__handlers", valObj(clipHandlers), false)
+  vmSetPropStr(vm.heap, vm.classes[cClip.toU64()].classObjId, "generalClipboard", valObj(genClip), false)
+
+  // 6. flash.display (18 missing types!)
+  val cSwfVer = avm2RegisterNativeClass(vm, "flash.display", "SWFVersion", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstUint(vm, cSwfVer, "FLASH1", 1u32); setClsConstUint(vm, cSwfVer, "FLASH2", 2u32)
+  setClsConstUint(vm, cSwfVer, "FLASH3", 3u32); setClsConstUint(vm, cSwfVer, "FLASH4", 4u32)
+  setClsConstUint(vm, cSwfVer, "FLASH5", 5u32); setClsConstUint(vm, cSwfVer, "FLASH6", 6u32)
+  setClsConstUint(vm, cSwfVer, "FLASH7", 7u32); setClsConstUint(vm, cSwfVer, "FLASH8", 8u32)
+  setClsConstUint(vm, cSwfVer, "FLASH9", 9u32); setClsConstUint(vm, cSwfVer, "FLASH10", 10u32)
+  setClsConstUint(vm, cSwfVer, "FLASH11", 11u32); setClsConstUint(vm, cSwfVer, "FLASH12", 12u32)
+
+  val cColCor = avm2RegisterNativeClass(vm, "flash.display", "ColorCorrection", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cColCor, "DEFAULT", "default")
+  setClsConstStr(vm, cColCor, "OFF", "off")
+  setClsConstStr(vm, cColCor, "ON", "on")
+
+  val cColSup = avm2RegisterNativeClass(vm, "flash.display", "ColorCorrectionSupport", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cColSup, "DEFAULT_OFF", "defaultOff")
+  setClsConstStr(vm, cColSup, "DEFAULT_ON", "defaultOn")
+  setClsConstStr(vm, cColSup, "UNSUPPORTED", "unsupported")
+
+  val cBmpEncCs = avm2RegisterNativeClass(vm, "flash.display", "BitmapEncodingColorSpace", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cBmpEncCs, "COLORSPACE_4_2_0", "4:2:0")
+  setClsConstStr(vm, cBmpEncCs, "COLORSPACE_4_2_2", "4:2:2")
+  setClsConstStr(vm, cBmpEncCs, "COLORSPACE_4_4_4", "4:4:4")
+  setClsConstStr(vm, cBmpEncCs, "COLORSPACE_AUTO", "auto")
+
+  val _cPngOpt = avm2RegisterNativeClass(vm, "flash.display", "PNGEncoderOptions", cObject, NCLS_PNG_ENCODER_OPTS, OBJ_PLAIN)
+  val _cJpgOpt = avm2RegisterNativeClass(vm, "flash.display", "JPEGEncoderOptions", cObject, NCLS_JPEG_ENCODER_OPTS, OBJ_PLAIN)
+  val _cJxrOpt = avm2RegisterNativeClass(vm, "flash.display", "JPEGXREncoderOptions", cObject, NCLS_JPEGXR_ENCODER_OPTS, OBJ_PLAIN)
+  val _cShader = avm2RegisterNativeClass(vm, "flash.display", "Shader", cObject, NCLS_SHADER, OBJ_PLAIN)
+  val _cShaderData = avm2RegisterNativeClass(vm, "flash.display", "ShaderData", cObject, NCLS_SHADER_DATA, OBJ_PLAIN)
+  val _cShaderIn = avm2RegisterNativeClass(vm, "flash.display", "ShaderInput", cObject, NCLS_SHADER_INPUT, OBJ_PLAIN)
+  val _cShaderPrm = avm2RegisterNativeClass(vm, "flash.display", "ShaderParameter", cObject, NCLS_SHADER_PARAM, OBJ_PLAIN)
+  val _cShaderJob = avm2RegisterNativeClass(vm, "flash.display", "ShaderJob", cEvtDisp, NCLS_SHADER_JOB, OBJ_PLAIN)
+  val _cGfxShdFill = avm2RegisterNativeClass(vm, "flash.display", "GraphicsShaderFill", cObject, NCLS_GFX_SHADER_FILL, OBJ_PLAIN)
+
+  val cShdPrmTy = avm2RegisterNativeClass(vm, "flash.display", "ShaderParameterType", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cShdPrmTy, "BOOL", "bool"); setClsConstStr(vm, cShdPrmTy, "BOOL2", "bool2")
+  setClsConstStr(vm, cShdPrmTy, "BOOL3", "bool3"); setClsConstStr(vm, cShdPrmTy, "BOOL4", "bool4")
+  setClsConstStr(vm, cShdPrmTy, "FLOAT", "float"); setClsConstStr(vm, cShdPrmTy, "FLOAT2", "float2")
+  setClsConstStr(vm, cShdPrmTy, "FLOAT3", "float3"); setClsConstStr(vm, cShdPrmTy, "FLOAT4", "float4")
+  setClsConstStr(vm, cShdPrmTy, "INT", "int"); setClsConstStr(vm, cShdPrmTy, "INT2", "int2")
+  setClsConstStr(vm, cShdPrmTy, "INT3", "int3"); setClsConstStr(vm, cShdPrmTy, "INT4", "int4")
+  setClsConstStr(vm, cShdPrmTy, "MATRIX2X2", "matrix2x2")
+  setClsConstStr(vm, cShdPrmTy, "MATRIX3X3", "matrix3x3")
+  setClsConstStr(vm, cShdPrmTy, "MATRIX4X4", "matrix4x4")
+
+  val cShdPrec = avm2RegisterNativeClass(vm, "flash.display", "ShaderPrecision", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cShdPrec, "FAST", "fast")
+  setClsConstStr(vm, cShdPrec, "FULL", "full")
+
+  val _cAvLdr = avm2RegisterNativeClass(vm, "flash.display", "AVLoader", cLoader, NCLS_AV_LOADER, OBJ_DISPLAY)
+  val _cNatMenu = avm2RegisterNativeClass(vm, "flash.display", "NativeMenu", cEvtDisp, NCLS_NATIVE_MENU, OBJ_PLAIN)
+  val _cNatItem = avm2RegisterNativeClass(vm, "flash.display", "NativeMenuItem", cEvtDisp, NCLS_NATIVE_MENU_ITEM, OBJ_PLAIN)
+
+  // 7. flash.display3D (6 missing enums) & flash.display3D.textures (2 missing classes)
+  val cC3dBufU = avm2RegisterNativeClass(vm, "flash.display3D", "Context3DBufferUsage", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cC3dBufU, "DYNAMIC_DRAW", "dynamicDraw")
+  setClsConstStr(vm, cC3dBufU, "STATIC_DRAW", "staticDraw")
+
+  val cC3dMip = avm2RegisterNativeClass(vm, "flash.display3D", "Context3DMipFilter", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cC3dMip, "MIPLINEAR", "miplinear")
+  setClsConstStr(vm, cC3dMip, "MIPNEAREST", "mipnearest")
+  setClsConstStr(vm, cC3dMip, "MIPNONE", "mipnone")
+
+  val cC3dProf = avm2RegisterNativeClass(vm, "flash.display3D", "Context3DProfile", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cC3dProf, "BASELINE", "baseline")
+  setClsConstStr(vm, cC3dProf, "BASELINE_CONSTRAINED", "baselineConstrained")
+  setClsConstStr(vm, cC3dProf, "BASELINE_EXTENDED", "baselineExtended")
+  setClsConstStr(vm, cC3dProf, "STANDARD", "standard")
+  setClsConstStr(vm, cC3dProf, "STANDARD_CONSTRAINED", "standardConstrained")
+  setClsConstStr(vm, cC3dProf, "STANDARD_EXTENDED", "standardExtended")
+
+  val cC3dSten = avm2RegisterNativeClass(vm, "flash.display3D", "Context3DStencilAction", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cC3dSten, "DECREMENT_SATURATE", "decrementSaturate")
+  setClsConstStr(vm, cC3dSten, "DECREMENT_WRAP", "decrementWrap")
+  setClsConstStr(vm, cC3dSten, "INCREMENT_SATURATE", "incrementSaturate")
+  setClsConstStr(vm, cC3dSten, "INCREMENT_WRAP", "incrementWrap")
+  setClsConstStr(vm, cC3dSten, "INVERT", "invert")
+  setClsConstStr(vm, cC3dSten, "KEEP", "keep")
+  setClsConstStr(vm, cC3dSten, "SET", "set")
+  setClsConstStr(vm, cC3dSten, "ZERO", "zero")
+
+  val cC3dTF = avm2RegisterNativeClass(vm, "flash.display3D", "Context3DTextureFilter", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cC3dTF, "ANISOTROPIC16X", "anisotropic16x")
+  setClsConstStr(vm, cC3dTF, "ANISOTROPIC2X", "anisotropic2x")
+  setClsConstStr(vm, cC3dTF, "ANISOTROPIC4X", "anisotropic4x")
+  setClsConstStr(vm, cC3dTF, "ANISOTROPIC8X", "anisotropic8x")
+  setClsConstStr(vm, cC3dTF, "LINEAR", "linear")
+  setClsConstStr(vm, cC3dTF, "NEAREST", "nearest")
+
+  val cC3dWrap = avm2RegisterNativeClass(vm, "flash.display3D", "Context3DWrapMode", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cC3dWrap, "CLAMP", "clamp")
+  setClsConstStr(vm, cC3dWrap, "CLAMP_U_REPEAT_V", "clamp_u_repeat_v")
+  setClsConstStr(vm, cC3dWrap, "REPEAT", "repeat")
+  setClsConstStr(vm, cC3dWrap, "REPEAT_U_CLAMP_V", "repeat_u_clamp_v")
+
+  val _cRectTex = avm2RegisterNativeClass(vm, "flash.display3D.textures", "RectangleTexture", cTexBase3d, NCLS_RECT_TEX3D, OBJ_TEX3D)
+  val _cVidTex = avm2RegisterNativeClass(vm, "flash.display3D.textures", "VideoTexture", cTexBase3d, NCLS_VIDEO_TEX3D, OBJ_TEX3D)
+  val cCtx3d = avm2FindClassByNativeId(vm, NCLS_CONTEXT3D)
+  if (cCtx3d >= 0i32) {
+    setClsConstBool(vm, cCtx3d.truncU32(), "supportsVideoTexture", true)
+  }
+
+  // 8. flash.errors (1 missing class)
+  val _cDrmErrCls = avm2RegisterNativeClass(vm, "flash.errors", "DRMManagerError", cErr, NCLS_DRM_MANAGER_ERROR, OBJ_ERROR)
+
+  // 9. flash.events (all 43 missing classes)
+  avm2Ph7InitEvents(vm, cObject, cEvtI, cTextEvtI, cErrEvtI)
+
+  // 10. flash.filters (1 missing class)
+  val _cShdFilt = avm2RegisterNativeClass(vm, "flash.filters", "ShaderFilter", cFilt, NCLS_SHADER_FILTER, OBJ_PLAIN)
+
+  // 11. flash.globalization (all 14 classes)
+  avm2Ph7InitGlobalization(vm, cObject)
+
+  // 12. flash.media (all 36 missing classes)
+  avm2Ph7InitMedia(vm, cObject, cEvtDisp)
+
+  // 13. flash.net (18 missing) & flash.net.drm (9 missing)
+  avm2Ph7InitNetAndDrm(vm, cObject, cEvtDisp)
+
+  // 14. flash.printing (3 classes)
+  val cPrintJob = avm2RegisterNativeClass(vm, "flash.printing", "PrintJob", cEvtDisp, NCLS_PRINT_JOB, OBJ_PLAIN)
+  setClsConstBool(vm, cPrintJob, "isSupported", false)
+  val _cPrintOpt = avm2RegisterNativeClass(vm, "flash.printing", "PrintJobOptions", cObject, NCLS_PRINT_JOB_OPTS, OBJ_PLAIN)
+  val cPrintOri = avm2RegisterNativeClass(vm, "flash.printing", "PrintJobOrientation", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cPrintOri, "LANDSCAPE", "landscape")
+  setClsConstStr(vm, cPrintOri, "PORTRAIT", "portrait")
+
+  // 15. flash.profiler (1 class)
+  val cTelem = avm2RegisterNativeClass(vm, "flash.profiler", "Telemetry", cObject, NCLS_TELEMETRY, OBJ_PLAIN)
+  setClsConstBool(vm, cTelem, "connected", false)
+
+  // 16. flash.sampler (4 classes)
+  val cSample = avm2RegisterNativeClass(vm, "flash.sampler", "Sample", cObject, NCLS_SAMPLE, OBJ_PLAIN).truncI32()
+  val _cNewSmp = avm2RegisterNativeClass(vm, "flash.sampler", "NewObjectSample", cSample, NCLS_NEW_OBJ_SAMPLE, OBJ_PLAIN)
+  val _cDelSmp = avm2RegisterNativeClass(vm, "flash.sampler", "DeleteObjectSample", cSample, NCLS_DEL_OBJ_SAMPLE, OBJ_PLAIN)
+  val _cStkFrm = avm2RegisterNativeClass(vm, "flash.sampler", "StackFrame", cObject, NCLS_STACK_FRAME, OBJ_PLAIN)
+
+  // 17. flash.security (3 classes)
+  val cCertSt = avm2RegisterNativeClass(vm, "flash.security", "CertificateStatus", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cCertSt, "EXPIRED", "expired")
+  setClsConstStr(vm, cCertSt, "INVALID", "invalid")
+  setClsConstStr(vm, cCertSt, "INVALID_CHAIN", "invalidChain")
+  setClsConstStr(vm, cCertSt, "NOT_YET_VALID", "notYetValid")
+  setClsConstStr(vm, cCertSt, "PRINCIPAL_MISMATCH", "principalMismatch")
+  setClsConstStr(vm, cCertSt, "REVOKED", "revoked")
+  setClsConstStr(vm, cCertSt, "TRUSTED", "trusted")
+  setClsConstStr(vm, cCertSt, "UNKNOWN", "unknown")
+  setClsConstStr(vm, cCertSt, "UNTRUSTED_SIGNERS", "untrustedSigners")
+  val _cX500 = avm2RegisterNativeClass(vm, "flash.security", "X500DistinguishedName", cObject, NCLS_X500_DN, OBJ_PLAIN)
+  val _cX509 = avm2RegisterNativeClass(vm, "flash.security", "X509Certificate", cObject, NCLS_X509_CERT, OBJ_PLAIN)
+
+  // 18. flash.sensors (2 classes)
+  val cAccel = avm2RegisterNativeClass(vm, "flash.sensors", "Accelerometer", cEvtDisp, NCLS_ACCELEROMETER, OBJ_PLAIN)
+  setClsConstBool(vm, cAccel, "isSupported", false)
+  val cGeoloc = avm2RegisterNativeClass(vm, "flash.sensors", "Geolocation", cEvtDisp, NCLS_GEOLOCATION, OBJ_PLAIN)
+  setClsConstBool(vm, cGeoloc, "isSupported", false)
+
+  // 19. flash.system (17 missing classes + SecurityDomain.currentDomain!)
+  val cSecDomIdx = avm2FindClassExact(vm, "flash.system", "SecurityDomain")
+  if (cSecDomIdx >= 0i32) {
+    val sdInst = avm2AllocInstanceRaw(vm, cSecDomIdx.truncU32())
+    vmSetPropStr(vm.heap, vm.classes[cSecDomIdx.truncU32().toU64()].classObjId, "currentDomain", valObj(sdInst), false)
+  }
+  val cImgDec = avm2RegisterNativeClass(vm, "flash.system", "ImageDecodingPolicy", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cImgDec, "ON_DEMAND", "onDemand")
+  setClsConstStr(vm, cImgDec, "ON_LOAD", "onLoad")
+
+  val _cJpgLdr = avm2RegisterNativeClass(vm, "flash.system", "JPEGLoaderContext", cLdrCtx, NCLS_JPEG_LDR_CTX, OBJ_PLAIN)
+
+  val cSecPan = avm2RegisterNativeClass(vm, "flash.system", "SecurityPanel", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cSecPan, "CAMERA", "camera")
+  setClsConstStr(vm, cSecPan, "DEFAULT", "default")
+  setClsConstStr(vm, cSecPan, "DISPLAY", "display")
+  setClsConstStr(vm, cSecPan, "LOCAL_STORAGE", "localStorage")
+  setClsConstStr(vm, cSecPan, "MICROPHONE", "microphone")
+  setClsConstStr(vm, cSecPan, "PRIVACY", "privacy")
+  setClsConstStr(vm, cSecPan, "SETTINGS_MANAGER", "settingsManager")
+
+  val cTouchTy = avm2RegisterNativeClass(vm, "flash.system", "TouchscreenType", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cTouchTy, "FINGER", "finger")
+  setClsConstStr(vm, cTouchTy, "NONE", "none")
+  setClsConstStr(vm, cTouchTy, "STYLUS", "stylus")
+
+  val _cAppInst = avm2RegisterNativeClass(vm, "flash.system", "ApplicationInstaller", cEvtDisp, NCLS_APP_INSTALLER, OBJ_PLAIN)
+  val cAppInstM = avm2RegisterNativeClass(vm, "flash.system", "ApplicationInstallerMode", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cAppInstM, "INSTALL_WITH_NO_SHORTCUTS", "installWithNoShortcuts")
+  setClsConstStr(vm, cAppInstM, "INSTALL_WITH_SHORTCUTS_ONLY", "installWithShortcutsOnly")
+  setClsConstStr(vm, cAppInstM, "INSTALL_WITH_USER_PROMPT", "installWithUserPrompt")
+
+  val _cAuthF = avm2RegisterNativeClass(vm, "flash.system", "AuthorizedFeatures", cObject, NCLS_AUTH_FEATURES, OBJ_PLAIN)
+  val _cAuthFL = avm2RegisterNativeClass(vm, "flash.system", "AuthorizedFeaturesLoader", cEvtDisp, NCLS_AUTH_FEAT_LDR, OBJ_PLAIN)
+
+  val cIme = avm2RegisterNativeClass(vm, "flash.system", "IME", cEvtDisp, NCLS_IME, OBJ_PLAIN)
+  setClsConstBool(vm, cIme, "isSupported", false)
+  setClsConstBool(vm, cIme, "enabled", false)
+  setClsConstStr(vm, cIme, "conversionMode", "UNKNOWN")
+
+  val cImeMode = avm2RegisterNativeClass(vm, "flash.system", "IMEConversionMode", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cImeMode, "ALPHANUMERIC_FULL", "ALPHANUMERIC_FULL")
+  setClsConstStr(vm, cImeMode, "ALPHANUMERIC_HALF", "ALPHANUMERIC_HALF")
+  setClsConstStr(vm, cImeMode, "CHINESE", "CHINESE")
+  setClsConstStr(vm, cImeMode, "JAPANESE_HIRAGANA", "JAPANESE_HIRAGANA")
+  setClsConstStr(vm, cImeMode, "JAPANESE_KATAKANA_FULL", "JAPANESE_KATAKANA_FULL")
+  setClsConstStr(vm, cImeMode, "JAPANESE_KATAKANA_HALF", "JAPANESE_KATAKANA_HALF")
+  setClsConstStr(vm, cImeMode, "KOREAN", "KOREAN")
+  setClsConstStr(vm, cImeMode, "UNKNOWN", "UNKNOWN")
+
+  val _cMsgChan = avm2RegisterNativeClass(vm, "flash.system", "MessageChannel", cEvtDisp, NCLS_MSG_CHANNEL, OBJ_PLAIN)
+  val cMsgSt = avm2RegisterNativeClass(vm, "flash.system", "MessageChannelState", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cMsgSt, "OPEN", "open")
+  setClsConstStr(vm, cMsgSt, "CLOSING", "closing")
+  setClsConstStr(vm, cMsgSt, "CLOSED", "closed")
+
+  val _cSysUpd = avm2RegisterNativeClass(vm, "flash.system", "SystemUpdater", cEvtDisp, NCLS_SYS_UPDATER, OBJ_PLAIN)
+  val cSysUpdT = avm2RegisterNativeClass(vm, "flash.system", "SystemUpdaterType", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cSysUpdT, "DRM", "drm")
+  setClsConstStr(vm, cSysUpdT, "SYSTEM", "system")
+
+  val cWrkSt = avm2RegisterNativeClass(vm, "flash.system", "WorkerState", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cWrkSt, "NEW", "new")
+  setClsConstStr(vm, cWrkSt, "RUNNING", "running")
+  setClsConstStr(vm, cWrkSt, "TERMINATED", "terminated")
+
+  val cWorker = avm2RegisterNativeClass(vm, "flash.system", "Worker", cEvtDisp, NCLS_WORKER, OBJ_PLAIN)
+  setClsConstBool(vm, cWorker, "isSupported", true)
+  val cWrkDom = avm2RegisterNativeClass(vm, "flash.system", "WorkerDomain", cObject, NCLS_WORKER_DOMAIN, OBJ_PLAIN)
+  setClsConstBool(vm, cWrkDom, "isSupported", true)
+
+  // Initialize primordial Worker.current & WorkerDomain.current singletons!
+  val primWorker = avm2AllocInstanceRaw(vm, cWorker)
+  vmSetPropStr(vm.heap, primWorker, "isPrimordial", valBool(true), false)
+  avm2SetPropStrVal(vm, primWorker, "state", "running")
+  val sharedProps = avm2AllocInstanceRaw(vm, 0u32)
+  vmSetPropStr(vm.heap, primWorker, "__sharedProps", valObj(sharedProps), false)
+  vmSetPropStr(vm.heap, vm.classes[cWorker.toU64()].classObjId, "current", valObj(primWorker), false)
+
+  val wrkDom = avm2AllocInstanceRaw(vm, cWrkDom)
+  val wrkList = avm2AllocInstanceRaw(vm, avm2FindClassByNativeId(vm, NCLS_ARRAY).truncU32())
+  val _lw = vmArrayPush(vm.heap, wrkList, valObj(primWorker))
+  vmSetPropStr(vm.heap, wrkDom, "__workers", valObj(wrkList), false)
+  vmSetPropStr(vm.heap, vm.classes[cWrkDom.toU64()].classObjId, "current", valObj(wrkDom), false)
+
+  // 20. flash.text (12 missing classes)
+  val cFntSt = avm2RegisterNativeClass(vm, "flash.text", "FontStyle", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cFntSt, "BOLD", "bold")
+  setClsConstStr(vm, cFntSt, "BOLD_ITALIC", "boldItalic")
+  setClsConstStr(vm, cFntSt, "ITALIC", "italic")
+  setClsConstStr(vm, cFntSt, "REGULAR", "regular")
+
+  val cFntTy = avm2RegisterNativeClass(vm, "flash.text", "FontType", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cFntTy, "DEVICE", "device")
+  setClsConstStr(vm, cFntTy, "EMBEDDED", "embedded")
+  setClsConstStr(vm, cFntTy, "EMBEDDED_CFF", "embeddedCFF")
+
+  val _cTlm = avm2RegisterNativeClass(vm, "flash.text", "TextLineMetrics", cObject, NCLS_TEXT_LINE_METRICS, OBJ_PLAIN)
+  val _cCsm = avm2RegisterNativeClass(vm, "flash.text", "CSMSettings", cObject, NCLS_CSM_SETTINGS, OBJ_PLAIN)
+
+  val cTxtCol = avm2RegisterNativeClass(vm, "flash.text", "TextColorType", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cTxtCol, "DARK_COLOR", "dark")
+  setClsConstStr(vm, cTxtCol, "LIGHT_COLOR", "light")
+
+  val cTxtDisp = avm2RegisterNativeClass(vm, "flash.text", "TextDisplayMode", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cTxtDisp, "CRT", "crt")
+  setClsConstStr(vm, cTxtDisp, "DEFAULT", "default")
+  setClsConstStr(vm, cTxtDisp, "LCD", "lcd")
+
+  val _cTxtExt = avm2RegisterNativeClass(vm, "flash.text", "TextExtent", cObject, NCLS_TEXT_EXTENT, OBJ_PLAIN)
+
+  val cTfmDisp = avm2RegisterNativeClass(vm, "flash.text", "TextFormatDisplay", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cTfmDisp, "BLOCK", "block")
+  setClsConstStr(vm, cTfmDisp, "INLINE", "inline")
+
+  val cTxtInt = avm2RegisterNativeClass(vm, "flash.text", "TextInteractionMode", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cTxtInt, "NORMAL", "normal")
+  setClsConstStr(vm, cTxtInt, "SELECTION", "selection")
+
+  val cTxtRend = avm2RegisterNativeClass(vm, "flash.text", "TextRenderer", cObject, NCLS_TEXT_RENDERER, OBJ_PLAIN)
+  setClsConstStr(vm, cTxtRend, "antiAliasType", "advanced")
+  setClsConstStr(vm, cTxtRend, "displayMode", "default")
+  setClsConstInt(vm, cTxtRend, "maxLevel", 4i32)
+
+  val _cTxtRun = avm2RegisterNativeClass(vm, "flash.text", "TextRun", cObject, NCLS_TEXT_RUN, OBJ_PLAIN)
+  val _cTxtSnap = avm2RegisterNativeClass(vm, "flash.text", "TextSnapshot", cObject, NCLS_TEXT_SNAPSHOT, OBJ_PLAIN)
+
+  // 21. flash.text.engine (all 32 classes!)
+  avm2Ph7InitFte(vm, cObject, cDispCont)
+
+  // 22. flash.text.ime (2 types)
+  val _cCompAttr = avm2RegisterNativeClass(vm, "flash.text.ime", "CompositionAttributeRange", cObject, NCLS_COMP_ATTR_RANGE, OBJ_PLAIN)
+  val _cIIme = avm2RegisterNativeClass(vm, "flash.text.ime", "IIMEClient", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+
+  // 23. flash.trace (1 class)
+  val cTrace = avm2RegisterNativeClass(vm, "flash.trace", "Trace", cObject, NCLS_TRACE, OBJ_PLAIN)
+  setClsConstInt(vm, cTrace, "OFF", 0i32)
+  setClsConstInt(vm, cTrace, "METHODS", 1i32)
+  setClsConstInt(vm, cTrace, "METHODS_WITH_ARGS", 2i32)
+  setClsConstInt(vm, cTrace, "METHODS_AND_LINES", 3i32)
+  setClsConstInt(vm, cTrace, "METHODS_AND_LINES_WITH_ARGS", 4i32)
+  setClsConstInt(vm, cTrace, "FILE", 1i32)
+  setClsConstInt(vm, cTrace, "LISTENER", 2i32)
+
+  // 24. flash.ui (9 missing classes!)
+  val cKeyLoc = avm2RegisterNativeClass(vm, "flash.ui", "KeyLocation", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstUint(vm, cKeyLoc, "STANDARD", 0u32)
+  setClsConstUint(vm, cKeyLoc, "LEFT", 1u32)
+  setClsConstUint(vm, cKeyLoc, "RIGHT", 2u32)
+  setClsConstUint(vm, cKeyLoc, "NUM_PAD", 3u32)
+  setClsConstUint(vm, cKeyLoc, "D_PAD", 4u32)
+
+  val _cCtxClip = avm2RegisterNativeClass(vm, "flash.ui", "ContextMenuClipboardItems", cObject, NCLS_CTX_CLIP_ITEMS, OBJ_PLAIN)
+
+  val cKbTy = avm2RegisterNativeClass(vm, "flash.ui", "KeyboardType", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cKbTy, "ALPHANUMERIC", "alphanumeric")
+  setClsConstStr(vm, cKbTy, "KEYPAD", "keypad")
+  setClsConstStr(vm, cKbTy, "NONE", "none")
+
+  val _cMsCurData = avm2RegisterNativeClass(vm, "flash.ui", "MouseCursorData", cObject, NCLS_MOUSE_CURSOR_DATA, OBJ_PLAIN)
+
+  val cMtMode = avm2RegisterNativeClass(vm, "flash.ui", "MultitouchInputMode", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+  setClsConstStr(vm, cMtMode, "GESTURE", "gesture")
+  setClsConstStr(vm, cMtMode, "NONE", "none")
+  setClsConstStr(vm, cMtMode, "TOUCH_POINT", "touchPoint")
+
+  val cMt = avm2RegisterNativeClass(vm, "flash.ui", "Multitouch", cObject, NCLS_MULTITOUCH, OBJ_PLAIN)
+  setClsConstStr(vm, cMt, "inputMode", "gesture")
+  setClsConstInt(vm, cMt, "maxTouchPoints", 0i32)
+  setClsConstBool(vm, cMt, "supportsGestureEvents", false)
+  setClsConstBool(vm, cMt, "supportsTouchEvents", false)
+  setClsConstBool(vm, cMt, "mapTouchToMouse", true)
+  vmSetPropStr(vm.heap, vm.classes[cMt.toU64()].classObjId, "supportedGestures", valNull(), false)
+
+  val cGameInCls = avm2RegisterNativeClass(vm, "flash.ui", "GameInput", cEvtDisp, NCLS_GAME_INPUT, OBJ_PLAIN)
+  setClsConstBool(vm, cGameInCls, "isSupported", false)
+  setClsConstInt(vm, cGameInCls, "numDevices", 0i32)
+  val _cGameCtrl = avm2RegisterNativeClass(vm, "flash.ui", "GameInputControl", cEvtDisp, NCLS_GAME_INPUT_CTRL, OBJ_PLAIN)
+  val cGameDev = avm2RegisterNativeClass(vm, "flash.ui", "GameInputDevice", cObject, NCLS_GAME_INPUT_DEV, OBJ_PLAIN)
+  setClsConstInt(vm, cGameDev, "MAX_BUFFER_SIZE", 4800i32)
+
+  // 25. flash.utils (1 missing interface)
+  val _cIExt = avm2RegisterNativeClass(vm, "flash.utils", "IExternalizable", cObject, NCLS_ENUM_CONST, OBJ_PLAIN)
+}
+
+

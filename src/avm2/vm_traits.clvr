@@ -1,0 +1,653 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- 3. ABC Trait Lookup, Type Checking & Coercion -------------------------
+
+data Avm2TraitHit(
+  val found: Bool,
+  val abcIdx: U32,
+  val defClassIdx: I32,
+  val trait: AbcTrait
+)
+
+fun avm2EmptyTrait(): AbcTrait = AbcTrait(0u32, 0u8, 0u8, 0u32, 0u32, 0u32, 0u8)
+
+fun avm2StrMatchesPkgColonName(s: &String, pkg: &String, nm: &String): Bool {
+  val sb = s.utf8
+  val pb = pkg.utf8
+  val nb = nm.utf8
+  if (pb.len == 0u64) {
+    return avm2StrEq(s, nm)
+  }
+  if (sb.len != pb.len + 1u64 + nb.len) { return false }
+  if (sb[pb.len] != 58u8) { return false } // ':'
+  for (i in 0u64 until pb.len) {
+    if (sb[i] != pb[i]) { return false }
+  }
+  for (j in 0u64 until nb.len) {
+    if (sb[pb.len + 1u64 + j] != nb[j]) { return false }
+  }
+  true
+}
+
+// Returns true only if `mnIdx` can reference an `ABC_CONST_NAMESPACE (0x08)` entry
+// (all AVM2 interface method/accessor traits use `ABC_CONST_NAMESPACE`; `PackageNamespace 0x16`,
+// `PackageInternalNs 0x17`, `ProtectedNamespace 0x18`, `StaticProtectedNs 0x1A`, and `PrivateNs 0x05`
+// are NEVER interface namespaces!). Zero allocations and O(1) for QNames.
+fun avm2MultinameCanHaveInterfaceNs(abc: &AbcFile, mnIdx: U32): Bool {
+  val u = mnIdx.toU64()
+  if (u == 0u64 || u >= abc.cpool.multinames.len) { return false }
+  val mk = abc.cpool.multinames[u].kind
+  if (mk == ABC_CONST_QNAME || mk == ABC_CONST_QNAME_A) {
+    val nu = abc.cpool.multinames[u].nsIdx.toU64()
+    return nu < abc.cpool.namespaces.len && abc.cpool.namespaces[nu].kind == ABC_CONST_NAMESPACE
+  }
+  if (mk == ABC_CONST_MULTINAME || mk == ABC_CONST_MULTINAME_A ||
+      mk == ABC_CONST_MULTINAME_L || mk == ABC_CONST_MULTINAME_LA) {
+    val sIdx = abc.cpool.multinames[u].nsSetIdx.toU64()
+    if (sIdx < abc.cpool.nsSetLens.len) {
+      val base = abc.cpool.nsSetOffs[sIdx].toU64()
+      val sLen = abc.cpool.nsSetLens[sIdx].toU64()
+      for (i in 0u64 until sLen) {
+        val nu = abc.cpool.nsSetFlat[base + i].toU64()
+        if (nu < abc.cpool.namespaces.len && abc.cpool.namespaces[nu].kind == ABC_CONST_NAMESPACE) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+  true
+}
+
+fun avm2EnsureIfaceNsIndex(vm: &mut Avm2Vm) {
+  var parsedCnt = 0u32
+  for (au in 0u64 until vm.abcs.len) {
+    if (au >= vm.abcState.len || vm.abcState[au] != 0u8) { parsedCnt = parsedCnt + 1u32 }
+  }
+  if (vm.ifaceNsMeta.len > 0u64 && vm.ifaceNsMeta[0u64] == parsedCnt) { return }
+  vm.ifaceNsStrs.clear()
+  vm.ifaceNsHead.clear()
+  vm.ifaceNsNext.clear()
+  for (au in 0u64 until vm.abcs.len) {
+    val iLen = vm.abcs[au].instances.len
+    for (ii in 0u64 until iLen) {
+      if ((vm.abcs[au].instances[ii].flags & ABC_CLASS_INTERFACE) != 0u8) {
+        if (vm.abcs[au].instances[ii].traits.len > 0u64) {
+          val tNs = abcMultinameNs(vm.abcs[au], vm.abcs[au].instances[ii].traits[0u64].nameIdx)
+          if (tNs.utf8.len > 0u64) { vm.ifaceNsStrs.push(tNs) }
+        }
+        val instNameIdx = vm.abcs[au].instances[ii].nameIdx
+        val iPkg = abcMultinameNs(vm.abcs[au], instNameIdx)
+        val iName = abcMultinameName(vm.abcs[au], instNameIdx)
+        if (iPkg.utf8.len > 0u64) {
+          var sb = stringBuilder()
+          sb.add(iPkg); sb.add(":"); sb.add(iName)
+          vm.ifaceNsStrs.push(sb.build())
+        } else if (iName.utf8.len > 0u64) {
+          vm.ifaceNsStrs.push(iName)
+        }
+      }
+    }
+  }
+  val cnt = vm.ifaceNsStrs.len
+  if (cnt > 0u64) {
+    var cap = 16u64
+    val need = cnt * 2u64 + 8u64
+    while (cap < need && cap < 65536u64) decreases (65536u64 - cap) { cap = cap << 1u64 }
+    val mask = (cap - 1u64).truncU32()
+    for (bi in 0u64 until cap) { vm.ifaceNsHead.push(-1i32) }
+    for (i in 0u64 until cnt) {
+      val h = (avm2StrHashU32(vm.ifaceNsStrs[i]) & mask).toU64()
+      vm.ifaceNsNext.push(vm.ifaceNsHead[h])
+      vm.ifaceNsHead[h] = i.truncI32()
+    }
+  }
+  if (vm.ifaceNsMeta.len == 0u64) {
+    vm.ifaceNsMeta.push(parsedCnt)
+  } else {
+    vm.ifaceNsMeta[0u64] = parsedCnt
+  }
+}
+
+fun avm2IsInterfaceNs(vm: &Avm2Vm, ns: &String): Bool {
+  val b = ns.utf8
+  if (b.len == 0u64 || avm2IsPrivNs(ns)) { return false }
+  var hasDot = false
+  var hasColon = false
+  for (bi in 0u64 until b.len) {
+    val ch = b[bi]
+    if (ch == 58u8) { hasColon = true; break }
+    if (ch == 46u8) { hasDot = true }
+  }
+  // Packaged interfaces always format their interface namespace as `pkg:IFace`;
+  // dotted package URIs without `:` (`flash.display`, `com.greensock`, etc.) are never interfaces!
+  if (hasDot && !hasColon) { return false }
+  // Builtin Flash interfaces (`flash.events:IEventDispatcher`, `flash.utils:IDataInput`, etc.)
+  if (hasColon && b.len >= 9u64 && b[0u64] == 102u8 && b[1u64] == 108u8 && b[2u64] == 97u8 &&
+      b[3u64] == 115u8 && b[4u64] == 104u8 && b[5u64] == 46u8) {
+    return true
+  }
+  // O(1) hash probe when interface namespace index is up-to-date
+  if (vm.ifaceNsMeta.len > 0u64 && vm.ifaceNsMeta[0u64] > 0u32) {
+    if (vm.ifaceNsHead.len == 0u64) { return false }
+    val mask = (vm.ifaceNsHead.len - 1u64).truncU32()
+    var cur = vm.ifaceNsHead[(avm2StrHashU32(ns) & mask).toU64()]
+    var guard = vm.ifaceNsStrs.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.ifaceNsStrs.len) { break }
+      if (avm2StrEq(vm.ifaceNsStrs[cu], ns)) { return true }
+      cur = vm.ifaceNsNext[cu]
+    }
+    return false
+  }
+  for (au in 0u64 until vm.abcs.len) {
+    val iLen = vm.abcs[au].instances.len
+    for (ii in 0u64 until iLen) {
+      if ((vm.abcs[au].instances[ii].flags & ABC_CLASS_INTERFACE) != 0u8) {
+        if (vm.abcs[au].instances[ii].traits.len > 0u64) {
+          val tNameIdx = vm.abcs[au].instances[ii].traits[0u64].nameIdx
+          if (avm2StrEq(abcMultinameNs(vm.abcs[au], tNameIdx), ns)) { return true }
+        }
+        val instNameIdx = vm.abcs[au].instances[ii].nameIdx
+        val iPkg = abcMultinameNs(vm.abcs[au], instNameIdx)
+        val iName = abcMultinameName(vm.abcs[au], instNameIdx)
+        if (hasColon) {
+          if (avm2StrMatchesPkgColonName(ns, iPkg, iName)) { return true }
+        } else if (iPkg.utf8.len == 0u64 && avm2StrEq(ns, iName)) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fun avm2CanMatchPublicOrBuiltin(vm: &Avm2Vm, callerAbcIdx: U32, rmn: &Avm2ResolvedMn): Bool {
+  if (rmn.ns.utf8.len > 0u64) {
+    if (avm2IsBuiltinOrPublicNs(rmn.ns)) { return true }
+    if (!rmn.isRuntime && rmn.mnIdx > 0u32 && callerAbcIdx.toU64() < vm.abcs.len) {
+      if (!avm2MultinameCanHaveInterfaceNs(vm.abcs[callerAbcIdx.toU64()], rmn.mnIdx)) {
+        return false
+      }
+    }
+    return avm2IsInterfaceNs(vm, rmn.ns)
+  }
+  if (!rmn.isRuntime && rmn.mnIdx > 0u32 && callerAbcIdx.toU64() < vm.abcs.len) {
+    val au = callerAbcIdx.toU64()
+    val u = rmn.mnIdx.toU64()
+    if (u < vm.abcs[au].cpool.multinames.len) {
+      val mk = vm.abcs[au].cpool.multinames[u].kind
+      if (mk == ABC_CONST_QNAME || mk == ABC_CONST_QNAME_A) {
+        val nu = vm.abcs[au].cpool.multinames[u].nsIdx.toU64()
+        if (nu >= vm.abcs[au].cpool.namespaces.len) { return true }
+        val nmIdx = vm.abcs[au].cpool.namespaces[nu].nameIdx
+        if (nmIdx == 0u32) { return true }
+        val nk = vm.abcs[au].cpool.namespaces[nu].kind
+        val nsStr = abcString(vm.abcs[au], nmIdx)
+        if (avm2IsBuiltinOrPublicNs(nsStr)) { return true }
+        return nk == ABC_CONST_NAMESPACE && avm2IsInterfaceNs(vm, nsStr)
+      }
+      if (mk == ABC_CONST_MULTINAME || mk == ABC_CONST_MULTINAME_A ||
+          mk == ABC_CONST_MULTINAME_L || mk == ABC_CONST_MULTINAME_LA) {
+        val sIdx = vm.abcs[au].cpool.multinames[u].nsSetIdx.toU64()
+        if (sIdx < vm.abcs[au].cpool.nsSetLens.len) {
+          val base = vm.abcs[au].cpool.nsSetOffs[sIdx].toU64()
+          val sLen = vm.abcs[au].cpool.nsSetLens[sIdx].toU64()
+          if (sLen == 0u64) { return true }
+          var hasIfaceKind = false
+          for (i in 0u64 until sLen) {
+            val nu = vm.abcs[au].cpool.nsSetFlat[base + i].toU64()
+            if (nu < vm.abcs[au].cpool.namespaces.len) {
+              val nmIdx = vm.abcs[au].cpool.namespaces[nu].nameIdx
+              if (nmIdx == 0u32) { return true }
+              val nk = vm.abcs[au].cpool.namespaces[nu].kind
+              if (nk == ABC_CONST_NAMESPACE) { hasIfaceKind = true }
+              val nsStr = abcString(vm.abcs[au], nmIdx)
+              if (avm2IsBuiltinOrPublicNs(nsStr)) { return true }
+            }
+          }
+          if (hasIfaceKind) {
+            for (i in 0u64 until sLen) {
+              val nu = vm.abcs[au].cpool.nsSetFlat[base + i].toU64()
+              if (nu < vm.abcs[au].cpool.namespaces.len &&
+                  vm.abcs[au].cpool.namespaces[nu].kind == ABC_CONST_NAMESPACE) {
+                val nsStr = abcString(vm.abcs[au], vm.abcs[au].cpool.namespaces[nu].nameIdx)
+                if (avm2IsInterfaceNs(vm, nsStr)) { return true }
+              }
+            }
+          }
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
+fun avm2MultinameHasProtectedNs(abc: &AbcFile, mnIdx: U32): Bool {
+  val u = mnIdx.toU64()
+  if (u == 0u64 || u >= abc.cpool.multinames.len) { return false }
+  val mk = abc.cpool.multinames[u].kind
+  if (mk == ABC_CONST_QNAME || mk == ABC_CONST_QNAME_A) {
+    val nu = abc.cpool.multinames[u].nsIdx.toU64()
+    if (nu < abc.cpool.namespaces.len) {
+      val nk = abc.cpool.namespaces[nu].kind
+      return nk == ABC_CONST_PROTECTED_NS || nk == ABC_CONST_STATIC_PROT_NS
+    }
+    return false
+  }
+  if (mk == ABC_CONST_MULTINAME || mk == ABC_CONST_MULTINAME_A ||
+      mk == ABC_CONST_MULTINAME_L || mk == ABC_CONST_MULTINAME_LA) {
+    val sIdx = abc.cpool.multinames[u].nsSetIdx.toU64()
+    if (sIdx < abc.cpool.nsSetLens.len) {
+      val base = abc.cpool.nsSetOffs[sIdx].toU64()
+      val sLen = abc.cpool.nsSetLens[sIdx].toU64()
+      for (i in 0u64 until sLen) {
+        val nu = abc.cpool.nsSetFlat[base + i].toU64()
+        if (nu < abc.cpool.namespaces.len) {
+          val nk = abc.cpool.namespaces[nu].kind
+          if (nk == ABC_CONST_PROTECTED_NS || nk == ABC_CONST_STATIC_PROT_NS) { return true }
+        }
+      }
+    }
+  }
+  false
+}
+
+fun avm2TraitMatchesMultiname(
+  vm: &Avm2Vm,
+  traitAbcIdx: U32,
+  traitNameIdx: U32,
+  callerAbcIdx: U32,
+  rmn: &Avm2ResolvedMn
+): Bool {
+  val tau = traitAbcIdx.toU64()
+  if (tau >= vm.abcs.len) { return false }
+  if (!avm2StrEq(abcMultinameName(vm.abcs[tau], traitNameIdx), rmn.name)) { return false }
+  val trNs = abcMultinameNs(vm.abcs[tau], traitNameIdx)
+  val trNsKind = abcMultinameNsKind(vm.abcs[tau], traitNameIdx)
+  val trIsPriv = avm2IsPrivNs(trNs)
+  if (trIsPriv) {
+    if (traitAbcIdx != callerAbcIdx) { return false }
+    if (rmn.ns.utf8.len > 0u64) { return avm2StrEq(trNs, rmn.ns) }
+    if (!rmn.isRuntime && rmn.mnIdx > 0u32 && callerAbcIdx.toU64() < vm.abcs.len) {
+      return abcMultinameMatches(vm.abcs[callerAbcIdx.toU64()], rmn.mnIdx, trNs, rmn.name)
+    }
+    return false
+  }
+  val trIsProt = trNsKind == ABC_CONST_PROTECTED_NS || trNsKind == ABC_CONST_STATIC_PROT_NS
+  if (rmn.isRuntime) {
+    if (rmn.ns.utf8.len > 0u64) {
+      if (avm2IsPrivNs(rmn.ns)) { return false }
+      return avm2StrEq(trNs, rmn.ns) ||
+        (trNs.utf8.len == 0u64 && (avm2StrEqLit(rmn.ns, b"http://adobe.com/AS3/2006/builtin") || avm2IsInterfaceNs(vm, rmn.ns)))
+    }
+    if (trNs.utf8.len == 0u64) { return true }
+    if (rmn.mnIdx > 0u32 && callerAbcIdx.toU64() < vm.abcs.len) {
+      val cau = callerAbcIdx.toU64()
+      val nCnt = abcMultinameNsCount(vm.abcs[cau], rmn.mnIdx)
+      for (ni in 0u32 until nCnt) {
+        if (avm2StrEq(abcMultinameNsAt(vm.abcs[cau], rmn.mnIdx, ni), trNs)) { return true }
+      }
+      if (trIsProt && avm2MultinameHasProtectedNs(vm.abcs[cau], rmn.mnIdx)) { return true }
+    }
+    return false
+  }
+  if (rmn.ns.utf8.len > 0u64) {
+    if (avm2IsPrivNs(rmn.ns)) { return false }
+    if (avm2StrEq(trNs, rmn.ns)) { return true }
+    if (trNs.utf8.len == 0u64) {
+      if (avm2StrEqLit(rmn.ns, b"http://adobe.com/AS3/2006/builtin")) { return true }
+      if ((rmn.mnIdx == 0u32 || callerAbcIdx.toU64() >= vm.abcs.len ||
+           avm2MultinameCanHaveInterfaceNs(vm.abcs[callerAbcIdx.toU64()], rmn.mnIdx)) &&
+          avm2IsInterfaceNs(vm, rmn.ns)) {
+        return true
+      }
+    }
+    if (trIsProt && callerAbcIdx.toU64() < vm.abcs.len && avm2MultinameHasProtectedNs(vm.abcs[callerAbcIdx.toU64()], rmn.mnIdx)) {
+      return true
+    }
+    return false
+  }
+  if (trNs.utf8.len == 0u64) { return true }
+  if (rmn.mnIdx > 0u32 && callerAbcIdx.toU64() < vm.abcs.len) {
+    val cau = callerAbcIdx.toU64()
+    if (abcMultinameMatches(vm.abcs[cau], rmn.mnIdx, trNs, rmn.name)) { return true }
+    if (trIsProt && avm2MultinameHasProtectedNs(vm.abcs[cau], rmn.mnIdx)) { return true }
+    return false
+  }
+  true
+}
+
+// Lazily builds O(1) name-hashed trait lookup tables for classes on the inheritance chain with >= 8 traits.
+fun avm2EnsureClassTraitHash(vm: &mut Avm2Vm, swfBody: &Bytes, startClsIdx: I32, isStatic: Bool) {
+  var cur = startClsIdx
+  var guard = 32u32
+  while (cur >= 0i32 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { break }
+    val slot = cu * 2u64 + if (isStatic) { 1u64 } else { 0u64 }
+    while (vm.clsTraitMeta.len <= slot) decreases (slot + 1u64 - vm.clsTraitMeta.len) {
+      vm.clsTraitMeta.push(Avm2ClsTraitHash(0u8, 0u32, 0u32, 0u32))
+    }
+    if (vm.clsTraitMeta[slot].state == 0u8) {
+      if (vm.classes[cu].isNative) {
+        vm.clsTraitMeta[slot] = Avm2ClsTraitHash(1u8, 0u32, 0u32, 0u32)
+      } else {
+        val cAbcIdx = vm.classes[cu].abcIdx
+        val _p = avm2EnsureAbcParsed(vm, swfBody, cAbcIdx)
+        val au = cAbcIdx.toU64()
+        val aci = vm.classes[cu].abcClassIdx.toU64()
+        val tLen = if (au < vm.abcs.len) {
+          if (isStatic && aci < vm.abcs[au].classes.len) { vm.abcs[au].classes[aci].traits.len }
+          else if (!isStatic && aci < vm.abcs[au].instances.len) { vm.abcs[au].instances[aci].traits.len }
+          else { 0u64 }
+        } else { 0u64 }
+        if (tLen < 8u64) {
+          vm.clsTraitMeta[slot] = Avm2ClsTraitHash(1u8, 0u32, 0u32, 0u32)
+        } else {
+          var cap = 16u64
+          val need = tLen * 2u64
+          while (cap < need && cap < 16384u64) decreases (16384u64 - cap) { cap = cap << 1u64 }
+          val mask = (cap - 1u64).truncU32()
+          val headStart = vm.clsTraitHead.len.truncU32()
+          for (bi in 0u64 until cap) { vm.clsTraitHead.push(-1i32) }
+          val entryStart = vm.clsTraitEntries.len.truncU32()
+          for (ti in 0u64 until tLen) {
+            val trNameIdx = if (isStatic) {
+              vm.abcs[au].classes[aci].traits[ti].nameIdx
+            } else {
+              vm.abcs[au].instances[aci].traits[ti].nameIdx
+            }
+            val nm = abcMultinameName(vm.abcs[au], trNameIdx)
+            val h = avm2StrHashU32(nm)
+            val bIdx = headStart.toU64() + (h & mask).toU64()
+            val prev = vm.clsTraitHead[bIdx]
+            val localE = ti.truncI32()
+            vm.clsTraitEntries.push(Avm2ClsTraitEntry(h, ti.truncU32(), prev))
+            vm.clsTraitHead[bIdx] = localE
+          }
+          vm.clsTraitMeta[slot] = Avm2ClsTraitHash(2u8, headStart, mask, entryStart)
+        }
+      }
+    }
+    if (isStatic) { break }
+    cur = vm.classes[cu].superClassIdx
+  }
+}
+
+fun avm2TraitWantMatches(trKind: U8, wantKind: U8): Bool {
+  if (wantKind == 0xFFu8) { return true }
+  if (wantKind == 0xFEu8) { return trKind != ABC_TRAIT_SETTER } // single-pass GET (getter/method/slot/const)
+  if (wantKind == 0xFDu8) { return trKind == ABC_TRAIT_SETTER || trKind == ABC_TRAIT_SLOT || trKind == ABC_TRAIT_CONST }
+  trKind == wantKind
+}
+
+fun avm2FindAbcTraitForMn(
+  vm: &Avm2Vm,
+  startClsIdx: I32,
+  callerAbcIdx: U32,
+  rmn: &Avm2ResolvedMn,
+  isStatic: Bool,
+  wantKind: U8 // 0xFF = any; 0xFE = non-setter (get); 0xFD = setter/slot/const; or exact ABC_TRAIT_*
+): Avm2TraitHit {
+  var nameHash = 0u32
+  var hasHash = false
+  var cur = startClsIdx
+  var guard = 32u32
+  while (cur >= 0i32 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { break }
+    val cIsNat = vm.classes[cu].isNative
+    val cAbcIdx = vm.classes[cu].abcIdx
+    val au = cAbcIdx.toU64()
+    if (!cIsNat && au < vm.abcs.len) {
+      val aci = vm.classes[cu].abcClassIdx.toU64()
+      val slot = cu * 2u64 + if (isStatic) { 1u64 } else { 0u64 }
+      val hashed = slot < vm.clsTraitMeta.len && vm.clsTraitMeta[slot].state == 2u8
+      if (isStatic && aci < vm.abcs[au].classes.len) {
+        if (hashed) {
+          if (!hasHash) { nameHash = avm2StrHashU32(rmn.name); hasHash = true }
+          val hm = vm.clsTraitMeta[slot]
+          var eCur = vm.clsTraitHead[hm.headStart.toU64() + (nameHash & hm.bucketMask).toU64()]
+          var eGuard = vm.abcs[au].classes[aci].traits.len + 1u64
+          while (eCur >= 0i32 && eGuard > 0u64) decreases (eGuard) {
+            eGuard = eGuard - 1u64
+            val eAbs = hm.entryStart.toU64() + eCur.truncU32().toU64()
+            if (eAbs >= vm.clsTraitEntries.len) { break }
+            val ent = vm.clsTraitEntries[eAbs]
+            if (ent.nameHash == nameHash) {
+              val tr = vm.abcs[au].classes[aci].traits[ent.traitIdx.toU64()]
+              if (avm2TraitWantMatches(tr.kind, wantKind) &&
+                  avm2TraitMatchesMultiname(vm, cAbcIdx, tr.nameIdx, callerAbcIdx, rmn)) {
+                return Avm2TraitHit(true, cAbcIdx, cur, tr)
+              }
+            }
+            eCur = ent.next
+          }
+        } else {
+          val tLen = vm.abcs[au].classes[aci].traits.len
+          for (ti in 0u64 until tLen) {
+            val tr = vm.abcs[au].classes[aci].traits[ti]
+            if (avm2TraitWantMatches(tr.kind, wantKind) &&
+                avm2TraitMatchesMultiname(vm, cAbcIdx, tr.nameIdx, callerAbcIdx, rmn)) {
+              return Avm2TraitHit(true, cAbcIdx, cur, tr)
+            }
+          }
+        }
+      } else if (!isStatic && aci < vm.abcs[au].instances.len) {
+        if (hashed) {
+          if (!hasHash) { nameHash = avm2StrHashU32(rmn.name); hasHash = true }
+          val hm = vm.clsTraitMeta[slot]
+          var eCur = vm.clsTraitHead[hm.headStart.toU64() + (nameHash & hm.bucketMask).toU64()]
+          var eGuard = vm.abcs[au].instances[aci].traits.len + 1u64
+          while (eCur >= 0i32 && eGuard > 0u64) decreases (eGuard) {
+            eGuard = eGuard - 1u64
+            val eAbs = hm.entryStart.toU64() + eCur.truncU32().toU64()
+            if (eAbs >= vm.clsTraitEntries.len) { break }
+            val ent = vm.clsTraitEntries[eAbs]
+            if (ent.nameHash == nameHash) {
+              val tr = vm.abcs[au].instances[aci].traits[ent.traitIdx.toU64()]
+              if (avm2TraitWantMatches(tr.kind, wantKind) &&
+                  avm2TraitMatchesMultiname(vm, cAbcIdx, tr.nameIdx, callerAbcIdx, rmn)) {
+                return Avm2TraitHit(true, cAbcIdx, cur, tr)
+              }
+            }
+            eCur = ent.next
+          }
+        } else {
+          val tLen = vm.abcs[au].instances[aci].traits.len
+          for (ti in 0u64 until tLen) {
+            val tr = vm.abcs[au].instances[aci].traits[ti]
+            if (avm2TraitWantMatches(tr.kind, wantKind) &&
+                avm2TraitMatchesMultiname(vm, cAbcIdx, tr.nameIdx, callerAbcIdx, rmn)) {
+              return Avm2TraitHit(true, cAbcIdx, cur, tr)
+            }
+          }
+        }
+      }
+    }
+    if (isStatic) { break }
+    cur = vm.classes[cu].superClassIdx
+  }
+  Avm2TraitHit(false, 0u32, -1i32, avm2EmptyTrait())
+}
+
+fun avm2ResolvePropKeyOnObj(
+  vm: &Avm2Vm,
+  oid: U32,
+  clsIdx: I32,
+  isClsObj: Bool,
+  callerAbcIdx: U32,
+  rmn: &Avm2ResolvedMn
+): String {
+  if (avm2IsPrivNs(rmn.ns)) {
+    return avm2PropKeyForNs(callerAbcIdx, rmn.ns, rmn.name)
+  }
+  // Check activation object traits (handles `PackageInternalNs` / private activation locals!)
+  var actAbc = 0u32
+  var actBody = 0u64
+  if (avm2GetObjActivationInfo(vm, oid, actAbc, actBody)) {
+    val aIdx = actAbc.toU64()
+    val bTraits = vm.abcs[aIdx].bodies[actBody].traits.share()
+    for (ti in 0u64 until bTraits.len) {
+      val tr = bTraits[ti]
+      if (avm2TraitMatchesMultiname(vm, actAbc, tr.nameIdx, callerAbcIdx, rmn)) {
+        return avm2TraitPropKey(vm.abcs[aIdx], actAbc, tr.nameIdx)
+      }
+    }
+  }
+  if (rmn.ns.utf8.len == 0u64 && !rmn.isRuntime && rmn.mnIdx > 0u32 && callerAbcIdx.toU64() < vm.abcs.len) {
+    if (clsIdx >= 0i32) {
+      val hit = avm2FindAbcTraitForMn(vm, clsIdx, callerAbcIdx, rmn, isClsObj, 0xFFu8)
+      if (hit.found && (hit.trait.kind == ABC_TRAIT_SLOT || hit.trait.kind == ABC_TRAIT_CONST)) {
+        return avm2TraitPropKey(vm.abcs[hit.abcIdx.toU64()], hit.abcIdx, hit.trait.nameIdx)
+      }
+    }
+    val cau = callerAbcIdx.toU64()
+    val nCnt = abcMultinameNsCount(vm.abcs[cau], rmn.mnIdx)
+    for (ni in 0u32 until nCnt) {
+      val candNs = abcMultinameNsAt(vm.abcs[cau], rmn.mnIdx, ni)
+      if (avm2IsPrivNs(candNs)) {
+        val candKey = avm2PropKeyForNs(callerAbcIdx, candNs, rmn.name)
+        val kid = vmFindStr(vm.heap, candKey)
+        if (kid != NO_STR && vmHasPropOwn(vm.heap, oid, kid, false)) {
+          return candKey
+        }
+      }
+    }
+  }
+  rmn.name.share()
+}
+
+fun avm2FindAbcTraitOnChain(
+  vm: &Avm2Vm,
+  startClsIdx: I32,
+  propName: &String,
+  isStatic: Bool,
+  wantKind: U8 // 0xFFu8 = any; or ABC_TRAIT_METHOD / GETTER / SETTER
+): Avm2TraitHit {
+  var cur = startClsIdx
+  var guard = 32u32
+  while (cur >= 0i32 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { break }
+    val c = vm.classes[cu].share()
+    if (!c.isNative && c.abcIdx.toU64() < vm.abcs.len) {
+      val au = c.abcIdx.toU64()
+      val aci = c.abcClassIdx.toU64()
+      if (isStatic && aci < vm.abcs[au].classes.len) {
+        val traits = vm.abcs[au].classes[aci].traits.share()
+        for (ti in 0u64 until traits.len) {
+          val tr = traits[ti]
+          if ((wantKind == 0xFFu8 || tr.kind == wantKind) &&
+              !avm2IsPrivNs(abcMultinameNs(vm.abcs[au], tr.nameIdx)) &&
+              avm2StrEq(abcMultinameName(vm.abcs[au], tr.nameIdx), propName)) {
+            return Avm2TraitHit(true, c.abcIdx, cur, tr)
+          }
+        }
+      } else if (!isStatic && aci < vm.abcs[au].instances.len) {
+        val traits = vm.abcs[au].instances[aci].traits.share()
+        for (ti in 0u64 until traits.len) {
+          val tr = traits[ti]
+          if ((wantKind == 0xFFu8 || tr.kind == wantKind) &&
+              !avm2IsPrivNs(abcMultinameNs(vm.abcs[au], tr.nameIdx)) &&
+              avm2StrEq(abcMultinameName(vm.abcs[au], tr.nameIdx), propName)) {
+            return Avm2TraitHit(true, c.abcIdx, cur, tr)
+          }
+        }
+      }
+    }
+    if (isStatic) { break }
+    cur = c.superClassIdx
+  }
+  Avm2TraitHit(false, 0u32, -1i32, avm2EmptyTrait())
+}
+
+// Checks whether `val64` is an instance of class/type `targetClsIdx` (or interface name).
+fun avm2IsValueOfClass(vm: &Avm2Vm, v: U64, targetClsIdx: I32, targetName: &String): Bool {
+  val t = valTag(v)
+  if (t == VAL_TAG_UNDEF || t == VAL_TAG_NULL) { return false }
+  if (avm2StrEqLit(targetName, b"Object") || avm2StrEqLit(targetName, b"*")) { return true }
+  if (avm2StrEqLit(targetName, b"Boolean")) { return t == VAL_TAG_BOOL }
+  if (avm2StrEqLit(targetName, b"String")) { return t == VAL_TAG_STR }
+  if (avm2StrEqLit(targetName, b"Number")) { return vmValIsNumeric(v) }
+  if (avm2StrEqLit(targetName, b"int")) {
+    if (t == VAL_TAG_INT32) { return true }
+    if (t == VAL_TAG_NUM) {
+      val x = valAsF64(v)
+      return f64IsFinite(x) && x >= -2147483648.0f64 && x <= 2147483647.0f64 && x == x.floor()
+    }
+    return false
+  }
+  if (avm2StrEqLit(targetName, b"uint")) {
+    if (t == VAL_TAG_INT32) { return valPayloadI32(v) >= 0i32 }
+    if (t == VAL_TAG_NUM) {
+      val x = valAsF64(v)
+      return f64IsFinite(x) && x >= 0.0f64 && x <= 4294967295.0f64 && x == x.floor()
+    }
+    return false
+  }
+  if (t != VAL_TAG_OBJ) { return false }
+  val oid = valPayloadU32(v)
+  if (!vmObjValid(vm.heap, oid)) { return false }
+  if (avm2StrEqLit(targetName, b"Class")) { return vmObjKind(vm.heap, oid) == OBJ_CLASS }
+  if (avm2StrEqLit(targetName, b"Function")) { return vmObjKind(vm.heap, oid) == OBJ_FUNCTION }
+  val objCls = avm2GetObjClassIdx(vm, oid)
+  if (targetClsIdx >= 0i32 && avm2ClassInheritsFrom(vm, objCls, targetClsIdx)) { return true }
+  // Check implemented ABC interfaces on class chain
+  var cur = objCls
+  var guard = 32u32
+  while (cur >= 0i32 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { break }
+    val c = vm.classes[cu].share()
+    if (avm2StrEq(c.name, targetName) || avm2StrEq(c.qualifiedName, targetName)) { return true }
+    if (!c.isNative && c.abcIdx.toU64() < vm.abcs.len && c.abcClassIdx.toU64() < vm.abcs[c.abcIdx.toU64()].instances.len) {
+      val inst = vm.abcs[c.abcIdx.toU64()].instances[c.abcClassIdx.toU64()].share()
+      for (ii in 0u64 until inst.interfaces.len) {
+        val inm = abcMultinameName(vm.abcs[c.abcIdx.toU64()], inst.interfaces[ii])
+        if (avm2StrEq(inm, targetName)) { return true }
+      }
+    }
+    cur = c.superClassIdx
+  }
+  // Builtin interface checks
+  if (avm2StrEqLit(targetName, b"IEventDispatcher") && avm2ClassInheritsNative(vm, objCls, NCLS_EVENT_DISPATCHER)) { return true }
+  if (avm2StrEqLit(targetName, b"IBitmapDrawable") && (avm2ClassInheritsNative(vm, objCls, NCLS_DISPLAY_OBJECT) || avm2ClassInheritsNative(vm, objCls, NCLS_BITMAP_DATA))) { return true }
+  if ((avm2StrEqLit(targetName, b"IDataInput") || avm2StrEqLit(targetName, b"IDataOutput")) && avm2ClassInheritsNative(vm, objCls, NCLS_BYTEARRAY)) { return true }
+  false
+}
+
+fun avm2CoerceToType(vm: &mut Avm2Vm, abcIdx: U32, v: U64, typeMnIdx: U32): U64 {
+  if (typeMnIdx == 0u32 || abcIdx.toU64() >= vm.abcs.len) { return v }
+  val nm = abcMultinameName(vm.abcs[abcIdx.toU64()], typeMnIdx)
+  if (nm.utf8.len == 0u64 || avm2StrEqLit(nm, b"*")) { return v }
+  if (avm2StrEqLit(nm, b"int")) { return valInt32(vmToInt32(vm.heap, v)) }
+  if (avm2StrEqLit(nm, b"uint")) { return avm2ValUint(vmToUint32(vm.heap, v)) }
+  if (avm2StrEqLit(nm, b"Number")) { return valFromF64(vmToF64(vm.heap, v, VM_MODE_AS3)) }
+  if (avm2StrEqLit(nm, b"Boolean")) { return valBool(vmToBool(vm.heap, v)) }
+  if (avm2StrEqLit(nm, b"String")) {
+    val t = valTag(v)
+    if (t == VAL_TAG_NULL || t == VAL_TAG_UNDEF) { return valNull() }
+    return avm2InternVal(vm, avm2ValToStrAvm2(vm, v))
+  }
+  if (valTag(v) == VAL_TAG_UNDEF) { return valNull() }
+  v
+}
+
+

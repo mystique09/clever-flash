@@ -1,0 +1,721 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- 4. Lazy Script Initialization & Definition Resolution -----------------
+
+fun avm2IndexAbcScripts(vm: &mut Avm2Vm, abcIdx: U32) {
+  val au = abcIdx.toU64()
+  if (au >= vm.abcs.len) { return }
+  val scLen = vm.abcs[au].scripts.len
+  // Ensure `abcScriptOffset` / `scriptsRun` cover this ABC if attached directly
+  while (vm.abcScriptOffset.len <= au) decreases (au + 1u64 - vm.abcScriptOffset.len) {
+    val idxU = vm.abcScriptOffset.len
+    val off = vm.scriptsRun.len.truncU32()
+    vm.abcScriptOffset.push(off)
+    if (idxU < vm.abcs.len) {
+      for (si in 0u64 until vm.abcs[idxU].scripts.len) {
+        vm.scriptsRun.push(false)
+      }
+    }
+  }
+  for (si in 0u64 until scLen) {
+    // Skip scripts that have already executed (saves thousands of string decodes on reattached ABCs!)
+    if (avm2IsScriptRun(vm, abcIdx, si.truncU32())) { continue }
+    val traits = vm.abcs[au].scripts[si].traits.share()
+    for (ti in 0u64 until traits.len) {
+      val tr = traits[ti]
+      val nm = abcMultinameName(vm.abcs[au], tr.nameIdx)
+      if (nm.utf8.len > 0u64) {
+        val ns = abcMultinameNs(vm.abcs[au], tr.nameIdx)
+        val nameStr = vmIntern(vm.heap, nm)
+        val nsStr = if (ns.utf8.len > 0u64) { vmIntern(vm.heap, ns) } else { STR_EMPTY }
+        vm.scriptTraits.push(Avm2ScriptTraitRef(nameStr, nsStr, abcIdx, si.truncU32()))
+      }
+    }
+  }
+}
+
+fun avm2RebuildScriptTraitHash(vm: &mut Avm2Vm) {
+  val cnt = vm.scriptTraits.len
+  var cap = 16u64
+  val need = cnt * 2u64 + 16u64
+  while (cap < need && cap < 1048576u64) decreases (1048576u64 - cap) {
+    cap = cap << 1u64
+  }
+  val mask = (cap - 1u64).truncU32()
+  vm.scriptTraitHead.clear()
+  for (bi in 0u64 until cap) { vm.scriptTraitHead.push(-1i32) }
+  vm.scriptTraitNext.clear()
+  for (i in 0u64 until cnt) {
+    val h = ((vm.scriptTraits[i].nameStr *% 2654435761u32) & mask).toU64()
+    vm.scriptTraitNext.push(vm.scriptTraitHead[h])
+    vm.scriptTraitHead[h] = i.truncI32()
+  }
+}
+
+// Lazily materializes `vm.childBodies[slotIdx]` from the zero-copy host-pinned `childBankBytes`
+// (`swfBody` when `vm.hasChildBank == true`) ONLY on first SWF-tag / timeline / bitmap / DefineBinaryData
+// touch for that slot (0 bytes copied for idle slots!).
+fun avm2EnsureChildBody(vm: &mut Avm2Vm, swfBody: &Bytes, slotIdx: I32): Bool {
+  if (slotIdx < 0i32) { return false }
+  val su = slotIdx.truncU32().toU64()
+  if (su < vm.childBodies.len && vm.childBodies[su].len > 0u64) { return true }
+  if (vm.hasChildBank && su < vm.childBankOffs.len && su < vm.childBankLens.len) {
+    val off = vm.childBankOffs[su]
+    val ln = vm.childBankLens[su]
+    if (ln > 0u64 && off <= swfBody.len && ln <= swfBody.len - off) {
+      while (vm.childBodies.len <= su) decreases (su + 1u64 - vm.childBodies.len) {
+        vm.childBodies.push(Bytes())
+      }
+      var copy = Bytes.withCapacity(ln)
+      copy.append(swfBody.sub(off, ln))
+      vm.childBodies[su] = copy
+      return true
+    }
+  }
+  false
+}
+
+// Registers a lazy unparsed ABC span (0 bytes parsed until first actual execution or trait lookup).
+fun avm2AttachLazyAbc(vm: &mut Avm2Vm, span: SwfAvm2Span, slotIdx: I32, inBank: Bool) {
+  vm.abcs.push(abcEmpty())
+  vm.abcSlotIdx.push(slotIdx)
+  vm.abcSpans.push(span)
+  vm.abcState.push(0u8)
+  vm.abcInBank.push(inBank)
+}
+
+// Parses `vm.abcs[abcIdx]` on demand (O(1) branch when already parsed; 0 bytes copied for banked child SWFs!).
+fun avm2EnsureAbcParsed(vm: &mut Avm2Vm, swfBody: &Bytes, abcIdx: U32): Bool {
+  val au = abcIdx.toU64()
+  if (au >= vm.abcs.len) { return false }
+  if (au >= vm.abcState.len || vm.abcState[au] != 0u8) { return true }
+  vm.abcState[au] = 1u8
+  if (au >= vm.abcSpans.len) { return false }
+  val sp = vm.abcSpans[au].share()
+  val slotIdx = if (au < vm.abcSlotIdx.len) { vm.abcSlotIdx[au] } else { -1i32 }
+  val inBank = vm.hasChildBank && au < vm.abcInBank.len && vm.abcInBank[au]
+  val res = if (inBank) {
+    abcParseSpan(swfBody, sp)
+  } else if (slotIdx >= 0i32 && avm2EnsureChildBody(vm, swfBody, slotIdx)) {
+    val cb = vm.childBodies[slotIdx.truncU32().toU64()].share()
+    abcParseSpan(cb, sp)
+  } else if (slotIdx < 0i32 && vm.parentBodyBuf.len > 0u64 && vm.parentBodyBuf[0u64].len > 0u64) {
+    val pb = vm.parentBodyBuf[0u64].share()
+    abcParseSpan(pb, sp)
+  } else {
+    abcParseSpan(swfBody, sp)
+  }
+  when (res) {
+    is Ok -> {
+      vm.abcs[au] = res.value.share()
+      val prevTraits = vm.scriptTraits.len
+      avm2IndexAbcScripts(vm, abcIdx)
+      vm.abcState[au] = 2u8
+      if (vm.scriptTraits.len != prevTraits) {
+        avm2RebuildScriptTraitHash(vm)
+      }
+      var hasIface = false
+      for (ii in 0u64 until vm.abcs[au].instances.len) {
+        if ((vm.abcs[au].instances[ii].flags & ABC_CLASS_INTERFACE) != 0u8) { hasIface = true; break }
+      }
+      if (hasIface) {
+        if (vm.ifaceNsMeta.len > 0u64) { vm.ifaceNsMeta[0u64] = 0u32 }
+        avm2EnsureIfaceNsIndex(vm)
+      }
+      true
+    }
+    is Err -> {
+      vm.abcState[au] = 2u8
+      false
+    }
+  }
+}
+
+// Ensures every non-native ABC along `startClsIdx`'s superclass chain is parsed on demand.
+fun avm2EnsureClassChainAbcsParsed(vm: &mut Avm2Vm, swfBody: &Bytes, startClsIdx: I32) {
+  var cur = startClsIdx
+  var guard = 32u32
+  while (cur >= 0i32 && guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cu = cur.truncU32().toU64()
+    if (cu >= vm.classes.len) { break }
+    if (!vm.classes[cu].isNative) {
+      val aIdx = vm.classes[cu].abcIdx
+      if (aIdx.toU64() < vm.abcState.len && vm.abcState[aIdx.toU64()] == 0u8) {
+        val _p = avm2EnsureAbcParsed(vm, swfBody, aIdx)
+      }
+    }
+    cur = vm.classes[cu].superClassIdx
+  }
+}
+
+fun avm2EnsureScopeAbcParsed(vm: &mut Avm2Vm, swfBody: &Bytes, scopeVal: U64) {
+  if (valTag(scopeVal) != VAL_TAG_OBJ) { return }
+  val oid = valPayloadU32(scopeVal)
+  if (!vmObjValid(vm.heap, oid) || oid == vm.globalObj) { return }
+  if (avm2IsScriptGlobalObj(vm, oid)) {
+    val kAbc = avm2CachedStr(vm, 3u64, "__cf_sg_abc")
+    if (kAbc != NO_STR) {
+      val vAbc = vmGetPropOwn(vm.heap, oid, kAbc, false)
+      if (valTag(vAbc) == VAL_TAG_INT32 && valPayloadI32(vAbc) >= 0i32) {
+        val _p = avm2EnsureAbcParsed(vm, swfBody, valPayloadI32(vAbc).truncU32())
+      }
+    }
+    return
+  }
+  var actAbc = 0u32
+  var actBody = 0u64
+  if (avm2GetObjActivationInfo(vm, oid, actAbc, actBody)) {
+    val _p = avm2EnsureAbcParsed(vm, swfBody, actAbc)
+    return
+  }
+  val isClsObj = vmObjKind(vm.heap, oid) == OBJ_CLASS
+  val clsIdx = if (isClsObj) { vmObjNativeHandle(vm.heap, oid).truncI32() } else { avm2GetObjClassIdx(vm, oid) }
+  if (clsIdx >= 0i32) {
+    avm2EnsureClassChainAbcsParsed(vm, swfBody, clsIdx)
+  }
+}
+
+fun avm2AbcHasUnrunScripts(vm: &Avm2Vm, au: U64): Bool {
+  if (au >= vm.abcScriptOffset.len) { return true }
+  val startS = vm.abcScriptOffset[au].toU64()
+  val endS = if (au + 1u64 < vm.abcScriptOffset.len) {
+    vm.abcScriptOffset[au + 1u64].toU64()
+  } else {
+    vm.scriptsRun.len
+  }
+  val lim = if (endS <= vm.scriptsRun.len) { endS } else { vm.scriptsRun.len }
+  for (si in startS until lim) {
+    if (!vm.scriptsRun[si]) { return true }
+  }
+  false
+}
+
+// Parses ONLY lazy unparsed ABCs that still have at least one un-executed script in `vm.scriptsRun`.
+fun avm2EnsureUnrunAbcsParsed(vm: &mut Avm2Vm, swfBody: &Bytes): Bool {
+  var parsedAny = false
+  for (au in 0u64 until vm.abcs.len) {
+    if (au < vm.abcState.len && vm.abcState[au] == 0u8 && avm2AbcHasUnrunScripts(vm, au)) {
+      if (avm2EnsureAbcParsed(vm, swfBody, au.truncU32())) {
+        parsedAny = true
+      }
+    }
+  }
+  parsedAny
+}
+
+// Rebuilds/extends `vm.scriptTraits` & O(1) hash indices for all currently parsed ABCs!
+fun avm2EnsureScriptTraitsIndexed(vm: &mut Avm2Vm) {
+  if (vm.classHashMeta.len == 0u64 || vm.classHashMeta[0u64].toU64() != vm.classes.len || vm.classHashHead.len == 0u64) {
+    avm2RebuildClassIndex(vm)
+  }
+  while (vm.abcState.len < vm.abcs.len) decreases (vm.abcs.len - vm.abcState.len) {
+    vm.abcState.push(1u8)
+  }
+  var anyNew = false
+  for (au in 0u64 until vm.abcs.len) {
+    if (vm.abcState[au] == 1u8) {
+      avm2IndexAbcScripts(vm, au.truncU32())
+      vm.abcState[au] = 2u8
+      anyNew = true
+    }
+  }
+  if (anyNew || (vm.scriptTraits.len > 0u64 && (vm.scriptTraitHead.len == 0u64 || vm.scriptTraitNext.len != vm.scriptTraits.len))) {
+    avm2RebuildScriptTraitHash(vm)
+    avm2EnsureIfaceNsIndex(vm)
+  }
+}
+
+// Attaches a parsed `AbcFile`, initializes its `scriptsRun` slice, and indexes all script traits!
+fun avm2LoadAbc(vm: &mut Avm2Vm, abc: AbcFile, slotIdx: I32): U32 {
+  val abcIdx = vm.abcs.len.truncU32()
+  val off = vm.scriptsRun.len.truncU32()
+  vm.abcScriptOffset.push(off)
+  for (si in 0u64 until abc.scripts.len) {
+    vm.scriptsRun.push(false)
+  }
+  vm.abcs.push(abc)
+  vm.abcSlotIdx.push(slotIdx)
+  vm.abcSpans.push(SwfAvm2Span(0u32, "", 0u64, 0u64))
+  vm.abcState.push(1u8)
+  vm.abcInBank.push(false)
+  avm2EnsureScriptTraitsIndexed(vm)
+  abcIdx
+}
+
+fun avm2IsScriptRun(vm: &Avm2Vm, abcIdx: U32, scriptIdx: U32): Bool {
+  val au = abcIdx.toU64()
+  if (au >= vm.abcScriptOffset.len) { return true }
+  val flat = vm.abcScriptOffset[au].toU64() + scriptIdx.toU64()
+  if (flat >= vm.scriptsRun.len) { return true }
+  vm.scriptsRun[flat]
+}
+
+fun avm2MarkScriptRun(vm: &mut Avm2Vm, abcIdx: U32, scriptIdx: U32) {
+  val au = abcIdx.toU64()
+  if (au >= vm.abcScriptOffset.len) { return }
+  val flat = vm.abcScriptOffset[au].toU64() + scriptIdx.toU64()
+  if (flat < vm.scriptsRun.len) {
+    vm.scriptsRun[flat] = true
+  }
+}
+
+fun avm2DiagScriptMaxDepth(vm: &mut Avm2Vm, scriptIdx: U32) {
+  if (vmDiagEnabled(vm.heap)) {
+    var sb = stringBuilder()
+    sb.add("Max call depth reached in script#")
+    sb.addU64(scriptIdx.toU64())
+    val msg = sb.build()
+    vmDiagErr(vm.heap, "AVM2", msg)
+  }
+}
+
+fun avm2PreinitScriptTraits(vm: &mut Avm2Vm, abcIdx: U32, scriptIdx: U32, sgObj: U32): U32 {
+  val au = abcIdx.toU64()
+  val su = scriptIdx.toU64()
+  val sc = vm.abcs[au].scripts[su].share()
+  for (ti in 0u64 until sc.traits.len) {
+    val tr = sc.traits[ti]
+    val trNs = abcMultinameNs(vm.abcs[au], tr.nameIdx)
+    val isPriv = avm2IsPrivNs(trNs)
+    val pk = avm2TraitPropKey(vm.abcs[au], abcIdx, tr.nameIdx)
+    val pkId = vmIntern(vm.heap, pk)
+    if (tr.kind == ABC_TRAIT_FUNCTION || tr.kind == ABC_TRAIT_METHOD) {
+      val fnName = abcMultinameName(vm.abcs[au], tr.nameIdx)
+      val fnNameId = vmIntern(vm.heap, fnName)
+      var scopes = Buf<U64>()
+      scopes.push(valObj(sgObj))
+      val cl = VmClosure(true, CLOSURE_AVM2, abcIdx, tr.index, 0u64, 0u64, fnNameId, 0u32, 0u8, Buf<U32>(), Buf<U8>(), scopes, valObj(sgObj), NO_OBJ)
+      val clId = vmAllocClosure(vm.heap, cl)
+      val fnObj = vmAllocObj(vm.heap, OBJ_FUNCTION, NO_OBJ, fnNameId, clId)
+      avm2SyncObjMeta(vm, fnObj)
+      vmSetPropForce(vm.heap, sgObj, pkId, valObj(fnObj), if (isPriv) { PROP_DONT_ENUM } else { PROP_NONE }, false)
+      if (!isPriv) {
+        vmSetProp(vm.heap, vm.globalObj, pkId, valObj(fnObj), false)
+      }
+    } else if ((tr.kind == ABC_TRAIT_SLOT || tr.kind == ABC_TRAIT_CONST) && tr.index != 0u32) {
+      val dv = avm2ResolveConstVal(vm, abcIdx, tr.vkind, tr.index)
+      vmSetPropForce(vm.heap, sgObj, pkId, dv, if (isPriv) { PROP_DONT_ENUM } else { PROP_NONE }, false)
+      if (!isPriv) {
+        vmSetProp(vm.heap, vm.globalObj, pkId, dv, false)
+      }
+    }
+  }
+  sc.init
+}
+
+fun avm2RunScript(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  abcIdx: U32,
+  scriptIdx: U32,
+  depth: U32
+) decreases (depth) {
+  if (vm.budgetBuf[0u64] == 0u64 || avm2IsScriptRun(vm, abcIdx, scriptIdx)) { return }
+  if (depth <= 1u32) {
+    avm2DiagScriptMaxDepth(vm, scriptIdx)
+    return
+  }
+  val au = abcIdx.toU64()
+  if (au >= vm.abcs.len) { return }
+  val su = scriptIdx.toU64()
+  if (su >= vm.abcs[au].scripts.len) { return }
+  // Mark BEFORE running so circular references never infinite-loop!
+  avm2MarkScriptRun(vm, abcIdx, scriptIdx)
+  vm = vm.copy(heap = vm.heap.share(), scriptsInited = vm.scriptsInited + 1u32)
+
+  // Allocate/fetch dedicated per-script global scope object (inheriting from `vm.globalObj`)
+  val sgObj = avm2GetOrAllocScriptGlobal(vm, abcIdx, scriptIdx)
+  val initMethod = avm2PreinitScriptTraits(vm, abcIdx, scriptIdx, sgObj)
+
+  var outer = Buf<U64>()
+  outer.push(valObj(sgObj))
+  val _r = avm2ExecMethod(vm, swfBody, abcIdx, initMethod, valObj(sgObj), Buf<U64>(), outer, -1i32, depth - 1u32)
+}
+
+fun avm2AbcMatchesSlot(vm: &Avm2Vm, abcIdx: U32, targetSlotIdx: I32): Bool {
+  if (targetSlotIdx == AVM2_SLOT_ANY) { return true }
+  val au = abcIdx.toU64()
+  val sl = if (au < vm.abcSlotIdx.len) { vm.abcSlotIdx[au] } else { -1i32 }
+  sl == targetSlotIdx
+}
+
+// Exact `(name, ns)` match in `vm.scriptTraits` (O(1) hash probe!), optionally scoped to `targetSlotIdx`.
+fun avm2EnsureScriptForTraitExactPassInSlot(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  name: &String,
+  ns: &String,
+  targetSlotIdx: I32,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32 || vm.scriptTraits.len == 0u64) { return false }
+  val nameId = vmFindStr(vm.heap, name)
+  if (nameId == NO_STR) { return false }
+  val head = avm2ScriptTraitBucket(vm, nameId)
+  if (head == -1i32) { return false }
+  val nsId = if (ns.utf8.len > 0u64) { vmFindStr(vm.heap, ns) } else { STR_EMPTY }
+  if (nsId == NO_STR) { return false }
+  if (head >= 0i32) {
+    var cur = head
+    var guard = vm.scriptTraits.len + 1u64
+    while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+      guard = guard - 1u64
+      val cu = cur.truncU32().toU64()
+      if (cu >= vm.scriptTraits.len) { break }
+      val tr = vm.scriptTraits[cu]
+      if (tr.nameStr == nameId && tr.nsStr == nsId && avm2AbcMatchesSlot(vm, tr.abcIdx, targetSlotIdx)) {
+        if (!avm2IsScriptRun(vm, tr.abcIdx, tr.scriptIdx)) {
+          avm2RunScript(vm, swfBody, tr.abcIdx, tr.scriptIdx, depth - 1u32)
+        }
+        return true
+      }
+      cur = vm.scriptTraitNext[cu]
+    }
+    return false
+  }
+  for (i in 0u64 until vm.scriptTraits.len) {
+    val tr = vm.scriptTraits[i]
+    if (tr.nameStr == nameId && tr.nsStr == nsId && avm2AbcMatchesSlot(vm, tr.abcIdx, targetSlotIdx)) {
+      if (!avm2IsScriptRun(vm, tr.abcIdx, tr.scriptIdx)) {
+        avm2RunScript(vm, swfBody, tr.abcIdx, tr.scriptIdx, depth - 1u32)
+      }
+      return true
+    }
+  }
+  false
+}
+
+fun avm2EnsureScriptForTraitExactInSlot(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  name: &String,
+  ns: &String,
+  targetSlotIdx: I32,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32 || name.utf8.len == 0u64 || vm.budgetBuf[0u64] == 0u64) { return false }
+  avm2EnsureScriptTraitsIndexed(vm)
+  if (avm2EnsureScriptForTraitExactPassInSlot(vm, swfBody, name, ns, targetSlotIdx, depth - 1u32)) { return true }
+  val existing = avm2FindClassExactInSlot(vm, ns, name, targetSlotIdx)
+  if (existing >= 0i32 && !vm.classes[existing.truncU32().toU64()].isNative) { return false }
+  if (avm2EnsureUnrunAbcsParsed(vm, swfBody)) {
+    return avm2EnsureScriptForTraitExactPassInSlot(vm, swfBody, name, ns, targetSlotIdx, depth - 1u32)
+  }
+  false
+}
+
+fun avm2EnsureScriptForTraitExact(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  name: &String,
+  ns: &String,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32) { return false }
+  avm2EnsureScriptForTraitExactInSlot(vm, swfBody, name, ns, AVM2_SLOT_ANY, depth - 1u32)
+}
+
+fun avm2EnsureScriptForTraitPassInSlot(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  name: &String,
+  ns: &String,
+  targetSlotIdx: I32,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32 || vm.scriptTraits.len == 0u64) { return false }
+  val nameId = vmFindStr(vm.heap, name)
+  if (nameId == NO_STR) { return false }
+  val head = avm2ScriptTraitBucket(vm, nameId)
+  if (head == -1i32) { return false }
+  val nsId = if (ns.utf8.len > 0u64) { vmFindStr(vm.heap, ns) } else { STR_EMPTY }
+  if (head >= 0i32) {
+    if (nsId != NO_STR) {
+      var cur = head
+      var guard = vm.scriptTraits.len + 1u64
+      while (cur >= 0i32 && guard > 0u64) decreases (guard) {
+        guard = guard - 1u64
+        val cu = cur.truncU32().toU64()
+        if (cu >= vm.scriptTraits.len) { break }
+        val tr = vm.scriptTraits[cu]
+        if (tr.nameStr == nameId && tr.nsStr == nsId && avm2AbcMatchesSlot(vm, tr.abcIdx, targetSlotIdx)) {
+          if (!avm2IsScriptRun(vm, tr.abcIdx, tr.scriptIdx)) {
+            avm2RunScript(vm, swfBody, tr.abcIdx, tr.scriptIdx, depth - 1u32)
+          }
+          return true
+        }
+        cur = vm.scriptTraitNext[cu]
+      }
+    }
+    if (ns.utf8.len == 0u64) {
+      var cur2 = head
+      var guard2 = vm.scriptTraits.len + 1u64
+      while (cur2 >= 0i32 && guard2 > 0u64) decreases (guard2) {
+        guard2 = guard2 - 1u64
+        val cu = cur2.truncU32().toU64()
+        if (cu >= vm.scriptTraits.len) { break }
+        val tr = vm.scriptTraits[cu]
+        if (tr.nameStr == nameId && avm2AbcMatchesSlot(vm, tr.abcIdx, targetSlotIdx)) {
+          if (!avm2IsScriptRun(vm, tr.abcIdx, tr.scriptIdx)) {
+            avm2RunScript(vm, swfBody, tr.abcIdx, tr.scriptIdx, depth - 1u32)
+          }
+          return true
+        }
+        cur2 = vm.scriptTraitNext[cu]
+      }
+    }
+    return false
+  }
+  if (nsId != NO_STR) {
+    for (i in 0u64 until vm.scriptTraits.len) {
+      val tr = vm.scriptTraits[i]
+      if (tr.nameStr == nameId && tr.nsStr == nsId && avm2AbcMatchesSlot(vm, tr.abcIdx, targetSlotIdx)) {
+        if (!avm2IsScriptRun(vm, tr.abcIdx, tr.scriptIdx)) {
+          avm2RunScript(vm, swfBody, tr.abcIdx, tr.scriptIdx, depth - 1u32)
+        }
+        return true
+      }
+    }
+  }
+  if (ns.utf8.len == 0u64) {
+    for (i in 0u64 until vm.scriptTraits.len) {
+      val tr = vm.scriptTraits[i]
+      if (tr.nameStr == nameId && avm2AbcMatchesSlot(vm, tr.abcIdx, targetSlotIdx)) {
+        if (!avm2IsScriptRun(vm, tr.abcIdx, tr.scriptIdx)) {
+          avm2RunScript(vm, swfBody, tr.abcIdx, tr.scriptIdx, depth - 1u32)
+        }
+        return true
+      }
+    }
+  }
+  false
+}
+
+// Lazily executes the defining ABC script for trait `(ns, name)`, optionally scoped to `targetSlotIdx`.
+fun avm2EnsureScriptForTraitInSlot(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  name: &String,
+  ns: &String,
+  targetSlotIdx: I32,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32 || name.utf8.len == 0u64 || vm.budgetBuf[0u64] == 0u64) { return false }
+  avm2EnsureScriptTraitsIndexed(vm)
+  if (avm2EnsureScriptForTraitPassInSlot(vm, swfBody, name, ns, targetSlotIdx, depth - 1u32)) { return true }
+  val existing = if (targetSlotIdx != AVM2_SLOT_ANY) {
+    if (ns.utf8.len > 0u64) { avm2FindClassExactInSlot(vm, ns, name, targetSlotIdx) }
+    else { avm2FindClassInSlot(vm, name, targetSlotIdx) }
+  } else {
+    if (ns.utf8.len > 0u64) { avm2FindClassExact(vm, ns, name) }
+    else { avm2FindClassByNsOrShort(vm, ns, name) }
+  }
+  if (existing >= 0i32) {
+    val cu = existing.truncU32().toU64()
+    if (!vm.classes[cu].isNative || vm.classes[cu].nativeId != NCLS_NONE) { return false }
+  }
+  if (avm2EnsureUnrunAbcsParsed(vm, swfBody)) {
+    return avm2EnsureScriptForTraitPassInSlot(vm, swfBody, name, ns, targetSlotIdx, depth - 1u32)
+  }
+  false
+}
+
+fun avm2EnsureScriptForTrait(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  name: &String,
+  ns: &String,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32) { return false }
+  avm2EnsureScriptForTraitInSlot(vm, swfBody, name, ns, AVM2_SLOT_ANY, depth - 1u32)
+}
+
+fun avm2EnsureScriptForMultinameInSlot(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  abcIdx: U32,
+  rmn: &Avm2ResolvedMn,
+  targetSlotIdx: I32,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32 || rmn.name.utf8.len == 0u64 || vm.budgetBuf[0u64] == 0u64) { return false }
+  avm2EnsureScriptTraitsIndexed(vm)
+  var nameId = vmFindStr(vm.heap, rmn.name)
+  var head = if (nameId != NO_STR) { avm2ScriptTraitBucket(vm, nameId) } else { -1i32 }
+  if (head == -1i32) {
+    val knownCls = if (targetSlotIdx != AVM2_SLOT_ANY) {
+      if (rmn.ns.utf8.len > 0u64) { avm2FindClassExactInSlot(vm, rmn.ns, rmn.name, targetSlotIdx) }
+      else { avm2FindClassInSlot(vm, rmn.name, targetSlotIdx) }
+    } else {
+      if (rmn.ns.utf8.len > 0u64) { avm2FindClassExact(vm, rmn.ns, rmn.name) }
+      else { avm2FindClassByNsOrShort(vm, rmn.ns, rmn.name) }
+    }
+    if (knownCls >= 0i32) { return false }
+    if (targetSlotIdx == AVM2_SLOT_ANY && nameId != NO_STR && vmHasProp(vm.heap, vm.globalObj, nameId, false)) { return false }
+    if (!avm2EnsureUnrunAbcsParsed(vm, swfBody)) { return false }
+    nameId = vmFindStr(vm.heap, rmn.name)
+    if (nameId == NO_STR) { return false }
+    head = avm2ScriptTraitBucket(vm, nameId)
+    if (head == -1i32) { return false }
+  }
+  if (rmn.ns.utf8.len > 0u64) {
+    return avm2EnsureScriptForTraitInSlot(vm, swfBody, rmn.name, rmn.ns, targetSlotIdx, depth - 1u32)
+  }
+  val au = abcIdx.toU64()
+  if (au < vm.abcs.len && rmn.mnIdx > 0u32) {
+    val nCnt = abcMultinameNsCount(vm.abcs[au], rmn.mnIdx)
+    for (ni in 0u32 until nCnt) {
+      val candNs = abcMultinameNsAt(vm.abcs[au], rmn.mnIdx, ni)
+      if (avm2EnsureScriptForTraitExactInSlot(vm, swfBody, rmn.name, candNs, targetSlotIdx, depth - 1u32)) {
+        return true
+      }
+    }
+  }
+  avm2EnsureScriptForTraitInSlot(vm, swfBody, rmn.name, "", targetSlotIdx, depth - 1u32)
+}
+
+fun avm2EnsureScriptForMultiname(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  abcIdx: U32,
+  rmn: &Avm2ResolvedMn,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32) { return false }
+  avm2EnsureScriptForMultinameInSlot(vm, swfBody, abcIdx, rmn, AVM2_SLOT_ANY, depth - 1u32)
+}
+
+// Splits `"pkg::Cls"`, `"pkg.Cls"`, or `"Cls"` and lazily runs its defining script in `targetSlotIdx`.
+fun avm2EnsureScriptForQualifiedInSlot(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  fullName: &String,
+  targetSlotIdx: I32,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32 || fullName.utf8.len == 0u64 || vm.budgetBuf[0u64] == 0u64) { return false }
+  val col = strLastIndexOf(fullName, "::", 0i32, false)
+  if (col >= 0i32) {
+    val ns = strSubstring(fullName, 0i32, col, true)
+    val nm = strSubstring(fullName, col + 2i32, 0i32, false)
+    return avm2EnsureScriptForTraitInSlot(vm, swfBody, nm, ns, targetSlotIdx, depth - 1u32)
+  }
+  val dot = strLastIndexOf(fullName, ".", 0i32, false)
+  if (dot >= 0i32) {
+    val ns = strSubstring(fullName, 0i32, dot, true)
+    val nm = strSubstring(fullName, dot + 1i32, 0i32, false)
+    return avm2EnsureScriptForTraitInSlot(vm, swfBody, nm, ns, targetSlotIdx, depth - 1u32)
+  }
+  avm2EnsureScriptForTraitInSlot(vm, swfBody, fullName, "", targetSlotIdx, depth - 1u32)
+}
+
+fun avm2EnsureScriptForQualified(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  fullName: &String,
+  depth: U32
+): Bool decreases (depth) {
+  if (depth <= 1u32) { return false }
+  avm2EnsureScriptForQualifiedInSlot(vm, swfBody, fullName, AVM2_SLOT_ANY, depth - 1u32)
+}
+
+// Slot-scoped definition lookup (prefers classes defined in `targetSlotIdx`, falls back to global).
+fun avm2ResolveDefinitionInSlot(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  name: &String,
+  targetSlotIdx: I32,
+  depth: U32
+): U64 decreases (depth) {
+  if (depth <= 1u32) { return valUndefined() }
+  if (targetSlotIdx != AVM2_SLOT_ANY) {
+    val _ranSlot = avm2EnsureScriptForQualifiedInSlot(vm, swfBody, name, targetSlotIdx, depth - 1u32)
+    val slotCls = avm2FindClassInSlot(vm, name, targetSlotIdx)
+    if (slotCls >= 0i32) {
+      return valObj(vm.classes[slotCls.truncU32().toU64()].classObjId)
+    }
+  }
+  val _ran = avm2EnsureScriptForQualifiedInSlot(vm, swfBody, name, AVM2_SLOT_ANY, depth - 1u32)
+  val existingCls = avm2FindClass(vm, name)
+  if (existingCls >= 0i32) {
+    return valObj(vm.classes[existingCls.truncU32().toU64()].classObjId)
+  }
+  val gVal = vmGetPropByName(vm.heap, vm.globalObj, name, false)
+  if (valTag(gVal) != VAL_TAG_UNDEF) { return gVal }
+  valUndefined()
+}
+
+fun avm2ResolveDefinition(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  name: &String,
+  depth: U32
+): U64 decreases (depth) {
+  if (depth <= 1u32) { return valUndefined() }
+  avm2ResolveDefinitionInSlot(vm, swfBody, name, AVM2_SLOT_ANY, depth - 1u32)
+}
+
+// Lazily resolves a class/definition referenced by multiname `mnIdx` inside `abcIdx`.
+// Prefers classes defined in `abcIdx`'s own SWF slot (`mySlotIdx`) before falling back globally!
+fun avm2ResolveMultinameClass(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  abcIdx: U32,
+  mnIdx: U32,
+  ns: &String,
+  name: &String,
+  depth: U32
+): I32 decreases (depth) {
+  if (depth <= 1u32 || vm.budgetBuf[0u64] == 0u64 || name.utf8.len == 0u64) { return -1i32 }
+  val au = abcIdx.toU64()
+  val mySlotIdx = if (au < vm.abcSlotIdx.len) { vm.abcSlotIdx[au] } else { -1i32 }
+  val rmn = Avm2ResolvedMn(ns.share(), name.share(), false, valUndefined(), mnIdx, false)
+
+  // 0. Same-SWF slot resolution first (isolates `town_fla.*` across distinct child SWF maps!)
+  if (mySlotIdx >= 0i32) {
+    val _ensSlot = avm2EnsureScriptForMultinameInSlot(vm, swfBody, abcIdx, rmn, mySlotIdx, depth - 1u32)
+    if (ns.utf8.len > 0u64) {
+      val exSlot = avm2FindClassExactInSlot(vm, ns, name, mySlotIdx)
+      if (exSlot >= 0i32) { return exSlot }
+    }
+    if (au < vm.abcs.len && mnIdx > 0u32) {
+      val nCnt = abcMultinameNsCount(vm.abcs[au], mnIdx)
+      for (ni in 0u32 until nCnt) {
+        val candNs = abcMultinameNsAt(vm.abcs[au], mnIdx, ni)
+        val exSlot = avm2FindClassExactInSlot(vm, candNs, name, mySlotIdx)
+        if (exSlot >= 0i32) { return exSlot }
+      }
+    }
+  }
+
+  // 1. Lazily initialize any unrun ABC script declaring this trait across ALL attached ABCs!
+  val _ens = avm2EnsureScriptForMultiname(vm, swfBody, abcIdx, rmn, depth - 1u32)
+  // 2. Exact namespace match in registered classes (newest / ABC class wins over native fallback)
+  if (ns.utf8.len > 0u64) {
+    val ex = avm2FindClassExact(vm, ns, name)
+    if (ex >= 0i32) { return ex }
+  }
+  // 3. Check all namespaces in Multiname nsSet
+  if (au < vm.abcs.len && mnIdx > 0u32) {
+    val nCnt = abcMultinameNsCount(vm.abcs[au], mnIdx)
+    for (ni in 0u32 until nCnt) {
+      val candNs = abcMultinameNsAt(vm.abcs[au], mnIdx, ni)
+      val ex = avm2FindClassExact(vm, candNs, name)
+      if (ex >= 0i32) { return ex }
+    }
+  }
+  // 4. Fallback short-name match across native/registered classes
+  avm2FindClassByNsOrShort(vm, ns, name)
+}
+
+

@@ -1,0 +1,652 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+
+// ============================================================================
+// CleverFlash — Full Pure-CleverLang AVM2 (ActionScript 3) Virtual Machine
+// 100% Pure CleverLang (`0 unsafe`, `0 extern`, `caps = []`).
+//
+// Features:
+// - Zero-copy borrowed `swfBody: &Bytes` bytecode execution (zero duplication!)
+// - 160+ AVM2 opcodes (`0x01`..`0xF3`): all stack/local/scope/property/slot/
+//   branch/switch/call/construct/coerce/arith/bitwise/int/Alchemy/E4X/debug ops
+// - Full `AbcException` try/catch unwinding + `newcatch` + `newactivation`
+// - Lazy `sinit` / `cinit` / `iinit` class initialization across multiple ABCs
+// - `SymbolClass` document class & embedded `DefineBinaryData` boot
+// - `avm2TickFrame` firing `Event.ENTER_FRAME`, `TimerEvent.TIMER`, `setTimeout`/
+//   `setInterval` callbacks, and `MovieClip.addFrameScript` frame scripts
+// - Real ABC 46.16 binary emitter (`avm2BuildDemoAbc`) for end-to-end self-test
+// ============================================================================
+
+const AVM2_MAX_CALL_DEPTH: U32   = 160u32
+const AVM2_DEFAULT_BUDGET: U32   = 12000000u32
+const AVM2_BOOT_BUDGET: U32      = 80000000u32
+
+// ---- 0b. Pre-Decoded Bytecode, Inline Cache & Trait Index Types ------------
+
+const COERCE_NONE: U8 = 0u8
+const COERCE_INT: U8  = 1u8
+const COERCE_UINT: U8 = 2u8
+const COERCE_NUM: U8  = 3u8
+const COERCE_BOOL: U8 = 4u8
+const COERCE_STR: U8  = 5u8
+const COERCE_OBJ: U8  = 6u8
+
+const IC_EMPTY: U8              = 0u8
+const IC_PROP_SLOT: U8          = 1u8
+const IC_PROP_GETTER: U8        = 2u8
+const IC_PROP_SETTER: U8        = 3u8
+const IC_PROP_NATIVE_GET: U8    = 4u8
+const IC_PROP_NATIVE_SET: U8    = 5u8
+const IC_CALL_ABC_METHOD: U8    = 7u8
+const IC_CALL_NATIVE_FAST: U8   = 8u8
+const IC_CALL_GLOBAL_NATIVE: U8 = 9u8
+const IC_CONSTRUCT_CLS: U8      = 10u8
+const IC_LEX_THIS_SLOT: U8      = 11u8
+const IC_LEX_THIS_GETTER: U8    = 12u8
+const IC_LEX_OUTER_SLOT: U8     = 13u8
+const IC_LEX_GLOBAL_CLASS: U8   = 14u8
+const IC_LEX_GLOBAL_SLOT: U8    = 15u8
+const IC_LEX_THIS_METHOD: U8    = 16u8
+const IC_PROP_STR_LEN: U8       = 17u8
+const IC_CALL_STR_CHARCODE: U8  = 18u8
+
+const NPROP_NONE: U32     = 0u32
+const NPROP_ARR_LEN: U32  = 1u32
+const NPROP_BA_LEN: U32   = 2u32
+const NPROP_BA_POS: U32   = 3u32
+const NPROP_BA_AVAIL: U32 = 4u32
+const NPROP_BMP_W: U32    = 5u32
+const NPROP_BMP_H: U32    = 6u32
+
+const NCALL_NONE: U32           = 0u32
+const NCALL_BMP_GET32: U32      = 1u32
+const NCALL_BMP_GET: U32        = 2u32
+const NCALL_BMP_SET32: U32      = 3u32
+const NCALL_BMP_SET: U32        = 4u32
+const NCALL_BA_READ_UBYTE: U32  = 5u32
+const NCALL_BA_READ_BYTE: U32   = 6u32
+const NCALL_BA_READ_USHORT: U32 = 7u32
+const NCALL_BA_READ_SHORT: U32  = 8u32
+const NCALL_BA_READ_INT: U32    = 9u32
+const NCALL_BA_READ_UINT: U32   = 10u32
+const NCALL_BA_READ_FLOAT: U32  = 11u32
+const NCALL_BA_READ_DOUBLE: U32 = 12u32
+const NCALL_BA_READ_BOOL: U32   = 13u32
+const NCALL_BA_WRITE_BYTE: U32  = 14u32
+const NCALL_BA_WRITE_SHORT: U32 = 15u32
+const NCALL_BA_WRITE_INT: U32   = 16u32
+const NCALL_BA_WRITE_UINT: U32  = 17u32
+const NCALL_BA_WRITE_FLOAT: U32 = 18u32
+const NCALL_BA_WRITE_DOUBLE: U32 = 19u32
+const NCALL_ARR_PUSH: U32       = 20u32
+const NCALL_ARR_POP: U32        = 21u32
+const NCALL_MATH_FLOOR: U32     = 22u32
+const NCALL_MATH_CEIL: U32      = 23u32
+const NCALL_MATH_ROUND: U32     = 24u32
+const NCALL_MATH_ABS: U32       = 25u32
+const NCALL_MATH_SIN: U32       = 26u32
+const NCALL_MATH_COS: U32       = 27u32
+const NCALL_MATH_SQRT: U32      = 28u32
+const NCALL_MATH_MIN: U32       = 29u32
+const NCALL_MATH_MAX: U32       = 30u32
+const NCALL_MATH_ATAN2: U32     = 31u32
+const NCALL_MATH_POW: U32       = 32u32
+
+const AVM2_PROP_CACHE_CAP: U64  = 8192u64
+const AVM2_PROP_CACHE_MASK: U32 = 8191u32
+
+data Avm2Instr(
+  val op: U8,
+  val flags: U8,
+  val pc: U32,
+  val imm1: U32,
+  val imm2: U32,
+  val icSlot: I32
+)
+
+data Avm2DecodedBody(
+  val codeStart: U64,
+  val instrStart: U32,
+  val instrLen: U32,
+  val swStart: U32,
+  val locCount: U32,
+  val paramCount: U32,
+  val methodFlags: U8,
+  val retCoerce: U8,
+  val hasBodyEx: Bool,
+  val simpleEntry: Bool,
+  val paramCoerceStart: U32,
+  val pcMapStart: U32,
+  val pcMapLen: U32
+)
+
+data Avm2IcEntry(
+  val kind: U8,
+  val isClsObj: Bool,
+  val clsIdx: I32,
+  val keyStrId: U32,
+  val targetAbcIdx: U32,
+  val targetMethodIdx: U32,
+  val defClassIdx: I32,
+  val auxU32: U32
+)
+
+data Avm2ClsTraitHash(
+  val state: U8,
+  val headStart: U32,
+  val bucketMask: U32,
+  val entryStart: U32
+)
+
+data Avm2ClsTraitEntry(
+  val nameHash: U32,
+  val traitIdx: U32,
+  val next: I32
+)
+
+data Avm2ClsInitRange(
+  val built: U8,
+  val start: U32,
+  val len: U32
+)
+
+// ---- 1. Core VM State Struct -----------------------------------------------
+
+data Avm2ScriptTraitRef(
+  val nameStr: U32,
+  val nsStr: U32,
+  val abcIdx: U32,
+  val scriptIdx: U32
+)
+
+data Avm2SwfSpriteRec(
+  val slotIdx: I32,
+  val charId: U16,
+  val frameCount: U16,
+  val startPos: U64,
+  val endPos: U64
+)
+
+data Avm2SwfBoundsRec(
+  val key: U32,
+  val minX: F32,
+  val minY: F32,
+  val maxX: F32,
+  val maxY: F32
+)
+
+data Avm2SwfBtnSpan(
+  val slotIdx: I32,
+  val charId: U16,
+  val isBtn2: Bool,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data Avm2SwfEditTextSpan(
+  val slotIdx: I32,
+  val charId: U16,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data Avm2SwfFontSpan(
+  val slotIdx: I32,
+  val charId: U16,
+  val tagType: U8,
+  val tagStart: U64,
+  val tagLen: U64
+)
+
+data Avm2CachedSpriteTl(
+  val key: U32,
+  val ops: Buf<SwfTimelineOp>,
+  val labels: Buf<SwfFrameLabel>,
+  val frameStart: Buf<U32>,
+  val lastFrame: I32,
+  val lastActive: Buf<Avm2ActiveTlEntry>
+)
+
+data Avm2HitResult(
+  val hit: Bool,
+  val targetObj: U32,
+  val localX: F32,
+  val localY: F32
+)
+
+data Avm2Vm(
+  val heap: VmHeap,
+  val abcs: Buf<AbcFile>,
+  val scriptsRun: Buf<Bool>,
+  val abcScriptOffset: Buf<U32>,
+  val globalObj: U32,
+  val stageObj: U32,
+  val rootObj: U32,
+  val loaderInfoObj: U32,
+  val appDomainObj: U32,
+  val classes: Buf<Avm2ClassDef>,
+  val objClassIdx: Buf<I32>,
+  val objDisplayIdx: Buf<I32>,
+  val objActAbc: Buf<I32>,
+  val objActBody: Buf<I32>,
+  val displays: Buf<Avm2DisplayMirror>,
+  val hostCmds: Buf<Avm2HostCmd>,
+  val timers: Buf<Avm2Timer>,
+  val symbols: Buf<Avm2SymbolLink>,
+  val classAliases: Buf<Avm2AliasEntry>,
+  val sharedObjs: Buf<U32>,
+  val stageW: F32,
+  val stageH: F32,
+  val frameRate: F32,
+  val swfVersion: U8,
+  val elapsedMs: U32,
+  val mouseX: F32,
+  val mouseY: F32,
+  val mouseDown: Bool,
+  val keysDown: Buf<U16>,
+  val stepBudget: U32,
+  val stepsExecuted: U64,
+  val budgetBuf: Buf<U64>,
+  val scriptsInited: U32,
+  val lastException: U64,
+  val hasException: Bool,
+  val defaultXmlNs: String,
+  val swfUrl: String,
+  val s3dBuf: Buf<S3dContext>,
+  val s3dFrameStream: Bytes,
+  val s3dFrameDraws: U32,
+  val ioReqs: Buf<HostIoReq>,
+  val nextIoReqId: U32,
+  val childSwfLoads: Buf<Avm2ChildSwfLoad>,
+  val childBodies: Buf<Bytes>,
+  val hasChildBank: Bool,
+  val childBankOffs: Buf<U64>,
+  val childBankLens: Buf<U64>,
+  val abcSlotIdx: Buf<I32>,
+  val abcSpans: Buf<SwfAvm2Span>,
+  val abcState: Buf<U8>, // 0 = lazy unparsed, 1 = parsed, 2 = parsed + un-run scripts indexed
+  val abcInBank: Buf<Bool>, // true if `abcSpans[i].offset` is already relative to `childBankRef[0]`
+  val parentBodyBuf: Buf<Bytes>,
+  val nextChildSlotIdx: U8,
+  val scenes: Buf<SwfSceneDef>,
+  val rootLabels: Buf<SwfFrameLabel>,
+  val focusObj: U32,
+  val scriptTraits: Buf<Avm2ScriptTraitRef>,
+  val scriptTraitsMeta: Buf<U32>,
+  val bitmapTags: Buf<SwfBitmapTag>,
+  val bitmapTagsMeta: Buf<U32>,
+  val scriptTraitHead: Buf<I32>,
+  val scriptTraitNext: Buf<I32>,
+  val nativeClassMap: Buf<I32>,
+  val classHashMeta: Buf<U32>,
+  val classHashHead: Buf<I32>,
+  val classHashNext: Buf<I32>,
+  val swfDictBuilt: Buf<U8>,
+  val swfSprites: Buf<Avm2SwfSpriteRec>,
+  val swfBtnChars: Buf<U32>,
+  val swfTfChars: Buf<U32>,
+  val strAsciiLen: Buf<I32>,
+  val swfBounds: Buf<Avm2SwfBoundsRec>,
+  val swfBoundsHead: Buf<I32>,
+  val swfBoundsNext: Buf<I32>,
+  val swfBtns: Buf<Avm2SwfBtnSpan>,
+  val swfEditTexts: Buf<Avm2SwfEditTextSpan>,
+  // Transient per-frame acceleration caches (never serialized; rebuilt lazily on demand)
+  val decodedAbcOff: Buf<U32>,
+  val decodedBodyMap: Buf<I32>,
+  val decodedBodies: Buf<Avm2DecodedBody>,
+  val codeInstrs: Buf<Avm2Instr>,
+  val codeSwitchTargets: Buf<U32>,
+  val codeParamCoerce: Buf<U8>,
+  val codePcToInstr: Buf<I32>,
+  val icTable: Buf<Avm2IcEntry>,
+  val regSlab: Buf<U64>,
+  val stkSlab: Buf<U64>,
+  val scpSlab: Buf<U64>,
+  val argSlab: Buf<U64>,
+  val propCacheOid: Buf<U32>,
+  val propCacheKey: Buf<U32>,
+  val propCacheIdx: Buf<U32>,
+  val clsTraitMeta: Buf<Avm2ClsTraitHash>,
+  val clsTraitHead: Buf<I32>,
+  val clsTraitEntries: Buf<Avm2ClsTraitEntry>,
+  val clsInitMeta: Buf<Avm2ClsInitRange>,
+  val clsInitProps: Buf<VmProp>,
+  val ifaceNsMeta: Buf<U32>,
+  val ifaceNsHead: Buf<I32>,
+  val ifaceNsNext: Buf<I32>,
+  val ifaceNsStrs: Buf<String>,
+  val timerSyncedOps: U64,
+  val cachedStrIds: Buf<U32>,
+  val spriteTlHead: Buf<I32>,
+  val spriteTlNext: Buf<I32>,
+  val spriteTls: Buf<Avm2CachedSpriteTl>,
+  val swfFonts: Buf<Avm2SwfFontSpan>,
+  val swfParsedFonts: Buf<TfEmbeddedFont>,
+  val swfFontsBuiltCount: Buf<U32>
+)
+
+fun avm2VmNew(): Avm2Vm {
+  var heap = vmHeapNew()
+  val gStr = vmIntern(heap, "global")
+  val globalObj = vmAllocObj(heap, OBJ_PLAIN, NO_OBJ, gStr, NO_HANDLE)
+  var objClassIdx = Buf<I32>()
+  objClassIdx.push(-1i32)
+  var objDisplayIdx = Buf<I32>()
+  objDisplayIdx.push(-1i32)
+  var objActAbc = Buf<I32>()
+  objActAbc.push(-1i32)
+  var objActBody = Buf<I32>()
+  objActBody.push(-1i32)
+  var budgetBuf = Buf<U64>()
+  budgetBuf.push(AVM2_DEFAULT_BUDGET.toU64())
+  budgetBuf.push(0u64)
+  budgetBuf.push(0u64)
+  budgetBuf.push(0u64)
+  var scriptTraitsMeta = Buf<U32>()
+  scriptTraitsMeta.push(0u32)
+  var bitmapTagsMeta = Buf<U32>()
+  bitmapTagsMeta.push(0u32)
+  var classHashMeta = Buf<U32>()
+  classHashMeta.push(0u32)
+  var nativeClassMap = Buf<I32>.withCapacity(256u64)
+  for (ni in 0u64 until 256u64) { nativeClassMap.push(-1i32) }
+  var swfDictBuilt = Buf<U8>.withCapacity(251u64)
+  for (di in 0u64 until 251u64) { swfDictBuilt.push(0u8) }
+  var spriteTlHead = Buf<I32>.withCapacity(256u64)
+  for (si in 0u64 until 256u64) { spriteTlHead.push(-1i32) }
+  var swfFontsBuiltCount = Buf<U32>()
+  swfFontsBuiltCount.push(0u32)
+
+  var vm = Avm2Vm(
+    heap,
+    Buf<AbcFile>(),
+    Buf<Bool>(),
+    Buf<U32>(),
+    globalObj,
+    NO_OBJ,
+    NO_OBJ,
+    NO_OBJ,
+    NO_OBJ,
+    Buf<Avm2ClassDef>(),
+    objClassIdx,
+    objDisplayIdx,
+    objActAbc,
+    objActBody,
+    Buf<Avm2DisplayMirror>(),
+    Buf<Avm2HostCmd>(),
+    Buf<Avm2Timer>(),
+    Buf<Avm2SymbolLink>(),
+    Buf<Avm2AliasEntry>(),
+    Buf<U32>(),
+    550.0f32,
+    400.0f32,
+    30.0f32,
+    10u8,
+    0u32,
+    0.0f32,
+    0.0f32,
+    false,
+    Buf<U16>(),
+    AVM2_DEFAULT_BUDGET,
+    0u64,
+    budgetBuf,
+    0u32,
+    valUndefined(),
+    false,
+    "",
+    "",
+    Buf<S3dContext>(),
+    Bytes(),
+    0u32,
+    Buf<HostIoReq>(),
+    1u32,
+    Buf<Avm2ChildSwfLoad>(),
+    Buf<Bytes>(),
+    false,
+    Buf<U64>(),
+    Buf<U64>(),
+    Buf<I32>(),
+    Buf<SwfAvm2Span>(),
+    Buf<U8>(),
+    Buf<Bool>(),
+    Buf<Bytes>(),
+    0u8,
+    Buf<SwfSceneDef>(),
+    Buf<SwfFrameLabel>(),
+    NO_OBJ,
+    Buf<Avm2ScriptTraitRef>(),
+    scriptTraitsMeta,
+    Buf<SwfBitmapTag>(),
+    bitmapTagsMeta,
+    Buf<I32>(),
+    Buf<I32>(),
+    nativeClassMap,
+    classHashMeta,
+    Buf<I32>(),
+    Buf<I32>(),
+    swfDictBuilt,
+    Buf<Avm2SwfSpriteRec>(),
+    Buf<U32>(),
+    Buf<U32>(),
+    Buf<I32>(),
+    Buf<Avm2SwfBoundsRec>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<Avm2SwfBtnSpan>(),
+    Buf<Avm2SwfEditTextSpan>(),
+    Buf<U32>(),
+    Buf<I32>(),
+    Buf<Avm2DecodedBody>(),
+    Buf<Avm2Instr>(),
+    Buf<U32>(),
+    Buf<U8>(),
+    Buf<I32>(),
+    Buf<Avm2IcEntry>(),
+    Buf<U64>.withCapacity(1024u64),
+    Buf<U64>.withCapacity(1024u64),
+    Buf<U64>.withCapacity(256u64),
+    Buf<U64>.withCapacity(256u64),
+    Buf<U32>(),
+    Buf<U32>(),
+    Buf<U32>(),
+    Buf<Avm2ClsTraitHash>(),
+    Buf<I32>(),
+    Buf<Avm2ClsTraitEntry>(),
+    Buf<Avm2ClsInitRange>(),
+    Buf<VmProp>(),
+    Buf<U32>(),
+    Buf<I32>(),
+    Buf<I32>(),
+    Buf<String>(),
+    0u64,
+    Buf<U32>(),
+    spriteTlHead,
+    Buf<I32>(),
+    Buf<Avm2CachedSpriteTl>(),
+    Buf<Avm2SwfFontSpan>(),
+    Buf<TfEmbeddedFont>(),
+    swfFontsBuiltCount
+  )
+  avm2InitBuiltins(vm)
+  vm
+}
+
+// ---- 2. Internal Arithmetic, Stack, Multiname & Slot Helpers ---------------
+
+fun avm2F64Mod(a: F64, b: F64): F64 {
+  if (f64IsNaN(a) || f64IsNaN(b) || f64IsInf(a) || b == 0.0f64) { return f64NaN() }
+  if (f64IsInf(b)) { return a }
+  val q = a / b
+  val truncQ = if (q >= 0.0f64) { q.floor() } else { q.ceil() }
+  a - truncQ * b
+}
+
+fun avm2ReadGetTimer(vm: &mut Avm2Vm): U64 {
+  val curOps = vm.budgetBuf[1u64]
+  if (curOps > vm.timerSyncedOps) {
+    val deltaOps = curOps - vm.timerSyncedOps
+    val addMs = (deltaOps / 25000u64).truncU32()
+    if (addMs > 0u32) {
+      vm = vm.copy(
+        heap = vm.heap.share(),
+        elapsedMs = vm.elapsedMs +% addMs,
+        timerSyncedOps = vm.timerSyncedOps + addMs.toU64() * 25000u64
+      )
+    }
+  }
+  valInt32(vm.elapsedMs.truncI32())
+}
+
+// Self-validating O(1) direct-mapped property index cache for large objects (globalObj, Dictionary, etc.).
+fun avm2EnsurePropCache(vm: &mut Avm2Vm) {
+  if (vm.propCacheOid.len == AVM2_PROP_CACHE_CAP) { return }
+  vm.propCacheOid.clear()
+  vm.propCacheKey.clear()
+  vm.propCacheIdx.clear()
+  for (i in 0u64 until AVM2_PROP_CACHE_CAP) {
+    vm.propCacheOid.push(NO_OBJ)
+    vm.propCacheKey.push(NO_STR)
+    vm.propCacheIdx.push(0u32)
+  }
+}
+
+fun avm2PropCacheSlot(oid: U32, keyStr: U32): U64 =
+  (((oid *% 2654435761u32) ^ (keyStr *% 2246822519u32)) & AVM2_PROP_CACHE_MASK).toU64()
+
+fun avm2FindOwnPropIdxFast(vm: &mut Avm2Vm, oid: U32, keyStr: U32): U64 {
+  val u = oid.toU64()
+  val n = vm.heap.objs[u].props.len
+  if (n < 12u64) {
+    for (i in 0u64 until n) {
+      if (vm.heap.objs[u].props[i].keyStr == keyStr) { return i }
+    }
+    return n
+  }
+  avm2EnsurePropCache(vm)
+  val slot = avm2PropCacheSlot(oid, keyStr)
+  if (vm.propCacheOid[slot] == oid && vm.propCacheKey[slot] == keyStr) {
+    val idx = vm.propCacheIdx[slot].toU64()
+    if (idx < n && vm.heap.objs[u].props[idx].keyStr == keyStr) { return idx }
+  }
+  for (i in 0u64 until n) {
+    if (vm.heap.objs[u].props[i].keyStr == keyStr) {
+      vm.propCacheOid[slot] = oid
+      vm.propCacheKey[slot] = keyStr
+      vm.propCacheIdx[slot] = i.truncU32()
+      return i
+    }
+  }
+  n
+}
+
+fun avm2GetPropFast(vm: &mut Avm2Vm, oid: U32, keyStr: U32): U64 {
+  var cur = oid
+  var depth = VM_PROTO_MAX_DEPTH
+  while (cur != NO_OBJ && depth > 0u32 && vmObjValid(vm.heap, cur)) decreases (depth) {
+    depth = depth - 1u32
+    val u = cur.toU64()
+    val idx = avm2FindOwnPropIdxFast(vm, cur, keyStr)
+    if (idx < vm.heap.objs[u].props.len) {
+      return vm.heap.objs[u].props[idx].val64
+    }
+    cur = vm.heap.objs[u].protoObj
+  }
+  valUndefined()
+}
+
+fun avm2SetPropFast(vm: &mut Avm2Vm, oid: U32, keyStr: U32, v: U64, isForce: Bool, flags: U8) {
+  if (!vmObjValid(vm.heap, oid)) { return }
+  val u = oid.toU64()
+  val idx = avm2FindOwnPropIdxFast(vm, oid, keyStr)
+  val n = vm.heap.objs[u].props.len
+  if (idx < n) {
+    val ex = vm.heap.objs[u].props[idx]
+    if (isForce) {
+      vm.heap.objs[u].props[idx] = VmProp(ex.keyStr, v, flags)
+    } else if ((ex.flags & PROP_READ_ONLY) == 0u8) {
+      vm.heap.objs[u].props[idx] = VmProp(ex.keyStr, v, ex.flags)
+    }
+  } else {
+    vm.heap.objs[u].props.push(VmProp(keyStr, v, if (isForce) { flags } else { PROP_NONE }))
+    if (n >= 11u64) {
+      avm2EnsurePropCache(vm)
+      val slot = avm2PropCacheSlot(oid, keyStr)
+      vm.propCacheOid[slot] = oid
+      vm.propCacheKey[slot] = keyStr
+      vm.propCacheIdx[slot] = n.truncU32()
+    }
+  }
+}
+
+fun avm2EnsureCachedStrIds(vm: &mut Avm2Vm) {
+  val curLen = vm.heap.strings.len.truncU32()
+  if (vm.cachedStrIds.len == 6u64 && vm.cachedStrIds[5u64] == curLen) { return }
+  while (vm.cachedStrIds.len < 6u64) decreases (6u64 - vm.cachedStrIds.len) {
+    vm.cachedStrIds.push(NO_STR)
+  }
+  if (vm.cachedStrIds[0u64] == NO_STR) { vm.cachedStrIds[0u64] = vmFindStr(vm.heap, "__cf_act_abc") }
+  if (vm.cachedStrIds[1u64] == NO_STR) { vm.cachedStrIds[1u64] = vmFindStr(vm.heap, "__cf_act_body") }
+  if (vm.cachedStrIds[2u64] == NO_STR) { vm.cachedStrIds[2u64] = vmFindStr(vm.heap, "__catchSlot1Name") }
+  if (vm.cachedStrIds[3u64] == NO_STR) { vm.cachedStrIds[3u64] = vmFindStr(vm.heap, "__cf_sg_abc") }
+  if (vm.cachedStrIds[4u64] == NO_STR) { vm.cachedStrIds[4u64] = vmFindStr(vm.heap, "__cf_sg_scr") }
+  vm.cachedStrIds[5u64] = curLen
+}
+
+fun avm2CachedStr(vm: &Avm2Vm, slot: U64, lit: &String): U32 {
+  if (vm.cachedStrIds.len == 6u64) {
+    val v = vm.cachedStrIds[slot]
+    if (v != NO_STR) { return v }
+    if (vm.cachedStrIds[5u64].toU64() == vm.heap.strings.len) { return NO_STR }
+  }
+  vmFindStr(vm.heap, lit)
+}
+
+fun tryParseArrayIdx(s: &String): I32 {
+  val b = s.utf8
+  if (b.len == 0u64 || b.len > 9u64) { return -1i32 }
+  if (b.len > 1u64 && b[0] == 48u8) { return -1i32 }
+  var acc = 0i32
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8) { return -1i32 }
+    acc = acc * 10i32 + (c - 48u8).toI32()
+  }
+  acc
+}
+
+fun avm2KeyForDictVal(vm: &mut Avm2Vm, rawKey: U64): U32 {
+  val t = valTag(rawKey)
+  if (t == VAL_TAG_OBJ) {
+    var sb = stringBuilder()
+    sb.add("__obj_")
+    sb.addU64(valPayloadU32(rawKey).toU64())
+    return vmIntern(vm.heap, sb.build())
+  }
+  vmIntern(vm.heap, vmToString(vm.heap, rawKey, VM_MODE_AS3))
+}
+
+fun avm2DecodeDictKey(heap: &VmHeap, keyStrId: U32): U64 {
+  val s = vmGetStr(heap, keyStrId)
+  val b = s.utf8
+  if (b.len > 6u64 && b[0] == 95u8 && b[1] == 95u8 && b[2] == 111u8 && b[3] == 98u8 && b[4] == 106u8 && b[5] == 95u8) {
+    var id = 0u32
+    var ok = true
+    for (i in 6u64 until b.len) {
+      if (b[i] < 48u8 || b[i] > 57u8) { ok = false; break }
+      id = id * 10u32 + (b[i] - 48u8).toU32()
+    }
+    if (ok) { return valObj(id) }
+  }
+  valStr(keyStrId)
+}
+
+

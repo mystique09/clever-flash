@@ -1,0 +1,711 @@
+package clever_flash
+
+import self.core.*
+import self.swf.*
+import self.vm.*
+import self.stage3d.*
+import self.net.*
+import std.math.*
+import std.strings.*
+
+// ---- 6. `newclass`, Scope Resolution & Enumeration Helpers -----------------
+
+fun avm2CreateAbcClass(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  abcIdx: U32,
+  abcClassIdx: U32,
+  baseVal: U64,
+  capturedScopes: &Buf<U64>,
+  depth: U32
+): U64 decreases (depth) {
+  val au = abcIdx.toU64()
+  val aci = abcClassIdx.toU64()
+  if (au >= vm.abcs.len || aci >= vm.abcs[au].instances.len || aci >= vm.abcs[au].classes.len) {
+    return valNull()
+  }
+  val inst = vm.abcs[au].instances[aci].share()
+  val clsInfo = vm.abcs[au].classes[aci].share()
+  val ns = abcMultinameNs(vm.abcs[au], inst.nameIdx)
+  val name = abcMultinameName(vm.abcs[au], inst.nameIdx)
+  val qname = avm2FormatQualified(ns, name)
+
+  // Resolve SWF slot BEFORE deduplication so child SWFs with identical class names
+  // (e.g. `town_fla.MainTimeline`/`Setup`/`Block` across distinct maps) stay slot-isolated!
+  val mySlotIdx = if (au < vm.abcSlotIdx.len) { vm.abcSlotIdx[au] } else { -1i32 }
+  val existing = avm2FindClassExactInSlot(vm, ns, name, mySlotIdx)
+  if (existing >= 0i32) {
+    val eu = existing.truncU32().toU64()
+    if (!vm.classes[eu].isNative && (vm.classes[eu].abcIdx == abcIdx || vm.classes[eu].childSlotIdx == mySlotIdx)) {
+      return valObj(vm.classes[eu].classObjId)
+    }
+  }
+
+  // Resolve superclass index from stack `baseVal` or `inst.superNameIdx`
+  var superIdx = 0i32
+  if (valTag(baseVal) == VAL_TAG_OBJ && vmObjKind(vm.heap, valPayloadU32(baseVal)) == OBJ_CLASS) {
+    superIdx = vmObjNativeHandle(vm.heap, valPayloadU32(baseVal)).truncI32()
+  } else if (inst.superNameIdx != 0u32) {
+    val supNs = abcMultinameNs(vm.abcs[au], inst.superNameIdx)
+    val supNm = abcMultinameName(vm.abcs[au], inst.superNameIdx)
+    // Lazily ensure superclass script runs BEFORE subclass registration (preferring same slot first)!
+    val supRanSlot = if (mySlotIdx >= 0i32) {
+      avm2EnsureScriptForTraitInSlot(vm, swfBody, supNm, supNs, mySlotIdx, depth - 1u32)
+    } else { false }
+    if (!supRanSlot) {
+      val _supRan = avm2EnsureScriptForTrait(vm, swfBody, supNm, supNs, depth - 1u32)
+    }
+    val foundSup = avm2ResolveMultinameClass(vm, swfBody, abcIdx, inst.superNameIdx, supNs, supNm, depth - 1u32)
+    if (foundSup >= 0i32) {
+      superIdx = foundSup
+    } else if (vmDiagEnabled(vm.heap) && !vm.hasException && vm.budgetBuf[0u64] > 0u64) {
+      val supQ = avm2FormatQualified(supNs, supNm)
+      var sb = stringBuilder()
+      sb.add("Missing superclass '")
+      sb.add(supQ)
+      sb.add("' for class '")
+      sb.add(qname)
+      sb.add("'")
+      val msg = sb.build()
+      vmDiagWarn(vm.heap, "AVM2", msg)
+    }
+  }
+
+  val supDef = if (superIdx >= 0i32 && superIdx.truncU32().toU64() < vm.classes.len) {
+    vm.classes[superIdx.truncU32().toU64()].share()
+  } else {
+    vm.classes[0u64].share()
+  }
+
+  val classIdx = vm.classes.len.truncU32()
+  val clsStrId = vmIntern(vm.heap, name)
+  val protoObj = vmAllocObj(vm.heap, OBJ_PLAIN, supDef.protoObjId, clsStrId, NO_HANDLE)
+  val clsProtoObj = if (vm.classes.len > 1u64) { vm.classes[1u64].protoObjId } else { NO_OBJ }
+  val classObj = vmAllocObj(vm.heap, OBJ_CLASS, clsProtoObj, clsStrId, classIdx)
+  avm2SetObjClassIdx(vm, protoObj, classIdx.truncI32())
+  avm2SetObjClassIdx(vm, classObj, classIdx.truncI32())
+  vmSetPropStr(vm.heap, classObj, "prototype", valObj(protoObj), false)
+
+  val instSlots = avm2BuildSlotMap(vm, abcIdx, inst.traits, supDef.instSlots)
+  val staticSlots = avm2BuildSlotMap(vm, abcIdx, clsInfo.traits, Buf<Avm2SlotEntry>())
+
+  // Match SymbolClass charId for this exact SWF slot (never collide across SWF slots!)
+  var symCharId = 0u16
+  var siRev = vm.symbols.len
+  while (siRev > 0u64) decreases (siRev) {
+    siRev = siRev - 1u64
+    if (vm.symbols[siRev].slotIdx == mySlotIdx && avm2MatchClassName(ns, name, vm.symbols[siRev].name)) {
+      symCharId = vm.symbols[siRev].charId
+      break
+    }
+  }
+
+  // Initialize static slot defaults on classObj
+  for (ti in 0u64 until clsInfo.traits.len) {
+    val tr = clsInfo.traits[ti]
+    if (tr.kind == ABC_TRAIT_SLOT || tr.kind == ABC_TRAIT_CONST) {
+      val trNs = abcMultinameNs(vm.abcs[au], tr.nameIdx)
+      val isPriv = avm2IsPrivNs(trNs)
+      val pk = avm2TraitPropKey(vm.abcs[au], abcIdx, tr.nameIdx)
+      val pkId = vmIntern(vm.heap, pk)
+      val dv = if (tr.index != 0u32) {
+        avm2ResolveConstVal(vm, abcIdx, tr.vkind, tr.index)
+      } else {
+        avm2DefaultValForType(vm.abcs[au], tr.typeNameIdx)
+      }
+      vmSetPropForce(vm.heap, classObj, pkId, dv, if (isPriv) { PROP_DONT_ENUM } else { PROP_NONE }, false)
+    }
+  }
+
+  var scopesCopy = Buf<U64>()
+  for (si in 0u64 until capturedScopes.len) { scopesCopy.push(capturedScopes[si]) }
+  scopesCopy.push(valObj(classObj))
+
+  vm.classes.push(Avm2ClassDef(
+    classIdx, name.share(), ns.share(), qname, superIdx, classObj, protoObj,
+    false, supDef.nativeId, supDef.objKind, abcIdx, abcClassIdx, false,
+    supDef.isDisplay, supDef.hasGraphics, supDef.isMovieClip, supDef.isTextField,
+    supDef.isByteArray, supDef.isBitmapData, supDef.isVector, supDef.vectorElemName.share(),
+    symCharId, mySlotIdx,
+    scopesCopy.share(), instSlots, staticSlots
+  ))
+  avm2IndexClass(vm, classIdx)
+
+  // Run class static initializer `cinit`!
+  val cUpd = vm.classes[classIdx.toU64()].share().copy(cinitRun = true)
+  vm.classes[classIdx.toU64()] = cUpd
+  val _cr = avm2ExecMethod(vm, swfBody, abcIdx, clsInfo.cinit, valObj(classObj), Buf<U64>(), scopesCopy, classIdx.truncI32(), depth - 1u32)
+  valObj(classObj)
+}
+
+fun avm2ScopeHasNativeOrOwnPublicName(vm: &Avm2Vm, oid: U32, clsIdx: I32, name: &String): Bool {
+  val keyId = vmFindStr(vm.heap, name)
+  if (keyId != NO_STR && vmHasProp(vm.heap, oid, keyId, false)) { return true }
+  // Check native display/container/event props on DisplayObject scope
+  if (avm2GetObjDisplayIdx(vm, oid) >= 0i32) {
+    val isMc = avm2ClassInheritsNative(vm, clsIdx, NCLS_MOVIECLIP)
+    val isCont = avm2ClassInheritsNative(vm, clsIdx, NCLS_DISPLAY_CONTAINER)
+    if (avm2StrEqLit(name, b"stage") || avm2StrEqLit(name, b"root") || avm2StrEqLit(name, b"parent") ||
+        avm2StrEqLit(name, b"graphics") || avm2StrEqLit(name, b"loaderInfo") || avm2StrEqLit(name, b"x") ||
+        avm2StrEqLit(name, b"y") || avm2StrEqLit(name, b"width") || avm2StrEqLit(name, b"height") ||
+        avm2StrEqLit(name, b"alpha") || avm2StrEqLit(name, b"visible") || avm2StrEqLit(name, b"scaleX") ||
+        avm2StrEqLit(name, b"scaleY") || avm2StrEqLit(name, b"rotation") || avm2StrEqLit(name, b"name") ||
+        avm2StrEqLit(name, b"getBounds") || avm2StrEqLit(name, b"getRect") ||
+        avm2StrEqLit(name, b"localToGlobal") || avm2StrEqLit(name, b"globalToLocal") ||
+        avm2StrEqLit(name, b"hitTestPoint") || avm2StrEqLit(name, b"hitTestObject") ||
+        avm2StrEqLit(name, b"startDrag") || avm2StrEqLit(name, b"stopDrag") ||
+        avm2StrEqLit(name, b"addEventListener") || avm2StrEqLit(name, b"removeEventListener") ||
+        avm2StrEqLit(name, b"dispatchEvent") || avm2StrEqLit(name, b"hasEventListener") || avm2StrEqLit(name, b"willTrigger") ||
+        avm2StrEqLit(name, b"mouseX") || avm2StrEqLit(name, b"mouseY") || avm2StrEqLit(name, b"transform") ||
+        avm2StrEqLit(name, b"filters") || avm2StrEqLit(name, b"mask") || avm2StrEqLit(name, b"blendMode") ||
+        avm2StrEqLit(name, b"buttonMode") || avm2StrEqLit(name, b"mouseEnabled") || avm2StrEqLit(name, b"mouseChildren") ||
+        avm2StrEqLit(name, b"useHandCursor") || avm2StrEqLit(name, b"tabEnabled") ||
+        avm2StrEqLit(name, b"cacheAsBitmap") || avm2StrEqLit(name, b"scale9Grid") ||
+        avm2StrEqLit(name, b"bitmapData") || avm2StrEqLit(name, b"content") || avm2StrEqLit(name, b"contentLoaderInfo") ||
+        avm2StrEqLit(name, b"load") || avm2StrEqLit(name, b"loadBytes") || avm2StrEqLit(name, b"unload") || avm2StrEqLit(name, b"unloadAndStop") ||
+        avm2StrEqLit(name, b"stageWidth") || avm2StrEqLit(name, b"stageHeight") || avm2StrEqLit(name, b"frameRate") ||
+        avm2StrEqLit(name, b"scaleMode") || avm2StrEqLit(name, b"align") || avm2StrEqLit(name, b"quality") ||
+        avm2StrEqLit(name, b"displayState") || avm2StrEqLit(name, b"focus") || avm2StrEqLit(name, b"invalidate") ||
+        avm2StrEqLit(name, b"text") || avm2StrEqLit(name, b"htmlText") || avm2StrEqLit(name, b"textColor") ||
+        avm2StrEqLit(name, b"textWidth") || avm2StrEqLit(name, b"textHeight") || avm2StrEqLit(name, b"defaultTextFormat") ||
+        avm2StrEqLit(name, b"setTextFormat") || avm2StrEqLit(name, b"getTextFormat") || avm2StrEqLit(name, b"appendText") ||
+        avm2StrEqLit(name, b"autoSize") || avm2StrEqLit(name, b"type") || avm2StrEqLit(name, b"multiline") ||
+        avm2StrEqLit(name, b"wordWrap") || avm2StrEqLit(name, b"selectable") || avm2StrEqLit(name, b"embedFonts") ||
+        avm2StrEqLit(name, b"border") || avm2StrEqLit(name, b"borderColor") || avm2StrEqLit(name, b"background") ||
+        avm2StrEqLit(name, b"backgroundColor") || avm2StrEqLit(name, b"maxChars") || avm2StrEqLit(name, b"restrict") ||
+        avm2StrEqLit(name, b"length") || avm2StrEqLit(name, b"caretIndex") || avm2StrEqLit(name, b"scrollV") || avm2StrEqLit(name, b"scrollH") ||
+        avm2StrEqLit(name, b"numLines") || avm2StrEqLit(name, b"maxScrollV") || avm2StrEqLit(name, b"bottomScrollV")) {
+      return true
+    }
+    if (isCont && (
+        avm2StrEqLit(name, b"numChildren") || avm2StrEqLit(name, b"addChild") || avm2StrEqLit(name, b"addChildAt") ||
+        avm2StrEqLit(name, b"removeChild") || avm2StrEqLit(name, b"removeChildAt") || avm2StrEqLit(name, b"removeChildren") ||
+        avm2StrEqLit(name, b"getChildAt") || avm2StrEqLit(name, b"getChildByName") || avm2StrEqLit(name, b"getChildIndex") ||
+        avm2StrEqLit(name, b"setChildIndex") || avm2StrEqLit(name, b"swapChildren") || avm2StrEqLit(name, b"swapChildrenAt") ||
+        avm2StrEqLit(name, b"contains"))) {
+      return true
+    }
+    if (isMc && (
+        avm2StrEqLit(name, b"play") || avm2StrEqLit(name, b"stop") || avm2StrEqLit(name, b"gotoAndPlay") ||
+        avm2StrEqLit(name, b"gotoAndStop") || avm2StrEqLit(name, b"nextFrame") || avm2StrEqLit(name, b"prevFrame") ||
+        avm2StrEqLit(name, b"addFrameScript") || avm2StrEqLit(name, b"currentFrame") || avm2StrEqLit(name, b"totalFrames") ||
+        avm2StrEqLit(name, b"framesLoaded") || avm2StrEqLit(name, b"isPlaying") || avm2StrEqLit(name, b"enabled") ||
+        avm2StrEqLit(name, b"currentLabel") || avm2StrEqLit(name, b"currentLabels") || avm2StrEqLit(name, b"currentFrameLabel") ||
+        avm2StrEqLit(name, b"scenes") || avm2StrEqLit(name, b"currentScene"))) {
+      return true
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_SIMPLE_BUTTON) && avm2StrEqLit(name, b"enabled")) {
+      return true
+    }
+  }
+  if (avm2ClassInheritsNative(vm, clsIdx, NCLS_EVENT_DISPATCHER)) {
+    if (avm2StrEqLit(name, b"addEventListener") || avm2StrEqLit(name, b"removeEventListener") ||
+        avm2StrEqLit(name, b"dispatchEvent") || avm2StrEqLit(name, b"hasEventListener") || avm2StrEqLit(name, b"willTrigger")) {
+      return true
+    }
+  }
+  val okind = vmObjKind(vm.heap, oid)
+  if (okind == OBJ_BYTEARRAY) {
+    if (avm2StrEqLit(name, b"length") || avm2StrEqLit(name, b"position") || avm2StrEqLit(name, b"bytesAvailable") ||
+        avm2StrEqLit(name, b"endian") || avm2StrEqLit(name, b"objectEncoding") || avm2StrEqLit(name, b"clear") ||
+        avm2StrEqLit(name, b"compress") || avm2StrEqLit(name, b"uncompress") || avm2StrEqLit(name, b"deflate") || avm2StrEqLit(name, b"inflate") ||
+        avm2StrEqLit(name, b"readByte") || avm2StrEqLit(name, b"readUnsignedByte") || avm2StrEqLit(name, b"readShort") ||
+        avm2StrEqLit(name, b"readUnsignedShort") || avm2StrEqLit(name, b"readInt") || avm2StrEqLit(name, b"readUnsignedInt") ||
+        avm2StrEqLit(name, b"readFloat") || avm2StrEqLit(name, b"readDouble") || avm2StrEqLit(name, b"readBoolean") ||
+        avm2StrEqLit(name, b"readUTF") || avm2StrEqLit(name, b"readUTFBytes") || avm2StrEqLit(name, b"readBytes") || avm2StrEqLit(name, b"readObject") ||
+        avm2StrEqLit(name, b"writeByte") || avm2StrEqLit(name, b"writeShort") || avm2StrEqLit(name, b"writeInt") ||
+        avm2StrEqLit(name, b"writeUnsignedInt") || avm2StrEqLit(name, b"writeFloat") || avm2StrEqLit(name, b"writeDouble") ||
+        avm2StrEqLit(name, b"writeBoolean") || avm2StrEqLit(name, b"writeUTF") || avm2StrEqLit(name, b"writeUTFBytes") ||
+        avm2StrEqLit(name, b"writeBytes") || avm2StrEqLit(name, b"writeObject")) {
+      return true
+    }
+  }
+  if (okind == OBJ_SOUND) {
+    if (avm2StrEqLit(name, b"play") || avm2StrEqLit(name, b"load") || avm2StrEqLit(name, b"close")) {
+      return true
+    }
+  }
+  if (okind == OBJ_EVENT) {
+    if (avm2StrEqLit(name, b"type") || avm2StrEqLit(name, b"bubbles") || avm2StrEqLit(name, b"cancelable") ||
+        avm2StrEqLit(name, b"target") || avm2StrEqLit(name, b"currentTarget") || avm2StrEqLit(name, b"eventPhase") ||
+        avm2StrEqLit(name, b"clone") || avm2StrEqLit(name, b"formatToString") || avm2StrEqLit(name, b"stopPropagation") ||
+        avm2StrEqLit(name, b"stopImmediatePropagation") || avm2StrEqLit(name, b"preventDefault") || avm2StrEqLit(name, b"isDefaultPrevented")) {
+      return true
+    }
+  }
+  if (okind == OBJ_TIMER) {
+    if (avm2StrEqLit(name, b"delay") || avm2StrEqLit(name, b"repeatCount") || avm2StrEqLit(name, b"currentCount") ||
+        avm2StrEqLit(name, b"running") || avm2StrEqLit(name, b"start") || avm2StrEqLit(name, b"stop") || avm2StrEqLit(name, b"reset")) {
+      return true
+    }
+  }
+  if (okind == OBJ_BITMAPDATA) {
+    if (avm2StrEqLit(name, b"width") || avm2StrEqLit(name, b"height") || avm2StrEqLit(name, b"rect") ||
+        avm2StrEqLit(name, b"transparent") || avm2StrEqLit(name, b"getPixel") || avm2StrEqLit(name, b"getPixel32") ||
+        avm2StrEqLit(name, b"setPixel") || avm2StrEqLit(name, b"setPixel32") || avm2StrEqLit(name, b"fillRect") ||
+        avm2StrEqLit(name, b"copyPixels") || avm2StrEqLit(name, b"draw") || avm2StrEqLit(name, b"dispose") ||
+        avm2StrEqLit(name, b"lock") || avm2StrEqLit(name, b"unlock") || avm2StrEqLit(name, b"clone")) {
+      return true
+    }
+  }
+  if (okind == OBJ_POINT) {
+    if (avm2StrEqLit(name, b"x") || avm2StrEqLit(name, b"y") || avm2StrEqLit(name, b"length") ||
+        avm2StrEqLit(name, b"add") || avm2StrEqLit(name, b"subtract") || avm2StrEqLit(name, b"clone") ||
+        avm2StrEqLit(name, b"equals") || avm2StrEqLit(name, b"normalize") || avm2StrEqLit(name, b"offset")) {
+      return true
+    }
+  }
+  if (okind == OBJ_RECT) {
+    if (avm2StrEqLit(name, b"x") || avm2StrEqLit(name, b"y") || avm2StrEqLit(name, b"width") || avm2StrEqLit(name, b"height") ||
+        avm2StrEqLit(name, b"left") || avm2StrEqLit(name, b"right") || avm2StrEqLit(name, b"top") || avm2StrEqLit(name, b"bottom") ||
+        avm2StrEqLit(name, b"topLeft") || avm2StrEqLit(name, b"bottomRight") || avm2StrEqLit(name, b"size")) {
+      return true
+    }
+  }
+  if (okind == OBJ_MATRIX) {
+    if (avm2StrEqLit(name, b"a") || avm2StrEqLit(name, b"b") || avm2StrEqLit(name, b"c") ||
+        avm2StrEqLit(name, b"d") || avm2StrEqLit(name, b"tx") || avm2StrEqLit(name, b"ty")) {
+      return true
+    }
+  }
+  if (okind == OBJ_CXFORM) {
+    if (avm2StrEqLit(name, b"redMultiplier") || avm2StrEqLit(name, b"greenMultiplier") ||
+        avm2StrEqLit(name, b"blueMultiplier") || avm2StrEqLit(name, b"alphaMultiplier") ||
+        avm2StrEqLit(name, b"redOffset") || avm2StrEqLit(name, b"greenOffset") ||
+        avm2StrEqLit(name, b"blueOffset") || avm2StrEqLit(name, b"alphaOffset") || avm2StrEqLit(name, b"color")) {
+      return true
+    }
+  }
+  if (okind == OBJ_ARRAY || okind == OBJ_VECTOR) {
+    if (avm2StrEqLit(name, b"length")) { return true }
+  }
+  if (okind == OBJ_FUNCTION) {
+    if (avm2StrEqLit(name, b"length") || avm2StrEqLit(name, b"call") || avm2StrEqLit(name, b"apply")) { return true }
+  }
+  false
+}
+
+fun avm2ScopeHasName(vm: &Avm2Vm, scopeVal: U64, name: &String): Bool {
+  if (valTag(scopeVal) != VAL_TAG_OBJ) { return false }
+  val oid = valPayloadU32(scopeVal)
+  if (!vmObjValid(vm.heap, oid) || oid == vm.globalObj || avm2IsScriptGlobalObj(vm, oid)) { return false }
+  var actAbc = 0u32
+  var actBody = 0u64
+  if (avm2GetObjActivationInfo(vm, oid, actAbc, actBody)) {
+    val aIdx = actAbc.toU64()
+    val bTraits = vm.abcs[aIdx].bodies[actBody].traits.share()
+    for (ti in 0u64 until bTraits.len) {
+      if (avm2StrEq(abcMultinameName(vm.abcs[aIdx], bTraits[ti].nameIdx), name)) {
+        return true
+      }
+    }
+    val kOwn = vmFindStr(vm.heap, name)
+    if (kOwn != NO_STR && vmHasPropOwn(vm.heap, oid, kOwn, false)) {
+      return true
+    }
+    return false
+  }
+  val cMetaKey = vmFindStr(vm.heap, "__catchSlot1Name")
+  if (cMetaKey != NO_STR && vmHasPropOwn(vm.heap, oid, cMetaKey, false)) {
+    val cSlot = vmGetPropOwn(vm.heap, oid, cMetaKey, false)
+    if (valTag(cSlot) == VAL_TAG_STR && avm2StrEq(vmGetStr(vm.heap, valPayloadU32(cSlot)), name)) {
+      return true
+    }
+  }
+  val isClsObj = vmObjKind(vm.heap, oid) == OBJ_CLASS
+  val clsIdx = if (isClsObj) { vmObjNativeHandle(vm.heap, oid).truncI32() } else { avm2GetObjClassIdx(vm, oid) }
+  if (clsIdx >= 0i32) {
+    val hit = avm2FindAbcTraitOnChain(vm, clsIdx, name, isClsObj, 0xFFu8)
+    if (hit.found) { return true }
+  }
+  avm2ScopeHasNativeOrOwnPublicName(vm, oid, clsIdx, name)
+}
+
+fun avm2ScopeHasMultiname(vm: &Avm2Vm, scopeVal: U64, callerAbcIdx: U32, rmn: &Avm2ResolvedMn): Bool {
+  if (valTag(scopeVal) != VAL_TAG_OBJ) { return false }
+  val oid = valPayloadU32(scopeVal)
+  if (!vmObjValid(vm.heap, oid) || oid == vm.globalObj) { return false }
+  // Per-script global scope object: ONLY matches traits explicitly declared in THIS script!
+  if (avm2IsScriptGlobalObj(vm, oid)) {
+    val kAbc = avm2CachedStr(vm, 3u64, "__cf_sg_abc")
+    val kScr = avm2CachedStr(vm, 4u64, "__cf_sg_scr")
+    if (kAbc != NO_STR && kScr != NO_STR) {
+      val vAbc = vmGetPropOwn(vm.heap, oid, kAbc, false)
+      val vScr = vmGetPropOwn(vm.heap, oid, kScr, false)
+      if (valTag(vAbc) == VAL_TAG_INT32 && valTag(vScr) == VAL_TAG_INT32) {
+        val sgAbc = valPayloadI32(vAbc)
+        val sgScr = valPayloadI32(vScr)
+        if (sgAbc >= 0i32 && sgScr >= 0i32) {
+          val au = sgAbc.truncU32().toU64()
+          val su = sgScr.truncU32().toU64()
+          if (au < vm.abcs.len && su < vm.abcs[au].scripts.len) {
+            val scTraits = vm.abcs[au].scripts[su].traits.share()
+            for (ti in 0u64 until scTraits.len) {
+              if (avm2TraitMatchesMultiname(vm, sgAbc.truncU32(), scTraits[ti].nameIdx, callerAbcIdx, rmn)) {
+                return true
+              }
+            }
+          }
+        }
+      }
+    }
+    return false
+  }
+  // Activation scope object (`OP_NEWACTIVATION`): match declared body traits across ALL namespaces
+  // (including `PackageInternalNs`, e.g. `ZombyHill::name`, `Playtomic::callback`, `com.nitrome.game::target`)!
+  var actAbc = 0u32
+  var actBody = 0u64
+  if (avm2GetObjActivationInfo(vm, oid, actAbc, actBody)) {
+    val aIdx = actAbc.toU64()
+    val bTraits = vm.abcs[aIdx].bodies[actBody].traits.share()
+    for (ti in 0u64 until bTraits.len) {
+      if (avm2TraitMatchesMultiname(vm, actAbc, bTraits[ti].nameIdx, callerAbcIdx, rmn)) {
+        return true
+      }
+    }
+    val kOwn = vmFindStr(vm.heap, rmn.name)
+    if (kOwn != NO_STR && vmHasPropOwn(vm.heap, oid, kOwn, false)) {
+      return true
+    }
+    return false
+  }
+  // Catch scope object (`OP_NEWCATCH`): matches catch variable regardless of package-internal namespace!
+  val cMetaKey = avm2CachedStr(vm, 2u64, "__catchSlot1Name")
+  if (vm.heap.objs[oid.toU64()].classKind == OBJ_PLAIN && cMetaKey != NO_STR && vmHasPropOwn(vm.heap, oid, cMetaKey, false)) {
+    val cSlot = vmGetPropOwn(vm.heap, oid, cMetaKey, false)
+    if (valTag(cSlot) == VAL_TAG_STR && avm2StrEq(vmGetStr(vm.heap, valPayloadU32(cSlot)), rmn.name)) {
+      return true
+    }
+  }
+  val isClsObj = vmObjKind(vm.heap, oid) == OBJ_CLASS
+  val clsIdx = if (isClsObj) { vmObjNativeHandle(vm.heap, oid).truncI32() } else { avm2GetObjClassIdx(vm, oid) }
+  if (clsIdx >= 0i32) {
+    val hit = avm2FindAbcTraitForMn(vm, clsIdx, callerAbcIdx, rmn, isClsObj, 0xFFu8)
+    if (hit.found) { return true }
+  }
+  // Check activation/private own property matching `(callerAbcIdx, rmn)`
+  val propKey = avm2ResolvePropKeyOnObj(vm, oid, clsIdx, isClsObj, callerAbcIdx, rmn)
+  if (propKey.utf8.len != rmn.name.utf8.len || avm2IsPrivNs(rmn.ns)) {
+    val pKid = vmFindStr(vm.heap, propKey)
+    return pKid != NO_STR && vmHasPropOwn(vm.heap, oid, pKid, false)
+  }
+  if (!avm2CanMatchPublicOrBuiltin(vm, callerAbcIdx, rmn)) {
+    return false
+  }
+  avm2ScopeHasNativeOrOwnPublicName(vm, oid, clsIdx, rmn.name)
+}
+
+// Complete AS3 `in` operator (`0xB4`) checking own/prototype props, ABC traits, native getters/methods,
+// Array/Vector/ByteArray indices, Dictionary object keys, and DisplayObject children!
+fun avm2ObjectHasProperty(vm: &mut Avm2Vm, obj: U64, nameVal: U64): Bool {
+  if (valTag(obj) != VAL_TAG_OBJ) { return false }
+  val oid = valPayloadU32(obj)
+  if (!vmObjValid(vm.heap, oid)) { return false }
+  val kind = vmObjKind(vm.heap, oid)
+  if (kind == OBJ_DICTIONARY && valTag(nameVal) == VAL_TAG_OBJ) {
+    val dk = avm2KeyForDictVal(vm, nameVal)
+    return vmHasProp(vm.heap, oid, dk, false)
+  }
+  val propStr = vmToString(vm.heap, nameVal, VM_MODE_AS3)
+  if (kind == OBJ_ARRAY || kind == OBJ_VECTOR) {
+    val idx = tryParseArrayIdx(propStr)
+    if (idx >= 0i32 && idx.truncU32() < vmArrayLen(vm.heap, oid)) { return true }
+  }
+  if (kind == OBJ_BYTEARRAY) {
+    val idx = tryParseArrayIdx(propStr)
+    if (idx >= 0i32 && idx.truncU32() < vmBaLength(vm.heap, vmObjNativeHandle(vm.heap, oid))) { return true }
+  }
+  val k = vmFindStr(vm.heap, propStr)
+  if (k != NO_STR && vmHasProp(vm.heap, oid, k, false)) { return true }
+  if (avm2ScopeHasName(vm, obj, propStr)) { return true }
+  if (avm2StrEqLit(propStr, b"toString") || avm2StrEqLit(propStr, b"valueOf") ||
+      avm2StrEqLit(propStr, b"hasOwnProperty") || avm2StrEqLit(propStr, b"isPrototypeOf") ||
+      avm2StrEqLit(propStr, b"propertyIsEnumerable")) {
+    return true
+  }
+  val di = avm2GetObjDisplayIdx(vm, oid)
+  if (di >= 0i32) {
+    val du = di.truncU32().toU64()
+    for (ci in 0u64 until vm.displays[du].children.len) {
+      val chObj = vm.displays[du].children[ci]
+      val cdi = avm2GetObjDisplayIdx(vm, chObj)
+      if (cdi >= 0i32 && avm2StrEq(vm.displays[cdi.truncU32().toU64()].name, propStr)) {
+        return true
+      }
+    }
+  }
+  if (oid == vm.globalObj && avm2FindClass(vm, propStr) >= 0i32) { return true }
+  false
+}
+
+// Recognizes native AS3 methods so `getproperty` returns a bound `Function` closure
+// (e.g. `signal.add(mc.stop)`, `mc.play`, `arr.push.apply(...)`, `cls.toString`)!
+// Per ECMA-357 (E4X), `XML` and `XMLList` MUST NOT return bound method closures on `getproperty`!
+fun avm2HasNativeBoundMethod(vm: &Avm2Vm, kind: U8, clsIdx: I32, name: &String): Bool {
+  if (kind == OBJ_XML || kind == OBJ_XMLLIST) {
+    return false
+  }
+  if (avm2StrEqLit(name, b"toString") || avm2StrEqLit(name, b"valueOf") ||
+      avm2StrEqLit(name, b"hasOwnProperty") || avm2StrEqLit(name, b"isPrototypeOf") ||
+      avm2StrEqLit(name, b"propertyIsEnumerable") || avm2StrEqLit(name, b"setPropertyIsEnumerable")) {
+    return true
+  }
+  if (kind == OBJ_FUNCTION) {
+    return avm2StrEqLit(name, b"call") || avm2StrEqLit(name, b"apply")
+  }
+  if (kind == OBJ_DISPLAY || kind == OBJ_TEXTFIELD) {
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_MOVIECLIP)) {
+      if (avm2StrEqLit(name, b"stop") || avm2StrEqLit(name, b"play") ||
+          avm2StrEqLit(name, b"gotoAndStop") || avm2StrEqLit(name, b"gotoAndPlay") ||
+          avm2StrEqLit(name, b"nextFrame") || avm2StrEqLit(name, b"prevFrame") ||
+          avm2StrEqLit(name, b"addFrameScript")) {
+        return true
+      }
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_DISPLAY_CONTAINER)) {
+      if (avm2StrEqLit(name, b"addChild") || avm2StrEqLit(name, b"addChildAt") ||
+          avm2StrEqLit(name, b"removeChild") || avm2StrEqLit(name, b"removeChildAt") ||
+          avm2StrEqLit(name, b"removeChildren") || avm2StrEqLit(name, b"getChildAt") ||
+          avm2StrEqLit(name, b"getChildByName") || avm2StrEqLit(name, b"getChildIndex") ||
+          avm2StrEqLit(name, b"setChildIndex") || avm2StrEqLit(name, b"swapChildren") ||
+          avm2StrEqLit(name, b"swapChildrenAt") || avm2StrEqLit(name, b"contains")) {
+        return true
+      }
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_SPRITE)) {
+      if (avm2StrEqLit(name, b"startDrag") || avm2StrEqLit(name, b"stopDrag")) {
+        return true
+      }
+    }
+    return avm2StrEqLit(name, b"hitTestObject") || avm2StrEqLit(name, b"hitTestPoint") ||
+           avm2StrEqLit(name, b"getBounds") || avm2StrEqLit(name, b"getRect") ||
+           avm2StrEqLit(name, b"localToGlobal") || avm2StrEqLit(name, b"globalToLocal") ||
+           avm2StrEqLit(name, b"addEventListener") || avm2StrEqLit(name, b"removeEventListener") ||
+           avm2StrEqLit(name, b"dispatchEvent") || avm2StrEqLit(name, b"hasEventListener") ||
+           avm2StrEqLit(name, b"willTrigger")
+  }
+  if (kind == OBJ_ARRAY || kind == OBJ_VECTOR) {
+    return avm2StrEqLit(name, b"push") || avm2StrEqLit(name, b"pop") ||
+           avm2StrEqLit(name, b"shift") || avm2StrEqLit(name, b"unshift") ||
+           avm2StrEqLit(name, b"slice") || avm2StrEqLit(name, b"splice") ||
+           avm2StrEqLit(name, b"concat") || avm2StrEqLit(name, b"join") ||
+           avm2StrEqLit(name, b"indexOf") || avm2StrEqLit(name, b"lastIndexOf") ||
+           avm2StrEqLit(name, b"reverse") || avm2StrEqLit(name, b"sort") ||
+           avm2StrEqLit(name, b"sortOn") || avm2StrEqLit(name, b"forEach") ||
+           avm2StrEqLit(name, b"map") || avm2StrEqLit(name, b"filter") ||
+           avm2StrEqLit(name, b"every") || avm2StrEqLit(name, b"some")
+  }
+  if (kind == OBJ_BYTEARRAY) {
+    return avm2StrEqLit(name, b"writeByte") || avm2StrEqLit(name, b"readByte") ||
+           avm2StrEqLit(name, b"readUnsignedByte") || avm2StrEqLit(name, b"writeBytes") ||
+           avm2StrEqLit(name, b"readBytes") || avm2StrEqLit(name, b"compress") ||
+           avm2StrEqLit(name, b"uncompress") || avm2StrEqLit(name, b"clear")
+  }
+  if (kind == OBJ_BITMAPDATA) {
+    return avm2StrEqLit(name, b"draw") || avm2StrEqLit(name, b"copyPixels") ||
+           avm2StrEqLit(name, b"fillRect") || avm2StrEqLit(name, b"getPixel") ||
+           avm2StrEqLit(name, b"getPixel32") || avm2StrEqLit(name, b"setPixel") ||
+           avm2StrEqLit(name, b"setPixel32") || avm2StrEqLit(name, b"dispose") ||
+           avm2StrEqLit(name, b"clone") || avm2StrEqLit(name, b"lock") || avm2StrEqLit(name, b"unlock")
+  }
+  if (kind == OBJ_REGEXP) {
+    return avm2StrEqLit(name, b"exec") || avm2StrEqLit(name, b"test")
+  }
+  if (kind == OBJ_GRAPHICS) {
+    return avm2StrEqLit(name, b"clear") || avm2StrEqLit(name, b"beginFill") ||
+           avm2StrEqLit(name, b"beginGradientFill") || avm2StrEqLit(name, b"beginBitmapFill") ||
+           avm2StrEqLit(name, b"endFill") || avm2StrEqLit(name, b"lineStyle") ||
+           avm2StrEqLit(name, b"moveTo") || avm2StrEqLit(name, b"lineTo") ||
+           avm2StrEqLit(name, b"curveTo") || avm2StrEqLit(name, b"drawRect") ||
+           avm2StrEqLit(name, b"drawRoundRect") || avm2StrEqLit(name, b"drawCircle") ||
+           avm2StrEqLit(name, b"drawEllipse") || avm2StrEqLit(name, b"drawPath") ||
+           avm2StrEqLit(name, b"copyFrom")
+  }
+  if (kind == OBJ_POINT) {
+    return avm2StrEqLit(name, b"clone") || avm2StrEqLit(name, b"add") ||
+           avm2StrEqLit(name, b"subtract") || avm2StrEqLit(name, b"equals") ||
+           avm2StrEqLit(name, b"normalize") || avm2StrEqLit(name, b"offset") ||
+           avm2StrEqLit(name, b"setTo")
+  }
+  if (kind == OBJ_RECT) {
+    return avm2StrEqLit(name, b"clone") || avm2StrEqLit(name, b"contains") ||
+           avm2StrEqLit(name, b"containsPoint") || avm2StrEqLit(name, b"containsRect") ||
+           avm2StrEqLit(name, b"intersects") || avm2StrEqLit(name, b"intersection") ||
+           avm2StrEqLit(name, b"union") || avm2StrEqLit(name, b"inflate") ||
+           avm2StrEqLit(name, b"offset") || avm2StrEqLit(name, b"equals") ||
+           avm2StrEqLit(name, b"isEmpty") || avm2StrEqLit(name, b"setEmpty") ||
+           avm2StrEqLit(name, b"setTo")
+  }
+  if (kind == OBJ_MATRIX) {
+    return avm2StrEqLit(name, b"clone") || avm2StrEqLit(name, b"concat") ||
+           avm2StrEqLit(name, b"identity") || avm2StrEqLit(name, b"invert") ||
+           avm2StrEqLit(name, b"rotate") || avm2StrEqLit(name, b"scale") ||
+           avm2StrEqLit(name, b"translate") || avm2StrEqLit(name, b"transformPoint") ||
+           avm2StrEqLit(name, b"deltaTransformPoint") || avm2StrEqLit(name, b"createBox") ||
+           avm2StrEqLit(name, b"createGradientBox") || avm2StrEqLit(name, b"setTo")
+  }
+  if (kind == OBJ_DATE) {
+    return avm2StrEqLit(name, b"getTime") || avm2StrEqLit(name, b"setTime") ||
+           avm2StrEqLit(name, b"getFullYear") || avm2StrEqLit(name, b"getUTCFullYear") ||
+           avm2StrEqLit(name, b"getMonth") || avm2StrEqLit(name, b"getUTCMonth") ||
+           avm2StrEqLit(name, b"getDate") || avm2StrEqLit(name, b"getUTCDate") ||
+           avm2StrEqLit(name, b"getDay") || avm2StrEqLit(name, b"getUTCDay") ||
+           avm2StrEqLit(name, b"getHours") || avm2StrEqLit(name, b"getUTCHours") ||
+           avm2StrEqLit(name, b"getMinutes") || avm2StrEqLit(name, b"getUTCMinutes") ||
+           avm2StrEqLit(name, b"getSeconds") || avm2StrEqLit(name, b"getUTCSeconds") ||
+           avm2StrEqLit(name, b"getMilliseconds") || avm2StrEqLit(name, b"getUTCMilliseconds") ||
+           avm2StrEqLit(name, b"setFullYear") || avm2StrEqLit(name, b"setUTCFullYear") ||
+           avm2StrEqLit(name, b"setMonth") || avm2StrEqLit(name, b"setUTCMonth") ||
+           avm2StrEqLit(name, b"setDate") || avm2StrEqLit(name, b"setUTCDate") ||
+           avm2StrEqLit(name, b"setHours") || avm2StrEqLit(name, b"setUTCHours") ||
+           avm2StrEqLit(name, b"setMinutes") || avm2StrEqLit(name, b"setUTCMinutes") ||
+           avm2StrEqLit(name, b"setSeconds") || avm2StrEqLit(name, b"setUTCSeconds") ||
+           avm2StrEqLit(name, b"setMilliseconds") || avm2StrEqLit(name, b"setUTCMilliseconds") ||
+           avm2StrEqLit(name, b"getTimezoneOffset") ||
+           avm2StrEqLit(name, b"toDateString") || avm2StrEqLit(name, b"toTimeString") ||
+           avm2StrEqLit(name, b"toUTCString")
+  }
+  if (kind == OBJ_EVENT) {
+    return avm2StrEqLit(name, b"clone") || avm2StrEqLit(name, b"stopPropagation") ||
+           avm2StrEqLit(name, b"stopImmediatePropagation") || avm2StrEqLit(name, b"preventDefault") ||
+           avm2StrEqLit(name, b"isDefaultPrevented")
+  }
+  if (clsIdx >= 0i32) {
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_LOADER)) {
+      if (avm2StrEqLit(name, b"load") || avm2StrEqLit(name, b"loadBytes") ||
+          avm2StrEqLit(name, b"unload") || avm2StrEqLit(name, b"unloadAndStop") ||
+          avm2StrEqLit(name, b"close")) { return true }
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_URL_LOADER)) {
+      if (avm2StrEqLit(name, b"load") || avm2StrEqLit(name, b"close")) { return true }
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_APP_DOMAIN)) {
+      if (avm2StrEqLit(name, b"getDefinition") || avm2StrEqLit(name, b"hasDefinition")) { return true }
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_SHARED_OBJECT)) {
+      if (avm2StrEqLit(name, b"flush") || avm2StrEqLit(name, b"clear")) { return true }
+    }
+  }
+  if (clsIdx >= 0i32 && avm2ClassInheritsNative(vm, clsIdx, NCLS_EVENT_DISPATCHER)) {
+    if (avm2StrEqLit(name, b"addEventListener") || avm2StrEqLit(name, b"removeEventListener") ||
+        avm2StrEqLit(name, b"dispatchEvent") || avm2StrEqLit(name, b"hasEventListener") ||
+        avm2StrEqLit(name, b"willTrigger")) {
+      return true
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_TIMER)) {
+      return avm2StrEqLit(name, b"start") || avm2StrEqLit(name, b"stop") || avm2StrEqLit(name, b"reset")
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_SOUND)) {
+      return avm2StrEqLit(name, b"play") || avm2StrEqLit(name, b"load") || avm2StrEqLit(name, b"close")
+    }
+    if (avm2ClassInheritsNative(vm, clsIdx, NCLS_SOUND_CHANNEL)) {
+      return avm2StrEqLit(name, b"stop")
+    }
+  }
+  false
+}
+
+// O(1) amortized, ZERO-ALLOCATION `hasnext` / `hasnext2` / `nextname` / `nextvalue`!
+// Own properties in `heap.objs[u].props` are strictly unique by `keyStr`, so encoding the
+// opaque enumeration cursor directly as `arrN + propIdx + 1` avoids `O(K^3)` `vmEnumPropKeys`!
+fun avm2NextEnumIdx(heap: &VmHeap, objVal: U64, curIdx: I32): I32 {
+  if (valTag(objVal) != VAL_TAG_OBJ) { return 0i32 }
+  val oid = valPayloadU32(objVal)
+  if (!vmObjValid(heap, oid)) { return 0i32 }
+  val ou = oid.toU64()
+  val kind = heap.objs[ou].classKind
+  if (kind == OBJ_XMLLIST) {
+    val ids = vmGetXmlList(heap, heap.objs[ou].nativeHandle)
+    val next = curIdx + 1i32
+    return if (next >= 1i32 && next <= ids.len.truncI32()) { next } else { 0i32 }
+  }
+  if (kind == OBJ_XML) {
+    val h = heap.objs[ou].nativeHandle
+    val n = if (h != NO_HANDLE && h != XML_NO_NODE) { 1i32 } else { 0i32 }
+    val next = curIdx + 1i32
+    return if (next >= 1i32 && next <= n) { next } else { 0i32 }
+  }
+  if (kind == OBJ_VECTOR) {
+    val arrN = heap.objs[ou].elems.len.truncI32()
+    val next = curIdx + 1i32
+    return if (next >= 1i32 && next <= arrN) { next } else { 0i32 }
+  }
+  val arrN = if (kind == OBJ_ARRAY) { heap.objs[ou].elems.len.truncI32() } else { 0i32 }
+  val nextRaw = curIdx + 1i32
+  if (nextRaw < 1i32) { return 0i32 }
+  if (nextRaw <= arrN) { return nextRaw }
+  val startProp = (nextRaw - 1i32 - arrN).truncU32().toU64()
+  val pLen = heap.objs[ou].props.len
+  for (i in startProp until pLen) {
+    if ((heap.objs[ou].props[i].flags & PROP_DONT_ENUM) == 0u8) {
+      return arrN + i.truncI32() + 1i32
+    }
+  }
+  0i32
+}
+
+fun avm2EnumNameAt(vm: &mut Avm2Vm, objVal: U64, idx1: I32): U64 {
+  if (valTag(objVal) != VAL_TAG_OBJ || idx1 <= 0i32) { return valUndefined() }
+  val oid = valPayloadU32(objVal)
+  if (!vmObjValid(vm.heap, oid)) { return valUndefined() }
+  val ou = oid.toU64()
+  val kind = vm.heap.objs[ou].classKind
+  if (kind == OBJ_XMLLIST) {
+    val ids = vmGetXmlList(vm.heap, vm.heap.objs[ou].nativeHandle)
+    return if (idx1 <= ids.len.truncI32()) { valInt32(idx1 - 1i32) } else { valUndefined() }
+  }
+  if (kind == OBJ_XML) {
+    val h = vm.heap.objs[ou].nativeHandle
+    return if (idx1 == 1i32 && h != NO_HANDLE && h != XML_NO_NODE) { valInt32(0i32) } else { valUndefined() }
+  }
+  if (kind == OBJ_VECTOR) {
+    val arrN = vm.heap.objs[ou].elems.len.truncI32()
+    return if (idx1 <= arrN) { valInt32(idx1 - 1i32) } else { valUndefined() }
+  }
+  val arrN = if (kind == OBJ_ARRAY) { vm.heap.objs[ou].elems.len.truncI32() } else { 0i32 }
+  if (idx1 <= arrN) { return valInt32(idx1 - 1i32) }
+  val pi = (idx1 - 1i32 - arrN).truncU32().toU64()
+  if (pi >= vm.heap.objs[ou].props.len) { return valUndefined() }
+  val keyStr = vm.heap.objs[ou].props[pi].keyStr
+  if (kind == OBJ_DICTIONARY) { return avm2DecodeDictKey(vm.heap, keyStr) }
+  valStr(keyStr)
+}
+
+fun avm2EnumValueAt(vm: &mut Avm2Vm, objVal: U64, idx1: I32): U64 {
+  if (valTag(objVal) != VAL_TAG_OBJ || idx1 <= 0i32) { return valUndefined() }
+  val oid = valPayloadU32(objVal)
+  if (!vmObjValid(vm.heap, oid)) { return valUndefined() }
+  val ou = oid.toU64()
+  val kind = vm.heap.objs[ou].classKind
+  if (kind == OBJ_XMLLIST) {
+    val ids = vmGetXmlList(vm.heap, vm.heap.objs[ou].nativeHandle)
+    val iu = (idx1 - 1i32).truncU32().toU64()
+    if (iu >= ids.len) { return valUndefined() }
+    val xmlCls = avm2FindClassByNativeId(vm, NCLS_XML).truncU32()
+    val xObj = avm2AllocInstanceRaw(vm, xmlCls)
+    vmObjSetNativeHandle(vm.heap, xObj, ids[iu])
+    return valObj(xObj)
+  }
+  if (kind == OBJ_XML) {
+    val h = vm.heap.objs[ou].nativeHandle
+    return if (idx1 == 1i32 && h != NO_HANDLE && h != XML_NO_NODE) { objVal } else { valUndefined() }
+  }
+  if (kind == OBJ_VECTOR) {
+    val arrN = vm.heap.objs[ou].elems.len.truncI32()
+    return if (idx1 <= arrN) { vm.heap.objs[ou].elems[(idx1 - 1i32).truncU32().toU64()] } else { valUndefined() }
+  }
+  val arrN = if (kind == OBJ_ARRAY) { vm.heap.objs[ou].elems.len.truncI32() } else { 0i32 }
+  if (idx1 <= arrN) { return vm.heap.objs[ou].elems[(idx1 - 1i32).truncU32().toU64()] }
+  val pi = (idx1 - 1i32 - arrN).truncU32().toU64()
+  if (pi >= vm.heap.objs[ou].props.len) { return valUndefined() }
+  vm.heap.objs[ou].props[pi].val64
+}
+
+fun avm2DomainMemBaId(vm: &Avm2Vm): U32 {
+  if (vm.appDomainObj == NO_OBJ) { return NO_HANDLE }
+  val dm = vmGetPropByName(vm.heap, vm.appDomainObj, "domainMemory", false)
+  if (valTag(dm) != VAL_TAG_OBJ) { return NO_HANDLE }
+  vmObjNativeHandle(vm.heap, valPayloadU32(dm))
+}
+
+
