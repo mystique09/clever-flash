@@ -273,10 +273,10 @@ function resolveExternalCallable(path) {
   return typeof cur === "function" ? { fn: cur, thisArg: parent } : null;
 }
 
-function tryPredecodeEmbeddedRfasInSwfBody(swfBodyBytes) {
-  const bridge = typeof window !== "undefined" ? window.RFASCodecBridge : null;
+function tryPredecodeEmbeddedHostPayload(swfBodyBytes) {
+  const bridge = typeof window !== "undefined" ? window.CleverFlashHostBridge : null;
   if (!bridge || typeof bridge.isAvailable !== "function" || !bridge.isAvailable() ||
-      typeof bridge.isLikelyRfasPayload !== "function" || typeof bridge.decodeRfasBytes !== "function") {
+      typeof bridge.canDecodePayload !== "function" || typeof bridge.decodePayloadBytes !== "function") {
     return "";
   }
   if (!swfBodyBytes || swfBodyBytes.byteLength < 32) return "";
@@ -302,9 +302,9 @@ function tryPredecodeEmbeddedRfasInSwfBody(swfBodyBytes) {
     if (tagCode === 0 || pos + tagLen > swfBodyBytes.byteLength) break;
     if (tagCode === 87 && tagLen > 16) {
       const binSlice = swfBodyBytes.subarray(pos + 6, pos + tagLen);
-      if (bridge.isLikelyRfasPayload(binSlice)) {
+      if (bridge.canDecodePayload(binSlice)) {
         try {
-          const res = bridge.decodeRfasBytes(binSlice);
+          const res = bridge.decodePayloadBytes(binSlice);
           if (res && res.output && res.output.byteLength > 0) {
             return bytesToBase64(res.output);
           }
@@ -1771,7 +1771,7 @@ async function boot() {
       const usp = new URLSearchParams(window.location.search);
       for (const [k, v] of usp.entries()) pageParams[k] = v;
     }
-    const bootCoreBase64 = bodyCopy ? tryPredecodeEmbeddedRfasInSwfBody(bodyCopy) : "";
+    const hostBootBase64 = bodyCopy ? tryPredecodeEmbeddedHostPayload(bodyCopy) : "";
     const swfUrl = (typeof window !== "undefined" && window.location)
       ? new URL(encodeURIComponent(label || "movie.swf"), window.location.href).href
       : "http://localhost/movie.swf";
@@ -1779,8 +1779,8 @@ async function boot() {
       playerType: "PlugIn",
       sandboxType: "remote",
       url: swfUrl,
-      aqwCodecReady: Boolean(bootCoreBase64) || Boolean(typeof window !== "undefined" && window.AQWCodecBridge && typeof window.AQWCodecBridge.isAvailable === "function" && window.AQWCodecBridge.isAvailable()),
-      bootCoreBase64,
+      hostCodecReady: Boolean(hostBootBase64) || Boolean(typeof window !== "undefined" && window.CleverFlashHostBridge && typeof window.CleverFlashHostBridge.isAvailable === "function" && window.CleverFlashHostBridge.isAvailable()),
+      hostBootBase64,
       parameters: pageParams,
     });
     const dt = (performance.now() - t0).toFixed(2);
