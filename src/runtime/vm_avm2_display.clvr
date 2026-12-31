@@ -116,6 +116,19 @@ fun avm2DisplayNeedsOwnParentSymDraw(
   false
 }
 
+fun avm2IsUntouchedPassiveTlChild(vm: &Avm2Vm, cd: &Avm2DisplayMirror): Bool {
+  if (!cd.alive || !cd.visible || !(cd.alpha > 0.999f32) || cd.tlClipDepth > 0u16 ||
+      cd.scriptFlags != 0u8 || cd.dirty || cd.children.len > 0u64 ||
+      cd.gfxId != NO_HANDLE || cd.tfId != NO_HANDLE || cd.bitmapDataId != NO_HANDLE ||
+      cd.maskObj != NO_OBJ) {
+    return false
+  }
+  val kp = vmFindStr(vm.heap, "__cf_tl_passive")
+  if (kp == NO_STR || !vmObjValid(vm.heap, cd.objId)) { return false }
+  val pv = vmGetPropOwn(vm.heap, cd.objId, kp, false)
+  valTag(pv) == VAL_TAG_BOOL && valPayloadU32(pv) != 0u32
+}
+
 fun avm2CollectSkipNames(
   vm: &Avm2Vm,
   d: &Avm2DisplayMirror,
@@ -127,12 +140,14 @@ fun avm2CollectSkipNames(
   avm2ParseRemovedNamesInto(vm, d.objId, skipNames)
 
   // 2. Skip live children that are hidden OR will be drawn separately by `avm2CollectDisplayRec`
+  val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
   var seenVisibleSplit = false
   for (ci in 0u64 until d.children.len) {
     val cdi = avm2GetObjDisplayIdx(vm, d.children[ci])
     if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
       val cd = vm.displays[cdi.truncU32().toU64()].share()
       if (cd.alive) {
+        if (avm2IsUntouchedPassiveTlChild(vm, cd)) { continue }
         val hidden = !cd.visible || !(cd.alpha > 0.001f32) || cd.tlClipDepth > 0u16
         val liveTf = avm2TextFieldHasLiveOverride(vm, cd)
         val liveBmp = cd.bitmapDataId != NO_HANDLE
@@ -155,13 +170,22 @@ fun avm2CollectSkipNames(
           false
         }
         if (hidden || drawnSeparately) {
+          var cdTlD = -1i32
+          if (kTlDepth != NO_STR && vmObjValid(vm.heap, cd.objId)) {
+            val dv = vmGetPropOwn(vm.heap, cd.objId, kTlDepth, false)
+            if (valTag(dv) == VAL_TAG_INT32) { cdTlD = valPayloadI32(dv) }
+          }
+          if (cdTlD >= 0i32) {
+            val dTok = avm2TlDepthSkipToken(cdTlD)
+            avm2PushUniqueStr(skipNames, dTok)
+          }
           if (cd.name.utf8.len > 0u64) {
             avm2PushUniqueStr(skipNames, cd.name)
-            if (avm2IsAutoInstanceName(cd.name) && cd.symbolCharId > 0u16) {
+            if (cdTlD < 0i32 && avm2IsAutoInstanceName(cd.name) && cd.symbolCharId > 0u16) {
               val tok = avm2CharIdSkipToken(cd.symbolCharId)
               avm2PushUniqueStr(skipNames, tok)
             }
-          } else if (cd.symbolCharId > 0u16) {
+          } else if (cdTlD < 0i32 && cd.symbolCharId > 0u16) {
             val tok = avm2CharIdSkipToken(cd.symbolCharId)
             avm2PushUniqueStr(skipNames, tok)
           }
@@ -172,8 +196,18 @@ fun avm2CollectSkipNames(
   skipNames
 }
 
-fun avm2SkipNamesMatchesChild(skipNames: &Buf<String>, cd: &Avm2DisplayMirror): Bool {
+fun avm2SkipNamesMatchesChild(vm: &Avm2Vm, skipNames: &Buf<String>, cd: &Avm2DisplayMirror): Bool {
   if (skipNames.len == 0u64) { return false }
+  val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
+  if (kTlDepth != NO_STR && vmObjValid(vm.heap, cd.objId)) {
+    val dv = vmGetPropOwn(vm.heap, cd.objId, kTlDepth, false)
+    if (valTag(dv) == VAL_TAG_INT32 && valPayloadI32(dv) >= 0i32) {
+      val dTok = avm2TlDepthSkipToken(valPayloadI32(dv))
+      for (i in 0u64 until skipNames.len) {
+        if (avm2StrEq(skipNames[i], dTok)) { return true }
+      }
+    }
+  }
   if (cd.name.utf8.len > 0u64) {
     for (i in 0u64 until skipNames.len) {
       if (avm2StrEq(skipNames[i], cd.name)) { return true }
@@ -218,7 +252,19 @@ fun avm2SyncDisplaysToHostRec(
 
   for (ni in 0u64 until nodes.len) {
     val nd = nodes[ni].share()
-    if (nd.name.utf8.len > 0u64) {
+    var isDepthRemoved = false
+    if (removedNames.len > 0u64) {
+      val dTok = avm2TlDepthSkipToken(nd.depth.toI32())
+      for (ri in 0u64 until removedNames.len) {
+        if (avm2StrEq(removedNames[ri], dTok)) { isDepthRemoved = true; break }
+      }
+    }
+    if (isDepthRemoved) {
+      if (nd.visible) {
+        nodes[ni] = nd.copy(visible = false, scriptLocked = true)
+        modified = true
+      }
+    } else if (nd.name.utf8.len > 0u64) {
       var isRemoved = false
       for (ri in 0u64 until removedNames.len) {
         if (avm2StrEq(removedNames[ri], nd.name)) { isRemoved = true; break }
@@ -535,17 +581,8 @@ fun avm2CollectDisplayRec(
       frameTick, lruBudget, resources, cmd
     )
     if (tfRes != null && tfRes.tris > 0u32) {
-      val bminxV = vmGetPropByName(vm.heap, d.objId, "__cf_bminx", false)
-      val bminyV = vmGetPropByName(vm.heap, d.objId, "__cf_bminy", false)
-      val bx = if (vmValIsNumeric(bminxV)) { vmToF64(vm.heap, bminxV, VM_MODE_AS3).toF32() } else { 0.0f32 }
-      val by = if (vmValIsNumeric(bminyV)) { vmToF64(vm.heap, bminyV, VM_MODE_AS3).toF32() } else { 0.0f32 }
-      val tfMat = if (bx != 0.0f32 || by != 0.0f32) {
-        affineMul(worldMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, bx, by))
-      } else {
-        worldMat
-      }
       draws.push(VmDynDrawCmd(
-        DYN_DRAW_SHAPE, tfRes.charId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), tfMat, wCx, blendCode, filts.share(),
+        DYN_DRAW_SHAPE, tfRes.charId, -1i32, 0u32, 0u16, 65535u16, Buf<String>(), worldMat, wCx, blendCode, filts.share(),
         false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, tfRes.tris, tfRes.curves
       ))
     }
@@ -574,6 +611,18 @@ fun avm2CollectDisplayRec(
   if (emitChildSwf || emitParentSym) {
     val drawKind = if (emitChildSwf) { DYN_DRAW_CHILD_SWF } else { DYN_DRAW_PARENT_SYM }
     val drawSlot = if (emitChildSwf) { d.childSlotIdx } else { -1i32 }
+    // For untouched timeline DefineEditText drawn via SWF geometry (vertices start at `bounds.xMin/yMin`),
+    // undo the folded `(ox, oy)` origin shift so it lands at exact `placeMat * bounds`!
+    var tlWorldMat = worldMat
+    if (d.tfId != NO_HANDLE) {
+      val oxV = vmGetPropByName(vm.heap, d.objId, "__cf_et_ox", false)
+      val oyV = vmGetPropByName(vm.heap, d.objId, "__cf_et_oy", false)
+      val ox = if (vmValIsNumeric(oxV)) { vmToF64(vm.heap, oxV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+      val oy = if (vmValIsNumeric(oyV)) { vmToF64(vm.heap, oyV, VM_MODE_AS3).toF32() } else { 0.0f32 }
+      if (ox != 0.0f32 || oy != 0.0f32) {
+        tlWorldMat = affineMul(worldMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32 - ox, 0.0f32 - oy))
+      }
+    }
     val skipNames = avm2CollectSkipNames(vm, d, emitChildSwf, emitParentSym)
     val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
     var tlDepths = Buf<I32>.withCapacity(d.children.len)
@@ -599,8 +648,14 @@ fun avm2CollectDisplayRec(
       val childObj = d.children[ci]
       val tlD = tlDepths[ci]
       val cdiPre = avm2GetObjDisplayIdx(vm, childObj)
-      val childClipDepth = if (!inMaskRender && cdiPre >= 0i32 && cdiPre.truncU32().toU64() < vm.displays.len &&
-                               vm.displays[cdiPre.truncU32().toU64()].alive) {
+      val childAlive = cdiPre >= 0i32 && cdiPre.truncU32().toU64() < vm.displays.len &&
+                       vm.displays[cdiPre.truncU32().toU64()].alive
+      val childPassive = childAlive && avm2IsUntouchedPassiveTlChild(vm, vm.displays[cdiPre.truncU32().toU64()])
+      if (childPassive) {
+        // Untouched passive unnamed leaf placement: rendered in-order by the parent's batched timeline slice!
+        continue
+      }
+      val childClipDepth = if (!inMaskRender && childAlive) {
         vm.displays[cdiPre.truncU32().toU64()].tlClipDepth
       } else { 0u16 }
 
@@ -610,17 +665,17 @@ fun avm2CollectDisplayRec(
           avm2EmitTimelineSliceWithClips(
             draws, tlClipEnds, nextMinDepth, tlDu - 1u32,
             drawKind, d.symbolCharId, drawSlot, d.curFrame, skipNames,
-            worldMat, wCx, blendCode, filts,
+            tlWorldMat, wCx, blendCode, filts,
             d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY
           )
         }
         avm2PopTlClipsBeforeDepth(draws, tlClipEnds, tlDu)
         if (tlDu + 1u32 > nextMinDepth) { nextMinDepth = tlDu + 1u32 }
-        // Push named timeline mask into hardware stencil for depths `tlD+1 .. childClipDepth`!
+        // Push timeline mask (named OR unnamed!) into hardware stencil for depths `tlD+1 .. childClipDepth`!
         avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_PUSH)
         var maskForceSym = false
         if (emitParentSym && skipNames.len > 0u64 && cdiPre >= 0i32 && cdiPre.truncU32().toU64() < vm.displays.len) {
-          maskForceSym = avm2SkipNamesMatchesChild(skipNames, vm.displays[cdiPre.truncU32().toU64()])
+          maskForceSym = avm2SkipNamesMatchesChild(vm, skipNames, vm.displays[cdiPre.truncU32().toU64()])
         }
         avm2CollectDisplayRec(
           vm, parentSwfBody, childObj, nextChildSlot, maskForceSym, worldMat, cxformIdentity(), maskSet, true, true,
@@ -637,7 +692,7 @@ fun avm2CollectDisplayRec(
           avm2EmitTimelineSliceWithClips(
             draws, tlClipEnds, nextMinDepth, tlDu,
             drawKind, d.symbolCharId, drawSlot, d.curFrame, skipNames,
-            worldMat, wCx, blendCode, filts,
+            tlWorldMat, wCx, blendCode, filts,
             d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY
           )
         }
@@ -648,7 +703,7 @@ fun avm2CollectDisplayRec(
           avm2EmitTimelineSliceWithClips(
             draws, tlClipEnds, nextMinDepth, 65535u32,
             drawKind, d.symbolCharId, drawSlot, d.curFrame, skipNames,
-            worldMat, wCx, blendCode, filts,
+            tlWorldMat, wCx, blendCode, filts,
             d.hasScale9Grid, d.s9MinX, d.s9MinY, d.s9MaxX, d.s9MaxY
           )
           emittedTrailing = true
@@ -690,7 +745,7 @@ fun avm2CollectDisplayRec(
         if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
           val cd = vm.displays[cdi.truncU32().toU64()].share()
           if (cd.alive) {
-            childForceSym = avm2SkipNamesMatchesChild(skipNames, cd)
+            childForceSym = avm2SkipNamesMatchesChild(vm, skipNames, cd)
           }
         }
       }

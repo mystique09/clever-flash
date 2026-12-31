@@ -170,6 +170,62 @@ fun ensureChildLeafUploaded(
   rec
 }
 
+fun pointInChildCharHit(
+  cMovie: &SwfMovie,
+  cBody: &Bytes,
+  slotIdx: U8,
+  charId: U16,
+  frameTick: U32,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
+  spriteCache: &mut ChildSpriteFrameCache,
+  lx: F32,
+  ly: F32,
+  cmd: &mut Buf<U8>,
+  depthLimit: U32
+): Bool decreases (depthLimit) {
+  if (depthLimit == 0u32 || charId == 0u16) { return false }
+  val rKind = classifyCharId(cMovie, charId)
+  if (rKind == CHAR_SHAPE || rKind == CHAR_TEXT || rKind == CHAR_EDIT_TEXT || rKind == CHAR_MORPH) {
+    val shRes = ensureChildLeafUploaded(cMovie, cBody, slotIdx, rKind, charId, 0u16, frameTick, lruBudget, resources, childMap, cmd)
+    if (shRes != null) {
+      return lx >= shRes.minX && lx <= shRes.maxX && ly >= shRes.minY && ly <= shRes.maxY
+    }
+    return false
+  }
+  if (rKind == CHAR_SPRITE && depthLimit > 1u32) {
+    val sIdx = findSpriteDefIdx(cMovie, charId)
+    if (sIdx < cMovie.sprites.len) {
+      val entry = cMovie.sprites[sIdx]
+      val cacheKey = spriteFrameCacheKey(slotIdx, charId, 0u32)
+      var cacheSlot = spriteFrameCacheFind(spriteCache, cacheKey)
+      if (cacheSlot >= spriteCache.keys.len) {
+        val ops = decodeSpriteFrameOpsAt(cBody, entry.off, entry.len, 0u32)
+        val evaled = evalTimelineOpsUpToFrame(ops, 0u32)
+        cacheSlot = spriteFrameCachePut(spriteCache, cacheKey, evaled)
+      }
+      val nodes = spriteCache.nodes[cacheSlot].share()
+      for (ni in 0u64 until nodes.len) {
+        val nd = nodes[ni].share()
+        if (nd.charId > 0u16 && nd.clipDepth == 0u16) {
+          val m = nd.matrix
+          val det = m.a * m.d - m.b * m.c
+          if (det < -0.0000001f32 || det > 0.0000001f32) {
+            val inv = affineInvert(m)
+            val sx = inv.a * lx + inv.c * ly + inv.tx
+            val sy = inv.b * lx + inv.d * ly + inv.ty
+            if (pointInChildCharHit(cMovie, cBody, slotIdx, nd.charId, frameTick, lruBudget, resources, childMap, spriteCache, sx, sy, cmd, depthLimit - 1u32)) {
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
 fun pointInChildButtonHit(
   cMovie: &SwfMovie,
   cBody: &Bytes,
@@ -178,12 +234,15 @@ fun pointInChildButtonHit(
   lruBudget: &mut LruBudget,
   resources: &mut Buf<CachedResource>,
   childMap: &mut ChildResMap,
+  spriteCache: &mut ChildSpriteFrameCache,
   btn: &SwfButtonDef,
   btnWorldMat: &Affine2D,
   mouseX: F32,
   mouseY: F32,
   cmd: &mut Buf<U8>
 ): Bool {
+  val det = btnWorldMat.a * btnWorldMat.d - btnWorldMat.b * btnWorldMat.c
+  if (det > -0.0000001f32 && det < 0.0000001f32) { return false }
   val inv = affineInvert(btnWorldMat)
   val lx = inv.a * mouseX + inv.c * mouseY + inv.tx
   val ly = inv.b * mouseX + inv.d * mouseY + inv.ty
@@ -194,17 +253,15 @@ fun pointInChildButtonHit(
   val testMask = if (hasExplicitHit) { BTN_STATE_HIT } else { BTN_STATE_UP }
   for (ri in 0u64 until btn.records.len) {
     val rec = btn.records[ri]
-    if ((rec.stateMask & testMask) != 0u8) {
-      val rKind = classifyCharId(cMovie, rec.charId)
-      if (rKind == CHAR_SHAPE || rKind == CHAR_TEXT || rKind == CHAR_EDIT_TEXT || rKind == CHAR_MORPH) {
-        val shRes = ensureChildLeafUploaded(cMovie, cBody, slotIdx, rKind, rec.charId, 0u16, frameTick, lruBudget, resources, childMap, cmd)
-        if (shRes != null) {
-          val rInv = affineInvert(rec.matrix)
-          val sx = rInv.a * lx + rInv.c * ly + rInv.tx
-          val sy = rInv.b * lx + rInv.d * ly + rInv.ty
-          if (sx >= shRes.minX && sx <= shRes.maxX && sy >= shRes.minY && sy <= shRes.maxY) {
-            return true
-          }
+    if ((rec.stateMask & testMask) != 0u8 && rec.charId > 0u16) {
+      val rm = rec.matrix
+      val rDet = rm.a * rm.d - rm.b * rm.c
+      if (rDet < -0.0000001f32 || rDet > 0.0000001f32) {
+        val rInv = affineInvert(rm)
+        val sx = rInv.a * lx + rInv.c * ly + rInv.tx
+        val sy = rInv.b * lx + rInv.d * ly + rInv.ty
+        if (pointInChildCharHit(cMovie, cBody, slotIdx, rec.charId, frameTick, lruBudget, resources, childMap, spriteCache, sx, sy, cmd, 8u32)) {
+          return true
         }
       }
     }
@@ -237,8 +294,30 @@ fun nameInSkipList(skipNames: &Buf<String>, nm: &String): Bool {
   false
 }
 
-fun nodeInSkipList(skipNames: &Buf<String>, nm: &String, charId: U16): Bool {
+fun skipEntryMatchesDepth(entry: &String, depth: U16): Bool {
+  val b = entry.utf8
+  if (b.len <= 10u64) { return false }
+  // "__cf_tl_d:"
+  if (b[0] != 95u8 || b[1] != 95u8 || b[2] != 99u8 || b[3] != 102u8 ||
+      b[4] != 95u8 || b[5] != 116u8 || b[6] != 108u8 || b[7] != 95u8 ||
+      b[8] != 100u8 || b[9] != 58u8) {
+    return false
+  }
+  var acc = 0u32
+  for (i in 10u64 until b.len) {
+    val ch = b[i]
+    if (ch < 48u8 || ch > 57u8) { return false }
+    acc = acc * 10u32 + (ch - 48u8).toU32()
+    if (acc > 65535u32) { return false }
+  }
+  acc == depth.toU32()
+}
+
+fun nodeInSkipList(skipNames: &Buf<String>, nm: &String, charId: U16, depth: U16): Bool {
   if (skipNames.len == 0u64) { return false }
+  for (i in 0u64 until skipNames.len) {
+    if (skipEntryMatchesDepth(skipNames[i], depth)) { return true }
+  }
   if (nm.utf8.len > 0u64) {
     return nameInSkipList(skipNames, nm)
   }
@@ -309,17 +388,18 @@ fun renderChildNodeList(
     } else {
       nd.depth >= minDepth && nd.depth <= maxDepth
     }
-    if (inDepthSlice && nd.visible && nd.charId > 0u16 && !nodeInSkipList(skipNames, nd.name, nd.charId)) {
+    if (inDepthSlice && nd.visible && nd.charId > 0u16 && !nodeInSkipList(skipNames, nd.name, nd.charId, nd.depth)) {
       val wm = affineMul(parentMat, nd.matrix)
       val wcx = cxformMul(parentCx, nd.cxform)
-      val hasFilt = !forceMaskPush && !isMaskNode && nd.filters.len > 0u64
+      val effFilts = if (!forceMaskPush && !isMaskNode && nd.filters.len > 0u64) { swfStripNoOpFilters(nd.filters) } else { Buf<SwfFilter>() }
+      val hasFilt = effFilts.len > 0u64
       val ownBlend = normBlendMode(nd.blendMode)
       val targetBlend = if (ownBlend != 0u8) { ownBlend } else { curBlend }
       val changedBlend = !forceMaskPush && !isMaskNode && targetBlend != curBlend
       val savedBlend = curBlend
 
       if (hasFilt) {
-        val fCnt = if (nd.filters.len > 8u64) { 8u8 } else { nd.filters.len.truncU8() }
+        val fCnt = if (effFilts.len > 8u64) { 8u8 } else { effFilts.len.truncU8() }
         cmdFilterBegin(cmd, fCnt)
       }
       if (changedBlend) {
@@ -355,8 +435,8 @@ fun renderChildNodeList(
       }
 
       if (hasFilt) {
-        cmdFilterEnd(cmd, nd.filters)
-        filterPassCount = filterPassCount + countFilterPasses(nd.filters)
+        cmdFilterEnd(cmd, effFilts)
+        filterPassCount = filterPassCount + countFilterPasses(effFilts)
         if (changedBlend || savedBlend != 0u8) {
           cmdSetBlend(cmd, savedBlend)
           curBlend = savedBlend
@@ -434,7 +514,7 @@ fun renderChildCharRec(
     val bTag = cMovie.buttons[bIdx]
     val btn = parseDefineButton(cBody, bTag.tagStart, bTag.tagLen, bTag.isBtn2 != 0u8)
     val hovered = !isMaskPush && pointInChildButtonHit(
-      cMovie, cBody, slotIdx, frameTick, lruBudget, resources, childMap, btn, worldMat, mouseX, mouseY, cmd
+      cMovie, cBody, slotIdx, frameTick, lruBudget, resources, childMap, spriteCache, btn, worldMat, mouseX, mouseY, cmd
     )
     val wantedMask = if (hovered && mouseDown) {
       BTN_STATE_DOWN
@@ -528,7 +608,7 @@ fun renderChildSwfDrawWithBody(
       cMovie, cBody, su, symbolCharId, 0u16, targetFrame0, minDepth, maxDepth, skipNames, worldMat, worldCx,
       baseClipLevel, forceMaskPush, mouseX, mouseY, mouseDown, frameTick,
       lruBudget, resources, childMap, spriteCache, cmd, curBlend, filterPassCount,
-      activeNodes, drawCalls, visTris, visCurves, 12u32
+      activeNodes, drawCalls, visTris, visCurves, 64u32
     )
   } else {
     val tf = if (cMovie.frameCount > 0u16) { cMovie.frameCount.toU32() } else { 1u32 }
@@ -546,14 +626,14 @@ fun renderChildSwfDrawWithBody(
         cMovie, cBody, su, resolvedNodes, minDepth, maxDepth, skipNames, worldMat, worldCx,
         baseClipLevel, forceMaskPush, mouseX, mouseY, mouseDown, frameTick,
         lruBudget, resources, childMap, spriteCache, cmd, curBlend, filterPassCount,
-        activeNodes, drawCalls, visTris, visCurves, 12u32
+        activeNodes, drawCalls, visTris, visCurves, 64u32
       )
     } else if (minDepth == 0u16 && cMovie.shapes.len > 0u64) {
       renderChildCharRec(
         cMovie, cBody, su, cMovie.shapes[0u64].charId, 0u16, 0u32, 0u16, 65535u16, Buf<String>(), worldMat, worldCx,
         baseClipLevel, forceMaskPush, mouseX, mouseY, mouseDown, frameTick,
         lruBudget, resources, childMap, spriteCache, cmd, curBlend, filterPassCount,
-        activeNodes, drawCalls, visTris, visCurves, 12u32
+        activeNodes, drawCalls, visTris, visCurves, 64u32
       )
     }
   }
@@ -729,18 +809,19 @@ fun renderParentSymDraw(
         } else {
           nd.depth >= minDepth && nd.depth <= maxDepth
         }
-        if (inDepthSlice && nd.visible && nd.charId > 0u16 && !nodeInSkipList(skipNames, nd.name, nd.charId)) {
+        if (inDepthSlice && nd.visible && nd.charId > 0u16 && !nodeInSkipList(skipNames, nd.name, nd.charId, nd.depth)) {
           val cm = affineMul(worldMat, nd.matrix)
           val ccx = cxformMul(worldCx, nd.cxform)
           activeNodes = activeNodes + 1u32
-          val hasFilt = !forceMaskPush && !isMaskNode && nd.filters.len > 0u64
+          val effFilts = if (!forceMaskPush && !isMaskNode && nd.filters.len > 0u64) { swfStripNoOpFilters(nd.filters) } else { Buf<SwfFilter>() }
+          val hasFilt = effFilts.len > 0u64
           val ownBlend = normBlendMode(nd.blendMode)
           val targetBlend = if (ownBlend != 0u8) { ownBlend } else { curBlend }
           val changedBlend = !forceMaskPush && !isMaskNode && targetBlend != curBlend
           val savedBlend = curBlend
 
           if (hasFilt) {
-            val fCnt = if (nd.filters.len > 8u64) { 8u8 } else { nd.filters.len.truncU8() }
+            val fCnt = if (effFilts.len > 8u64) { 8u8 } else { effFilts.len.truncU8() }
             cmdFilterBegin(cmd, fCnt)
           }
           if (changedBlend) {
@@ -753,7 +834,7 @@ fun renderParentSymDraw(
               movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
               nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, true,
               mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
-              audioChannels, nextAudioChanId, 7u32, cmd,
+              audioChannels, nextAudioChanId, 32u32, cmd,
               curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
             )
             curClip = curClip + 1u8
@@ -764,7 +845,7 @@ fun renderParentSymDraw(
               movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
               nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, forceMaskPush,
               mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
-              audioChannels, nextAudioChanId, 7u32, cmd,
+              audioChannels, nextAudioChanId, 32u32, cmd,
               innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
             )
             if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
@@ -773,14 +854,14 @@ fun renderParentSymDraw(
               movie, swfBody, frameTick, 0u32, lruBudget, resources, sprites,
               nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, forceMaskPush,
               mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
-              audioChannels, nextAudioChanId, 7u32, cmd,
+              audioChannels, nextAudioChanId, 32u32, cmd,
               curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
             )
           }
 
           if (hasFilt) {
-            cmdFilterEnd(cmd, nd.filters)
-            filterPassCount = filterPassCount + countFilterPasses(nd.filters)
+            cmdFilterEnd(cmd, effFilts)
+            filterPassCount = filterPassCount + countFilterPasses(effFilts)
             if (changedBlend || savedBlend != 0u8) {
               cmdSetBlend(cmd, savedBlend)
               curBlend = savedBlend
@@ -811,7 +892,7 @@ fun renderParentSymDraw(
     movie, swfBody, frameTick, symFrame0, lruBudget, resources, sprites,
     charId, 0u16, NO_SPRITE, 0u32, 0u16, worldMat, worldCx, baseClipLevel, forceMaskPush,
     mouseX, mouseY, mouseDown, hasScale9, ovS9, editOverrides,
-    audioChannels, nextAudioChanId, 8u32, cmd,
+    audioChannels, nextAudioChanId, 32u32, cmd,
     curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
   )
 }

@@ -32,6 +32,7 @@ fun stepAvm2ExecPhase(
   prevKeysMask: U32,
   lastKeyCode: U16,
   lastCharCode: U16,
+  isKeyUp: Bool,
   hasCharEv: Bool,
   ioResps: &Buf<HostIoResp>,
   sprites: &mut Buf<SpriteInstance>,
@@ -44,24 +45,10 @@ fun stepAvm2ExecPhase(
     avm2DeliverIoResps(vm, execBody, ioResps)
   }
 
-  // Fire keyboard edge events
-  var firedAnyKey = false
-  for (b in 0u32 until 25u32) {
-    val bitMask = 1u32 << b
-    val nowDown = (keysMask & bitMask) != 0u32
-    val wasDown = (prevKeysMask & bitMask) != 0u32
-    val kc = keyBitToFlashCode(b)
-    if (nowDown && !wasDown) {
-      avm2FireKeyEvent(vm, execBody, kc, if (lastCharCode != 0u16) { lastCharCode } else { kc }, true)
-      firedAnyKey = true
-    } else if (!nowDown && wasDown) {
-      avm2FireKeyEvent(vm, execBody, kc, kc, false)
-    } else if (nowDown) {
-      avm2SetKeyState(vm, kc, true)
-    }
-  }
-  if (!firedAnyKey && hasCharEv) {
-    avm2FireKeyEvent(vm, execBody, lastKeyCode, lastCharCode, true)
+  // Update TextField mouse focus BEFORE dispatching mouseDown/click so AS3 handlers
+  // can intentionally set `stage.focus = chatInput` without being cleared afterward!
+  if (mouseDown && !prevMouseDown) {
+    avm2RouteTextFieldInput(vm, execBody, mouseX, mouseY, true, keysMask, 0u16, 0u16)
   }
 
   // Fire mouse edge events
@@ -75,8 +62,38 @@ fun stepAvm2ExecPhase(
     avm2FireMouseEvent(vm, execBody, "mouseMove", mouseX, mouseY, mouseDown)
   }
 
-  // Route mouse click & live typing into focused AVM2 TextField!
-  avm2RouteTextFieldInput(vm, execBody, mouseX, mouseY, mouseDown && !prevMouseDown, keysMask, lastKeyCode, lastCharCode)
+  // Fire explicit queued keyboard event (`keyDown` or `keyUp` via CTRL_FLAG_KEY_UP = 0x10)
+  // targeting `stage.focus` (or `stage` if null), NEVER suppressed by Shift/Ctrl `keysMask` edges!
+  if (hasCharEv) {
+    avm2FireKeyEvent(vm, execBody, lastKeyCode, lastCharCode, !isKeyUp)
+  }
+  // Fire 25-bit `keysMask` edge events for legacy callers while deduplicating `lastKeyCode`
+  for (b in 0u32 until 25u32) {
+    val bitMask = 1u32 << b
+    val nowDown = (keysMask & bitMask) != 0u32
+    val wasDown = (prevKeysMask & bitMask) != 0u32
+    val kc = keyBitToFlashCode(b)
+    if (nowDown && !wasDown) {
+      if (!(hasCharEv && !isKeyUp && kc == lastKeyCode)) {
+        avm2FireKeyEvent(vm, execBody, kc, kc, true)
+      } else {
+        avm2SetKeyState(vm, kc, true)
+      }
+    } else if (!nowDown && wasDown) {
+      if (!(hasCharEv && isKeyUp && kc == lastKeyCode)) {
+        avm2FireKeyEvent(vm, execBody, kc, kc, false)
+      } else {
+        avm2SetKeyState(vm, kc, false)
+      }
+    } else if (nowDown) {
+      avm2SetKeyState(vm, kc, true)
+    }
+  }
+
+  // Route live typing (keyDown ONLY, never keyUp!) into focused AVM2 TextField!
+  if (!isKeyUp && hasCharEv) {
+    avm2RouteTextFieldInput(vm, execBody, mouseX, mouseY, false, keysMask, lastKeyCode, lastCharCode)
+  }
 
   val rootDiPre = if (vm.rootObj != NO_OBJ) { avm2GetObjDisplayIdx(vm, vm.rootObj) } else { -1i32 }
   val rootFramePre = if (rootDiPre >= 0i32 && rootDiPre.truncU32().toU64() < vm.displays.len) {
@@ -163,6 +180,7 @@ fun stepAvm2PreRender(
   prevKeysMask: U32,
   lastKeyCode: U16,
   lastCharCode: U16,
+  isKeyUp: Bool,
   ioResps: &Buf<HostIoResp>,
   pendingIoReqs: &Buf<PendingIoReq>,
   childSwfs: &mut Buf<ChildSwfSlot>,
@@ -263,7 +281,11 @@ fun stepAvm2PreRender(
     if (remainingIoResps.len > 0u64) {
       avm2DeliverIoResps(vm, swfBody, remainingIoResps)
     }
-    avm2RouteTextFieldInput(vm, swfBody, mouseX, mouseY, mouseDown && !prevMouseDown, keysMask, lastKeyCode, lastCharCode)
+    avm2RouteTextFieldInput(
+      vm, swfBody, mouseX, mouseY, mouseDown && !prevMouseDown, keysMask,
+      if (isKeyUp) { 0u16 } else { lastKeyCode },
+      if (isKeyUp) { 0u16 } else { lastCharCode }
+    )
     val bootSeeked = avm2ApplyHostCmds(vm, movie, swfBody, sprites, audioCmds)
     if (bootSeeked) {
       avm2SyncTimelineChildren(vm, movie, swfBody, sprites)
@@ -306,13 +328,13 @@ fun stepAvm2PreRender(
         stepAvm2ExecPhase(
           vm, metaBytes, movie, swfBody, childBankBytes, fl, curRootFrame, baseLastRootF,
           vmFrameTicks, frameDurMs, mouseX, mouseY, mouseDown, prevMouseDown, mouseMoved,
-          keysMask, prevKeysMask, lastKeyCode, lastCharCode, hasCharEv, ioResps, sprites, audioCmds
+          keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, hasCharEv, ioResps, sprites, audioCmds
         )
       } else {
         stepAvm2ExecPhase(
           vm, metaBytes, movie, swfBody, swfBody, fl, curRootFrame, baseLastRootF,
           vmFrameTicks, frameDurMs, mouseX, mouseY, mouseDown, prevMouseDown, mouseMoved,
-          keysMask, prevKeysMask, lastKeyCode, lastCharCode, hasCharEv, ioResps, sprites, audioCmds
+          keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, hasCharEv, ioResps, sprites, audioCmds
         )
       }
       if (canTryLazy && vm.heap.lazyBlobMiss) {
@@ -335,13 +357,13 @@ fun stepAvm2PreRender(
           stepAvm2ExecPhase(
             vm, metaBytes, movie, swfBody, childBankBytes, fl, curRootFrame, baseLastRootF,
             vmFrameTicks, frameDurMs, mouseX, mouseY, mouseDown, prevMouseDown, mouseMoved,
-            keysMask, prevKeysMask, lastKeyCode, lastCharCode, hasCharEv, ioResps, sprites, audioCmds
+            keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, hasCharEv, ioResps, sprites, audioCmds
           )
         } else {
           stepAvm2ExecPhase(
             vm, metaBytes, movie, swfBody, swfBody, fl, curRootFrame, baseLastRootF,
             vmFrameTicks, frameDurMs, mouseX, mouseY, mouseDown, prevMouseDown, mouseMoved,
-            keysMask, prevKeysMask, lastKeyCode, lastCharCode, hasCharEv, ioResps, sprites, audioCmds
+            keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, hasCharEv, ioResps, sprites, audioCmds
           )
         }
       }
@@ -513,6 +535,7 @@ fun stepVmPreRenderBank(
   prevKeysMask: U32,
   lastKeyCode: U16,
   lastCharCode: U16,
+  isKeyUp: Bool,
   ioResps: &Buf<HostIoResp>,
   pendingIoReqs: &Buf<PendingIoReq>,
   childSwfs: &mut Buf<ChildSwfSlot>,
@@ -533,7 +556,10 @@ fun stepVmPreRenderBank(
     return stepAvm1PreRender(
       metaBytes, movie, swfBody, vmBytesIn, frameTick, vmFrameTicks, frameDurMs,
       mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
-      keysMask, prevKeysMask, lastKeyCode, lastCharCode, ioResps, pendingIoReqs,
+      keysMask, prevKeysMask,
+      if (isKeyUp) { 0u16 } else { lastKeyCode },
+      if (isKeyUp) { 0u16 } else { lastCharCode },
+      ioResps, pendingIoReqs,
       childSwfs, existingBankCnt, existingBankBytes,
       editOverrides, lruBudget, resources, sprites, cmd, diagFlags
     )
@@ -542,7 +568,7 @@ fun stepVmPreRenderBank(
     return stepAvm2PreRender(
       metaBytes, movie, swfBody, vmBytesIn, frameTick, vmFrameTicks, frameDurMs,
       mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
-      keysMask, prevKeysMask, lastKeyCode, lastCharCode, ioResps, pendingIoReqs,
+      keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, ioResps, pendingIoReqs,
       childSwfs, childBankBytes, childBankSpans, useChildBank,
       lruBudget, resources, sprites, cmd, diagFlags
     )
@@ -584,7 +610,7 @@ fun stepVmPreRender(
   stepVmPreRenderBank(
     metaBytes, movie, swfBody, vmBytesIn, frameTick, vmFrameTicks, frameDurMs,
     mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
-    keysMask, prevKeysMask, lastKeyCode, lastCharCode, ioResps, pendingIoReqs,
+    keysMask, prevKeysMask, lastKeyCode, lastCharCode, false, ioResps, pendingIoReqs,
     childSwfs, Bytes(), Buf<ChildBankSpan>(), false,
     editOverrides, lruBudget, resources, sprites, cmd, diagFlags
   )

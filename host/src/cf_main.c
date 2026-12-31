@@ -519,6 +519,7 @@ static bool run_jit_bench(const CfSession *sess_or_null) {
 typedef struct {
   uint16_t key_code;
   uint16_t char_code;
+  uint8_t  is_up;
 } CfKeyEv;
 
 static struct {
@@ -540,20 +541,22 @@ static struct {
   bool     run_jit;
 } g_win;
 
-static void key_q_push(uint16_t key_code, uint16_t char_code) {
+static void key_q_push(uint16_t key_code, uint16_t char_code, uint8_t is_up) {
   uint32_t next = (g_win.key_q_tail + 1u) % CF_KEY_Q_CAP;
   if (next == g_win.key_q_head) {
     g_win.key_q_head = (g_win.key_q_head + 1u) % CF_KEY_Q_CAP;
   }
   g_win.key_q[g_win.key_q_tail].key_code = key_code;
   g_win.key_q[g_win.key_q_tail].char_code = char_code;
+  g_win.key_q[g_win.key_q_tail].is_up = is_up;
   g_win.key_q_tail = next;
 }
 
-static bool key_q_pop(uint16_t *key_code, uint16_t *char_code) {
+static bool key_q_pop(uint16_t *key_code, uint16_t *char_code, uint8_t *is_up) {
   if (g_win.key_q_head == g_win.key_q_tail) return false;
   *key_code  = g_win.key_q[g_win.key_q_head].key_code;
   *char_code = g_win.key_q[g_win.key_q_head].char_code;
+  *is_up     = g_win.key_q[g_win.key_q_head].is_up;
   g_win.key_q_head = (g_win.key_q_head + 1u) % CF_KEY_Q_CAP;
   return true;
 }
@@ -662,7 +665,7 @@ static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp >= '1' && wp <= '6') { g_win.switch_demo = (int)(wp - '1'); return 0; }
         if (wp == 'A') {
           /* Ctrl+A -> Select All in focused TextField */
-          key_q_push(65u, 0u);
+          key_q_push(65u, 0u, 0u);
           return 0;
         }
       }
@@ -670,7 +673,7 @@ static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       /* Navigation & editing keys forwarded directly to TextField / KeyboardEvent */
       if (wp == VK_BACK || wp == VK_DELETE || wp == VK_RETURN ||
           wp == VK_LEFT || wp == VK_RIGHT || wp == VK_HOME || wp == VK_END) {
-        key_q_push((uint16_t)wp, 0u);
+        key_q_push((uint16_t)wp, 0u, 0u);
       } else {
         g_win.pending_vk = (uint16_t)(wp & 0xFFFFu);
       }
@@ -679,7 +682,7 @@ static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CHAR: {
       bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
       if (!ctrl_down && wp >= 32u && wp != 127u && wp <= 0xFFFFu) {
-        key_q_push(g_win.last_down_vk, (uint16_t)wp);
+        key_q_push(g_win.last_down_vk, (uint16_t)wp, 0u);
         g_win.pending_vk = 0u;
       }
       return 0;
@@ -687,6 +690,9 @@ static LRESULT CALLBACK cf_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYUP: {
       uint32_t kb = vk_to_key_bit(wp);
       if (kb) g_win.keys_mask &= ~kb;
+      if (wp != VK_SHIFT && wp != VK_CONTROL && wp != VK_MENU) {
+        key_q_push((uint16_t)(wp & 0xFFFFu), 0u, 1u);
+      }
       return 0;
     }
     default:
@@ -1097,9 +1103,12 @@ int main(int argc, char **argv) {
     float st_my = (g_win.mouse_y - oy) / (sc > 0.001f ? sc : 1.0f);
 
     uint16_t step_key = 0u, step_char = 0u;
-    if (!key_q_pop(&step_key, &step_char)) {
+    uint8_t step_is_up = 0u;
+    if (!key_q_pop(&step_key, &step_char, &step_is_up)) {
       step_key = g_win.pending_vk;
       g_win.pending_vk = 0u;
+    } else if (step_is_up) {
+      ctrl |= 0x10u;
     }
 
     double cm = 0.0, gm = 0.0;

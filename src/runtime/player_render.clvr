@@ -390,14 +390,15 @@ fun renderSpriteList(
       }
 
       val isMaskNode = !forceMaskPush && ndClipDepth > 0u16 && curClip < 125u8
-      val hasFilt = !forceMaskPush && !isMaskNode && ndFilters.len > 0u64
+      val effFilts = if (!forceMaskPush && !isMaskNode && ndFilters.len > 0u64) { swfStripNoOpFilters(ndFilters) } else { Buf<SwfFilter>() }
+      val hasFilt = effFilts.len > 0u64
       val ownBlend = normBlendMode(ndBlend)
       val targetBlend = if (ownBlend != 0u8) { ownBlend } else { curBlend }
       val changedBlend = !forceMaskPush && !isMaskNode && targetBlend != curBlend
       val savedBlend = curBlend
 
       if (hasFilt) {
-        val fCnt = if (ndFilters.len > 8u64) { 8u8 } else { ndFilters.len.truncU8() }
+        val fCnt = if (effFilts.len > 8u64) { 8u8 } else { effFilts.len.truncU8() }
         cmdFilterBegin(cmd, fCnt)
       }
       if (changedBlend) {
@@ -436,8 +437,8 @@ fun renderSpriteList(
       }
 
       if (hasFilt) {
-        cmdFilterEnd(cmd, ndFilters)
-        filterPassCount = filterPassCount + countFilterPasses(ndFilters)
+        cmdFilterEnd(cmd, effFilts)
+        filterPassCount = filterPassCount + countFilterPasses(effFilts)
         if (changedBlend || savedBlend != 0u8) {
           cmdSetBlend(cmd, savedBlend)
           curBlend = savedBlend

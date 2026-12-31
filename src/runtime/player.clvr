@@ -10,6 +10,9 @@ import std.math.*
 import std.strings.*
 
 
+// Bit 4 of `ctrlFlags`: incoming `(lastKeyCode, lastCharCode)` is a `KeyboardEvent.KEY_UP` event
+const CTRL_FLAG_KEY_UP: U8 = 0x10u8
+
 // ---- Editable SWF `DefineEditText` Focus & Typing --------------------------
 
 fun handleSwfEditTextInput(
@@ -428,11 +431,14 @@ fun stepPlayerFrameCore(
 
   val mouseDown = (mouseButtons & 1u8) != 0u8
   val mousePressed = mouseDown && (prevMouseButtons & 1u8) == 0u8
+  val isKeyUp = (ctrlFlags & CTRL_FLAG_KEY_UP) != 0u8
 
   // Route clicks & typing into editable SWF `DefineEditText` boxes
   handleSwfEditTextInput(
     movie, swfBody, sprites, mouseX, mouseY, mousePressed,
-    lastKeyCode, lastCharCode, focusedEditCharId, editOverrides
+    if (isKeyUp) { 0u16 } else { lastKeyCode },
+    if (isKeyUp) { 0u16 } else { lastCharCode },
+    focusedEditCharId, editOverrides
   )
 
   var cmd = cmdBeginFrame(movie.stageMinX, movie.stageMinY, movie.stageW, movie.stageH)
@@ -537,7 +543,7 @@ fun stepPlayerFrameCore(
   val vmOut = stepVmPreRenderBank(
     metaBytes, movie, swfBody, vmBytesIn, nextTick, vmFrameTicks, frameDurMs,
     mouseX, mouseY, mouseButtons, prevMouseX, prevMouseY, prevMouseButtons,
-    keysMask, prevKeysMask, lastKeyCode, lastCharCode, ioResps, pendingIoReqs,
+    keysMask, prevKeysMask, lastKeyCode, lastCharCode, isKeyUp, ioResps, pendingIoReqs,
     childSwfs, childBankBytes, childBankSpans, useChildBank,
     editOverrides, lruBudget, resources, sprites, cmd, diagFlags
   )
@@ -600,13 +606,14 @@ fun stepPlayerFrameCore(
       }
       continue
     }
-    val hasFilt = !dynMaskPush && dd.filters.len > 0u64
+    val effFilts = if (!dynMaskPush && dd.filters.len > 0u64) { swfStripNoOpFilters(dd.filters) } else { Buf<SwfFilter>() }
+    val hasFilt = effFilts.len > 0u64
     val ownBlend = normBlendMode(dd.blendMode)
     val tb = if (ownBlend != 0u8) { ownBlend } else { curBlend }
     val changedBlend = !dynMaskPush && tb != curBlend
     val savedBlend = curBlend
     if (hasFilt) {
-      val fCnt = if (dd.filters.len > 8u64) { 8u8 } else { dd.filters.len.truncU8() }
+      val fCnt = if (effFilts.len > 8u64) { 8u8 } else { effFilts.len.truncU8() }
       cmdFilterBegin(cmd, fCnt)
     }
     if (changedBlend) {
@@ -661,8 +668,8 @@ fun stepPlayerFrameCore(
       visCurves = visCurves + dd.curves
     }
     if (hasFilt) {
-      cmdFilterEnd(cmd, dd.filters)
-      filterPassCount = filterPassCount + countFilterPasses(dd.filters)
+      cmdFilterEnd(cmd, effFilts)
+      filterPassCount = filterPassCount + countFilterPasses(effFilts)
       if (changedBlend || savedBlend != 0u8) {
         cmdSetBlend(cmd, savedBlend)
         curBlend = savedBlend
