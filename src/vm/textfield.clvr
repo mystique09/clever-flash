@@ -971,6 +971,22 @@ fun parseFlashHtmlText(
 
 // ---- 5. Interactive `VmTextFieldState` & Editing Operations ----------------
 
+const TF_AUTOSIZE_NONE: U8   = 0u8
+const TF_AUTOSIZE_LEFT: U8   = 1u8
+const TF_AUTOSIZE_CENTER: U8 = 2u8
+const TF_AUTOSIZE_RIGHT: U8  = 3u8
+
+data TfMetrics(
+  val textWidth: F32,
+  val textHeight: F32,
+  val numLines: U32
+)
+
+data TfEmbeddedFont(
+  val slotIdx: I32,
+  val fIdx: ParsedFontIndex
+)
+
 data VmTextFieldState(
   val alive: Bool,
   val objId: U32,
@@ -998,8 +1014,14 @@ data VmTextFieldState(
   val hasBorder: Bool,
   val borderColor: SwfRgba,
   val align: U8,
+  val autoSize: U8,
   val dirty: Bool,
-  val styleSheetIdx: U32
+  val styleSheetIdx: U32,
+  val fontId: U16,
+  val fontName: String,
+  val bold: Bool,
+  val italic: Bool,
+  val embedFonts: Bool
 )
 
 fun tfNew(objId: U32, widthPx: F32, heightPx: F32): VmTextFieldState =
@@ -1011,7 +1033,8 @@ fun tfNew(objId: U32, widthPx: F32, heightPx: F32): VmTextFieldState =
     SwfRgba(0u8, 0u8, 0u8, 255u8),
     false, SwfRgba(255u8, 255u8, 255u8, 255u8),
     false, SwfRgba(0u8, 0u8, 0u8, 255u8),
-    TF_ALIGN_LEFT, true, NO_HANDLE
+    TF_ALIGN_LEFT, TF_AUTOSIZE_NONE, true, NO_HANDLE,
+    0u16, "", false, false, false
   )
 
 // Evaluates Flash `TextField.restrict` patterns (ranges like `A-Za-z0-9`,
@@ -1257,7 +1280,9 @@ private data TfStyledChar(
   val italic: Bool,
   val underline: Bool,
   val align: U8,
-  val advPx: F32
+  val advPx: F32,
+  val fontRefIdx: I32,
+  val glyphIdx: I32
 )
 
 private data TfVisualLine(
@@ -1275,22 +1300,122 @@ private fun tfCharAdvancePx(cp: U32, sizePx: F32, bold: Bool): F32 {
   val base = if (cp == 10u32 || cp == 13u32) {
     0.0f32
   } else if (cp == 32u32) {
-    sizePx * 0.44f32
+    sizePx * 0.30f32
   } else if (cp == 105u32 || cp == 108u32 || cp == 33u32 || cp == 46u32 || cp == 44u32 || cp == 58u32 || cp == 59u32 || cp == 124u32 || cp == 39u32) {
-    sizePx * 0.36f32
+    sizePx * 0.28f32
   } else if (cp == 73u32 || cp == 106u32 || cp == 116u32 || cp == 102u32 || cp == 114u32 || cp == 40u32 || cp == 41u32 || cp == 91u32 || cp == 93u32) {
-    sizePx * 0.46f32
+    sizePx * 0.36f32
   } else if (cp == 77u32 || cp == 87u32 || cp == 109u32 || cp == 119u32 || cp == 64u32) {
     sizePx * 0.72f32
   } else {
-    sizePx * 0.60f32
+    sizePx * 0.54f32
   }
   if (bold && base > 0.0f32) { base * 1.06f32 } else { base }
 }
 
-private fun tfBuildStyledChars(
+private fun tfMatchFontByName(
+  fonts: &Buf<TfEmbeddedFont>,
+  preferSlot: I32,
+  faceName: &String,
+  wantBold: Bool,
+  wantItalic: Bool
+): I32 {
+  if (fonts.len == 0u64 || faceName.utf8.len == 0u64) { return -1i32 }
+  var bestAny = -1i32
+  var bestBold = -1i32
+  var bestExact = -1i32
+  for (pass in 0u32 until 2u32) {
+    for (i in 0u64 until fonts.len) {
+      val ef = fonts[i].share()
+      if ((pass == 0u32 && ef.slotIdx != preferSlot) || (pass == 1u32 && ef.slotIdx == preferSlot)) { continue }
+      if (!ef.fIdx.valid || ef.fIdx.numGlyphs == 0u64 || ef.fIdx.codes.len == 0u64) { continue }
+      if (!tfStrEqNoCase(ef.fIdx.name, faceName)) { continue }
+      if (ef.fIdx.isBold == wantBold && ef.fIdx.isItalic == wantItalic) {
+        bestExact = i.truncI32()
+        break
+      }
+      if (bestBold < 0i32 && ef.fIdx.isBold == wantBold) { bestBold = i.truncI32() }
+      if (bestAny < 0i32) { bestAny = i.truncI32() }
+    }
+    if (bestExact >= 0i32) { return bestExact }
+  }
+  if (bestBold >= 0i32) { return bestBold }
+  bestAny
+}
+
+private fun tfSelectEmbeddedFont(
+  fonts: &Buf<TfEmbeddedFont>,
+  preferSlot: I32,
+  fontId: U16,
+  defaultFace: &String,
+  spanFace: &String,
+  wantBold: Bool,
+  wantItalic: Bool
+): I32 {
+  if (fonts.len == 0u64) { return -1i32 }
+  // 1. Explicit HTML `<font face="...">` overrides TextField's base font
+  if (spanFace.utf8.len > 0u64) {
+    val bySpan = tfMatchFontByName(fonts, preferSlot, spanFace, wantBold, wantItalic)
+    if (bySpan >= 0i32) { return bySpan }
+  }
+  // 2. Timeline `DefineEditText` explicit `fontId` in owning slot
+  var idIdx = -1i32
+  if (fontId > 0u16) {
+    for (i in 0u64 until fonts.len) {
+      if (fonts[i].slotIdx == preferSlot && fonts[i].fIdx.charId == fontId &&
+          fonts[i].fIdx.valid && fonts[i].fIdx.numGlyphs > 0u64 && fonts[i].fIdx.codes.len > 0u64) {
+        idIdx = i.truncI32()
+        break
+      }
+    }
+    if (idIdx >= 0i32) {
+      val baseF = fonts[idIdx.truncU32().toU64()].fIdx.share()
+      if ((baseF.isBold != wantBold || baseF.isItalic != wantItalic) && baseF.name.utf8.len > 0u64) {
+        val styleMatch = tfMatchFontByName(fonts, preferSlot, baseF.name, wantBold, wantItalic)
+        if (styleMatch >= 0i32) { return styleMatch }
+      }
+      return idIdx
+    }
+  }
+  // 3. TextFormat / hydrated `fontName`
+  if (defaultFace.utf8.len > 0u64) {
+    val byDef = tfMatchFontByName(fonts, preferSlot, defaultFace, wantBold, wantItalic)
+    if (byDef >= 0i32) { return byDef }
+  }
+  -1i32
+}
+
+private fun tfResolveGlyphAndAdvance(
+  fonts: &Buf<TfEmbeddedFont>,
+  fontRefIdx: I32,
+  cp: U32,
+  sizePx: F32,
+  bold: Bool,
+  outGlyphIdx: &mut I32
+): F32 {
+  outGlyphIdx = -1i32
+  if (cp == 10u32 || cp == 13u32) { return 0.0f32 }
+  if (fontRefIdx >= 0i32 && fontRefIdx.truncU32().toU64() < fonts.len && cp <= 0xFFFFu32) {
+    val fIdx = fonts[fontRefIdx.truncU32().toU64()].fIdx.share()
+    val gi = findCodeGlyphIdx(fIdx.codes, cp.truncU16())
+    if (gi < fIdx.numGlyphs) {
+      outGlyphIdx = gi.truncU32().truncI32()
+      if (gi < fIdx.advances.len && fIdx.advances[gi] > 0i16 && fIdx.emScale > 1.0f32) {
+        return (fIdx.advances[gi].toF32() / fIdx.emScale) * sizePx
+      }
+      if (cp == 32u32) {
+        return sizePx * 0.28f32
+      }
+    }
+  }
+  tfCharAdvancePx(cp, sizePx, bold)
+}
+
+private fun tfBuildStyledCharsWithFonts(
   tf: &VmTextFieldState,
-  ss: &VmStyleSheet
+  ss: &VmStyleSheet,
+  fonts: &Buf<TfEmbeddedFont>,
+  preferSlot: I32
 ): Buf<TfStyledChar> {
   var chars = Buf<TfStyledChar>()
   val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
@@ -1302,26 +1427,38 @@ private fun tfBuildStyledChars(
       val sp = parsed.spans[si].share()
       val cps = tfDecodeUtf8Chars(sp.text)
       val spSz = if (sp.sizePx >= 4.0f32) { sp.sizePx } else { baseSz }
+      val effBold = sp.bold || tf.bold
+      val effItalic = sp.italic || tf.italic
+      val fRef = tfSelectEmbeddedFont(fonts, preferSlot, tf.fontId, tf.fontName, sp.face, effBold, effItalic)
       for (ci in 0u64 until cps.len) {
         val rawCp = cps[ci]
         val dispCp = if (tf.displayAsPassword && rawCp != 10u32 && rawCp != 13u32) { 42u32 } else { rawCp }
-        val adv = tfCharAdvancePx(dispCp, spSz, sp.bold)
-        chars.push(TfStyledChar(dispCp, seq, sp.color, spSz, sp.bold, sp.italic, sp.underline, sp.align, adv))
+        var gi = -1i32
+        val adv = tfResolveGlyphAndAdvance(fonts, fRef, dispCp, spSz, effBold, gi)
+        chars.push(TfStyledChar(dispCp, seq, sp.color, spSz, effBold, effItalic, sp.underline, sp.align, adv, fRef, gi))
         seq = seq + 1u32
       }
     }
   } else {
     val cps = tfDecodeUtf8Chars(tf.text)
+    val fRef = tfSelectEmbeddedFont(fonts, preferSlot, tf.fontId, tf.fontName, "", tf.bold, tf.italic)
     for (ci in 0u64 until cps.len) {
       val rawCp = cps[ci]
       val dispCp = if (tf.displayAsPassword && rawCp != 10u32 && rawCp != 13u32) { 42u32 } else { rawCp }
-      val adv = tfCharAdvancePx(dispCp, baseSz, false)
-      chars.push(TfStyledChar(dispCp, seq, tf.textColor, baseSz, false, false, false, tf.align, adv))
+      var gi = -1i32
+      val adv = tfResolveGlyphAndAdvance(fonts, fRef, dispCp, baseSz, tf.bold, gi)
+      chars.push(TfStyledChar(dispCp, seq, tf.textColor, baseSz, tf.bold, tf.italic, false, tf.align, adv, fRef, gi))
       seq = seq + 1u32
     }
   }
   chars
 }
+
+private fun tfBuildStyledChars(
+  tf: &VmTextFieldState,
+  ss: &VmStyleSheet
+): Buf<TfStyledChar> =
+  tfBuildStyledCharsWithFonts(tf, ss, Buf<TfEmbeddedFont>(), -1i32)
 
 private fun tfLayoutLines(
   chars: &Buf<TfStyledChar>,
@@ -1401,6 +1538,34 @@ private fun tfLayoutLines(
   lines
 }
 
+// Measures real wrapped `textWidth`, `textHeight`, and `numLines` using the
+// exact same embedded-font styled-char + line-wrap layout used during rendering.
+fun tfMeasureMetricsWithFonts(
+  tf: &VmTextFieldState,
+  ss: &VmStyleSheet,
+  fonts: &Buf<TfEmbeddedFont>,
+  preferSlot: I32
+): TfMetrics {
+  val w = if (tf.widthPx > 0.0f32) { tf.widthPx } else { 100.0f32 }
+  val padX = 2.0f32
+  val padY = 2.0f32
+  val innerW = if (w > padX * 2.0f32) { w - padX * 2.0f32 } else { w }
+  val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
+  val chars = tfBuildStyledCharsWithFonts(tf, ss, fonts, preferSlot)
+  val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY)
+  var maxW = 0.0f32
+  var totalH = 0.0f32
+  for (li in 0u64 until lines.len) {
+    val ln = lines[li]
+    if (ln.widthPx > maxW) { maxW = ln.widthPx }
+    totalH = totalH + ln.lineHeightPx
+  }
+  TfMetrics(maxW, totalH, lines.len.truncU32())
+}
+
+fun tfMeasureMetrics(tf: &VmTextFieldState, ss: &VmStyleSheet): TfMetrics =
+  tfMeasureMetricsWithFonts(tf, ss, Buf<TfEmbeddedFont>(), -1i32)
+
 private fun tfLineStartX(padX: F32, innerW: F32, lineW: F32, align: U8): F32 =
   if (align == TF_ALIGN_CENTER && lineW < innerW) {
     padX + (innerW - lineW) * 0.5f32
@@ -1426,8 +1591,8 @@ fun tfHandleMouseClick(tf: &mut VmTextFieldState, localX: F32, localY: F32): Boo
 
   val emptySs = styleSheetNew()
   val chars = tfBuildStyledChars(tf, emptySs)
-  val padX = 4.0f32
-  val padY = 3.0f32
+  val padX = 2.0f32
+  val padY = 2.0f32
   val innerW = if (w > padX * 2.0f32) { w - padX * 2.0f32 } else { w }
   val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
   val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY)
@@ -1754,24 +1919,61 @@ private fun tfFindOrAddStrokeBucket(
   idx
 }
 
-// Compiles an interactive `VmTextFieldState` (honoring HTML spans, CSS
-// `StyleSheet`, word wrap, alignment, password masking, background, 1px border,
-// selection highlight, and vertical blinking caret) into a GPU-ready
-// `CompiledShape` with Loop-Blinn fills and crisp vector stroke glyphs!
-fun compileVmTextFieldToShapeWithSheet(
+private fun tfGetOrParseEmbeddedEdges(
+  fonts: &Buf<TfEmbeddedFont>,
+  fontRefIdx: I32,
+  glyphIdx: I32,
+  parentBody: &Bytes,
+  childBodies: &Buf<Bytes>,
+  cacheKeys: &mut Buf<U64>,
+  cacheEdges: &mut Buf<Buf<SwfEdge>>
+): Buf<SwfEdge> {
+  if (fontRefIdx < 0i32 || glyphIdx < 0i32) { return Buf<SwfEdge>() }
+  val fu = fontRefIdx.truncU32().toU64()
+  if (fu >= fonts.len) { return Buf<SwfEdge>() }
+  val key = (fu << 32u64) | glyphIdx.truncU32().toU64()
+  for (i in 0u64 until cacheKeys.len) {
+    if (cacheKeys[i] == key) { return cacheEdges[i].share() }
+  }
+  val ef = fonts[fu].share()
+  val gu = glyphIdx.truncU32().toU64()
+  val edges = if (ef.slotIdx < 0i32) {
+    parseFontGlyphEdgesAt(parentBody, ef.fIdx, gu)
+  } else {
+    val su = ef.slotIdx.truncU32().toU64()
+    if (su < childBodies.len) {
+      parseFontGlyphEdgesAt(childBodies[su], ef.fIdx, gu)
+    } else {
+      Buf<SwfEdge>()
+    }
+  }
+  cacheKeys.push(key)
+  cacheEdges.push(edges.share())
+  edges
+}
+
+// Compiles an interactive `VmTextFieldState` (honoring embedded `DefineFont1/2/3`
+// Loop-Blinn vector glyphs with per-glyph fallback to built-in strokes, HTML spans,
+// CSS `StyleSheet`, word wrap, alignment, password masking, background, 1px border,
+// selection highlight, and vertical blinking caret) into a GPU-ready `CompiledShape`!
+fun compileVmTextFieldToShapeWithFonts(
   tf: &VmTextFieldState,
   ss: &VmStyleSheet,
+  fonts: &Buf<TfEmbeddedFont>,
+  preferSlot: I32,
+  parentBody: &Bytes,
+  childBodies: &Buf<Bytes>,
   charId: U16,
   showCaret: Bool
 ): CompiledShape {
   val w = if (tf.widthPx > 0.0f32) { tf.widthPx } else { 100.0f32 }
   val h = if (tf.heightPx > 0.0f32) { tf.heightPx } else { 24.0f32 }
-  val padX = 4.0f32
-  val padY = 3.0f32
+  val padX = 2.0f32
+  val padY = 2.0f32
   val innerW = if (w > padX * 2.0f32) { w - padX * 2.0f32 } else { w }
   val baseSz = if (tf.fontSizePx >= 4.0f32) { tf.fontSizePx } else { 14.0f32 }
 
-  val chars = tfBuildStyledChars(tf, ss)
+  val chars = tfBuildStyledCharsWithFonts(tf, ss, fonts, preferSlot)
   val lines = tfLayoutLines(chars, innerW, tf.wordWrap, baseSz, tf.align, padY)
 
   val textLen = chars.len.truncU32()
@@ -1782,6 +1984,7 @@ fun compileVmTextFieldToShapeWithSheet(
 
   var layers = Buf<CompiledLayer>()
   var totalTris = 0u32
+  var totalCurves = 0u32
   var memBytes = 128u64
 
   // ---- Layer 0: Background Fill + Selection Highlight Fill + 1px Border ----
@@ -1855,8 +2058,12 @@ fun compileVmTextFieldToShapeWithSheet(
     layers.push(CompiledLayer(bgFills, bgStrokes))
   }
 
-  // ---- Layer 1: Built-in Crisp Vector Stroke Glyphs & Underlines -----------
+  // ---- Layer 1: Embedded Loop-Blinn Vector Glyphs + Built-in Stroke Fallback ---
+  var fillBuckets = Buf<ColorTextBucket>()
   var glyphBuckets = Buf<TfStrokeBucket>()
+  var edgeCacheKeys = Buf<U64>()
+  var edgeCacheVals = Buf<Buf<SwfEdge>>()
+  val idMat = affineIdentity()
   var caretX = padX
   var caretY = padY
   var caretH = baseSz * 1.15f32
@@ -1865,7 +2072,15 @@ fun compileVmTextFieldToShapeWithSheet(
   for (li in 0u64 until lines.len) {
     val ln = lines[li]
     var penX = tfLineStartX(padX, innerW, ln.widthPx, ln.align)
-    val baselineY = ln.yTop + ln.maxSizePx * 0.92f32
+    var ascentRatio = 0.88f32
+    if (ln.startIdx < ln.endIdx && chars[ln.startIdx].fontRefIdx >= 0i32) {
+      val f0 = fonts[chars[ln.startIdx].fontRefIdx.truncU32().toU64()].fIdx.share()
+      if (f0.ascent > 0i16 && f0.emScale > 1.0f32) {
+        val r = f0.ascent.toF32() / f0.emScale
+        if (r >= 0.65f32 && r <= 1.10f32) { ascentRatio = r }
+      }
+    }
+    val baselineY = ln.yTop + ln.maxSizePx * ascentRatio
 
     if (!caretPlaced && ln.startIdx < chars.len && caretPos == chars[ln.startIdx].charIdx) {
       caretX = penX
@@ -1884,30 +2099,50 @@ fun compileVmTextFieldToShapeWithSheet(
       }
 
       if (sc.color.a > 0u8 && (sc.cp > 32u32 || sc.underline)) {
-        val bIdx = tfFindOrAddStrokeBucket(glyphBuckets, sc.color, sc.sizePx * 0.09f32)
-        var bk = glyphBuckets[bIdx].share()
-        var gv = bk.verts.share()
-        var gt = bk.tris
-        val bkCol = bk.color
-        val bkW = bk.widthPx
-        glyphBuckets[bIdx] = TfStrokeBucket(bkCol, bkW, 0u32, Buf<F32>())
-        bk = TfStrokeBucket(bkCol, bkW, 0u32, Buf<F32>())
-
-        val glyphH = sc.sizePx * 0.98f32
-        val glyphW = sc.advPx * 0.80f32
-        val glyphTopY = baselineY - (glyphH * (10.0f32 / 12.0f32))
-        val glyphLeftX = penX + sc.advPx * 0.08f32
-
-        if (sc.cp > 32u32) {
-          emitBuiltinVectorGlyph(sc.cp, gv, gt, glyphLeftX, glyphTopY, glyphW, glyphH, sc.bold, sc.italic)
-        }
-        if (sc.underline) {
-          val uY = baselineY + sc.sizePx * 0.10f32
-          val uHw = if (sc.sizePx * 0.04f32 < 0.45f32) { 0.45f32 } else { sc.sizePx * 0.04f32 }
-          tfEmitStrokeQuad(gv, gt, penX, uY, penX + sc.advPx, uY, uHw)
+        var drewEmbedded = false
+        if (sc.cp > 32u32 && sc.fontRefIdx >= 0i32 && sc.glyphIdx >= 0i32) {
+          val edges = tfGetOrParseEmbeddedEdges(
+            fonts, sc.fontRefIdx, sc.glyphIdx, parentBody, childBodies, edgeCacheKeys, edgeCacheVals
+          )
+          if (edges.len > 0u64) {
+            val ef = fonts[sc.fontRefIdx.truncU32().toU64()].fIdx.share()
+            val gScale = if (ef.emScale > 1.0f32) { sc.sizePx / ef.emScale } else { sc.sizePx / 1024.0f32 }
+            val gMat = if (sc.italic && !ef.isItalic) {
+              Affine2D(1.0f32, 0.0f32, -0.22f32, 1.0f32, penX + 0.22f32 * baselineY, 0.0f32)
+            } else {
+              idMat
+            }
+            val drawX = if (sc.italic && !ef.isItalic) { 0.0f32 } else { penX }
+            emitGlyphWithSafeBucketing(fillBuckets, sc.color, edges, gMat, drawX, baselineY, gScale)
+            drewEmbedded = true
+          }
         }
 
-        glyphBuckets[bIdx] = TfStrokeBucket(bkCol, bkW, gt, gv)
+        if ((!drewEmbedded && sc.cp > 32u32) || sc.underline) {
+          val bIdx = tfFindOrAddStrokeBucket(glyphBuckets, sc.color, sc.sizePx * 0.09f32)
+          var bk = glyphBuckets[bIdx].share()
+          var gv = bk.verts.share()
+          var gt = bk.tris
+          val bkCol = bk.color
+          val bkW = bk.widthPx
+          glyphBuckets[bIdx] = TfStrokeBucket(bkCol, bkW, 0u32, Buf<F32>())
+          bk = TfStrokeBucket(bkCol, bkW, 0u32, Buf<F32>())
+
+          if (!drewEmbedded && sc.cp > 32u32) {
+            val glyphH = sc.sizePx * 0.98f32
+            val glyphW = sc.advPx * 0.80f32
+            val glyphTopY = baselineY - (glyphH * (10.0f32 / 12.0f32))
+            val glyphLeftX = penX + sc.advPx * 0.08f32
+            emitBuiltinVectorGlyph(sc.cp, gv, gt, glyphLeftX, glyphTopY, glyphW, glyphH, sc.bold, sc.italic)
+          }
+          if (sc.underline) {
+            val uY = baselineY + sc.sizePx * 0.10f32
+            val uHw = if (sc.sizePx * 0.04f32 < 0.45f32) { 0.45f32 } else { sc.sizePx * 0.04f32 }
+            tfEmitStrokeQuad(gv, gt, penX, uY, penX + sc.advPx, uY, uHw)
+          }
+
+          glyphBuckets[bIdx] = TfStrokeBucket(bkCol, bkW, gt, gv)
+        }
       }
 
       penX = penX + sc.advPx
@@ -1928,6 +2163,21 @@ fun compileVmTextFieldToShapeWithSheet(
     }
   }
 
+  var textFills = Buf<CompiledFillBatch>()
+  for (fi in 0u64 until fillBuckets.len) {
+    val bk = fillBuckets[fi].share()
+    if (bk.tris > 0u32) {
+      val fill = SwfFillStyle(FILL_SOLID, SPREAD_PAD, bk.color, affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false)
+      textFills.push(CompiledFillBatch(
+        fill, affineIdentity(),
+        bk.minX - 1.5f32, bk.minY - 1.5f32, bk.maxX + 1.5f32, bk.maxY + 1.5f32,
+        bk.tris, bk.curves, bk.verts.share()
+      ))
+      totalTris = totalTris + bk.tris
+      totalCurves = totalCurves + bk.curves
+      memBytes = memBytes + (bk.verts.len * 4u64) + 128u64
+    }
+  }
   var textStrokes = Buf<CompiledStrokeBatch>()
   for (bi in 0u64 until glyphBuckets.len) {
     val bk = glyphBuckets[bi].share()
@@ -1937,8 +2187,8 @@ fun compileVmTextFieldToShapeWithSheet(
       textStrokes.push(CompiledStrokeBatch(bk.color, bk.widthPx, bk.tris, bk.verts.share()))
     }
   }
-  if (textStrokes.len > 0u64) {
-    layers.push(CompiledLayer(Buf<CompiledFillBatch>(), textStrokes))
+  if (textFills.len > 0u64 || textStrokes.len > 0u64) {
+    layers.push(CompiledLayer(textFills, textStrokes))
   }
 
   // ---- Layer 2: Crisp Vertical Blinking Caret Bar (Loop-Blinn Fill) --------
@@ -1964,9 +2214,17 @@ fun compileVmTextFieldToShapeWithSheet(
   CompiledShape(
     charId,
     0.0f32, 0.0f32, w, h,
-    false, totalTris, 0u32, memBytes, layers
+    false, totalTris, totalCurves, memBytes, layers
   )
 }
+
+fun compileVmTextFieldToShapeWithSheet(
+  tf: &VmTextFieldState,
+  ss: &VmStyleSheet,
+  charId: U16,
+  showCaret: Bool
+): CompiledShape =
+  compileVmTextFieldToShapeWithFonts(tf, ss, Buf<TfEmbeddedFont>(), -1i32, Bytes(), Buf<Bytes>(), charId, showCaret)
 
 fun compileVmTextFieldToShape(
   tf: &VmTextFieldState,

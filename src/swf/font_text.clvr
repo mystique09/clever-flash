@@ -68,7 +68,9 @@ data ParsedFontIndex(
   val shapesEnd: U64,
   val name: String,
   val codes: Buf<U16>,
-  val advances: Buf<I16>
+  val advances: Buf<I16>,
+  val isBold: Bool,
+  val isItalic: Bool
 )
 
 data ParsedEditTextMeta(
@@ -182,7 +184,7 @@ fun parseSwfFontIndex(src: &Bytes, tag: &SwfFontTag, loadCodesAndLayout: Bool): 
   val end = if (tag.tagStart + tag.tagLen <= src.len) { tag.tagStart + tag.tagLen } else { src.len }
   val emScale = if (tag.tagType == 75u8) { 20480.0f32 } else { 1024.0f32 }
   if (tag.tagStart + 4u64 > end) {
-    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>())
+    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>(), false, false)
   }
 
   if (tag.tagType == 10u8) {
@@ -190,20 +192,22 @@ fun parseSwfFontIndex(src: &Bytes, tag: &SwfFontTag, loadCodesAndLayout: Bool): 
     val firstOff = u16LeAt(src, tblStart).toU64()
     val numGlyphs = firstOff / 2u64
     if (numGlyphs == 0u64 || tblStart + firstOff > end) {
-      return ParsedFontIndex(false, tag.charId, 10u8, emScale, 800i16, 200i16, 0i16, false, 0u64, tblStart, end, "", Buf<U16>(), Buf<I16>())
+      return ParsedFontIndex(false, tag.charId, 10u8, emScale, 800i16, 200i16, 0i16, false, 0u64, tblStart, end, "", Buf<U16>(), Buf<I16>(), false, false)
     }
-    return ParsedFontIndex(true, tag.charId, 10u8, emScale, 800i16, 200i16, 0i16, false, numGlyphs, tblStart, end, "", Buf<U16>(), Buf<I16>())
+    return ParsedFontIndex(true, tag.charId, 10u8, emScale, 800i16, 200i16, 0i16, false, numGlyphs, tblStart, end, "", Buf<U16>(), Buf<I16>(), false, false)
   }
 
   // DefineFont2 (48) / DefineFont3 (75)
   var pos = tag.tagStart + 2u64
   if (pos + 5u64 > end) {
-    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>())
+    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>(), false, false)
   }
   val flags = src[pos]
   val hasLayout = (flags & 0x80u8) != 0u8
   val wideOffsets = (flags & 0x08u8) != 0u8
   val wideCodes = ((flags & 0x04u8) != 0u8) || (tag.tagType == 75u8)
+  val isItalic = (flags & 0x02u8) != 0u8
+  val isBold = (flags & 0x01u8) != 0u8
   val nameLen = src[pos + 2u64].toU64()
   val nameStart = pos + 3u64
   var name = ""
@@ -213,18 +217,18 @@ fun parseSwfFontIndex(src: &Bytes, tag: &SwfFontTag, loadCodesAndLayout: Bool): 
   }
   pos = nameStart + nameLen
   if (pos + 2u64 > end) {
-    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, wideOffsets, 0u64, 0u64, 0u64, name, Buf<U16>(), Buf<I16>())
+    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, wideOffsets, 0u64, 0u64, 0u64, name, Buf<U16>(), Buf<I16>(), isBold, isItalic)
   }
   val numGlyphs = u16LeAt(src, pos).toU64()
   val tblStart = pos + 2u64
   if (numGlyphs == 0u64) {
-    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, wideOffsets, 0u64, tblStart, tblStart, name, Buf<U16>(), Buf<I16>())
+    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, wideOffsets, 0u64, tblStart, tblStart, name, Buf<U16>(), Buf<I16>(), isBold, isItalic)
   }
 
   val entrySz = if (wideOffsets) { 4u64 } else { 2u64 }
   val codeOffPos = tblStart + numGlyphs * entrySz
   if (codeOffPos + entrySz > end) {
-    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, wideOffsets, 0u64, tblStart, end, name, Buf<U16>(), Buf<I16>())
+    return ParsedFontIndex(false, tag.charId, tag.tagType, emScale, 0i16, 0i16, 0i16, wideOffsets, 0u64, tblStart, end, name, Buf<U16>(), Buf<I16>(), isBold, isItalic)
   }
   val codeTblOff = readFontOffsetAt(src, tblStart, wideOffsets, numGlyphs)
   val codePos = tblStart + codeTblOff
@@ -261,7 +265,7 @@ fun parseSwfFontIndex(src: &Bytes, tag: &SwfFontTag, loadCodesAndLayout: Bool): 
 
   ParsedFontIndex(
     true, tag.charId, tag.tagType, emScale, ascent, descent, leading,
-    wideOffsets, numGlyphs, tblStart, shapesEnd, name, codes, advances
+    wideOffsets, numGlyphs, tblStart, shapesEnd, name, codes, advances, isBold, isItalic
   )
 }
 
@@ -292,12 +296,15 @@ fun applyFontInfoToIndex(
   if (p >= end) {
     return ParsedFontIndex(
       fIdx.valid, fIdx.charId, fIdx.tagType, fIdx.emScale, fIdx.ascent, fIdx.descent, fIdx.leading,
-      fIdx.wideOffsets, fIdx.numGlyphs, fIdx.tblStart, fIdx.shapesEnd, name, fIdx.codes.share(), fIdx.advances.share()
+      fIdx.wideOffsets, fIdx.numGlyphs, fIdx.tblStart, fIdx.shapesEnd, name, fIdx.codes.share(), fIdx.advances.share(),
+      fIdx.isBold, fIdx.isItalic
     )
   }
   val flags = src[p]
   p = p + 1u64
   val wideCodes = ((flags & 0x01u8) != 0u8) || (fi.tagType == 62u8)
+  val fiBold = (flags & 0x02u8) != 0u8
+  val fiItalic = (flags & 0x04u8) != 0u8
   if (fi.tagType == 62u8 && p < end) { p = p + 1u64 } // LanguageCode
   var codes = Buf<U16>()
   for (gi in 0u64 until fIdx.numGlyphs) {
@@ -311,7 +318,8 @@ fun applyFontInfoToIndex(
   }
   ParsedFontIndex(
     fIdx.valid, fIdx.charId, fIdx.tagType, fIdx.emScale, fIdx.ascent, fIdx.descent, fIdx.leading,
-    fIdx.wideOffsets, fIdx.numGlyphs, fIdx.tblStart, fIdx.shapesEnd, name, codes, fIdx.advances.share()
+    fIdx.wideOffsets, fIdx.numGlyphs, fIdx.tblStart, fIdx.shapesEnd, name, codes, fIdx.advances.share(),
+    fiBold, fiItalic
   )
 }
 
@@ -414,7 +422,7 @@ private fun emitGlyphIntoVerts(
   }
 }
 
-private data ColorTextBucket(
+data ColorTextBucket(
   val color: SwfRgba,
   val verts: Buf<F32>,
   val tris: U32,
@@ -514,7 +522,7 @@ private fun findOrAddNonOverlappingColorBucket(
   idx
 }
 
-private fun emitGlyphWithSafeBucketing(
+fun emitGlyphWithSafeBucketing(
   buckets: &mut Buf<ColorTextBucket>,
   col: SwfRgba,
   edges: &Buf<SwfEdge>,
@@ -560,18 +568,57 @@ private fun finalizeTextShapeWithLayers(
   var totalTris = bgTris + strokeTris
   var totalCurves = 0u32
   var memBytes = 128u64 + bgMemBytes + strokeMemBytes
+  val rawMinX = bounds.xMin.toF32() / 20.0f32
+  val rawMinY = bounds.yMin.toF32() / 20.0f32
+  val rawMaxX = bounds.xMax.toF32() / 20.0f32
+  val rawMaxY = bounds.yMax.toF32() / 20.0f32
+  var hasUnionBounds = bgLayerOpt.len > 0u64 || (bounds.xMax > bounds.xMin && bounds.yMax > bounds.yMin)
+  var uMinX = rawMinX
+  var uMinY = rawMinY
+  var uMaxX = rawMaxX
+  var uMaxY = rawMaxY
   for (i in 0u64 until buckets.len) {
     val bk = buckets[i].share()
     if (bk.tris > 0u32) {
+      val fMinX = bk.minX - 1.5f32
+      val fMinY = bk.minY - 1.5f32
+      val fMaxX = bk.maxX + 1.5f32
+      val fMaxY = bk.maxY + 1.5f32
+      if (!hasUnionBounds) {
+        uMinX = fMinX; uMinY = fMinY; uMaxX = fMaxX; uMaxY = fMaxY
+        hasUnionBounds = true
+      } else {
+        if (fMinX < uMinX) { uMinX = fMinX }
+        if (fMinY < uMinY) { uMinY = fMinY }
+        if (fMaxX > uMaxX) { uMaxX = fMaxX }
+        if (fMaxY > uMaxY) { uMaxY = fMaxY }
+      }
       val fill = SwfFillStyle(FILL_SOLID, SPREAD_PAD, bk.color, affineIdentity(), Buf<SwfGradStop>(), 0.0f32, 0u16, false)
       cFills.push(CompiledFillBatch(
         fill, affineIdentity(),
-        bk.minX - 1.5f32, bk.minY - 1.5f32, bk.maxX + 1.5f32, bk.maxY + 1.5f32,
+        fMinX, fMinY, fMaxX, fMaxY,
         bk.tris, bk.curves, bk.verts.share()
       ))
       totalTris = totalTris + bk.tris
       totalCurves = totalCurves + bk.curves
       memBytes = memBytes + (bk.verts.len * 4u64) + 128u64
+    }
+  }
+  for (si in 0u64 until textStrokes.len) {
+    val st = textStrokes[si].share()
+    val vCnt = st.verts.len >> 1u64
+    for (vi in 0u64 until vCnt) {
+      val vx = st.verts[vi << 1u64]
+      val vy = st.verts[(vi << 1u64) + 1u64]
+      if (!hasUnionBounds) {
+        uMinX = vx - 1.5f32; uMinY = vy - 1.5f32; uMaxX = vx + 1.5f32; uMaxY = vy + 1.5f32
+        hasUnionBounds = true
+      } else {
+        if (vx - 1.5f32 < uMinX) { uMinX = vx - 1.5f32 }
+        if (vy - 1.5f32 < uMinY) { uMinY = vy - 1.5f32 }
+        if (vx + 1.5f32 > uMaxX) { uMaxX = vx + 1.5f32 }
+        if (vy + 1.5f32 > uMaxY) { uMaxY = vy + 1.5f32 }
+      }
     }
   }
   var layers = bgLayerOpt
@@ -580,10 +627,10 @@ private fun finalizeTextShapeWithLayers(
   }
   CompiledShape(
     charId,
-    bounds.xMin.toF32() / 20.0f32,
-    bounds.yMin.toF32() / 20.0f32,
-    bounds.xMax.toF32() / 20.0f32,
-    bounds.yMax.toF32() / 20.0f32,
+    uMinX,
+    uMinY,
+    uMaxX,
+    uMaxY,
     false, totalTris, totalCurves, memBytes, layers
   )
 }
@@ -638,7 +685,7 @@ fun compileDefineText(
   val advanceBits = brReadU8(src, br).toU32()
 
   var curFontId = 0u16
-  var curFont = ParsedFontIndex(false, 0u16, 0u8, 1024.0f32, 0i16, 0i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>())
+  var curFont = ParsedFontIndex(false, 0u16, 0u8, 1024.0f32, 0i16, 0i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>(), false, false)
   var curColor = SwfRgba(255u8, 255u8, 255u8, 255u8)
   var curX = 0.0f32
   var curY = 0.0f32
@@ -666,7 +713,7 @@ fun compileDefineText(
           if (fi < fonts.len) {
             curFont = parseSwfFontIndex(src, fonts[fi], false)
           } else {
-            curFont = ParsedFontIndex(false, 0u16, 0u8, 1024.0f32, 0i16, 0i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>())
+            curFont = ParsedFontIndex(false, 0u16, 0u8, 1024.0f32, 0i16, 0i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>(), false, false)
           }
         }
       }
@@ -1095,7 +1142,7 @@ private fun decodeUtf8CodeUnits(bytes: &Bytes): Buf<U16> {
   out
 }
 
-private fun findCodeGlyphIdx(codes: &Buf<U16>, code: U16): U64 {
+fun findCodeGlyphIdx(codes: &Buf<U16>, code: U16): U64 {
   for (gi in 0u64 until codes.len) {
     if (codes[gi] == code) { return gi }
   }
@@ -1210,7 +1257,7 @@ fun compileEditTextShapeWithInfos(
     return finalizeTextShapeWithLayers(meta.charId, meta.bounds, bgLayers, bgTris, bgMem, buckets, Buf<CompiledStrokeBatch>(), 0u32, 0u64)
   }
 
-  var font = ParsedFontIndex(false, 0u16, 0u8, 1024.0f32, 800i16, 200i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>())
+  var font = ParsedFontIndex(false, 0u16, 0u8, 1024.0f32, 800i16, 200i16, 0i16, false, 0u64, 0u64, 0u64, "", Buf<U16>(), Buf<I16>(), false, false)
   val exactIdx = findFontTagInSorted(fonts, meta.fontId)
   if (exactIdx < fonts.len) {
     val parsed = applyFontInfoToIndex(src, parseSwfFontIndex(src, fonts[exactIdx], true), fontInfos)

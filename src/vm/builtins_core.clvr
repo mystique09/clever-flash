@@ -41,13 +41,23 @@ private fun baValid(heap: &VmHeap, baId: U32): Bool {
   u < heap.byteArrays.len && heap.byteArrays[u].alive
 }
 
+private fun baMarkDirty(heap: &mut VmHeap, u: U64) {
+  if (!heap.byteArrays[u].dirty || heap.byteArrays[u].lazyLen > 0u32) {
+    val updated = heap.byteArrays[u].share().copy(lazyLen = 0u32, dirty = true)
+    heap.byteArrays[u] = updated
+  }
+}
+
 fun vmBaLength(heap: &VmHeap, baId: U32): U32 {
   if (!baValid(heap, baId)) { return 0u32 }
-  heap.byteArrays[baId.toU64()].buf.len.truncU32()
+  val u = baId.toU64()
+  val bl = heap.byteArrays[u].buf.len
+  if (bl > 0u64) { bl.truncU32() } else { heap.byteArrays[u].lazyLen }
 }
 
 fun vmBaSetLength(heap: &mut VmHeap, baId: U32, newLenIn: U32) {
   if (!baValid(heap, baId)) { return }
+  if (newLenIn > 0u32 && vmBaCheckLazy(heap, baId)) { return }
   val clamped = if (newLenIn > VM_MAX_BYTEARRAY_LEN) { VM_MAX_BYTEARRAY_LEN } else { newLenIn }
   val u = baId.toU64()
   val target = clamped.toU64()
@@ -59,6 +69,7 @@ fun vmBaSetLength(heap: &mut VmHeap, baId: U32, newLenIn: U32) {
       heap.byteArrays[u].buf.push(0u8)
     }
   }
+  baMarkDirty(heap, u)
   val curPos = heap.byteArrays[u].pos
   if (curPos > clamped) {
     baSetPos(heap, u, clamped)
@@ -79,7 +90,9 @@ fun vmBaSetPosition(heap: &mut VmHeap, baId: U32, pos: U32) {
 fun vmBaBytesAvailable(heap: &VmHeap, baId: U32): U32 {
   if (!baValid(heap, baId)) { return 0u32 }
   val u = baId.toU64()
-  satSubU32(heap.byteArrays[u].buf.len.truncU32(), heap.byteArrays[u].pos)
+  val bl = heap.byteArrays[u].buf.len
+  val effLen = if (bl > 0u64) { bl.truncU32() } else { heap.byteArrays[u].lazyLen }
+  satSubU32(effLen, heap.byteArrays[u].pos)
 }
 
 fun vmBaIsLittleEndian(heap: &VmHeap, baId: U32): Bool {
@@ -98,6 +111,7 @@ fun vmBaClear(heap: &mut VmHeap, baId: U32) {
   if (!baValid(heap, baId)) { return }
   val u = baId.toU64()
   heap.byteArrays[u].buf.clear()
+  baMarkDirty(heap, u)
   baSetPos(heap, u, 0u32)
 }
 
@@ -111,6 +125,7 @@ fun vmBaGetByteAt(heap: &VmHeap, baId: U32, idx: U32): U8 {
 
 fun vmBaSetByteAt(heap: &mut VmHeap, baId: U32, idx: U32, v: U8) {
   if (!baValid(heap, baId) || idx >= VM_MAX_BYTEARRAY_LEN) { return }
+  if (vmBaCheckLazy(heap, baId)) { return }
   val u = baId.toU64()
   val iu = idx.toU64()
   val curLen = heap.byteArrays[u].buf.len
@@ -122,6 +137,7 @@ fun vmBaSetByteAt(heap: &mut VmHeap, baId: U32, idx: U32, v: U8) {
     }
     heap.byteArrays[u].buf.push(v)
   }
+  baMarkDirty(heap, u)
 }
 
 fun vmBaLoadBytes(heap: &mut VmHeap, baId: U32, src: &Bytes) {
@@ -132,6 +148,7 @@ fun vmBaLoadBytes(heap: &mut VmHeap, baId: U32, src: &Bytes) {
   for (i in 0u64 until take) {
     heap.byteArrays[u].buf.push(src[i])
   }
+  baMarkDirty(heap, u)
   baSetPos(heap, u, 0u32)
 }
 
@@ -148,12 +165,17 @@ fun vmBaToBytes(heap: &VmHeap, baId: U32): Bytes {
 
 private fun baEnsureWriteCap(heap: &mut VmHeap, u: U64, endPos: U64): Bool {
   if (endPos > VM_MAX_BYTEARRAY_LEN.toU64()) { return false }
+  if (heap.byteArrays[u].lazyLen > 0u32 && heap.byteArrays[u].buf.len == 0u64) {
+    heap = heap.copy(lazyBlobMiss = true)
+    return false
+  }
   val curLen = heap.byteArrays[u].buf.len
   if (endPos > curLen) {
     for (i in curLen until endPos) {
       heap.byteArrays[u].buf.push(0u8)
     }
   }
+  baMarkDirty(heap, u)
   true
 }
 
@@ -161,6 +183,7 @@ private fun baEnsureWriteCap(heap: &mut VmHeap, u: U64, endPos: U64): Bool {
 
 fun vmBaReadUnsignedByte(heap: &mut VmHeap, baId: U32): U32 {
   if (!baValid(heap, baId)) { return 0u32 }
+  if (vmBaCheckLazy(heap, baId)) { return 0u32 }
   val u = baId.toU64()
   val p = heap.byteArrays[u].pos.toU64()
   if (p >= heap.byteArrays[u].buf.len) { return 0u32 }
@@ -179,6 +202,7 @@ fun vmBaReadByte(heap: &mut VmHeap, baId: U32): I32 {
 
 fun vmBaReadUnsignedShort(heap: &mut VmHeap, baId: U32): U32 {
   if (!baValid(heap, baId)) { return 0u32 }
+  if (vmBaCheckLazy(heap, baId)) { return 0u32 }
   val u = baId.toU64()
   val p = heap.byteArrays[u].pos.toU64()
   if (p + 2u64 > heap.byteArrays[u].buf.len) { return 0u32 }
@@ -194,6 +218,7 @@ fun vmBaReadShort(heap: &mut VmHeap, baId: U32): I32 =
 
 fun vmBaReadUnsignedInt(heap: &mut VmHeap, baId: U32): U32 {
   if (!baValid(heap, baId)) { return 0u32 }
+  if (vmBaCheckLazy(heap, baId)) { return 0u32 }
   val u = baId.toU64()
   val p = heap.byteArrays[u].pos.toU64()
   if (p + 4u64 > heap.byteArrays[u].buf.len) { return 0u32 }
@@ -218,6 +243,7 @@ fun vmBaReadFloat(heap: &mut VmHeap, baId: U32): F32 =
 
 fun vmBaReadDouble(heap: &mut VmHeap, baId: U32): F64 {
   if (!baValid(heap, baId)) { return 0.0f64 }
+  if (vmBaCheckLazy(heap, baId)) { return 0.0f64 }
   val u = baId.toU64()
   val p = heap.byteArrays[u].pos.toU64()
   if (p + 8u64 > heap.byteArrays[u].buf.len) { return 0.0f64 }
@@ -238,6 +264,7 @@ fun vmBaReadDouble(heap: &mut VmHeap, baId: U32): F64 {
 
 fun vmBaReadUTFBytes(heap: &mut VmHeap, baId: U32, len: U32): String {
   if (!baValid(heap, baId) || len == 0u32) { return "" }
+  if (vmBaCheckLazy(heap, baId)) { return "" }
   val u = baId.toU64()
   val p = heap.byteArrays[u].pos.toU64()
   val avail = if (p < heap.byteArrays[u].buf.len) { heap.byteArrays[u].buf.len - p } else { 0u64 }
@@ -257,6 +284,8 @@ fun vmBaReadUTF(heap: &mut VmHeap, baId: U32): String {
 
 fun vmBaReadBytes(heap: &mut VmHeap, srcId: U32, dstId: U32, offset: U32, lengthIn: U32) {
   if (!baValid(heap, srcId) || !baValid(heap, dstId)) { return }
+  if (vmBaCheckLazy(heap, srcId)) { return }
+  if (vmBaCheckLazy(heap, dstId)) { return }
   val su = srcId.toU64()
   val p = heap.byteArrays[su].pos.toU64()
   val avail = if (p < heap.byteArrays[su].buf.len) { heap.byteArrays[su].buf.len - p } else { 0u64 }
@@ -386,6 +415,8 @@ fun vmBaWriteUTF(heap: &mut VmHeap, baId: U32, s: &String) {
 
 fun vmBaWriteBytes(heap: &mut VmHeap, dstId: U32, srcId: U32, offset: U32, lengthIn: U32) {
   if (!baValid(heap, dstId) || !baValid(heap, srcId)) { return }
+  if (vmBaCheckLazy(heap, srcId)) { return }
+  if (vmBaCheckLazy(heap, dstId)) { return }
   val su = srcId.toU64()
   val sLen = heap.byteArrays[su].buf.len
   val off = offset.toU64()
@@ -427,6 +458,7 @@ private fun baAdler32(src: &Bytes): U32 {
 
 fun vmBaCompress(heap: &mut VmHeap, baId: U32, rawDeflate: Bool): Bool {
   if (!baValid(heap, baId)) { return false }
+  if (vmBaCheckLazy(heap, baId)) { return false }
   val raw = vmBaToBytes(heap, baId)
   val n = raw.len
   var out = Bytes.withCapacity(n + 64u64)
@@ -468,6 +500,7 @@ fun vmBaCompress(heap: &mut VmHeap, baId: U32, rawDeflate: Bool): Bool {
 
 fun vmBaUncompress(heap: &mut VmHeap, baId: U32, rawDeflate: Bool): Bool {
   if (!baValid(heap, baId)) { return false }
+  if (vmBaCheckLazy(heap, baId)) { return false }
   val src = vmBaToBytes(heap, baId)
   var dStart = 0u64
   var dEnd = src.len
@@ -1026,6 +1059,7 @@ fun vmBmpGetPixel32(heap: &VmHeap, bmpId: U32, x: I32, y: I32): U32 {
 
 fun vmBmpSetPixel(heap: &mut VmHeap, bmpId: U32, x: I32, y: I32, rgb: U32) {
   if (!bmpValid(heap, bmpId) || x < 0i32 || y < 0i32) { return }
+  if (vmBmpCheckLazy(heap, bmpId)) { return }
   val u = bmpId.toU64()
   val w = heap.bitmapDatas[u].width
   val h = heap.bitmapDatas[u].height
@@ -1043,6 +1077,7 @@ fun vmBmpSetPixel(heap: &mut VmHeap, bmpId: U32, x: I32, y: I32, rgb: U32) {
 
 fun vmBmpSetPixel32(heap: &mut VmHeap, bmpId: U32, x: I32, y: I32, argb: U32) {
   if (!bmpValid(heap, bmpId) || x < 0i32 || y < 0i32) { return }
+  if (vmBmpCheckLazy(heap, bmpId)) { return }
   val u = bmpId.toU64()
   val w = heap.bitmapDatas[u].width
   val h = heap.bitmapDatas[u].height
@@ -1062,6 +1097,7 @@ fun vmBmpSetPixel32(heap: &mut VmHeap, bmpId: U32, x: I32, y: I32, argb: U32) {
 
 fun vmBmpFillRect(heap: &mut VmHeap, bmpId: U32, rx: I32, ry: I32, rw: I32, rh: I32, argb: U32) {
   if (!bmpValid(heap, bmpId) || rw <= 0i32 || rh <= 0i32) { return }
+  if (vmBmpCheckLazy(heap, bmpId)) { return }
   val u = bmpId.toU64()
   val w = heap.bitmapDatas[u].width.truncI32()
   val h = heap.bitmapDatas[u].height.truncI32()
@@ -1104,6 +1140,8 @@ fun vmBmpCopyPixels(
   mergeAlpha: Bool
 ) {
   if (!bmpValid(heap, dstId) || !bmpValid(heap, srcId) || swIn <= 0i32 || shIn <= 0i32) { return }
+  if (vmBmpCheckLazy(heap, srcId)) { return }
+  if (vmBmpCheckLazy(heap, dstId)) { return }
   val su = srcId.toU64()
   val du = dstId.toU64()
   val sw = heap.bitmapDatas[su].width.truncI32()

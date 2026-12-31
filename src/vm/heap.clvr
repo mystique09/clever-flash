@@ -122,7 +122,9 @@ data VmByteArray(
   val alive: Bool,
   val buf: Buf<U8>,
   val pos: U32,
-  val littleEndian: Bool
+  val littleEndian: Bool,
+  val lazyLen: U32,
+  val dirty: Bool
 )
 
 data VmGfxCmd(
@@ -206,7 +208,8 @@ data VmHeap(
   val gcAllocSinceSweep: U32,
   val gcCollections: U32,
   val diagFlags: U8,
-  val diagSeen: Buf<U32>
+  val diagSeen: Buf<U32>,
+  val lazyBlobMiss: Bool
 )
 
 // ---- Heap Construction -----------------------------------------------------
@@ -264,8 +267,30 @@ fun vmHeapNew(): VmHeap {
     0u32,
     0u32,
     0u8,
-    Buf<U32>()
+    Buf<U32>(),
+    false
   )
+}
+
+fun vmBaCheckLazy(heap: &mut VmHeap, baId: U32): Bool {
+  val u = baId.toU64()
+  if (u < heap.byteArrays.len && heap.byteArrays[u].alive &&
+      heap.byteArrays[u].lazyLen > 0u32 && heap.byteArrays[u].buf.len == 0u64) {
+    heap = heap.copy(lazyBlobMiss = true)
+    return true
+  }
+  false
+}
+
+fun vmBmpCheckLazy(heap: &mut VmHeap, bmpId: U32): Bool {
+  val u = bmpId.toU64()
+  if (u < heap.bitmapDatas.len && heap.bitmapDatas[u].alive &&
+      heap.bitmapDatas[u].width > 0u32 && heap.bitmapDatas[u].height > 0u32 &&
+      heap.bitmapDatas[u].pixels.len == 0u64) {
+    heap = heap.copy(lazyBlobMiss = true)
+    return true
+  }
+  false
 }
 
 // ---- Interned String Pool (O(1) Hash Table + Lowercase Map) ----------------
@@ -749,7 +774,7 @@ fun vmArrayUnshift(heap: &mut VmHeap, objId: U32, v: U64): U32 {
 
 fun vmAllocByteArray(heap: &mut VmHeap): U32 {
   // Flash ByteArray defaults to BIG_ENDIAN (`littleEndian = false`).
-  val fresh = VmByteArray(true, Buf<U8>(), 0u32, false)
+  val fresh = VmByteArray(true, Buf<U8>(), 0u32, false, 0u32, true)
   for (i in 0u64 until heap.byteArrays.len) {
     if (!heap.byteArrays[i].alive) {
       heap.byteArrays[i] = fresh
@@ -1123,7 +1148,7 @@ fun vmCollectGarbageWithEdges(
   // Sweep unreferenced auxiliary resources (leaving `heap.graphics` intact)
   for (i in 0u64 until heap.byteArrays.len) {
     if (heap.byteArrays[i].alive && !baUsed[i]) {
-      heap.byteArrays[i] = VmByteArray(false, Buf<U8>(), 0u32, false)
+      heap.byteArrays[i] = VmByteArray(false, Buf<U8>(), 0u32, false, 0u32, false)
     }
   }
   for (i in 0u64 until heap.closures.len) {
