@@ -9,6 +9,7 @@ import self.avm2.*
 import self.media.*
 import self.render.*
 import self.stage3d.*
+import self.net.*
 import self.runtime.*
 
 // ============================================================================
@@ -5049,3 +5050,386 @@ fun testReforgedPartBAndSessionCode(): U32 {
 
 fun testReforgedPartBAndSession(): Bool =
   testReforgedPartBAndSessionCode() == 0u32
+
+// ---- Regression Tests for the 8 ReForged Live-Playtest Fixes ---------------
+
+private fun buildUnnamedMaskAndPlaceholderSwf(): Bytes {
+  var tags = Bytes.withCapacity(1024u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  var bg = Bytes.withCapacity(3u64); bg.push(16u8); bg.push(24u8); bg.push(36u8)
+  writeSwfTag(tags, 9u16, bg)
+
+  // Shape 1: mask rect (0..80, 0..80)
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(1u16, 80i32, 80i32, 0u8, 255u8, 255u8, 255u8))
+  // Shape 2: head rect (0..120, 0..120)
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(2u16, 120i32, 120i32, 255u8, 0u8, 0u8, 255u8))
+  // Sprite 3 (`mcHead`): places Shape 2 at depth 1
+  var sp3 = Bytes.withCapacity(64u64)
+  binPushU16(sp3, 3u16); binPushU16(sp3, 1u16)
+  writeSwfTag(sp3, 26u16, buildPlace2NamedClip(1u16, 2u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp3, 1u16, Bytes())
+  writeSwfTag(sp3, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp3)
+
+  // Sprite 4 (`PortraitBox`): UNNAMED mask d=1 ch=1 clipDepth=5 + NAMED d=2 ch=3 `mcHead`
+  var sp4 = Bytes.withCapacity(96u64)
+  binPushU16(sp4, 4u16); binPushU16(sp4, 1u16)
+  writeSwfTag(sp4, 26u16, buildPlace2NamedClip(1u16, 1u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 5u16))
+  writeSwfTag(sp4, 26u16, buildPlace2NamedClip(2u16, 3u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "mcHead", 0u16))
+  writeSwfTag(sp4, 1u16, Bytes())
+  writeSwfTag(sp4, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp4)
+
+  // Sprite 5 (`IconSlot`): UNNAMED placeholder shape d=1 ch=1 (no clipDepth)
+  var sp5 = Bytes.withCapacity(64u64)
+  binPushU16(sp5, 5u16); binPushU16(sp5, 1u16)
+  writeSwfTag(sp5, 26u16, buildPlace2NamedClip(1u16, 1u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp5, 1u16, Bytes())
+  writeSwfTag(sp5, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp5)
+
+  // Root places PortraitBox at d=10 (`mcPortrait`) and IconSlot at d=20 (`mcSlot`)
+  writeSwfTag(tags, 26u16, buildPlace2NamedClip(10u16, 4u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "mcPortrait", 0u16))
+  writeSwfTag(tags, 26u16, buildPlace2NamedClip(20u16, 5u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 150.0f32, 0.0f32, "mcSlot", 0u16))
+
+  // Minimal DoABC so SWF runs in AVM2 mode
+  var abc = buildMinimalAbcMovieClipDoc("MaskTestDoc")
+  var abcTag = Bytes.withCapacity(24u64 + abc.len)
+  binPushU32(abcTag, 1u32); abcTag.append("MaskTestDoc".utf8); abcTag.push(0u8); abcTag.append(abc)
+  writeSwfTag(tags, 82u16, abcTag)
+  var sym = Bytes.withCapacity(32u64)
+  binPushU16(sym, 1u16); binPushU16(sym, 0u16); sym.append("MaskTestDoc".utf8); sym.push(0u8)
+  writeSwfTag(tags, 76u16, sym)
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 300i32, 200i32, 24u16, 1u16, tags)
+}
+
+private fun buildMinimalAbcMovieClipDoc(docName: String): Bytes {
+  var strs = Buf<String>()
+  val sEmpty = d4AddStr(strs, "")
+  val sFD    = d4AddStr(strs, "flash.display")
+  val sMC    = d4AddStr(strs, "MovieClip")
+  val sDoc   = d4AddStr(strs, docName)
+  var mnBuf = Buf<U8>(); var mnCnt = 0u32
+  val mnMC  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 2u32, sMC)
+  val mnDoc = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sDoc)
+  var abc = Bytes.withCapacity(256u64)
+  binPushU16(abc, 16u16); binPushU16(abc, 46u16)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, strs.len.truncU32() + 1u32)
+  for (si in 0u64 until strs.len) {
+    val sb = strs[si].share().utf8
+    d4EmitU30(abc, sb.len.truncU32()); abc.append(sb)
+  }
+  d4EmitU30(abc, 3u32)
+  abc.push(0x16u8); d4EmitU30(abc, sEmpty)
+  abc.push(0x16u8); d4EmitU30(abc, sFD)
+  d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, mnCnt + 1u32); for (i in 0u64 until mnBuf.len) { abc.push(mnBuf[i]) }
+  d4EmitU30(abc, 3u32)
+  for (mi in 0u32 until 3u32) { d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); abc.push(0u8) }
+  d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnDoc); d4EmitU30(abc, mnMC); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnDoc); abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 3u32)
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8); b0.push(0x65u8); b0.push(0u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMC); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMC); b0.push(0x58u8); d4EmitU30(b0, 0u32); b0.push(0x1Du8)
+  b0.push(0x68u8); d4EmitU30(b0, mnDoc); b0.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b0.len.truncU32()); for (i in 0u64 until b0.len) { abc.push(b0[i]) }
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 2u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 6u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0xD0u8); abc.push(0x49u8); abc.push(0u8); abc.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  abc
+}
+
+private fun buildDeepNestedChildSwf(levels: U16): Bytes {
+  var tags = Bytes.withCapacity(1024u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(1u16, 20i32, 20i32, 0u8, 255u8, 0u8, 255u8))
+  for (lvU in 0u32 until levels.toU32()) {
+    val lv = lvU.truncU16()
+    val spId = 2u16 + lv
+    val childId = 1u16 + lv
+    var sp = Bytes.withCapacity(48u64)
+    binPushU16(sp, spId); binPushU16(sp, 1u16)
+    writeSwfTag(sp, 26u16, buildPlace2NamedClip(1u16, childId, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+    writeSwfTag(sp, 1u16, Bytes())
+    writeSwfTag(sp, 0u16, Bytes())
+    writeSwfTag(tags, 39u16, sp)
+  }
+  writeSwfTag(tags, 26u16, buildPlace2NamedClip(1u16, 1u16 + levels, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 100i32, 100i32, 24u16, 1u16, tags)
+}
+
+private fun buildEditTextOffsetAndBtnHitSwf(): Bytes {
+  var tags = Bytes.withCapacity(1024u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  // Shape 1: UP shape (0..20, 0..20), Shape 2: HIT shape (0..40, 0..20)
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(1u16, 20i32, 20i32, 255u8, 0u8, 0u8, 255u8))
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(2u16, 40i32, 20i32, 0u8, 255u8, 0u8, 255u8))
+
+  // DefineButton2 (tag 34) cid=10: UP=Shape 1 at (0,0), HIT=Shape 2 at (100, 10)
+  var btn = Bytes.withCapacity(64u64)
+  binPushU16(btn, 10u16) // charId
+  btn.push(0u8)          // flags (trackAsMenu=0)
+  binPushU16(btn, 0u16)  // actionOffset=0
+  // Record 1: UP (0x01), charId=1, depth=1, identity matrix, empty cxform
+  btn.push(BTN_STATE_UP); binPushU16(btn, 1u16); binPushU16(btn, 1u16)
+  btn.push(0u8) // identity matrix (1 byte: hasScale=0, hasRotate=0, nTransBits=0)
+  btn.push(0u8) // empty cxformWithAlpha
+  // Record 2: HIT (0x08), charId=2, depth=2, translate (100px, 10px) = (2000tw, 200tw)
+  btn.push(BTN_STATE_HIT); binPushU16(btn, 2u16); binPushU16(btn, 2u16)
+  var mb = bwNew()
+  bwWriteUB(mb, 0u32, 1u32) // hasScale=0
+  bwWriteUB(mb, 0u32, 1u32) // hasRotate=0
+  bwWriteUB(mb, 13u32, 5u32)
+  bwWriteSB(mb, 2000i32, 13u32)
+  bwWriteSB(mb, 200i32, 13u32)
+  bwFlush(mb)
+  btn.append(mb.buf)
+  btn.push(0u8) // empty cxformWithAlpha
+  btn.push(0u8) // end of records
+  writeSwfTag(tags, 34u16, btn)
+
+  // DefineEditText (tag 37) cid=20 with non-zero bounds xMin=63px..123px, yMin=4px..24px
+  var et = Bytes.withCapacity(64u64)
+  binPushU16(et, 20u16)
+  var eb = bwNew()
+  bwWriteUB(eb, 13u32, 5u32)
+  bwWriteSB(eb, 1260i32, 13u32) // xMin = 63.0px
+  bwWriteSB(eb, 2460i32, 13u32) // xMax = 123.0px (width = 60px)
+  bwWriteSB(eb, 80i32, 13u32)   // yMin = 4.0px
+  bwWriteSB(eb, 480i32, 13u32)  // yMax = 24.0px (height = 20px)
+  bwFlush(eb)
+  et.append(eb.buf)
+  et.push(0x88u8) // f1: HasText(0x80) | ReadOnly(0x08)
+  et.push(0x00u8) // f2
+  et.push(0u8)    // variableName = ""
+  et.append("Yes".utf8); et.push(0u8)
+  writeSwfTag(tags, 37u16, et)
+
+  // Root places Button 10 (`btnHit`) at (0,0) and EditText 20 (`ti`) at (10, 5)
+  writeSwfTag(tags, 26u16, buildPlace2NamedClip(1u16, 10u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "btnHit", 0u16))
+  writeSwfTag(tags, 26u16, buildPlace2NamedClip(2u16, 20u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 10.0f32, 5.0f32, "ti", 0u16))
+  val abc = buildMinimalAbcMovieClipDoc("HitEtDoc")
+  var abcTag = Bytes.withCapacity(24u64 + abc.len)
+  binPushU32(abcTag, 1u32); abcTag.append("HitEtDoc".utf8); abcTag.push(0u8); abcTag.append(abc)
+  writeSwfTag(tags, 82u16, abcTag)
+  var sym = Bytes.withCapacity(32u64)
+  binPushU16(sym, 1u16); binPushU16(sym, 0u16); sym.append("HitEtDoc".utf8); sym.push(0u8)
+  writeSwfTag(tags, 76u16, sym)
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 300i32, 200i32, 24u16, 1u16, tags)
+}
+
+fun testReforgedEightFixesCode(): U32 {
+  // ---- Issue #1 & #2: Unnamed timeline mask + removeChildAt(0) on unnamed placeholder ----
+  val maskSwf = buildUnnamedMaskAndPlaceholderSwf()
+  var vm1 = avm2VmNew()
+  val ldrCls1 = avm2FindClassByNativeId(vm1, NCLS_LOADER).truncU32()
+  val ldr1 = avm2AllocInstanceRaw(vm1, ldrCls1)
+  val _la1 = avm2DisplayAddChildAt(vm1, vm1.stageObj, ldr1, 0i32)
+  if (!avm2LoadChildSwfBytes(vm1, Bytes(), ldr1, "mask_ph.swf", maskSwf, AVM2_MAX_CALL_DEPTH)) { return 1u32 }
+  val c1V = vmGetPropByName(vm1.heap, ldr1, "content", false)
+  if (valTag(c1V) != VAL_TAG_OBJ) { return 2u32 }
+  val c1Obj = valPayloadU32(c1V)
+
+  // Check #1: `mcPortrait` bound BOTH unnamed mask (tlClipDepth=5) AND named `mcHead`!
+  val portV = vmGetPropByName(vm1.heap, c1Obj, "mcPortrait", false)
+  if (valTag(portV) != VAL_TAG_OBJ) { return 3u32 }
+  val portObj = valPayloadU32(portV)
+  val portDi = avm2GetObjDisplayIdx(vm1, portObj)
+  if (portDi < 0i32) { return 4u32 }
+  val portD = vm1.displays[portDi.truncU32().toU64()].share()
+  if (portD.children.len != 2u64) { return 5u32 }
+  val m0Di = avm2GetObjDisplayIdx(vm1, portD.children[0u64])
+  if (m0Di < 0i32 || vm1.displays[m0Di.truncU32().toU64()].tlClipDepth != 5u16) { return 6u32 }
+  // Collect draws for `mcPortrait` -> MUST emit CLIP_PUSH, mask draw, CLIP_END_MASK, mcHead draw, CLIP_POP!
+  var lru1 = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
+  var res1 = Buf<CachedResource>()
+  var cmd1 = Buf<U8>()
+  var draws1 = Buf<VmDynDrawCmd>()
+  val mset1 = avm2BuildMaskObjSet(vm1)
+  avm2CollectDisplayRec(
+    vm1, Bytes(), portObj, 0i32, false, affineIdentity(), cxformIdentity(), mset1, false, false,
+    Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru1, res1, cmd1, draws1, 32u32
+  )
+  var sawPush = false; var sawEnd = false; var sawPop = false
+  for (di in 0u64 until draws1.len) {
+    if (draws1[di].kind == DYN_DRAW_CLIP_PUSH) { sawPush = true }
+    if (draws1[di].kind == DYN_DRAW_CLIP_END_MASK) { sawEnd = true }
+    if (draws1[di].kind == DYN_DRAW_CLIP_POP) { sawPop = true }
+  }
+  if (!sawPush || !sawEnd || !sawPop) { return 7u32 }
+
+  // Check #2: `mcSlot` has 1 passive unnamed placeholder -> `removeChildAt(0)` removes it & adds `__cf_tl_d:1`!
+  val slotV = vmGetPropByName(vm1.heap, c1Obj, "mcSlot", false)
+  if (valTag(slotV) != VAL_TAG_OBJ) { return 10u32 }
+  val slotObj = valPayloadU32(slotV)
+  val slotDi = avm2GetObjDisplayIdx(vm1, slotObj)
+  if (slotDi < 0i32 || vm1.displays[slotDi.truncU32().toU64()].children.len != 1u64) { return 11u32 }
+  val _rm = avm2DisplayRemoveChildAt(vm1, slotObj, 0i32)
+  if (vm1.displays[slotDi.truncU32().toU64()].children.len != 0u64) { return 12u32 }
+  val s5d = vm1.displays[slotDi.truncU32().toU64()].share()
+  val skips = avm2CollectSkipNames(vm1, s5d, true, false)
+  if (!nodeInSkipList(skips, "", 1u16, 1u16)) { return 13u32 }
+
+  // ---- Issue #3 + Addendum: KeyboardEvent targets stage.focus, CTRL_FLAG_KEY_UP=0x10, click clears focus ----
+  var vm3 = avm2VmNew()
+  val tfCls3 = avm2FindClassByNativeId(vm3, NCLS_TEXTFIELD).truncU32()
+  val tfObj3 = avm2AllocInstanceRaw(vm3, tfCls3)
+  val _ta3 = avm2DisplayAddChildAt(vm3, vm3.stageObj, tfObj3, 0i32)
+  val inpV3 = avm2InternVal(vm3, "input")
+  val _ti3 = avm2SetNativeProp(vm3, valObj(tfObj3), "type", inpV3)
+  val _tw3 = avm2SetNativeProp(vm3, valObj(tfObj3), "width", valFromF64(100.0f64))
+  val _th3 = avm2SetNativeProp(vm3, valObj(tfObj3), "height", valFromF64(20.0f64))
+  val _sf3 = avm2SetNativeProp(vm3, valObj(vm3.stageObj), "focus", valObj(tfObj3))
+  if (vm3.focusObj != tfObj3) { return 20u32 }
+  // Verify `avm2FireKeyEvent` targets `vm.focusObj` (`tfObj3`) and bubbles to `stage` for both keyDown & keyUp!
+  val traceFnVal = vmGetPropByName(vm3.heap, vm3.globalObj, "trace", false)
+  if (valTag(traceFnVal) != VAL_TAG_OBJ) { return 19u32 }
+  val kdStr3 = vmIntern(vm3.heap, "keyDown")
+  val kuStr3 = vmIntern(vm3.heap, "keyUp")
+  vmAddEventListener(vm3.heap, tfObj3, kdStr3, traceFnVal, valObj(tfObj3), false, 0i32)
+  vmAddEventListener(vm3.heap, tfObj3, kuStr3, traceFnVal, valObj(tfObj3), false, 0i32)
+  val tracesBefore = vm3.heap.traces.len
+  avm2FireKeyEvent(vm3, Bytes(), 13u16, 13u16, true)
+  avm2FireKeyEvent(vm3, Bytes(), 49u16, 49u16, false)
+  if (vm3.heap.traces.len != tracesBefore + 2u64) { return 23u32 }
+  // Clicking outside (500, 500) MUST unconditionally clear `stage.focus = null` & `vm.focusObj = NO_OBJ`!
+  val tfDi3 = avm2GetObjDisplayIdx(vm3, tfObj3).truncU32().toU64()
+  val tfId3 = vm3.displays[tfDi3].tfId
+  // Even if tf.focused was manually cleared (e.g. non-TextField focus), click outside clears vm.focusObj!
+  { val _u = vm3.heap.textFields[tfId3.toU64()].share().copy(focused = false); vm3.heap.textFields[tfId3.toU64()] = _u }
+  avm2RouteTextFieldInput(vm3, Bytes(), 500.0f32, 500.0f32, true, 0u32, 0u16, 0u16)
+  if (vm3.focusObj != NO_OBJ) { return 21u32 }
+  val focAfter = avm2GetNativeProp(vm3, Bytes(), valObj(vm3.stageObj), "focus")
+  if (!focAfter.found || valTag(focAfter.value) != VAL_TAG_NULL) { return 22u32 }
+
+  // ---- Issue #4: 9-deep nested child SWF sprite chain renders cleanly ----
+  val deepSwf = buildDeepNestedChildSwf(9u16)
+  val deepP = parseSwfMovie(deepSwf)
+  val deepB = when (deepP) { is Ok -> deepP.value.share(); is Err -> { return 30u32 } }
+  // Also verify `CTRL_FLAG_KEY_UP` (`0x10`) in `stepAvm2ExecPhase`: keyUp '1' must NOT insert into focused TextField, keyDown '1' MUST!
+  val _sf3b = avm2SetNativeProp(vm3, valObj(vm3.stageObj), "focus", valObj(tfObj3))
+  { val _u = vm3.heap.textFields[tfId3.toU64()].share().copy(focused = true); vm3.heap.textFields[tfId3.toU64()] = _u }
+  var sp3Tmp = Buf<SpriteInstance>()
+  var aud3Tmp = Buf<VmAudioCmd>()
+  val emptyIo3 = Buf<HostIoResp>()
+  stepAvm2ExecPhase(
+    vm3, Bytes(), deepB.movie, Bytes(), Bytes(), CFVM_FLAG_HAS_INPUT,
+    1u32, 1u32, 1u32, 16.0f32, 0.0f32, 0.0f32, false, false, false,
+    0u32, 0u32, 49u16, 49u16, true, true, emptyIo3, sp3Tmp, aud3Tmp
+  )
+  if (vm3.heap.textFields[tfId3.toU64()].text.utf8.len != 0u64) { return 24u32 }
+  stepAvm2ExecPhase(
+    vm3, Bytes(), deepB.movie, Bytes(), Bytes(), CFVM_FLAG_HAS_INPUT,
+    1u32, 1u32, 2u32, 16.0f32, 0.0f32, 0.0f32, false, false, false,
+    0u32, 0u32, 49u16, 49u16, false, true, emptyIo3, sp3Tmp, aud3Tmp
+  )
+  if (vm3.heap.textFields[tfId3.toU64()].text != "1") { return 25u32 }
+
+  var lru4 = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
+  var res4 = Buf<CachedResource>()
+  var cmap4 = childResMapBuild(res4)
+  var scache4 = spriteFrameCacheNew()
+  var cmd4 = Buf<U8>()
+  var cb4 = 0u8; var fp4 = 0u32; var an4 = 0u32; var dc4 = 0u32; var vt4 = 0u32; var vc4 = 0u32
+  renderChildSwfDrawWithBody(
+    deepB.movie, deepB.body, 0u8, 0u16, 1u32, 0u16, 65535u16, Buf<String>(),
+    affineIdentity(), cxformIdentity(), 0u8, false, -10.0f32, -10.0f32, false, 1u32,
+    lru4, res4, cmap4, scache4, cmd4, cb4, fp4, an4, dc4, vt4, vc4
+  )
+  if (dc4 == 0u32 || vt4 == 0u32) { return 31u32 }
+
+  // ---- Issue #6 & #7a: DefineEditText non-zero xMin + DefineButton2 HIT state + negative scaleY ----
+  val hitEtSwf = buildEditTextOffsetAndBtnHitSwf()
+  var vm6 = avm2VmNew()
+  val ldrCls6 = avm2FindClassByNativeId(vm6, NCLS_LOADER).truncU32()
+  val ldr6 = avm2AllocInstanceRaw(vm6, ldrCls6)
+  val _la6 = avm2DisplayAddChildAt(vm6, vm6.stageObj, ldr6, 0i32)
+  if (!avm2LoadChildSwfBytes(vm6, Bytes(), ldr6, "hitet.swf", hitEtSwf, AVM2_MAX_CALL_DEPTH)) { return 40u32 }
+  val c6Obj = valPayloadU32(vmGetPropByName(vm6.heap, ldr6, "content", false))
+
+  // #6: EditText placed at x=10 with bounds.xMin=63 -> folded d.x == 73, __cf_bminx == 0!
+  val tiV = vmGetPropByName(vm6.heap, c6Obj, "ti", false)
+  if (valTag(tiV) != VAL_TAG_OBJ) { return 41u32 }
+  val tiObj = valPayloadU32(tiV)
+  val tiDi = avm2GetObjDisplayIdx(vm6, tiObj)
+  if (tiDi < 0i32) { return 42u32 }
+  if ((vm6.displays[tiDi.truncU32().toU64()].x - 73.0f32).abs() > 0.25f32) { return 43u32 }
+  // Setting `ti.x = 56.5` keeps x == 56.5 and does NOT double-add +63 into bounds!
+  val _stx = avm2SetNativeProp(vm6, valObj(tiObj), "x", valFromF64(56.5f64))
+  if ((vm6.displays[tiDi.truncU32().toU64()].x - 56.5f32).abs() > 0.1f32) { return 44u32 }
+  val tiB = avm2ComputeDisplayBoundsRec(vm6, tiObj, 4u32)
+  if (tiB.x.fabs() > 0.25f64 || (tiB.width - 60.0f64).fabs() > 0.5f64) { return 45u32 }
+
+  // #7a: DefineButton2 (`btnHit`): UP=(0..20,0..20), HIT=(100..140, 10..30) -> hits ONLY inside HIT rect!
+  val btnV = vmGetPropByName(vm6.heap, c6Obj, "btnHit", false)
+  if (valTag(btnV) != VAL_TAG_OBJ) { return 46u32 }
+  val btnObj = valPayloadU32(btnV)
+  val hitIn = avm2HitTestPointRec(vm6, Bytes(), btnObj, 120.0f32, 20.0f32, affineIdentity(), true, 16u32)
+  val hitUpOnly = avm2HitTestPointRec(vm6, Bytes(), btnObj, 10.0f32, 10.0f32, affineIdentity(), true, 16u32)
+  val hitGap = avm2HitTestPointRec(vm6, Bytes(), btnObj, 60.0f32, 20.0f32, affineIdentity(), true, 16u32)
+  if (!hitIn.hit || hitIn.targetObj != btnObj) { return 47u32 }
+  if (hitUpOnly.hit || hitGap.hit) { return 48u32 }
+
+  // #7a: Negative scaleY (`scr.a2`) preserved when `.height` is set
+  val spCls6 = avm2FindClassByNativeId(vm6, NCLS_SPRITE).truncU32()
+  val flipSp = avm2AllocInstanceRaw(vm6, spCls6)
+  val flipDi = avm2GetObjDisplayIdx(vm6, flipSp).truncU32().toU64()
+  vmGfxBeginFill(vm6.heap, vm6.displays[flipDi].gfxId, 0xFF0000u32, 1.0f32)
+  vmGfxDrawRect(vm6.heap, vm6.displays[flipDi].gfxId, 0.0f32, 0.0f32, 20.0f32, 20.0f32)
+  vmGfxEndFill(vm6.heap, vm6.displays[flipDi].gfxId)
+  val _sfy = avm2SetNativeProp(vm6, valObj(flipSp), "scaleY", valFromF64(-1.0f64))
+  val _shf = avm2SetNativeProp(vm6, valObj(flipSp), "height", valFromF64(40.0f64))
+  if ((vm6.displays[flipDi].scaleY + 2.0f32).abs() > 0.05f32) { return 49u32 }
+
+  // ---- Issue #7b: Reparented child SWF `DisplayObject.root` walks up to enclosing SWF root (`Game`) ----
+  val gameSp = avm2AllocInstanceRaw(vm6, spCls6)
+  val worldSp = avm2AllocInstanceRaw(vm6, spCls6)
+  val _gAdd = avm2DisplayAddChildAt(vm6, vm6.stageObj, gameSp, 0i32)
+  val _wAdd = avm2DisplayAddChildAt(vm6, gameSp, worldSp, 0i32)
+  // Reparent `c6Obj` out of `ldr6` into `worldSp` (just like `world.addChildAt(world.map, 0)`)
+  val _mAdd = avm2DisplayAddChildAt(vm6, worldSp, c6Obj, 0i32)
+  val btnRoot = avm2GetNativeProp(vm6, Bytes(), valObj(btnObj), "root")
+  if (!btnRoot.found || valTag(btnRoot.value) != VAL_TAG_OBJ || valPayloadU32(btnRoot.value) != gameSp) { return 55u32 }
+
+  // ---- Issue #8: WASM no-op filter stripping ----
+  var idMat = Buf<F32>()
+  for (mi in 0u64 until 20u64) {
+    idMat.push(if (mi == 0u64 || mi == 6u64 || mi == 12u64 || mi == 18u64) { 1.0f32 } else { 0.0f32 })
+  }
+  var tintMat = idMat.share()
+  tintMat[4u64] = 25.0f32
+  var rawFilts = Buf<SwfFilter>()
+  rawFilts.push(swfFilterBasic(FILTER_COLORMATRIX, 0u8, 0u8, 0u8, 0u8, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1u8, 0u8, idMat))
+  rawFilts.push(swfFilterBasic(FILTER_BLUR, 0u8, 0u8, 0u8, 0u8, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1u8, 0u8, Buf<F32>()))
+  rawFilts.push(swfFilterBasic(FILTER_GLOW, 0u8, 0u8, 0u8, 0u8, 2.0f32, 2.0f32, 5.0f32, 0.0f32, 0.0f32, 1u8, 4u8, Buf<F32>()))
+  rawFilts.push(swfFilterBasic(FILTER_COLORMATRIX, 0u8, 0u8, 0u8, 0u8, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1u8, 0u8, tintMat))
+  rawFilts.push(swfFilterBasic(FILTER_GLOW, 0u8, 0u8, 0u8, 255u8, 2.0f32, 2.0f32, 5.0f32, 0.0f32, 0.0f32, 1u8, 4u8, Buf<F32>()))
+  val stripped = swfStripNoOpFilters(rawFilts)
+  if (stripped.len != 2u64 || stripped[0u64].kind != FILTER_COLORMATRIX || stripped[1u64].kind != FILTER_GLOW) { return 60u32 }
+
+  0u32
+}
+
+fun testReforgedEightFixes(): Bool =
+  testReforgedEightFixesCode() == 0u32
