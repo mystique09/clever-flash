@@ -10,9 +10,9 @@ Because Electrobun's main process runs directly on **Bun**, there is **no separa
 ## Architecture
 
 ```text
-Electrobun BrowserWindow (Native WebView + WebGL2 + Web Audio)
+Electrobun BrowserWindow (Native WebView + WebGPU/WebGL2 + Web Audio)
   │  Loads http://127.0.0.1:<ephemeral>/
-  │  Runs CleverFlash WASM (clever_flash.wasm + webgl2_renderer.mjs + app.mjs)
+  │  Runs CleverFlash WASM (clever_flash.wasm + webgpu_renderer.mjs / webgl2_renderer.mjs + app.mjs)
   │
   ├──▶ HTTP GET/POST /proxy?url=... ──▶ Bun fetch() + in-memory Cookie Jar (no CORS errors)
   └──▶ WS /ws?host=H&port=P         ──▶ Allowlist check ──▶ Bun.connect(H, P) (raw TCP)
@@ -32,7 +32,7 @@ bun run dev
 ```
 
 On first run, Electrobun 2.x (via Hutch) automatically materializes its local `.hutch/devkit` SDK types (you can also run `bun run prepare:sdk` explicitly for editor IntelliSense before starting). `bun run sync` runs automatically before `dev`/`build`:
-- Inside this repository, it copies `dist/clever_flash.wasm`, `web/app.mjs`, `web/webgl2_renderer.mjs`, and `assets/logo.png` into `assets/runtime/`.
+- Inside this repository, it copies `dist/clever_flash.wasm`, `web/app.mjs`, `web/webgpu_renderer.mjs`, `web/webgl2_renderer.mjs`, and `assets/logo.png` into `assets/runtime/`.
 - If you copy `examples/electrobun/` out into your own repository, `bun run sync` automatically downloads the latest `CleverFlash-web-wasm.zip` from GitHub Releases.
 
 ### 2. Wrap Any Remote SWF / Online Flash App

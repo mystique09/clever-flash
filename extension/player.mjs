@@ -4,6 +4,7 @@
 globalThis.__CLEVERFLASH_EXTENSION_PLAYER__ = true;
 
 import { WebGL2FlashRenderer } from "./webgl2_renderer.mjs";
+import { createFlashRenderer } from "./webgpu_renderer.mjs";
 import { BrowserCfioEngine, decodeTel, resolveSocketProxyUrl } from "./app.mjs";
 
 const f32Buf = new Float32Array(1);
@@ -342,7 +343,9 @@ async function bootExtensionPlayer() {
   const wasmBuf = await wasmResp.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(wasmBuf, {});
   const ex = instance.exports;
-  const renderer = new WebGL2FlashRenderer(canvas);
+  const preferredRenderer = params.get("renderer") || "auto";
+  const renderer = await createFlashRenderer(canvas, WebGL2FlashRenderer, preferredRenderer);
+  const gpuLabel = renderer.backend === "webgpu" ? "WebGPU" : "WebGL2";
   const audio = new ExtAudioRing();
   const ioEngine = new ExtensionCfioEngine(
     (line) => { if (debugLogs) console.log("[CleverFlash]", line); },
@@ -659,7 +662,7 @@ async function bootExtensionPlayer() {
                 : "";
               const lruMb = (tel.lruUsed / (1024 * 1024)).toFixed(1);
               const hudLine =
-                `CleverFlash · SWF v${tel.swfVersion} ${tel.isAvm2 ? "AVM2" : "AVM1"} · ` +
+                `CleverFlash (${gpuLabel}) · SWF v${tel.swfVersion} ${tel.isAvm2 ? "AVM2" : "AVM1"} · ` +
                 `${fps.toFixed(0)} FPS (WASM ${wasmMs.toFixed(1)}ms / GPU ${gpuMs.toFixed(1)}ms) · ` +
                 `WASM ${wasmMb} MB${jsMb} · LRU ${lruMb} MB · ` +
                 `Draws ${tel.drawCalls} · Tris ${tel.visibleTris} · Filt ${tel.filterPassCount} · Child ${tel.childSwfCount}`;

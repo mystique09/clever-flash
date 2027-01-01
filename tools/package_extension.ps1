@@ -39,6 +39,7 @@ $required = @(
   (Join-Path $extSrc "icons\icon128.png"),
   (Join-Path $Root "web\app.mjs"),
   (Join-Path $Root "web\webgl2_renderer.mjs"),
+  (Join-Path $Root "web\webgpu_renderer.mjs"),
   $wasmPath
 )
 
@@ -58,6 +59,7 @@ foreach ($icon in Get-ChildItem -Path (Join-Path $extSrc "icons") -Filter "*.png
 }
 Copy-Item -Force (Join-Path $Root "web\app.mjs") (Join-Path $outDirP "app.mjs")
 Copy-Item -Force (Join-Path $Root "web\webgl2_renderer.mjs") (Join-Path $outDirP "webgl2_renderer.mjs")
+Copy-Item -Force (Join-Path $Root "web\webgpu_renderer.mjs") (Join-Path $outDirP "webgpu_renderer.mjs")
 Copy-Item -Force $wasmPath (Join-Path $outDirP "clever_flash.wasm")
 
 New-Item -ItemType Directory -Force (Split-Path -Parent $outZipP) | Out-Null

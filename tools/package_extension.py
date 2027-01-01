@@ -36,6 +36,7 @@ def main() -> int:
         ext_src / "player.mjs",
         root / "web" / "app.mjs",
         root / "web" / "webgl2_renderer.mjs",
+        root / "web" / "webgpu_renderer.mjs",
         wasm_path,
     ]
     missing = [str(p) for p in required if not p.is_file()]
@@ -58,6 +59,7 @@ def main() -> int:
 
     shutil.copy2(root / "web" / "app.mjs", out_dir / "app.mjs")
     shutil.copy2(root / "web" / "webgl2_renderer.mjs", out_dir / "webgl2_renderer.mjs")
+    shutil.copy2(root / "web" / "webgpu_renderer.mjs", out_dir / "webgpu_renderer.mjs")
     shutil.copy2(wasm_path, out_dir / "clever_flash.wasm")
 
     out_zip.parent.mkdir(parents=True, exist_ok=True)
