@@ -705,9 +705,10 @@ fn fs_gradient_filter(in: PostOut) -> @location(0) vec4<f32> {
 `;
 
 const MAX_FILTER_DEPTH = 4;
-const FILTER_CACHE_MAX_BYTES = 96 * 1024 * 1024;
-const FILTER_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024;
-const FILTER_CACHE_TTL_FRAMES = 120;
+const FILTER_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const FILTER_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
+const FILTER_CACHE_TTL_FRAMES = 90;
+const SEEN_HASH_RING = 64;
 const INITIAL_UNI_CAP = 4 * 1024 * 1024; // 4 MiB dynamic uniform ring (~16k draws/frame)
 
 function alignUp(n, align) {
@@ -938,7 +939,7 @@ export class WebGPUFlashRenderer {
     this.pipelines = new Map();
     this.initCorePipelines();
 
-    // 2D resources & static filter cache
+    // 2D resources & static filter cache (2-hit admission avoids animated filter churn)
     this.shapes = new Map();
     this.textures = new Map();
     this.pendingJpegTids = new Set();
@@ -946,6 +947,21 @@ export class WebGPUFlashRenderer {
     this.frameNo = 0;
     this.filterCache = new Map();
     this.filterCacheBytes = 0;
+    this.filterSeenRing = new Array(SEEN_HASH_RING).fill(null);
+    this.filterSeenCursor = 0;
+    this.pendingDestroy = [];
+    this.inExecute = false;
+    this.deviceLost = false;
+
+    device.lost.then((info) => {
+      this.deviceLost = true;
+      console.error("[CleverFlash WebGPU] GPU device lost:", info && info.message ? info.message : info);
+    }).catch(() => {});
+    if (typeof device.addEventListener === "function") {
+      device.addEventListener("uncapturederror", (ev) => {
+        console.error("[CleverFlash WebGPU] Uncaptured error:", ev && ev.error ? ev.error.message : ev);
+      });
+    }
 
     // Stage3D resources & pipeline caches
     this.s3dVbs = new Map();
@@ -1248,6 +1264,7 @@ export class WebGPUFlashRenderer {
     this.clearFilterCache();
     this.pairBgCache.clear();
     for (const s of this.filterMsaa) {
+      if (!s) continue;
       if (s.colorTex) s.colorTex.destroy();
       if (s.dsTex) s.dsTex.destroy();
     }
@@ -1303,14 +1320,37 @@ export class WebGPUFlashRenderer {
     this.fboH = h;
   }
 
-  ensureFilterPool(w, h) {
-    if (this.filterPoolW === w && this.filterPoolH === h && this.filterMsaa.length === MAX_FILTER_DEPTH && this.filterPp.length === 3) {
-      return true;
+  ensureFilterPool(w, h, slot = 0) {
+    if (slot < 0 || slot >= MAX_FILTER_DEPTH) return false;
+    if (this.filterPoolW !== w || this.filterPoolH !== h) {
+      this.destroyFilterPool();
     }
-    this.destroyFilterPool();
     const dev = this.device;
 
-    for (let i = 0; i < MAX_FILTER_DEPTH; i++) {
+    if (this.filterPp.length !== 3) {
+      this.filterMsaa = new Array(MAX_FILTER_DEPTH).fill(null);
+      for (let i = 0; i < 3; i++) {
+        const tex = dev.createTexture({
+          size: [w, h, 1],
+          sampleCount: 1,
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        });
+        const view = tex.createView();
+        const bg = dev.createBindGroup({
+          layout: this.bglTex1,
+          entries: [
+            { binding: 0, resource: view },
+            { binding: 1, resource: this.linearClampSampler },
+          ],
+        });
+        this.filterPp.push({ tex, view, bg });
+      }
+      this.filterPoolW = w;
+      this.filterPoolH = h;
+    }
+
+    if (!this.filterMsaa[slot]) {
       const colorTex = dev.createTexture({
         size: [w, h, 1],
         sampleCount: this.sampleCount,
@@ -1323,34 +1363,13 @@ export class WebGPUFlashRenderer {
         format: "depth24plus-stencil8",
         usage: GPUTextureUsage.RENDER_ATTACHMENT,
       });
-      this.filterMsaa.push({
+      this.filterMsaa[slot] = {
         colorTex,
         colorView: colorTex.createView(),
         dsTex,
         dsView: dsTex.createView(),
-      });
+      };
     }
-
-    for (let i = 0; i < 3; i++) {
-      const tex = dev.createTexture({
-        size: [w, h, 1],
-        sampleCount: 1,
-        format: "rgba8unorm",
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
-      });
-      const view = tex.createView();
-      const bg = dev.createBindGroup({
-        layout: this.bglTex1,
-        entries: [
-          { binding: 0, resource: view },
-          { binding: 1, resource: this.linearClampSampler },
-        ],
-      });
-      this.filterPp.push({ tex, view, bg });
-    }
-
-    this.filterPoolW = w;
-    this.filterPoolH = h;
     return true;
   }
 
@@ -1373,10 +1392,7 @@ export class WebGPUFlashRenderer {
 
   clearResources() {
     for (const sh of this.shapes.values()) {
-      for (const ly of sh.layers) {
-        for (const fb of ly.fills) { if (fb.vb) fb.vb.destroy(); }
-        for (const sb of ly.strokes) { if (sb.vb) sb.vb.destroy(); }
-      }
+      if (sh.vb) sh.vb.destroy();
     }
     this.shapes.clear();
     for (const t of this.textures.values()) {
@@ -1385,8 +1401,13 @@ export class WebGPUFlashRenderer {
     this.textures.clear();
     this.pendingJpegTids.clear();
     this.clearFilterCache();
+    this.filterSeenRing.fill(null);
     this.pairBgCache.clear();
     this.clearStage3dResources();
+    for (const res of this.pendingDestroy) {
+      if (res && res.destroy) res.destroy();
+    }
+    this.pendingDestroy.length = 0;
   }
 
   clearStage3dResources() {
@@ -1467,7 +1488,10 @@ export class WebGPUFlashRenderer {
   uploadRgbaTex(texId, w, h, rgba) {
     const dev = this.device;
     const prev = this.textures.get(texId);
-    if (prev && prev.tex) prev.tex.destroy();
+    if (prev && prev.tex) {
+      if (this.inExecute) this.pendingDestroy.push(prev.tex);
+      else prev.tex.destroy();
+    }
 
     const tex = dev.createTexture({
       size: [w, h, 1],
@@ -1687,7 +1711,7 @@ export class WebGPUFlashRenderer {
             outerPadX += cp; outerPadY += cp;
           } else if (kind === 6) {
             const dTid = dv.getUint16(p, true);
-            p += 26;
+            p += 21;
             outerFullScreen = true;
             if (dTid) {
               if (this.pendingJpegTids.has(dTid)) hasMissingRes = true;
@@ -1755,18 +1779,22 @@ export class WebGPUFlashRenderer {
 
   storeFilterCacheEntry(enc, cacheKey, ppIdx, rect, compMode, parentClipLvl) {
     if (!cacheKey || !rect || rect.w <= 0 || rect.h <= 0) return;
+    if (!this.filterSeenRing.includes(cacheKey)) {
+      this.filterSeenRing[this.filterSeenCursor++ & (SEEN_HASH_RING - 1)] = cacheKey;
+      return;
+    }
     const byteSize = rect.w * rect.h * 4;
     if (byteSize > FILTER_CACHE_MAX_ENTRY_BYTES) return;
     const prev = this.filterCache.get(cacheKey);
     if (prev) {
-      if (prev.tex) prev.tex.destroy();
+      if (prev.tex) this.pendingDestroy.push(prev.tex);
       this.filterCacheBytes -= prev.bytes;
       this.filterCache.delete(cacheKey);
     }
     while (this.filterCacheBytes + byteSize > FILTER_CACHE_MAX_BYTES && this.filterCache.size > 0) {
       const oldestKey = this.filterCache.keys().next().value;
       const old = this.filterCache.get(oldestKey);
-      if (old && old.tex) old.tex.destroy();
+      if (old && old.tex) this.pendingDestroy.push(old.tex);
       if (old) this.filterCacheBytes -= old.bytes;
       this.filterCache.delete(oldestKey);
     }
@@ -1843,7 +1871,16 @@ export class WebGPUFlashRenderer {
   }
 
   execute(cmdBytes) {
-    if (cmdBytes.byteLength < 24) return;
+    if (this.deviceLost || cmdBytes.byteLength < 24) return;
+    this.inExecute = true;
+    try {
+      this._executeInner(cmdBytes);
+    } finally {
+      this.inExecute = false;
+    }
+  }
+
+  _executeInner(cmdBytes) {
     const dv = new DataView(cmdBytes.buffer, cmdBytes.byteOffset, cmdBytes.byteLength);
     let pos = 0;
     const u8 = () => dv.getUint8(pos++);
@@ -2250,21 +2287,18 @@ export class WebGPUFlashRenderer {
         this.pendingJpegTids.delete(tid);
         const prev = this.textures.get(tid);
         if (prev) {
-          if (prev.tex) prev.tex.destroy();
+          if (prev.tex) this.pendingDestroy.push(prev.tex);
           this.textures.delete(tid);
           this.resourceVer++;
         }
       } else if (op === 5) {
-        // CMD_UPLOAD_SHAPE
+        // CMD_UPLOAD_SHAPE (pack all fills + strokes into 1 GPUBuffer per shape)
         const cid = u16(), flags = u8(), lcnt = u16();
         const prev = this.shapes.get(cid);
-        if (prev) {
-          for (const ly of prev.layers) {
-            for (const fb of ly.fills) { if (fb.vb) fb.vb.destroy(); }
-            for (const sb of ly.strokes) { if (sb.vb) sb.vb.destroy(); }
-          }
-        }
+        if (prev && prev.vb) this.pendingDestroy.push(prev.vb);
         const layers = [];
+        const chunks = [];
+        let packedBytes = 0;
         for (let li = 0; li < lcnt; li++) {
           const fcnt = u16();
           const fills = [];
@@ -2286,44 +2320,54 @@ export class WebGPUFlashRenderer {
               }
             }
             const triCnt = u32();
-            const fltCnt = triCnt * 12;
-            const verts = new Float32Array(fltCnt);
-            for (let k = 0; k < fltCnt; k++) verts[k] = f32();
-            let vb = null;
-            if (verts.byteLength > 0) {
-              vb = dev.createBuffer({
-                size: alignUp(verts.byteLength, 4),
-                usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-              });
-              dev.queue.writeBuffer(vb, 0, verts);
+            const byteLen = triCnt * 48;
+            let vbOff = 0, vbSize = 0;
+            if (byteLen > 0) {
+              vbOff = (packedBytes + 15) & ~15;
+              vbSize = byteLen;
+              chunks.push({ off: vbOff, src: cmdBytes.subarray(pos, pos + byteLen) });
+              packedBytes = vbOff + byteLen;
+              pos += byteLen;
             }
-            fills.push({ fillKind, spreadMode, bmpClip, stopCnt, bmpId, solid, focal, invMat, bbox, gColors, gRatios, triCnt, vb });
+            fills.push({ fillKind, spreadMode, bmpClip, stopCnt, bmpId, solid, focal, invMat, bbox, gColors, gRatios, triCnt, vbOff, vbSize });
           }
           const scnt = u16();
           const strokes = [];
           for (let si = 0; si < scnt; si++) {
             const col = new Float32Array([u8() / 255, u8() / 255, u8() / 255, u8() / 255]);
             const triCnt = u32();
-            const fltCnt = triCnt * 6;
-            const verts = new Float32Array(fltCnt);
+            const byteLen = triCnt * 24;
             let sMinX = Infinity, sMinY = Infinity, sMaxX = -Infinity, sMaxY = -Infinity;
-            for (let k = 0; k < fltCnt; k += 2) {
-              const vx = f32(), vy = f32();
-              verts[k] = vx; verts[k + 1] = vy;
-              if (vx < sMinX) sMinX = vx; if (vx > sMaxX) sMaxX = vx;
-              if (vy < sMinY) sMinY = vy; if (vy > sMaxY) sMaxY = vy;
+            let vbOff = 0, vbSize = 0;
+            if (byteLen > 0) {
+              const startPos = pos;
+              const vCnt = triCnt * 3;
+              for (let k = 0; k < vCnt; k++) {
+                const vx = f32(), vy = f32();
+                if (vx < sMinX) sMinX = vx; if (vx > sMaxX) sMaxX = vx;
+                if (vy < sMinY) sMinY = vy; if (vy > sMaxY) sMaxY = vy;
+              }
+              vbOff = (packedBytes + 15) & ~15;
+              vbSize = byteLen;
+              chunks.push({ off: vbOff, src: cmdBytes.subarray(startPos, startPos + byteLen) });
+              packedBytes = vbOff + byteLen;
             }
-            let vb = null;
-            if (verts.byteLength > 0) {
-              vb = dev.createBuffer({
-                size: alignUp(verts.byteLength, 4),
-                usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-              });
-              dev.queue.writeBuffer(vb, 0, verts);
-            }
-            strokes.push({ col, triCnt, vb, bbox: [sMinX, sMinY, sMaxX, sMaxY] });
+            strokes.push({ col, triCnt, vbOff, vbSize, bbox: [sMinX, sMinY, sMaxX, sMaxY] });
           }
           layers.push({ fills, strokes });
+        }
+        let vb = null;
+        if (packedBytes > 0) {
+          const alignedSize = alignUp(packedBytes, 4);
+          const packed = new Uint8Array(alignedSize);
+          for (let ci = 0; ci < chunks.length; ci++) {
+            packed.set(chunks[ci].src, chunks[ci].off);
+          }
+          vb = dev.createBuffer({
+            size: alignedSize,
+            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+          });
+          dev.queue.writeBuffer(vb, 0, packed);
         }
         let shMinX = Infinity, shMinY = Infinity, shMaxX = -Infinity, shMaxY = -Infinity;
         let bmpIds = null;
@@ -2349,16 +2393,13 @@ export class WebGPUFlashRenderer {
             }
           }
         }
-        this.shapes.set(cid, { cid, flags, layers, minX: shMinX, minY: shMinY, maxX: shMaxX, maxY: shMaxY, bmpIds, ver: ++this.resourceVer });
+        this.shapes.set(cid, { cid, flags, layers, vb, minX: shMinX, minY: shMinY, maxX: shMaxX, maxY: shMaxY, bmpIds, ver: ++this.resourceVer });
       } else if (op === 6) {
         // CMD_EVICT_SHAPE
         const cid = u16();
         const prev = this.shapes.get(cid);
         if (prev) {
-          for (const ly of prev.layers) {
-            for (const fb of ly.fills) { if (fb.vb) fb.vb.destroy(); }
-            for (const sb of ly.strokes) { if (sb.vb) sb.vb.destroy(); }
-          }
+          if (prev.vb) this.pendingDestroy.push(prev.vb);
           this.shapes.delete(cid);
           this.resourceVer++;
         }
@@ -2415,12 +2456,13 @@ export class WebGPUFlashRenderer {
           }
         }
 
+        if (!sh.vb) continue;
         const ref1 = clipLvl << 1;
         const ref2 = ref1 | 1;
 
         for (const ly of sh.layers) {
           for (const fb of ly.fills) {
-            if (fb.triCnt === 0 || !fb.vb) continue;
+            if (fb.triCnt === 0 || fb.vbSize === 0) continue;
 
             if (isMaskPush) {
               const off = this.allocUni(this.solidStride, flushMidFrame);
@@ -2434,7 +2476,7 @@ export class WebGPUFlashRenderer {
               rp.setPipeline(this.pipeStencil);
               rp.setStencilReference(ref1);
               rp.setBindGroup(0, this.bgSolidUni, [off]);
-              rp.setVertexBuffer(0, fb.vb);
+              rp.setVertexBuffer(0, sh.vb, fb.vbOff, fb.vbSize);
               rp.draw(fb.triCnt * 3, 1, 0, 0);
               // Pass 2: Atomic INCR clip level
               rp.setPipeline(this.pipeMaskPush);
@@ -2453,7 +2495,7 @@ export class WebGPUFlashRenderer {
               rp.setPipeline(this.pipeStencil);
               rp.setStencilReference(ref1);
               rp.setBindGroup(0, this.bgSolidUni, [off]);
-              rp.setVertexBuffer(0, fb.vb);
+              rp.setVertexBuffer(0, sh.vb, fb.vbOff, fb.vbSize);
               rp.draw(fb.triCnt * 3, 1, 0, 0);
 
               rp.setPipeline(this.getDrawPipeline("solidCover", drawBlend));
@@ -2472,7 +2514,7 @@ export class WebGPUFlashRenderer {
               rp.setPipeline(this.pipeStencil);
               rp.setStencilReference(ref1);
               rp.setBindGroup(0, this.bgSolidUni, [off]);
-              rp.setVertexBuffer(0, fb.vb);
+              rp.setVertexBuffer(0, sh.vb, fb.vbOff, fb.vbSize);
               rp.draw(fb.triCnt * 3, 1, 0, 0);
 
               rp.setPipeline(this.getDrawPipeline("fullCover", drawBlend));
@@ -2486,7 +2528,7 @@ export class WebGPUFlashRenderer {
 
           if (!isMaskPush) {
             for (const sb of ly.strokes) {
-              if (sb.triCnt === 0 || !sb.vb) continue;
+              if (sb.triCnt === 0 || sb.vbSize === 0) continue;
               const off = this.allocUni(this.solidStride, flushMidFrame);
               this.writeSolidUni(
                 off, ma, mb, mc, md, mtx, mty, minX, minY, invW, invH,
@@ -2496,7 +2538,7 @@ export class WebGPUFlashRenderer {
               rp.setPipeline(this.getDrawPipeline("stroke", drawBlend));
               rp.setStencilReference(ref1);
               rp.setBindGroup(0, this.bgSolidUni, [off]);
-              rp.setVertexBuffer(0, sb.vb);
+              rp.setVertexBuffer(0, sh.vb, sb.vbOff, sb.vbSize);
               rp.draw(sb.triCnt * 3, 1, 0, 0);
             }
           }
@@ -2555,7 +2597,7 @@ export class WebGPUFlashRenderer {
             }
           }
         }
-        if (filterStack.length < MAX_FILTER_DEPTH && this.ensureFilterPool(cw, ch)) {
+        if (filterStack.length < MAX_FILTER_DEPTH && this.ensureFilterPool(cw, ch, filterStack.length)) {
           endActivePass();
           let parentEffectiveBlend = activeBlend;
           if (filterStack.length > 0) {
@@ -2600,7 +2642,7 @@ export class WebGPUFlashRenderer {
             pos += 26;
             if (kind === 4) pos += 80;
             else if (kind === 5) { const mx = cmdBytes[pos], my = cmdBytes[pos + 1]; pos += 10 + mx * my * 4; }
-            else if (kind === 6) pos += 26;
+            else if (kind === 6) pos += 21;
             else if (kind === 7 || kind === 8) { const scnt = cmdBytes[pos]; pos += 1 + scnt * 5; }
           }
           directCmMat = null;
@@ -3194,22 +3236,29 @@ export class WebGPUFlashRenderer {
 
     // Present msaaResolveTex -> canvas swapchain texture
     const presentOff = this.allocUni(this.postStride, flushMidFrame);
-    const swapTex = this.ctx.getCurrentTexture();
-    const swapView = swapTex.createView();
-    const presentPass = enc.beginRenderPass({
-      colorAttachments: [{
-        view: swapView,
-        loadOp: "clear",
-        clearValue: { r: 0.04, g: 0.05, b: 0.09, a: 1.0 },
-        storeOp: "store",
-      }],
-    });
-    presentPass.setViewport(0, 0, swapTex.width, swapTex.height, 0, 1);
-    presentPass.setPipeline(this.pipePresent);
-    presentPass.setBindGroup(0, this.bgPostUni, [presentOff]);
-    presentPass.setBindGroup(1, this.msaaResolveBG);
-    presentPass.draw(3, 1, 0, 0);
-    presentPass.end();
+    let swapTex = null;
+    try {
+      swapTex = this.ctx.getCurrentTexture();
+    } catch {
+      swapTex = null;
+    }
+    if (swapTex && swapTex.width > 0 && swapTex.height > 0) {
+      const swapView = swapTex.createView();
+      const presentPass = enc.beginRenderPass({
+        colorAttachments: [{
+          view: swapView,
+          loadOp: "clear",
+          clearValue: { r: 0.04, g: 0.05, b: 0.09, a: 1.0 },
+          storeOp: "store",
+        }],
+      });
+      presentPass.setViewport(0, 0, swapTex.width, swapTex.height, 0, 1);
+      presentPass.setPipeline(this.pipePresent);
+      presentPass.setBindGroup(0, this.bgPostUni, [presentOff]);
+      presentPass.setBindGroup(1, this.msaaResolveBG);
+      presentPass.draw(3, 1, 0, 0);
+      presentPass.end();
+    }
 
     // Upload dynamic uniform buffer ONCE for the entire frame and submit!
     if (this.uniOffset > 0) {
@@ -3217,6 +3266,12 @@ export class WebGPUFlashRenderer {
     }
     dev.queue.submit([enc.finish()]);
 
+    if (this.pendingDestroy.length > 0) {
+      for (const res of this.pendingDestroy) {
+        if (res && res.destroy) res.destroy();
+      }
+      this.pendingDestroy.length = 0;
+    }
     if (this.s3dPendingDestroy.length > 0) {
       for (const res of this.s3dPendingDestroy) {
         if (res && res.destroy) res.destroy();
