@@ -2006,7 +2006,7 @@ static void execute_stage3d_stream(
   BufRd sr = { stream, stream_len, 0 };
   uint32_t magic = rd_u32(&sr);
   if (magic != 0x44334643u) return; /* "CF3D" */
-  (void)rd_u16(&sr); /* version */
+  uint16_t cf3d_ver = rd_u16(&sr); /* version (1 or 2) */
   (void)rd_u16(&sr); /* flags */
   uint32_t bb_w = rd_u32(&sr);
   uint32_t bb_h = rd_u32(&sr);
@@ -2067,6 +2067,20 @@ static void execute_stage3d_stream(
       uint32_t fsg_len = rd_u32(&sr);
       if (!rd_has(&sr, fsg_len)) break;
       sr.pos += fsg_len;
+      if (cf3d_ver >= 2u) {
+        uint32_t vsw_len = rd_u32(&sr);
+        if (!rd_has(&sr, vsw_len)) break;
+        sr.pos += vsw_len;
+        uint32_t fsw_len = rd_u32(&sr);
+        if (!rd_has(&sr, fsw_len)) break;
+        sr.pos += fsw_len;
+        if (!rd_has(&sr, 9u)) break;
+        sr.pos += 8u; /* vsUsedAttrsMask + fsUsedSamplersMask */
+        uint8_t scnt = rd_u8(&sr);
+        size_t sbytes = (size_t)scnt * 5u;
+        if (!rd_has(&sr, sbytes)) break;
+        sr.pos += sbytes;
+      }
       s3d_upload_prog(h, vsh, vsh_len, fsh, fsh_len);
     } else if (op == 5u) { /* S3D_CMD_CLEAR */
       float clr[4];

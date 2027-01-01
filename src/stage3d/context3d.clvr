@@ -10,9 +10,10 @@ import std.strings.*
 //
 // Models the Flash `flash.display3D.Context3D` GPU state machine with flat
 // arenas for vertex buffers, index buffers, textures, and AGAL programs
-// (auto-transpiled to BOTH Direct3D 11 HLSL 5.0 and WebGL2 GLSL ES 3.00),
-// constant banks (`vc` 128x4, `fc` 28x4), vertex/sampler bindings, depth/cull/
-// blend/scissor state, draw call snapshots, and `CF3D` binary command encoding.
+// (auto-transpiled to Direct3D 11 HLSL 5.0, WebGL2 GLSL ES 3.00, and WebGPU
+// WGSL), constant banks (`vc` 128x4, `fc` 28x4), vertex/sampler bindings,
+// depth/cull/blend/scissor state, draw call snapshots, and `CF3D` v2 binary
+// command encoding.
 // ============================================================================
 
 // ---- 1. Stage3D Enumerations & Limits --------------------------------------
@@ -77,9 +78,9 @@ const S3D_CLEAR_DEPTH: U8           = 2u8
 const S3D_CLEAR_STENCIL: U8         = 4u8
 const S3D_CLEAR_ALL: U8             = 7u8
 
-// Binary command stream protocol (`CF3D` v1)
+// Binary command stream protocol (`CF3D` v2: carries HLSL 5.0 + GLSL ES 3.00 + WGSL)
 const CF3D_MAGIC: U32               = 0x44334643u32 // "CF3D" LE
-const CF3D_VERSION: U16             = 1u16
+const CF3D_VERSION: U16             = 2u16
 
 const S3D_CMD_UPLOAD_VB: U8         = 1u8
 const S3D_CMD_UPLOAD_IB: U8         = 2u8
@@ -124,6 +125,11 @@ data S3dProgram(
   val fsHlsl: String,
   val vsGlsl: String,
   val fsGlsl: String,
+  val vsWgsl: String,
+  val fsWgsl: String,
+  val vsUsedAttrsMask: U32,
+  val fsUsedSamplersMask: U32,
+  val fsSamplers: Buf<AgalSamplerInfo>,
   val vsVersion: U32,
   val fsVersion: U32,
   val dirty: Bool
@@ -507,11 +513,11 @@ fun s3dSetTextureAt(ctx: &mut S3dContext, sampler: U32, texHandle: U32) {
   ctx.activeTextures[sampler.toU64()] = texHandle
 }
 
-// ---- 7. Shader Program Arena (Auto-Transpiles AGAL -> HLSL 5.0 & GLSL ES 3) -
+// ---- 7. Shader Program Arena (Auto-Transpiles AGAL -> HLSL5, GLSL ES3 & WGSL)
 
 fun s3dCreateProgram(ctx: &mut S3dContext): U32 {
   val prog = S3dProgram(
-    true, false, Bytes(), Bytes(), "", "", "", "", 0u32, 0u32, false
+    true, false, Bytes(), Bytes(), "", "", "", "", "", "", 0u32, 0u32, Buf<AgalSamplerInfo>(), 0u32, 0u32, false
   )
   for (i in 0u64 until ctx.programs.len) {
     if (!ctx.programs[i].alive) {
@@ -579,6 +585,32 @@ fun s3dUploadProgram(
     is Ok -> { fsGlslSrc = fsGlslRes.value.share().source.share() }
   }
 
+  val vsWgslRes = agalToWgsl(vsAgal)
+  var vsWgslSrc = ""
+  var vsAttrsMask = 0u32
+  when (vsWgslRes) {
+    is Err -> { return Err("vertex AGAL->WGSL failed: ${vsWgslRes.error.share()}") }
+    is Ok -> {
+      val compiled = vsWgslRes.value.share()
+      vsWgslSrc = compiled.source.share()
+      vsAttrsMask = compiled.usedAttrsMask
+    }
+  }
+
+  val fsWgslRes = agalToWgsl(fsAgal)
+  var fsWgslSrc = ""
+  var fsSamplersMask = 0u32
+  var fsSamplers = Buf<AgalSamplerInfo>()
+  when (fsWgslRes) {
+    is Err -> { return Err("fragment AGAL->WGSL failed: ${fsWgslRes.error.share()}") }
+    is Ok -> {
+      val compiled = fsWgslRes.value.share()
+      fsWgslSrc = compiled.source.share()
+      fsSamplersMask = compiled.usedSamplersMask
+      fsSamplers = compiled.samplers.share()
+    }
+  }
+
   var vsCopy = Bytes.withCapacity(vsAgal.len)
   vsCopy.append(vsAgal)
   var fsCopy = Bytes.withCapacity(fsAgal.len)
@@ -593,6 +625,11 @@ fun s3dUploadProgram(
     fsHlslSrc,
     vsGlslSrc,
     fsGlslSrc,
+    vsWgslSrc,
+    fsWgslSrc,
+    vsAttrsMask,
+    fsSamplersMask,
+    fsSamplers,
     vsVer,
     fsVer,
     true
@@ -604,7 +641,7 @@ fun s3dDisposeProgram(ctx: &mut S3dContext, handle: U32) {
   val idx = handle.toU64()
   if (idx >= ctx.programs.len) { return }
   ctx.programs[idx] = S3dProgram(
-    false, false, Bytes(), Bytes(), "", "", "", "", 0u32, 0u32, false
+    false, false, Bytes(), Bytes(), "", "", "", "", "", "", 0u32, 0u32, Buf<AgalSamplerInfo>(), 0u32, 0u32, false
   )
   if (ctx.activeProgram == handle) {
     ctx = ctx.copy(activeProgram = S3D_NO_HANDLE)
@@ -784,7 +821,7 @@ fun s3dEncodeCmds(ctx: &S3dContext): Bytes {
     }
   }
 
-  // Upload dirty programs (dual HLSL 5.0 + GLSL ES 3.00 payloads)
+  // Upload dirty programs (triple HLSL 5.0 + GLSL ES 3.00 + WGSL payloads)
   for (i in 0u64 until ctx.programs.len) {
     val prog = ctx.programs[i].share()
     if (prog.alive && prog.uploaded && prog.dirty) {
@@ -796,6 +833,19 @@ fun s3dEncodeCmds(ctx: &S3dContext): Bytes {
       s3dPushLongStr(out, prog.fsHlsl)
       s3dPushLongStr(out, prog.vsGlsl)
       s3dPushLongStr(out, prog.fsGlsl)
+      s3dPushLongStr(out, prog.vsWgsl)
+      s3dPushLongStr(out, prog.fsWgsl)
+      binPushU32(out, prog.vsUsedAttrsMask)
+      binPushU32(out, prog.fsUsedSamplersMask)
+      binPushU8(out, prog.fsSamplers.len.truncU8())
+      for (si in 0u64 until prog.fsSamplers.len) {
+        val smp = prog.fsSamplers[si].share()
+        binPushU8(out, smp.slot)
+        binPushU8(out, smp.dim)
+        binPushU8(out, smp.wrap)
+        binPushU8(out, smp.filter)
+        binPushU8(out, smp.mipmap)
+      }
     }
   }
 

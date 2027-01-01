@@ -18,7 +18,8 @@ import std.strings.*
 // Targets:
 //   1. `agalToHlsl(raw)`    -> Direct3D 11 HLSL 5.0 (`vs_5_0` / `ps_5_0`)
 //   2. `agalToGlslEs3(raw)` -> WebGL2 GLSL ES 3.00 (`#version 300 es`)
-//   3. `agalDisassemble(raw)` -> Human-readable AGAL assembly listing
+//   3. `agalToWgsl(raw)`    -> WebGPU WGSL (`vs_main` / `fs_main`)
+//   4. `agalDisassemble(raw)` -> Human-readable AGAL assembly listing
 // ============================================================================
 
 // ---- 1. AGAL Binary Format Constants ---------------------------------------
@@ -930,10 +931,14 @@ fun agalDisassemble(raw: &Bytes): Result<String, String> {
   }
 }
 
-// ---- 8. Shared Shader Emission Helpers (HLSL 5.0 & GLSL ES 3.00) -----------
+// ---- 8. Shared Shader Emission Helpers (HLSL 5.0, GLSL ES 3.00 & WGSL) -----
+
+private const AGAL_TGT_HLSL: U8 = 0u8
+private const AGAL_TGT_GLSL: U8 = 1u8
+private const AGAL_TGT_WGSL: U8 = 2u8
 
 private fun formatDirectRegExpr(
-  isHlsl: Bool,
+  tgt: U8,
   shaderType: U8,
   regType: U8,
   regNum: U16,
@@ -941,25 +946,28 @@ private fun formatDirectRegExpr(
   maxColorOut: U8
 ): String {
   if (regType == AGAL_REG_VA) {
-    return if (isHlsl) { "inp.va$regNum" } else { "va$regNum" }
+    return if (tgt == AGAL_TGT_GLSL) { "va$regNum" } else { "inp.va$regNum" }
   }
   if (regType == AGAL_REG_CONST) {
+    if (tgt == AGAL_TGT_WGSL) {
+      return if (shaderType == AGAL_TYPE_VERTEX) { "u_vc.vc[$regNum]" } else { "u_fc.fc[$regNum]" }
+    }
     return if (shaderType == AGAL_TYPE_VERTEX) { "vc[$regNum]" } else { "fc[$regNum]" }
   }
   if (regType == AGAL_REG_TEMP) {
     return if (shaderType == AGAL_TYPE_VERTEX) { "vt$regNum" } else { "ft$regNum" }
   }
   if (regType == AGAL_REG_VARYING) {
-    if (isHlsl) {
+    if (tgt != AGAL_TGT_GLSL) {
       return if (shaderType == AGAL_TYPE_VERTEX) { "o.v$regNum" } else { "inp.v$regNum" }
     }
     return "v$regNum"
   }
   if (regType == AGAL_REG_OUT) {
     if (shaderType == AGAL_TYPE_VERTEX) {
-      return if (isHlsl) { "o.op" } else { "op" }
+      return if (tgt == AGAL_TGT_GLSL) { "op" } else { "o.op" }
     }
-    if (isHlsl) {
+    if (tgt != AGAL_TGT_GLSL) {
       if (usesDepthOut || maxColorOut > 0u8) {
         return "o.oc$regNum"
       }
@@ -969,15 +977,19 @@ private fun formatDirectRegExpr(
   }
   if (regType == AGAL_REG_IID) {
     if (shaderType == AGAL_TYPE_VERTEX) {
-      return if (isHlsl) { "float4((float)inp.iid, 0.0, 0.0, 0.0)" } else { "vec4(float(gl_InstanceID), 0.0, 0.0, 0.0)" }
+      if (tgt == AGAL_TGT_HLSL) { return "float4((float)inp.iid, 0.0, 0.0, 0.0)" }
+      if (tgt == AGAL_TGT_WGSL) { return "vec4<f32>(f32(inp.iid), 0.0, 0.0, 0.0)" }
+      return "vec4(float(gl_InstanceID), 0.0, 0.0, 0.0)"
     }
-    return if (isHlsl) { "o.od" } else { "gl_FragDepth" }
+    return if (tgt == AGAL_TGT_GLSL) { "gl_FragDepth" } else { "o.od" }
   }
+  if (tgt == AGAL_TGT_WGSL) { return "vec4<f32>(0.0, 0.0, 0.0, 0.0)" }
+  if (tgt == AGAL_TGT_GLSL) { return "vec4(0.0, 0.0, 0.0, 0.0)" }
   "float4(0.0, 0.0, 0.0, 0.0)"
 }
 
 private fun formatSrcExpr(
-  isHlsl: Bool,
+  tgt: U8,
   prog: &AgalProgram,
   src: U64,
   rowOffset: U16
@@ -988,25 +1000,34 @@ private fun formatSrcExpr(
 
   if (!agalSrcIsIndirect(src)) {
     val regNum = agalSrcReg(src) + rowOffset
-    val base = formatDirectRegExpr(isHlsl, prog.shaderType, st, regNum, prog.usesDepthOut, prog.maxColorOut)
+    val base = formatDirectRegExpr(tgt, prog.shaderType, st, regNum, prog.usesDepthOut, prog.maxColorOut)
     return "$base$swizSuffix"
   }
 
-  val arrName = if (prog.shaderType == AGAL_TYPE_VERTEX) { "vc" } else { "fc" }
+  val arrName = if (tgt == AGAL_TGT_WGSL) {
+    if (prog.shaderType == AGAL_TYPE_VERTEX) { "u_vc.vc" } else { "u_fc.fc" }
+  } else {
+    if (prog.shaderType == AGAL_TYPE_VERTEX) { "vc" } else { "fc" }
+  }
   val maxIdx = (agalConstLimit(prog.version, prog.shaderType) - 1u16).toU32()
   val idxType = agalSrcIndexType(src)
   val idxReg = agalSrcReg(src)
-  val idxBase = formatDirectRegExpr(isHlsl, prog.shaderType, idxType, idxReg, prog.usesDepthOut, prog.maxColorOut)
+  val idxBase = formatDirectRegExpr(tgt, prog.shaderType, idxType, idxReg, prog.usesDepthOut, prog.maxColorOut)
   val idxLane = laneChar(agalSrcIndexSelect(src))
   val totalOff = agalSrcIndirectOffset(src).toU32() + rowOffset.toU32()
-  val intCast = if (isHlsl) { "(int)(($idxBase).$idxLane)" } else { "int(($idxBase).$idxLane)" }
+  if (tgt == AGAL_TGT_WGSL) {
+    val intCast = "i32(($idxBase).$idxLane)"
+    val rawIdx = if (totalOff == 0u32) { intCast } else { "$intCast + ${totalOff}i" }
+    return "$arrName[clamp($rawIdx, 0i, ${maxIdx}i)]$swizSuffix"
+  }
+  val intCast = if (tgt == AGAL_TGT_HLSL) { "(int)(($idxBase).$idxLane)" } else { "int(($idxBase).$idxLane)" }
   val rawIdx = if (totalOff == 0u32) { intCast } else { "$intCast + $totalOff" }
   "$arrName[clamp($rawIdx, 0, $maxIdx)]$swizSuffix"
 }
 
 private fun emitAssignVec4(
   out: &mut Buf<U8>,
-  isHlsl: Bool,
+  tgt: U8,
   prog: &AgalProgram,
   dest: U32,
   rhsVec4: &String,
@@ -1016,22 +1037,32 @@ private fun emitAssignVec4(
   val dt = agalDestType(dest)
   val dr = agalDestReg(dest)
   val dm = agalDestMask(dest)
-  val lhs = formatDirectRegExpr(isHlsl, prog.shaderType, dt, dr, prog.usesDepthOut, prog.maxColorOut)
+  val lhs = formatDirectRegExpr(tgt, prog.shaderType, dt, dr, prog.usesDepthOut, prog.maxColorOut)
   if (dt == AGAL_REG_IID && prog.shaderType == AGAL_TYPE_FRAGMENT) {
     sbLn(out, "$lhs = ($rhsVec4).x;")
     return
   }
   if (dm == AGAL_MASK_XYZW) {
     sbLn(out, "$lhs = $rhsVec4;")
-  } else {
-    val ms = formatWriteMask(dm)
-    sbLn(out, "$lhs.$ms = ($rhsVec4).$ms;")
+    return
   }
+  if (tgt == AGAL_TGT_WGSL && maskPopCount(dm) > 1u32) {
+    // WGSL forbids multi-component swizzles on the left-hand side of assignment.
+    sbStr(out, "{ let _cf_v: vec4<f32> = $rhsVec4;")
+    if ((dm & 1u8) != 0u8) { sbStr(out, " $lhs.x = _cf_v.x;") }
+    if ((dm & 2u8) != 0u8) { sbStr(out, " $lhs.y = _cf_v.y;") }
+    if ((dm & 4u8) != 0u8) { sbStr(out, " $lhs.z = _cf_v.z;") }
+    if ((dm & 8u8) != 0u8) { sbStr(out, " $lhs.w = _cf_v.w;") }
+    sbLn(out, " }")
+    return
+  }
+  val ms = formatWriteMask(dm)
+  sbLn(out, "$lhs.$ms = ($rhsVec4).$ms;")
 }
 
 private fun emitAssignScalar(
   out: &mut Buf<U8>,
-  isHlsl: Bool,
+  tgt: U8,
   prog: &AgalProgram,
   dest: U32,
   rhsScalar: &String,
@@ -1041,7 +1072,7 @@ private fun emitAssignScalar(
   val dt = agalDestType(dest)
   val dr = agalDestReg(dest)
   val dm = agalDestMask(dest)
-  val lhs = formatDirectRegExpr(isHlsl, prog.shaderType, dt, dr, prog.usesDepthOut, prog.maxColorOut)
+  val lhs = formatDirectRegExpr(tgt, prog.shaderType, dt, dr, prog.usesDepthOut, prog.maxColorOut)
   if (dt == AGAL_REG_IID && prog.shaderType == AGAL_TYPE_FRAGMENT) {
     sbLn(out, "$lhs = $rhsScalar;")
     return
@@ -1052,24 +1083,35 @@ private fun emitAssignScalar(
     return
   }
   if (dm == AGAL_MASK_XYZW) {
-    if (isHlsl) {
+    if (tgt == AGAL_TGT_HLSL) {
       sbLn(out, "$lhs = (float4)($rhsScalar);")
+    } else if (tgt == AGAL_TGT_WGSL) {
+      sbLn(out, "$lhs = vec4<f32>($rhsScalar);")
     } else {
       sbLn(out, "$lhs = vec4($rhsScalar);")
     }
+    return
+  }
+  if (tgt == AGAL_TGT_WGSL) {
+    sbStr(out, "{ let _cf_s: f32 = $rhsScalar;")
+    if ((dm & 1u8) != 0u8) { sbStr(out, " $lhs.x = _cf_s;") }
+    if ((dm & 2u8) != 0u8) { sbStr(out, " $lhs.y = _cf_s;") }
+    if ((dm & 4u8) != 0u8) { sbStr(out, " $lhs.z = _cf_s;") }
+    if ((dm & 8u8) != 0u8) { sbStr(out, " $lhs.w = _cf_s;") }
+    sbLn(out, " }")
+    return
+  }
+  val ms = formatWriteMask(dm)
+  if (tgt == AGAL_TGT_HLSL) {
+    sbLn(out, "$lhs.$ms = ((float4)($rhsScalar)).$ms;")
   } else {
-    val ms = formatWriteMask(dm)
-    if (isHlsl) {
-      sbLn(out, "$lhs.$ms = ((float4)($rhsScalar)).$ms;")
-    } else {
-      sbLn(out, "$lhs.$ms = vec4($rhsScalar).$ms;")
-    }
+    sbLn(out, "$lhs.$ms = vec4($rhsScalar).$ms;")
   }
 }
 
 private fun emitInstructionBody(
   out: &mut Buf<U8>,
-  isHlsl: Bool,
+  tgt: U8,
   prog: &AgalProgram
 ) {
   var indent = 1u32
@@ -1088,8 +1130,8 @@ private fun emitInstructionBody(
       sbIndent(out, indent)
       sbLn(out, "}")
     } else if (op == AGAL_OP_IFE || op == AGAL_OP_INE || op == AGAL_OP_IFG || op == AGAL_OP_ILT) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val cmp = if (op == AGAL_OP_IFE) { "==" }
         else if (op == AGAL_OP_INE) { "!=" }
         else if (op == AGAL_OP_IFG) { ">" }
@@ -1098,215 +1140,279 @@ private fun emitInstructionBody(
       sbLn(out, "if (($s1).x $cmp ($s2).x) {")
       indent = indent + 1u32
     } else if (op == AGAL_OP_KIL) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       sbIndent(out, indent)
-      if (isHlsl) {
+      if (tgt == AGAL_TGT_HLSL) {
         sbLn(out, "clip(($s1).x);")
       } else {
         sbLn(out, "if (($s1).x < 0.0) { discard; }")
       }
     } else if (op == AGAL_OP_MOV) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      emitAssignVec4(out, isHlsl, prog, dest, s1, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      emitAssignVec4(out, tgt, prog, dest, s1, indent)
     } else if (op == AGAL_OP_ADD) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "$s1 + $s2"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SUB) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "$s1 - $s2"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_MUL) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "$s1 * $s2"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_DIV) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "$s1 / $s2"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_RCP) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val rhs = if (isHlsl) { "float4(1.0, 1.0, 1.0, 1.0) / ($s1)" } else { "vec4(1.0) / ($s1)" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
+        "float4(1.0, 1.0, 1.0, 1.0) / ($s1)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "vec4<f32>(1.0) / ($s1)"
+      } else {
+        "vec4(1.0) / ($s1)"
+      }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_MIN) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "min($s1, $s2)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_MAX) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "max($s1, $s2)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_FRC) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val rhs = if (isHlsl) { "frac($s1)" } else { "fract($s1)" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) { "frac($s1)" } else { "fract($s1)" }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SQT) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       val rhs = "sqrt($s1)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_RSQ) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val rhs = if (isHlsl) { "rsqrt($s1)" } else { "inversesqrt($s1)" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
+        "rsqrt($s1)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "inverseSqrt($s1)"
+      } else {
+        "inversesqrt($s1)"
+      }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_POW) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "pow(abs($s1), $s2)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_LOG) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       val rhs = "log2($s1)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_EXP) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       val rhs = "exp2($s1)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_NRM) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val rhs = if (isHlsl) {
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
         "float4(normalize(($s1).xyz), 0.0)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "vec4<f32>(normalize(($s1).xyz), 0.0)"
       } else {
         "vec4(normalize(($s1).xyz), 0.0)"
       }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SIN) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       val rhs = "sin($s1)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_COS) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       val rhs = "cos($s1)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_CRS) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
-      val rhs = if (isHlsl) {
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
         "float4(cross(($s1).xyz, ($s2).xyz), 0.0)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "vec4<f32>(cross(($s1).xyz, ($s2).xyz), 0.0)"
       } else {
         "vec4(cross(($s1).xyz, ($s2).xyz), 0.0)"
       }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_DP3) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "dot(($s1).xyz, ($s2).xyz)"
-      emitAssignScalar(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignScalar(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_DP4) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
       val rhs = "dot($s1, $s2)"
-      emitAssignScalar(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignScalar(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_ABS) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       val rhs = "abs($s1)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_NEG) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       val rhs = "-($s1)"
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SAT) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val rhs = if (isHlsl) { "saturate($s1)" } else { "clamp($s1, 0.0, 1.0)" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val rhs = if (tgt == AGAL_TGT_GLSL) { "clamp($s1, 0.0, 1.0)" } else { "saturate($s1)" }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_M33) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val r0 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
-      val r1 = formatSrcExpr(isHlsl, prog, inst.src2, 1u16)
-      val r2 = formatSrcExpr(isHlsl, prog, inst.src2, 2u16)
-      val rhs = if (isHlsl) {
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val r0 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
+      val r1 = formatSrcExpr(tgt, prog, inst.src2, 1u16)
+      val r2 = formatSrcExpr(tgt, prog, inst.src2, 2u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
         "float4(mul(float3x3(($r0).xyz, ($r1).xyz, ($r2).xyz), ($s1).xyz), 0.0)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "vec4<f32>(dot(($s1).xyz, ($r0).xyz), dot(($s1).xyz, ($r1).xyz), dot(($s1).xyz, ($r2).xyz), 0.0)"
       } else {
         "vec4(dot(($s1).xyz, ($r0).xyz), dot(($s1).xyz, ($r1).xyz), dot(($s1).xyz, ($r2).xyz), 0.0)"
       }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_M44) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val r0 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
-      val r1 = formatSrcExpr(isHlsl, prog, inst.src2, 1u16)
-      val r2 = formatSrcExpr(isHlsl, prog, inst.src2, 2u16)
-      val r3 = formatSrcExpr(isHlsl, prog, inst.src2, 3u16)
-      val rhs = if (isHlsl) {
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val r0 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
+      val r1 = formatSrcExpr(tgt, prog, inst.src2, 1u16)
+      val r2 = formatSrcExpr(tgt, prog, inst.src2, 2u16)
+      val r3 = formatSrcExpr(tgt, prog, inst.src2, 3u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
         "mul(float4x4($r0, $r1, $r2, $r3), $s1)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "vec4<f32>(dot($s1, $r0), dot($s1, $r1), dot($s1, $r2), dot($s1, $r3))"
       } else {
         "vec4(dot($s1, $r0), dot($s1, $r1), dot($s1, $r2), dot($s1, $r3))"
       }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_M34) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val r0 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
-      val r1 = formatSrcExpr(isHlsl, prog, inst.src2, 1u16)
-      val r2 = formatSrcExpr(isHlsl, prog, inst.src2, 2u16)
-      val rhs = if (isHlsl) {
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val r0 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
+      val r1 = formatSrcExpr(tgt, prog, inst.src2, 1u16)
+      val r2 = formatSrcExpr(tgt, prog, inst.src2, 2u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
         "float4(mul(float3x4($r0, $r1, $r2), $s1), 0.0)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "vec4<f32>(dot($s1, $r0), dot($s1, $r1), dot($s1, $r2), 0.0)"
       } else {
         "vec4(dot($s1, $r0), dot($s1, $r1), dot($s1, $r2), 0.0)"
       }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_DDX) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val rhs = if (isHlsl) { "ddx($s1)" } else { "dFdx($s1)" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
+        "ddx($s1)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "dpdx($s1)"
+      } else {
+        "dFdx($s1)"
+      }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_DDY) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val rhs = if (isHlsl) { "ddy($s1)" } else { "dFdy($s1)" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
+        "ddy($s1)"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "dpdy($s1)"
+      } else {
+        "dFdy($s1)"
+      }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_TEX || op == AGAL_OP_TED) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
       val slot = agalSamplerReg(inst.src2)
       val dim = agalSamplerDim(inst.src2)
       val biasRaw = agalSamplerLodBiasRaw(inst.src2)
       val coordSwiz = if (dim == AGAL_DIM_CUBE || dim == AGAL_DIM_3D) { "xyz" } else { "xy" }
       val rhs = if (op == AGAL_OP_TED) {
-        if (isHlsl) {
+        if (tgt == AGAL_TGT_HLSL) {
           "fs$slot.SampleLevel(ss$slot, ($s1).$coordSwiz, ($s1).w)"
+        } else if (tgt == AGAL_TGT_WGSL) {
+          "textureSampleLevel(fs$slot, ss$slot, ($s1).$coordSwiz, ($s1).w)"
         } else {
           "textureLod(fs$slot, ($s1).$coordSwiz, ($s1).w)"
         }
       } else if (biasRaw != 0i32) {
         val biasStr = formatLodBias(biasRaw)
-        if (isHlsl) {
+        if (tgt == AGAL_TGT_HLSL) {
           "fs$slot.SampleBias(ss$slot, ($s1).$coordSwiz, $biasStr)"
+        } else if (tgt == AGAL_TGT_WGSL) {
+          "textureSampleBias(fs$slot, ss$slot, ($s1).$coordSwiz, $biasStr)"
         } else {
           "texture(fs$slot, ($s1).$coordSwiz, $biasStr)"
         }
       } else {
-        if (isHlsl) {
+        if (tgt == AGAL_TGT_HLSL) {
           "fs$slot.Sample(ss$slot, ($s1).$coordSwiz)"
+        } else if (tgt == AGAL_TGT_WGSL) {
+          "textureSample(fs$slot, ss$slot, ($s1).$coordSwiz)"
         } else {
           "texture(fs$slot, ($s1).$coordSwiz)"
         }
       }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SGE) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
-      val rhs = if (isHlsl) { "float4(($s1) >= ($s2))" } else { "vec4(greaterThanEqual($s1, $s2))" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
+        "float4(($s1) >= ($s2))"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "select(vec4<f32>(0.0), vec4<f32>(1.0), ($s1) >= ($s2))"
+      } else {
+        "vec4(greaterThanEqual($s1, $s2))"
+      }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SLT) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
-      val rhs = if (isHlsl) { "float4(($s1) < ($s2))" } else { "vec4(lessThan($s1, $s2))" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
+        "float4(($s1) < ($s2))"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "select(vec4<f32>(0.0), vec4<f32>(1.0), ($s1) < ($s2))"
+      } else {
+        "vec4(lessThan($s1, $s2))"
+      }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SGN) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val rhs = if (isHlsl) { "float4(sign($s1))" } else { "sign($s1)" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) { "float4(sign($s1))" } else { "sign($s1)" }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SEQ) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
-      val rhs = if (isHlsl) { "float4(($s1) == ($s2))" } else { "vec4(equal($s1, $s2))" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
+        "float4(($s1) == ($s2))"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "select(vec4<f32>(0.0), vec4<f32>(1.0), ($s1) == ($s2))"
+      } else {
+        "vec4(equal($s1, $s2))"
+      }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     } else if (op == AGAL_OP_SNE) {
-      val s1 = formatSrcExpr(isHlsl, prog, inst.src1, 0u16)
-      val s2 = formatSrcExpr(isHlsl, prog, inst.src2, 0u16)
-      val rhs = if (isHlsl) { "float4(($s1) != ($s2))" } else { "vec4(notEqual($s1, $s2))" }
-      emitAssignVec4(out, isHlsl, prog, dest, rhs, indent)
+      val s1 = formatSrcExpr(tgt, prog, inst.src1, 0u16)
+      val s2 = formatSrcExpr(tgt, prog, inst.src2, 0u16)
+      val rhs = if (tgt == AGAL_TGT_HLSL) {
+        "float4(($s1) != ($s2))"
+      } else if (tgt == AGAL_TGT_WGSL) {
+        "select(vec4<f32>(0.0), vec4<f32>(1.0), ($s1) != ($s2))"
+      } else {
+        "vec4(notEqual($s1, $s2))"
+      }
+      emitAssignVec4(out, tgt, prog, dest, rhs, indent)
     }
   }
 }
@@ -1372,7 +1478,7 @@ fun agalToHlsl(raw: &Bytes): Result<AgalCompiledShader, String> {
             sbLn(out, "  float4 vt$t = float4(0.0, 0.0, 0.0, 0.0);")
           }
         }
-        emitInstructionBody(out, true, prog)
+        emitInstructionBody(out, AGAL_TGT_HLSL, prog)
         sbLn(out, "  return o;")
         sbLn(out, "}")
 
@@ -1451,7 +1557,7 @@ fun agalToHlsl(raw: &Bytes): Result<AgalCompiledShader, String> {
           sbLn(out, "  float4 ft$t = float4(0.0, 0.0, 0.0, 0.0);")
         }
       }
-      emitInstructionBody(out, true, prog)
+      emitInstructionBody(out, AGAL_TGT_HLSL, prog)
       if (multiOut) {
         sbLn(out, "  return o;")
       } else {
@@ -1529,7 +1635,7 @@ fun agalToGlslEs3(raw: &Bytes): Result<AgalCompiledShader, String> {
             sbLn(out, "  vec4 vt$t = vec4(0.0);")
           }
         }
-        emitInstructionBody(out, false, prog)
+        emitInstructionBody(out, AGAL_TGT_GLSL, prog)
         sbLn(out, "  gl_Position = op;")
         sbLn(out, "}")
 
@@ -1590,7 +1696,7 @@ fun agalToGlslEs3(raw: &Bytes): Result<AgalCompiledShader, String> {
           sbLn(out, "  vec4 ft$t = vec4(0.0);")
         }
       }
-      emitInstructionBody(out, false, prog)
+      emitInstructionBody(out, AGAL_TGT_GLSL, prog)
       sbLn(out, "}")
 
       Ok(
@@ -1599,6 +1705,181 @@ fun agalToGlslEs3(raw: &Bytes): Result<AgalCompiledShader, String> {
           prog.shaderType,
           "glsl_es3",
           "main",
+          fromUtf8Lossy(out),
+          prog.ops.len.truncU32(),
+          prog.usedAttrsMask,
+          prog.usedVaryingsMask,
+          prog.usedSamplersMask,
+          prog.samplers.share()
+        )
+      )
+    }
+  }
+}
+
+// ---- 10b. Target 3: WebGPU WGSL Transpiler (`agalToWgsl`) ------------------
+
+fun agalToWgsl(raw: &Bytes): Result<AgalCompiledShader, String> {
+  val parsed = agalParse(raw)
+  when (parsed) {
+    is Err -> { return Err(parsed.error.share()) }
+    is Ok -> {
+      val prog = parsed.value.share()
+      var out = Bytes.withCapacity(1024u64 + prog.ops.len * 72u64)
+      val constCount = agalConstLimit(prog.version, prog.shaderType)
+
+      if (prog.shaderType == AGAL_TYPE_VERTEX) {
+        sbLn(out, "// Auto-transpiled from Stage3D AGAL v${prog.version} Vertex Shader -> WGSL")
+        sbLn(out, "struct AgalVc {")
+        sbLn(out, "  vc: array<vec4<f32>, $constCount>,")
+        sbLn(out, "};")
+        sbLn(out, "@group(0) @binding(0) var<uniform> u_vc: AgalVc;")
+        out.push(10u8)
+
+        val hasInputs = prog.usedAttrsMask != 0u32 || prog.usesIid
+        if (hasInputs) {
+          sbLn(out, "struct VSIn {")
+          for (a in 0u32 until 8u32) {
+            if ((prog.usedAttrsMask & (1u32 << a)) != 0u32) {
+              sbLn(out, "  @location($a) va$a: vec4<f32>,")
+            }
+          }
+          if (prog.usesIid) {
+            sbLn(out, "  @builtin(instance_index) iid: u32,")
+          }
+          sbLn(out, "};")
+          out.push(10u8)
+        }
+
+        sbLn(out, "struct VSOut {")
+        sbLn(out, "  @builtin(position) op: vec4<f32>,")
+        val varLim = agalVaryingLimit(prog.version).toU32()
+        for (v in 0u32 until varLim) {
+          if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+            sbLn(out, "  @location($v) v$v: vec4<f32>,")
+          }
+        }
+        sbLn(out, "};")
+        out.push(10u8)
+
+        sbLn(out, "@vertex")
+        if (hasInputs) {
+          sbLn(out, "fn vs_main(inp: VSIn) -> VSOut {")
+        } else {
+          sbLn(out, "fn vs_main() -> VSOut {")
+        }
+        sbLn(out, "  var o: VSOut;")
+        sbLn(out, "  o.op = vec4<f32>(0.0, 0.0, 0.0, 1.0);")
+        for (v in 0u32 until varLim) {
+          if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+            sbLn(out, "  o.v$v = vec4<f32>(0.0, 0.0, 0.0, 0.0);")
+          }
+        }
+        val tempLim = agalTempLimit(prog.version).toU32()
+        for (t in 0u32 until tempLim) {
+          if ((prog.usedTempsMask & (1u32 << t)) != 0u32) {
+            sbLn(out, "  var vt$t: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 0.0);")
+          }
+        }
+        emitInstructionBody(out, AGAL_TGT_WGSL, prog)
+        sbLn(out, "  return o;")
+        sbLn(out, "}")
+
+        return Ok(
+          AgalCompiledShader(
+            prog.version,
+            prog.shaderType,
+            "wgsl",
+            "vs_main",
+            fromUtf8Lossy(out),
+            prog.ops.len.truncU32(),
+            prog.usedAttrsMask,
+            prog.usedVaryingsMask,
+            prog.usedSamplersMask,
+            prog.samplers.share()
+          )
+        )
+      }
+
+      // Fragment shader (WGSL)
+      sbLn(out, "diagnostic(off, derivative_uniformity);")
+      sbLn(out, "// Auto-transpiled from Stage3D AGAL v${prog.version} Fragment Shader -> WGSL")
+      sbLn(out, "struct AgalFc {")
+      sbLn(out, "  fc: array<vec4<f32>, $constCount>,")
+      sbLn(out, "};")
+      sbLn(out, "@group(0) @binding(1) var<uniform> u_fc: AgalFc;")
+      out.push(10u8)
+
+      for (si in 0u64 until prog.samplers.len) {
+        val smp = prog.samplers[si].share()
+        val texTy = if (smp.dim == AGAL_DIM_CUBE) { "texture_cube<f32>" }
+          else if (smp.dim == AGAL_DIM_3D) { "texture_3d<f32>" }
+          else { "texture_2d<f32>" }
+        val texBind = smp.slot.toU32() * 2u32
+        val smpBind = texBind + 1u32
+        sbLn(out, "@group(1) @binding($texBind) var fs${smp.slot}: $texTy;")
+        sbLn(out, "@group(1) @binding($smpBind) var ss${smp.slot}: sampler;")
+      }
+      if (prog.samplers.len > 0u64) { out.push(10u8) }
+
+      sbLn(out, "struct FSIn {")
+      sbLn(out, "  @builtin(position) pos: vec4<f32>,")
+      val varLim = agalVaryingLimit(prog.version).toU32()
+      for (v in 0u32 until varLim) {
+        if ((prog.usedVaryingsMask & (1u32 << v)) != 0u32) {
+          sbLn(out, "  @location($v) v$v: vec4<f32>,")
+        }
+      }
+      sbLn(out, "};")
+      out.push(10u8)
+
+      val multiOut = prog.usesDepthOut || prog.maxColorOut > 0u8
+      if (multiOut) {
+        sbLn(out, "struct FSOut {")
+        val nCol = prog.maxColorOut.toU32() + 1u32
+        for (c in 0u32 until nCol) {
+          sbLn(out, "  @location($c) oc$c: vec4<f32>,")
+        }
+        if (prog.usesDepthOut) {
+          sbLn(out, "  @builtin(frag_depth) od: f32,")
+        }
+        sbLn(out, "};")
+        out.push(10u8)
+        sbLn(out, "@fragment")
+        sbLn(out, "fn fs_main(inp: FSIn) -> FSOut {")
+        sbLn(out, "  var o: FSOut;")
+        for (c in 0u32 until nCol) {
+          sbLn(out, "  o.oc$c = vec4<f32>(0.0, 0.0, 0.0, 1.0);")
+        }
+        if (prog.usesDepthOut) {
+          sbLn(out, "  o.od = 0.0;")
+        }
+      } else {
+        sbLn(out, "@fragment")
+        sbLn(out, "fn fs_main(inp: FSIn) -> @location(0) vec4<f32> {")
+        sbLn(out, "  var oc: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);")
+      }
+
+      val tempLim = agalTempLimit(prog.version).toU32()
+      for (t in 0u32 until tempLim) {
+        if ((prog.usedTempsMask & (1u32 << t)) != 0u32) {
+          sbLn(out, "  var ft$t: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 0.0);")
+        }
+      }
+      emitInstructionBody(out, AGAL_TGT_WGSL, prog)
+      if (multiOut) {
+        sbLn(out, "  return o;")
+      } else {
+        sbLn(out, "  return oc;")
+      }
+      sbLn(out, "}")
+
+      Ok(
+        AgalCompiledShader(
+          prog.version,
+          prog.shaderType,
+          "wgsl",
+          "fs_main",
           fromUtf8Lossy(out),
           prog.ops.len.truncU32(),
           prog.usedAttrsMask,
