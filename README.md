@@ -153,6 +153,10 @@ python3 -m http.server 8080
 
 For Flash SWFs using raw TCP `Socket` / `XMLSocket` inside a web browser, you can optionally run the zero-dependency loopback WebSocket-to-TCP bridge (`tools/cf_tcp_bridge.c`) and configure its `ws://127.0.0.1:9340` endpoint in the player UI or extension popup.
 
+### 6. Electrobun + WASM Standalone App Template (`examples/electrobun/`)
+
+Want to ship a lightweight cross-platform desktop wrapper around CleverFlash WASM with **no terminal window** and **no external sidecar binary**? See [`examples/electrobun/`](examples/electrobun/README.md) — Electrobun's Bun main process runs an in-process loopback HTTP proxy and allowlisted WebSocket ↔ raw TCP bridge (`Bun.serve` + `Bun.connect`) automatically when the window launches.
+
 ## Built-in Showcase Demos (`--demo 0..5`)
 
 | Demo | SWF / VM | Highlights |
