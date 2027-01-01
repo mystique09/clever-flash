@@ -42,7 +42,7 @@
 
 The entire emulator core is written in **100% pure CleverLang** (`0 unsafe`, `0 extern`, `caps = []`), compiling from a single codebase to:
 - **Native Desktop** — Windows (Direct3D 11 + `winmm` + async `WinHTTP` + `WinSock2`), Linux (OpenGL 3.3 Core + X11/GLX + POSIX sockets), and macOS (OpenGL 3.3 Core + Cocoa + POSIX sockets)
-- **WebAssembly + WebGL2** — zero-import `wasm32-freestanding` browser player with Web Audio & `fetch`/`WebSocket` I/O
+- **WebAssembly + WebGPU / WebGL2** — zero-import `wasm32-freestanding` browser player preferring native WebGPU (with automatic WebGL2 fallback), Web Audio, & `fetch`/`WebSocket` I/O
 - **Chrome Extension (MV3)** — drop-in browser extension that automatically detects and replaces `<object>` / `<embed>` Flash embeds on web pages, plus a standalone `.swf` player tab
 
 ## Highlights
@@ -55,7 +55,7 @@ The entire emulator core is written in **100% pure CleverLang** (`0 unsafe`, `0 
 - **Scissored GPU Pixel Filters (`CFGR` v3) & All 14 Flash BlendModes:** Lossless `PlaceObject3`/`PlaceObject4` `FILTERLIST` + AS2/AS3 container & leaf `filters` covering DropShadow, Blur, Glow, Bevel, 4×5 ColorMatrix, N×M Convolution, DisplacementMap, GradientGlow, and GradientBevel via scissored dirty-rect offscreen passes, plus all 14 Flash `BlendMode`s.
 - **Full AVM1 & AVM2 VMs + Monomorphic ICs + Stage3D AGAL + ABC → WASM 1.0 JIT:**
   - **SWF & AVM1:** All **70/70** SWF container tags, **100/100** Flash 3–8 opcodes, Top-Level built-ins, and **64/64** AS1/AS2 classes.
-  - **AVM2:** Lazy zero-copy ABC **46.16 + 47.16** parser, pre-decoded flat instruction slabs with **Monomorphic Inline Caches (`icTable`)**, all **168/168** AVM2 opcodes, **33/33 packages (`455/455` types + `54/54` package functions)**, **42-opcode Stage3D AGAL v1/v2 → HLSL 5.0 + GLSL 3.30/ES 3.00** transpiler, and an **AVM2 ABC → WebAssembly 1.0 JIT**.
+  - **AVM2:** Lazy zero-copy ABC **46.16 + 47.16** parser, pre-decoded flat instruction slabs with **Monomorphic Inline Caches (`icTable`)**, all **168/168** AVM2 opcodes, **33/33 packages (`455/455` types + `54/54` package functions)**, **42-opcode Stage3D AGAL v1/v2 → HLSL 5.0 + GLSL 3.30/ES 3.00 + WGSL** transpiler, and an **AVM2 ABC → WebAssembly 1.0 JIT**.
 - **142 Machine-Checked SAT/LRAT Formal Safety Laws (`src/proofs/laws.clvr`):** `142/142` proven & manifest-verified by CleverLang's proof kernel (`220/220` randomized property tests passing) covering SWF sign-extension, CXFORM, handles, NaN-boxing, LRU budgets, 8-bit stencil/`clipDepth`, LZMA1, ActionScript shifts, ABC `u30`/`s24`, morph lerp, ADPCM/mixer, AGAL bitfields, WASM LEB128, GPU filter stack/BlendMode/RegExp/XML, MP3 frame sizes, AMF0/AMF3 `U29` & `CFIO`, 9-slice monotonicity, and `TextField` caret/selection invariants.
 
 ## Architecture Overview
@@ -70,14 +70,14 @@ src/swf/ (Zero-copy parser + 30-slot O(1) CFSW v4 + DefineScalingGrid 9-Slice)
   ├──▶ src/vm/      (Flat-arena GC heap, Loop-Blinn Graphics, BitmapData, Geom3D, TextField+CSS, E4X XML, NFA RegExp)
   ├──▶ src/avm1/    (100 opcodes, 64 built-in classes, Button/Clip actions)
   ├──▶ src/avm2/    (Lazy ABC 46.16/47.16, 168 opcodes, 455 types, monomorphic ICs)
-  │      ├──▶ src/stage3d/ (42-op AGAL v1/v2 → HLSL 5.0 + GLSL 3.30 / ES 3.00, CF3D v1)
+  │      ├──▶ src/stage3d/ (42-op AGAL v1/v2 → HLSL 5.0 + GLSL 3.30 / ES 3.00 + WGSL, CF3D v2)
   │      └──▶ src/jit/     (AVM2 ABC → WebAssembly 1.0 JIT, CFJT / CFJS)
   ▼
 src/runtime/ (Persistent Live Session + 256 MiB LRU + 4,096-Slot Multi-SWF + CFFR v3/v4 + 121B telemetry)
   │
   ├──▶ Windows Desktop ──▶ host/src/cf_d3d11.c + cf_io.c + cf_main.c (Win32 + D3D11 + winmm + async WinHTTP + WinSock2)
   ├──▶ Linux / macOS   ──▶ host/src/cf_gl.c + cf_main_linux.c / cf_main_macos.m + cf_io_posix.c (OpenGL 3.3 Core + X11/Cocoa + POSIX I/O)
-  ├──▶ Web Player      ──▶ web/ (WASM + WebGL2 + Web Audio + fetch/WebSocket/localStorage)
+  ├──▶ Web Player      ──▶ web/ (WASM + WebGPU/WebGL2 + Web Audio + fetch/WebSocket/localStorage)
   └──▶ Chrome Ext MV3  ──▶ extension/ (Auto-replaces <object>/<embed> Flash embeds + standalone SWF player tab)
 ```
 
@@ -143,9 +143,9 @@ clever c src/clever_flash.clvr -o build/clever_flash.c
 2. Open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked** → select `build/extension/` (or extract the release zip).
 3. Visit any page with Flash `<object>`/`<embed>` content, or click the CleverFlash toolbar icon → **Open Player Tab** to load local `.swf` files or URLs directly.
 
-### 5. Run WebAssembly + WebGL2 Browser Player
+### 5. Run WebAssembly + WebGPU / WebGL2 Browser Player
 
-Serve the project root over HTTP and open `http://localhost:8080/web/`:
+Serve the project root over HTTP and open `http://localhost:8080/web/` (uses WebGPU automatically when available, falling back to WebGL2; override with `?renderer=webgpu` or `?renderer=webgl2`):
 
 ```bash
 python3 -m http.server 8080
