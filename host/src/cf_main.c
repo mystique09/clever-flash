@@ -228,9 +228,12 @@ static bool cf_gpu_init(HINSTANCE hInst, HWND hwnd_or_null, uint32_t width, uint
                         const char *shader_path, const char *backend_pref) {
 #ifdef CF_HAVE_WGPU
   g_use_wgpu = false;
-  bool want_d3d11 = (backend_pref && _stricmp(backend_pref, "d3d11") == 0);
+  /* On Windows, native Direct3D 11 uses ~6x less RAM and lower GPU overhead than
+   * wgpu-native's Vulkan/DX12 allocator on integrated GPUs, so default (`auto`)
+   * prefers D3D11 with `--backend wgpu` opt-in (or automatic fallback if D3D11 fails). */
   bool force_wgpu = (backend_pref && _stricmp(backend_pref, "wgpu") == 0);
-  if (!want_d3d11) {
+  bool force_d3d11 = (backend_pref && _stricmp(backend_pref, "d3d11") == 0);
+  if (force_wgpu) {
     CfWgpuSurfaceDesc sd;
     memset(&sd, 0, sizeof(sd));
     if (hwnd_or_null) {
@@ -244,13 +247,30 @@ static bool cf_gpu_init(HINSTANCE hInst, HWND hwnd_or_null, uint32_t width, uint
       g_use_wgpu = true;
       return true;
     }
-    if (force_wgpu) return false;
-    fprintf(stderr, "CleverFlash: wgpu init failed, falling back to Direct3D 11\n");
+    return false;
   }
+  if (cf_d3d11_init(hwnd_or_null, width, height, shader_path)) return true;
+  if (!force_d3d11) {
+    fprintf(stderr, "CleverFlash: Direct3D 11 init failed, falling back to wgpu\n");
+    CfWgpuSurfaceDesc sd;
+    memset(&sd, 0, sizeof(sd));
+    if (hwnd_or_null) {
+      sd.kind = CF_WGPU_SURFACE_WIN32;
+      sd.p0 = (void *)hInst;
+      sd.p1 = (void *)hwnd_or_null;
+    } else {
+      sd.kind = CF_WGPU_SURFACE_HEADLESS;
+    }
+    if (cf_wgpu_init(&sd, width, height)) {
+      g_use_wgpu = true;
+      return true;
+    }
+  }
+  return false;
 #else
   (void)hInst; (void)backend_pref;
-#endif
   return cf_d3d11_init(hwnd_or_null, width, height, shader_path);
+#endif
 }
 
 static bool cf_gpu_resize(uint32_t width, uint32_t height) {

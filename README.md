@@ -41,7 +41,7 @@
 **CleverFlash** is a clean-slate, high-performance **Adobe Flash (SWF) emulator** supporting both **AVM1 (ActionScript 1/2)** and **AVM2 (ActionScript 3)**, pure-CleverLang **MP3 / AAC / Nellymoser / Speex / ADPCM audio**, **GPU pixel filters & blend modes**, **live networking / AMF0+AMF3 / persistent `.sol` SharedObjects**, **multi-SWF `Loader`**, **9-slice scaling**, **interactive `TextField`**, **Stage3D AGAL transpilation**, and an **AVM2 ABC → WebAssembly 1.0 JIT**.
 
 The entire emulator core is written in **100% pure CleverLang** (`0 unsafe`, `0 extern`, `caps = []`), compiling from a single codebase to:
-- **Native Desktop (`wgpu`)** — Unified `wgpu-native` backend across **Windows** (Direct3D 12 / Vulkan, with automatic Direct3D 11 / WARP fallback via `--backend wgpu|d3d11|auto`), **Linux** (Vulkan / OpenGL + X11 + POSIX sockets), and **macOS** (native Apple Metal via `CAMetalLayer` + Cocoa + POSIX sockets; optional `CF_USE_WGPU=0` OpenGL 3.3 Core fallback)
+- **Native Desktop** — **Windows** (Direct3D 11 default + optional `--backend wgpu` Vulkan/DX12), **Linux** (`wgpu` Vulkan / OpenGL + X11 + POSIX sockets), and **macOS** (`wgpu` native Apple Metal via `CAMetalLayer` + Cocoa + POSIX sockets; optional `CF_USE_WGPU=0` OpenGL 3.3 Core fallback)
 - **WebAssembly + WebGPU / WebGL2** — zero-import `wasm32-freestanding` browser player preferring native WebGPU (with automatic WebGL2 fallback), Web Audio, & `fetch`/`WebSocket` I/O
 - **Chrome Extension (MV3)** — drop-in browser extension that automatically detects and replaces `<object>` / `<embed>` Flash embeds on web pages, plus a standalone `.swf` player tab
 
@@ -104,10 +104,10 @@ Pre-built installers, portable builds, and the Chrome Extension are published on
 ### 2. Run Desktop Native Player
 
 ```powershell
-# Launch interactive Desktop GUI (auto-selects native wgpu DX12/Vulkan, falls back to Direct3D 11)
+# Launch interactive Desktop GUI (defaults to Direct3D 11 on Windows; --backend wgpu enables native Vulkan/DX12)
 .\dist\CleverFlash.exe
-.\dist\CleverFlash.exe --backend wgpu
 .\dist\CleverFlash.exe --backend d3d11
+.\dist\CleverFlash.exe --backend wgpu
 
 # Built-in showcase demos (0..5)
 .\dist\CleverFlash.exe --demo 4
