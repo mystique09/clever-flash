@@ -14,6 +14,7 @@
 //   - Showcase #5 ("Phase 6 Full: MP3 + 9-Slice + TextField + Loader + AMF/LSO + BitmapData + Matrix3D + Convolution")
 
 import { WebGL2FlashRenderer } from "./webgl2_renderer.mjs";
+import { createFlashRenderer } from "./webgpu_renderer.mjs";
 
 const f32Buf = new Float32Array(1);
 const u32Buf = new Uint32Array(f32Buf.buffer);
@@ -1519,7 +1520,10 @@ async function boot() {
   const chkDiagWarn = document.getElementById("chk-diag-warn");
   const chkDiagVerbose = document.getElementById("chk-diag-verbose");
 
-  const renderer = new WebGL2FlashRenderer(canvas);
+  const urlParams = new URLSearchParams(window.location.search || "");
+  const preferredRenderer = urlParams.get("renderer") || "auto";
+  const renderer = await createFlashRenderer(canvas, WebGL2FlashRenderer, preferredRenderer);
+  window.__cleverFlashBackend = renderer.backend || "webgl2";
   const audio = new WebAudioPcmPlayer();
   let hasTraceEntries = false;
 
@@ -1626,7 +1630,8 @@ async function boot() {
   const hasStepBank = typeof ex.cfStepFrameBank === "function" && typeof ex.cfMergeChildBank === "function";
   const hasInspectSymbols =
     typeof ex.cfSessionInspectSymbols === "function" || typeof ex.cfInspectSwfSymbols === "function";
-  if (badgeVerEl) badgeVerEl.textContent = `Core ${verStr}`;
+  const backendLabel = renderer.backend === "webgpu" ? "WebGPU" : "WebGL2";
+  if (badgeVerEl) badgeVerEl.textContent = `Core ${verStr} · ${backendLabel}`;
 
   // Reusable empty Bytes handle for zero-alloc idle `ioInBytes` / empty `childBankBytes`
   const emptyBytesH = allocBytes(ex, new Uint8Array(0));

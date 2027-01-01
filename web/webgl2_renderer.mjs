@@ -673,6 +673,7 @@ function mapS3dBlend(gl, f) {
 
 export class WebGL2FlashRenderer {
   constructor(canvas) {
+    this.backend = "webgl2";
     this.canvas = canvas;
     const gl = canvas.getContext("webgl2", {
       alpha: true,
@@ -1913,7 +1914,7 @@ export class WebGL2FlashRenderer {
     const magic = u32();
     const version = u16();
     u16(); // reserved
-    if (magic !== 0x44334643 || version !== 1) return;
+    if (magic !== 0x44334643 || (version !== 1 && version !== 2)) return;
     const backBufW = Math.max(1, u32());
     const backBufH = Math.max(1, u32());
     u32(); // antiAlias
@@ -2005,7 +2006,7 @@ export class WebGL2FlashRenderer {
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
         }
       } else if (op === 4) {
-        // S3D_CMD_UPLOAD_PROG (dual HLSL 5.0 + GLSL ES 3.00 payloads)
+        // S3D_CMD_UPLOAD_PROG (HLSL 5.0 + GLSL ES 3.00 + optional v2 WGSL payloads)
         const handle = u32();
         u32(); // vsVersion
         u32(); // fsVersion
@@ -2013,6 +2014,14 @@ export class WebGL2FlashRenderer {
         readStr(); // fsHlsl
         const vsGlsl = readStr();
         const fsGlsl = readStr();
+        if (version >= 2) {
+          readStr(); // vsWgsl
+          readStr(); // fsWgsl
+          u32(); // vsUsedAttrsMask
+          u32(); // fsUsedSamplersMask
+          const sc = u8();
+          p += Math.min(sc * 5, s3dBytes.byteLength - p);
+        }
 
         const prev = this.s3dPrograms.get(handle);
         if (prev && prev.prog) gl.deleteProgram(prev.prog);
