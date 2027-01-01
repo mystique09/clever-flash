@@ -31,7 +31,7 @@ bun install
 bun run dev
 ```
 
-`bun run sync` runs automatically before `dev`/`build`:
+On first run, Electrobun 2.x (via Hutch) automatically materializes its local `.hutch/devkit` SDK types (you can also run `bun run prepare:sdk` explicitly for editor IntelliSense before starting). `bun run sync` runs automatically before `dev`/`build`:
 - Inside this repository, it copies `dist/clever_flash.wasm`, `web/app.mjs`, `web/webgl2_renderer.mjs`, and `assets/logo.png` into `assets/runtime/`.
 - If you copy `examples/electrobun/` out into your own repository, `bun run sync` automatically downloads the latest `CleverFlash-web-wasm.zip` from GitHub Releases.
 

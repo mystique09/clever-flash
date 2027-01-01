@@ -1,4 +1,4 @@
-import { BrowserWindow, Utils } from "electrobun/bun";
+import { BrowserWindow, Utils } from "electrobun/main";
 import { loadAppConfigFromFile } from "./config.ts";
 import { resolveAssetPaths } from "./paths.ts";
 import { startLocalBridgeServer } from "./bridge.ts";
