@@ -65,13 +65,36 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present);
 bool cf_d3d11_save_bmp(const char *path);
 void cf_d3d11_shutdown(void);
 
-/* Cross-Platform OpenGL 3.3 Core Renderer (`CFGR` v1..3, Linux + macOS) */
+/* Cross-Platform OpenGL 3.3 Core Renderer (`CFGR` v1..3, Linux + macOS fallback) */
 bool cf_gl_init(uint32_t width, uint32_t height);
 bool cf_gl_resize(uint32_t width, uint32_t height);
 void cf_gl_clear_resources(void);
 bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present);
 bool cf_gl_save_bmp(const char *path);
 void cf_gl_shutdown(void);
+
+/* Cross-Platform Native wgpu Renderer (`CFGR` v1..3 + `CF3D` v2 AGAL->WGSL) */
+typedef enum CfWgpuSurfaceKind {
+  CF_WGPU_SURFACE_HEADLESS = 0,
+  CF_WGPU_SURFACE_WIN32    = 1, /* p0 = HINSTANCE, p1 = HWND */
+  CF_WGPU_SURFACE_METAL    = 2, /* p0 = CAMetalLayer* */
+  CF_WGPU_SURFACE_XLIB     = 3  /* p0 = Display*, handle = (uint64_t)Window */
+} CfWgpuSurfaceKind;
+
+typedef struct CfWgpuSurfaceDesc {
+  CfWgpuSurfaceKind kind;
+  void             *p0;
+  void             *p1;
+  uint64_t          handle;
+} CfWgpuSurfaceDesc;
+
+bool        cf_wgpu_init(const CfWgpuSurfaceDesc *surf, uint32_t width, uint32_t height);
+bool        cf_wgpu_resize(uint32_t width, uint32_t height);
+void        cf_wgpu_clear_resources(void);
+bool        cf_wgpu_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present);
+bool        cf_wgpu_save_bmp(const char *path);
+const char *cf_wgpu_backend_label(void);
+void        cf_wgpu_shutdown(void);
 
 /* Native Windows winmm Audio Ring (44100 Hz, 2ch, 16-bit PCM) */
 bool cf_audio_init(void);
