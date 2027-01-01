@@ -1,10 +1,16 @@
 /*
- * CleverFlash v1.0.0 — Native macOS Cocoa + OpenGL 3.2/3.3 Core Desktop Player
+ * CleverFlash v1.1.0 — Native macOS Cocoa Desktop Player
+ *   - Default (`CF_HAVE_WGPU`): wgpu-native via CAMetalLayer (native Apple Metal + Stage3D AGAL->WGSL)
+ *   - Fallback (`!CF_HAVE_WGPU`): NSOpenGLView OpenGL 3.2/3.3 Core (`cf_gl.c`)
  * (host/src/cf_main_macos.m)
  */
 
 #import <Cocoa/Cocoa.h>
+#ifdef CF_HAVE_WGPU
+#import <QuartzCore/CAMetalLayer.h>
+#else
 #import <OpenGL/gl3.h>
+#endif
 #include "cf_posix_common.inc"
 
 static uint32_t mac_keycode_to_mask(unsigned short kc) {
@@ -43,6 +49,120 @@ static uint16_t mac_key_to_flash_kc(unsigned short kc, unichar ch) {
       return 0u;
   }
 }
+
+#ifdef CF_HAVE_WGPU
+
+@interface CfMacView : NSView
+@property (strong) CAMetalLayer *metalLayer;
+@end
+
+@implementation CfMacView
+
+- (CALayer *)makeBackingLayer {
+  return [CAMetalLayer layer];
+}
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+  self = [super initWithFrame:frameRect];
+  if (self) {
+    [self setWantsLayer:YES];
+    self.metalLayer = (CAMetalLayer *)[self layer];
+    [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+  }
+  return self;
+}
+
+- (BOOL)wantsUpdateLayer { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+
+- (void)syncMetalDrawableSize {
+  CGFloat scale = (self.window != nil) ? [self.window backingScaleFactor] : 1.0;
+  if (scale < 1.0) scale = 1.0;
+  self.metalLayer.contentsScale = scale;
+  NSRect b = [self convertRectToBacking:[self bounds]];
+  uint32_t nw = (uint32_t)(b.size.width > 1.0 ? b.size.width : 1.0);
+  uint32_t nh = (uint32_t)(b.size.height > 1.0 ? b.size.height : 1.0);
+  self.metalLayer.drawableSize = CGSizeMake((CGFloat)nw, (CGFloat)nh);
+  if (nw != g_app.win_w || nh != g_app.win_h) {
+    g_app.win_w = nw;
+    g_app.win_h = nh;
+    cf_posix_gpu_resize(nw, nh);
+  }
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+  [super setFrameSize:newSize];
+  [self syncMetalDrawableSize];
+}
+
+- (void)viewDidChangeBackingProperties {
+  [super viewDidChangeBackingProperties];
+  [self syncMetalDrawableSize];
+}
+
+- (NSPoint)backingMousePoint:(NSEvent *)ev {
+  NSPoint p = [self convertPoint:[ev locationInWindow] fromView:nil];
+  NSPoint bp = [self convertPointToBacking:p];
+  NSRect bb = [self convertRectToBacking:[self bounds]];
+  bp.y = bb.size.height - bp.y;
+  return bp;
+}
+
+- (void)mouseMoved:(NSEvent *)ev {
+  NSPoint p = [self backingMousePoint:ev];
+  g_app.mouse_x = (float)p.x; g_app.mouse_y = (float)p.y;
+}
+- (void)mouseDragged:(NSEvent *)ev { [self mouseMoved:ev]; }
+
+- (void)mouseDown:(NSEvent *)ev {
+  NSPoint p = [self backingMousePoint:ev];
+  g_app.mouse_x = (float)p.x; g_app.mouse_y = (float)p.y;
+  g_app.mouse_btns |= 1u;
+  cf_mouse_push(g_app.mouse_x, g_app.mouse_y, g_app.mouse_btns);
+}
+
+- (void)mouseUp:(NSEvent *)ev {
+  NSPoint p = [self backingMousePoint:ev];
+  g_app.mouse_x = (float)p.x; g_app.mouse_y = (float)p.y;
+  g_app.mouse_btns &= (uint8_t)~1u;
+  cf_mouse_push(g_app.mouse_x, g_app.mouse_y, g_app.mouse_btns);
+}
+
+- (void)keyDown:(NSEvent *)ev {
+  unsigned short kc = [ev keyCode];
+  NSString *chars = [ev characters];
+  unichar ch = ([chars length] > 0) ? [chars characterAtIndex:0] : 0;
+  g_app.keys_mask |= mac_keycode_to_mask(kc);
+  uint16_t fch = (ch >= 32u && ch < 0xF700u) ? (uint16_t)ch : 0u;
+  cf_key_push(mac_key_to_flash_kc(kc, ch), fch, 0u);
+}
+
+- (void)keyUp:(NSEvent *)ev {
+  unsigned short kc = [ev keyCode];
+  NSString *chars = [ev characters];
+  unichar ch = ([chars length] > 0) ? [chars characterAtIndex:0] : 0;
+  g_app.keys_mask &= ~mac_keycode_to_mask(kc);
+  cf_key_push(mac_key_to_flash_kc(kc, ch), 0u, 1u);
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  return NSDragOperationCopy;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+  NSPasteboard *pb = [sender draggingPasteboard];
+  NSURL *url = [NSURL URLFromPasteboard:pb];
+  if (url && [url isFileURL]) {
+    cf_posix_load_source(&g_app.sess, [[url path] UTF8String], false, NULL);
+    return YES;
+  }
+  return NO;
+}
+
+@end
+
+#else
 
 @interface CfMacView : NSOpenGLView
 @end
@@ -137,9 +257,11 @@ static uint16_t mac_key_to_flash_kc(unsigned short kc, unichar ch) {
 
 @end
 
+#endif
+
 @interface CfAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) NSWindow *window;
-@property (strong) CfMacView *glView;
+@property (strong) CfMacView *view;
 @end
 
 @implementation CfAppDelegate
@@ -152,7 +274,9 @@ static uint16_t mac_key_to_flash_kc(unsigned short kc, unichar ch) {
   if ([panel runModal] == NSModalResponseOK) {
     NSURL *url = [[panel URLs] firstObject];
     if (url) {
-      [[self.glView openGLContext] makeCurrentContext];
+#ifndef CF_HAVE_WGPU
+      [[self.view openGLContext] makeCurrentContext];
+#endif
       cf_posix_load_source(&g_app.sess, [[url path] UTF8String], false, NULL);
     }
   }
@@ -199,6 +323,10 @@ int main(int argc, char **argv) {
     }
 
     if (cli.capture_path) {
+#ifdef CF_HAVE_WGPU
+      CfWgpuSurfaceDesc sd = { CF_WGPU_SURFACE_HEADLESS, NULL, NULL, 0u };
+      if (!cf_wgpu_init(&sd, cli.width, cli.height)) { cf_io_shutdown(); return 1; }
+#else
       NSOpenGLPixelFormatAttribute attrs[] = {
         NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion3_2Core,
         NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8,
@@ -208,11 +336,12 @@ int main(int argc, char **argv) {
       NSOpenGLPixelFormat *pf = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
       NSOpenGLContext *ctx = [[NSOpenGLContext alloc] initWithFormat:pf shareContext:nil];
       [ctx makeCurrentContext];
-      if (!cf_gl_init(cli.width, cli.height)) return 1;
+      if (!cf_gl_init(cli.width, cli.height)) { cf_io_shutdown(); return 1; }
+#endif
       bool loaded = cli.swf_path
         ? cf_posix_load_source(&g_app.sess, cli.swf_path, cli.base_dir != NULL, cli.flashvars)
         : cf_posix_load_demo(&g_app.sess, (uint32_t)(cli.demo_id >= 0 ? cli.demo_id : 0));
-      if (!loaded) return 1;
+      if (!loaded) { cf_posix_gpu_shutdown(); cf_io_shutdown(); return 1; }
       CfTelemetry tel;
       memset(&tel, 0, sizeof(tel));
       for (uint32_t f = 0u; f < cli.frames; f++) {
@@ -221,9 +350,9 @@ int main(int argc, char **argv) {
         cf_posix_step(&g_app.sess, dt, -100.0f, -100.0f, 0u, ctrl, 0u, 0u, 0u, g_app.preview_flags,
                       true, false, false, &tel);
       }
-      bool saved = cf_gl_save_bmp(cli.capture_path);
+      bool saved = cf_posix_gpu_save_bmp(cli.capture_path);
       cf_posix_session_free(&g_app.sess);
-      cf_gl_shutdown();
+      cf_posix_gpu_shutdown();
       cf_io_shutdown();
       return saved ? 0 : 1;
     }
@@ -234,7 +363,6 @@ int main(int argc, char **argv) {
     CfAppDelegate *del = [[CfAppDelegate alloc] init];
     [NSApp setDelegate:del];
 
-    /* Minimal macOS menu bar with Cmd+O Open and Cmd+Q Quit */
     NSMenu *menubar = [[NSMenu alloc] init];
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
     [menubar addItem:appItem];
@@ -253,6 +381,24 @@ int main(int argc, char **argv) {
     [win setAcceptsMouseMovedEvents:YES];
     [win setDelegate:del];
 
+#ifdef CF_HAVE_WGPU
+    CfMacView *view = [[CfMacView alloc] initWithFrame:rect];
+    [win setContentView:view];
+    [win makeFirstResponder:view];
+    [win makeKeyAndOrderFront:nil];
+    del.window = win;
+    del.view = view;
+
+    [view syncMetalDrawableSize];
+    {
+      CfWgpuSurfaceDesc sd = { CF_WGPU_SURFACE_METAL, (__bridge void *)view.metalLayer, NULL, 0u };
+      if (!cf_wgpu_init(&sd, g_app.win_w, g_app.win_h)) {
+        fprintf(stderr, "CleverFlash: cf_wgpu_init (Metal) failed\n");
+        cf_io_shutdown();
+        return 1;
+      }
+    }
+#else
     NSOpenGLPixelFormatAttribute attrs[] = {
       NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion3_2Core,
       NSOpenGLPFADoubleBuffer,
@@ -267,15 +413,16 @@ int main(int argc, char **argv) {
     [win makeFirstResponder:view];
     [win makeKeyAndOrderFront:nil];
     del.window = win;
-    del.glView = view;
+    del.view = view;
 
     [[view openGLContext] makeCurrentContext];
     {
       NSRect bb = [view convertRectToBacking:[view bounds]];
       g_app.win_w = (uint32_t)(bb.size.width > 1 ? bb.size.width : cli.width);
       g_app.win_h = (uint32_t)(bb.size.height > 1 ? bb.size.height : cli.height);
-      if (!cf_gl_init(g_app.win_w, g_app.win_h)) return 1;
+      if (!cf_gl_init(g_app.win_w, g_app.win_h)) { cf_io_shutdown(); return 1; }
     }
+#endif
     cf_audio_init();
 
     if (cli.swf_path) cf_posix_load_source(&g_app.sess, cli.swf_path, cli.base_dir != NULL, cli.flashvars);
@@ -305,7 +452,9 @@ int main(int argc, char **argv) {
         last_ms = now;
 
         if (g_app.has_movie) {
+#ifndef CF_HAVE_WGPU
           [[view openGLContext] makeCurrentContext];
+#endif
           float rx = g_app.mouse_x, ry = g_app.mouse_y; uint8_t btns = g_app.mouse_btns;
           cf_mouse_pop(&rx, &ry, &btns);
           float st_mx = 0.0f, st_my = 0.0f;
@@ -318,13 +467,15 @@ int main(int argc, char **argv) {
           memset(&tel, 0, sizeof(tel));
           cf_posix_step(&g_app.sess, dt, st_mx, st_my, btns, ctrl, g_app.keys_mask, kc, ch,
                         g_app.preview_flags, true, true, !g_app.muted, &tel);
+#ifndef CF_HAVE_WGPU
           [[view openGLContext] flushBuffer];
+#endif
 
           fps_frames++;
           if (now - hud_ms >= 400.0) {
             double fps = (double)fps_frames * 1000.0 / (now - hud_ms);
-            NSString *title = [NSString stringWithFormat:@"CleverFlash v1.1.0 - %s (%.0f FPS | Draws %u)",
-                               g_app.sess.label, fps, tel.draw_calls];
+            NSString *title = [NSString stringWithFormat:@"CleverFlash v1.1.0 (%s) - %s (%.0f FPS | Draws %u)",
+                               cf_posix_gpu_label(), g_app.sess.label, fps, tel.draw_calls];
             [win setTitle:title];
             hud_ms = now;
             fps_frames = 0;
@@ -336,7 +487,7 @@ int main(int argc, char **argv) {
 
     cf_audio_shutdown();
     cf_posix_session_free(&g_app.sess);
-    cf_gl_shutdown();
+    cf_posix_gpu_shutdown();
     cf_io_shutdown();
     return 0;
   }

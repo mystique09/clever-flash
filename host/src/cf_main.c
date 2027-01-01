@@ -218,12 +218,89 @@ static void session_free(CfSession *s) {
   s->body_len = 0u;
 }
 
+/* ---- Runtime GPU Backend Dispatcher (wgpu-native preferred, D3D11 fallback) ---- */
+
+#ifdef CF_HAVE_WGPU
+static bool g_use_wgpu = false;
+#endif
+
+static bool cf_gpu_init(HINSTANCE hInst, HWND hwnd_or_null, uint32_t width, uint32_t height,
+                        const char *shader_path, const char *backend_pref) {
+#ifdef CF_HAVE_WGPU
+  g_use_wgpu = false;
+  bool want_d3d11 = (backend_pref && _stricmp(backend_pref, "d3d11") == 0);
+  bool force_wgpu = (backend_pref && _stricmp(backend_pref, "wgpu") == 0);
+  if (!want_d3d11) {
+    CfWgpuSurfaceDesc sd;
+    memset(&sd, 0, sizeof(sd));
+    if (hwnd_or_null) {
+      sd.kind = CF_WGPU_SURFACE_WIN32;
+      sd.p0 = (void *)hInst;
+      sd.p1 = (void *)hwnd_or_null;
+    } else {
+      sd.kind = CF_WGPU_SURFACE_HEADLESS;
+    }
+    if (cf_wgpu_init(&sd, width, height)) {
+      g_use_wgpu = true;
+      return true;
+    }
+    if (force_wgpu) return false;
+    fprintf(stderr, "CleverFlash: wgpu init failed, falling back to Direct3D 11\n");
+  }
+#else
+  (void)hInst; (void)backend_pref;
+#endif
+  return cf_d3d11_init(hwnd_or_null, width, height, shader_path);
+}
+
+static bool cf_gpu_resize(uint32_t width, uint32_t height) {
+#ifdef CF_HAVE_WGPU
+  if (g_use_wgpu) return cf_wgpu_resize(width, height);
+#endif
+  return cf_d3d11_resize(width, height);
+}
+
+static void cf_gpu_clear_resources(void) {
+#ifdef CF_HAVE_WGPU
+  if (g_use_wgpu) { cf_wgpu_clear_resources(); return; }
+#endif
+  cf_d3d11_clear_resources();
+}
+
+static bool cf_gpu_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
+#ifdef CF_HAVE_WGPU
+  if (g_use_wgpu) return cf_wgpu_execute_cmdbuf(cmd, cmd_len, present);
+#endif
+  return cf_d3d11_execute_cmdbuf(cmd, cmd_len, present);
+}
+
+static bool cf_gpu_save_bmp(const char *path) {
+#ifdef CF_HAVE_WGPU
+  if (g_use_wgpu) return cf_wgpu_save_bmp(path);
+#endif
+  return cf_d3d11_save_bmp(path);
+}
+
+static const char *cf_gpu_backend_label(void) {
+#ifdef CF_HAVE_WGPU
+  if (g_use_wgpu) return cf_wgpu_backend_label();
+#endif
+  return "D3D11";
+}
+
+static void cf_gpu_shutdown(void) {
+#ifdef CF_HAVE_WGPU
+  if (g_use_wgpu) { cf_wgpu_shutdown(); g_use_wgpu = false; return; }
+#endif
+  cf_d3d11_shutdown();
+}
+
 static void gui_reset_stage_input(void);
 
 static bool session_load_bytes(CfSession *s, const uint8_t *raw, size_t raw_len, const char *label) {
   session_free(s);
   gui_reset_stage_input();
-  cf_d3d11_clear_resources();
+  cf_gpu_clear_resources();
   cf_audio_reset();
   cf_io_reset_sockets();
   double t0 = cf_now_ms();
@@ -463,7 +540,7 @@ static bool session_step(
   bool ok = true;
   double g0 = cf_now_ms();
   if (exec_gpu) {
-    ok = cf_d3d11_execute_cmdbuf(cmd_ptr, clen, present);
+    ok = cf_gpu_execute_cmdbuf(cmd_ptr, clen, present);
   }
   double g1 = cf_now_ms();
 
@@ -822,7 +899,7 @@ static void gui_layout(void) {
     ShowWindow(g_win.vp_hwnd, g_win.has_movie ? SW_SHOW : SW_HIDE);
     g_win.vp_w = (uint32_t)cw;
     g_win.vp_h = (uint32_t)vp_h;
-    cf_d3d11_resize(g_win.vp_w, g_win.vp_h);
+    cf_gpu_resize(g_win.vp_w, g_win.vp_h);
   }
   if (g_win.welcome_hwnd) {
     MoveWindow(g_win.welcome_hwnd, 0, CF_TOOLBAR_H, cw, vp_h, TRUE);
@@ -1337,6 +1414,7 @@ int main(int argc, char **argv) {
   const char *swf_path = NULL;
   const char *capture_path = NULL;
   const char *shader_path = NULL;
+  const char *backend_pref = "auto";
   const char *base_dir = NULL;
   const char *type_text = NULL;
   uint32_t demo_id = 0;
@@ -1373,6 +1451,8 @@ int main(int argc, char **argv) {
       capture_path = argv[++i];
     } else if (strcmp(argv[i], "--shader") == 0 && i + 1 < argc) {
       shader_path = argv[++i];
+    } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+      backend_pref = argv[++i];
     } else if (strcmp(argv[i], "--base-dir") == 0 && i + 1 < argc) {
       base_dir = argv[++i];
     } else if (strcmp(argv[i], "--url") == 0 && i + 1 < argc) {
@@ -1518,10 +1598,10 @@ int main(int argc, char **argv) {
 
   /* Headless GPU capture or GPU benchmark (audio intentionally skipped!) */
   if (capture_path || headless_bench) {
-    if (!cf_d3d11_init(NULL, width, height, shader_path)) { cf_io_shutdown(); return 1; }
+    if (!cf_gpu_init(GetModuleHandleA(NULL), NULL, width, height, shader_path, backend_pref)) { cf_io_shutdown(); return 1; }
     bool loaded = swf_path ? session_load_file(&sess, swf_path, base_dir != NULL)
                            : session_load_demo(&sess, demo_id);
-    if (!loaded) { cf_d3d11_shutdown(); cf_io_shutdown(); return 1; }
+    if (!loaded) { cf_gpu_shutdown(); cf_io_shutdown(); return 1; }
     if (list_symbols) session_print_symbols(&sess);
 
     CfTelemetry tel;
@@ -1552,7 +1632,7 @@ int main(int argc, char **argv) {
                         true, false, false, &tel, &alen, &iolen, &cm, &gm)) {
         fprintf(stderr, "CleverFlash: step failed on frame %u\n", f);
         session_free(&sess);
-        cf_d3d11_shutdown();
+        cf_gpu_shutdown();
         cf_io_shutdown();
         return 1;
       }
@@ -1563,10 +1643,10 @@ int main(int argc, char **argv) {
       else { cpu_sum += cm; gpu_sum += gm; }
     }
 
-    if (capture_path && !cf_d3d11_save_bmp(capture_path)) {
+    if (capture_path && !cf_gpu_save_bmp(capture_path)) {
       fprintf(stderr, "CleverFlash: failed to save BMP '%s'\n", capture_path);
       session_free(&sess);
-      cf_d3d11_shutdown();
+      cf_gpu_shutdown();
       cf_io_shutdown();
       return 1;
     }
@@ -1579,8 +1659,9 @@ int main(int argc, char **argv) {
     double avg_cpu = (cap_frames > 1) ? (cpu_sum / (double)steady_n) : first_cpu;
     double avg_gpu = (cap_frames > 1) ? (gpu_sum / (double)steady_n) : first_gpu;
 
-    printf("=== CleverFlash v%u.%u.%u Headless GPU Capture ===\n",
-           (cfVersion() >> 16) & 0xFFu, (cfVersion() >> 8) & 0xFFu, cfVersion() & 0xFFu);
+    printf("=== CleverFlash v%u.%u.%u Headless GPU Capture (%s) ===\n",
+           (cfVersion() >> 16) & 0xFFu, (cfVersion() >> 8) & 0xFFu, cfVersion() & 0xFFu,
+           cf_gpu_backend_label());
     printf("Source       : %s (%zu B raw -> %zu B body, %zu B meta)\n",
            sess.label, sess.raw_len, sess.body_len, sess.meta_len);
     printf("SWF Info     : v%u | %s | %.0fx%.0f @ %.1f fps | %u frames | %s\n",
@@ -1619,7 +1700,7 @@ int main(int argc, char **argv) {
     }
 
     session_free(&sess);
-    cf_d3d11_shutdown();
+    cf_gpu_shutdown();
     cf_io_shutdown();
     return jit_ok ? 0 : 1;
   }
@@ -1776,7 +1857,7 @@ int main(int argc, char **argv) {
 
   gui_layout();
 
-  if (!cf_d3d11_init(g_win.vp_hwnd, g_win.vp_w, g_win.vp_h, shader_path)) { cf_io_shutdown(); return 1; }
+  if (!cf_gpu_init(hInst, g_win.vp_hwnd, g_win.vp_w, g_win.vp_h, shader_path, backend_pref)) { cf_io_shutdown(); return 1; }
   cf_audio_init();
 
   if (swf_path) {
@@ -1863,16 +1944,16 @@ int main(int argc, char **argv) {
         if (g_win.status_override[0]) {
           snprintf(line1, sizeof(line1), "%s", g_win.status_override);
         } else {
-          snprintf(line1, sizeof(line1), "CleverFlash v%u.%u.%u | Ready - no SWF loaded",
-                   (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu);
+          snprintf(line1, sizeof(line1), "CleverFlash v%u.%u.%u (%s) | Ready - no SWF loaded",
+                   (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu, cf_gpu_backend_label());
         }
         snprintf(line2, sizeof(line2),
                  "RAM %.1fM (P %.1fM) | Enter a SWF URL, open/drop a .swf file, or choose a demo",
                  ws_mb, priv_mb);
         SetWindowTextA(g_win.hud1_hwnd, line1);
         SetWindowTextA(g_win.hud2_hwnd, line2);
-        snprintf(title, sizeof(title), "Clever Flash Emulator v%u.%u.%u",
-                 (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu);
+        snprintf(title, sizeof(title), "Clever Flash Emulator v%u.%u.%u (%s)",
+                 (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu, cf_gpu_backend_label());
         SetWindowTextA(hwnd, title);
         hud_ms = now;
       }
@@ -1963,8 +2044,8 @@ int main(int argc, char **argv) {
         snprintf(line1, sizeof(line1), "%s | %.0f FPS", g_win.status_override, fps);
       } else {
         snprintf(line1, sizeof(line1),
-                 "CleverFlash v%u.%u.%u | %s | SWF v%u %s | Frame %u/%u | %.0f FPS | CPU %.1f ms | GPU %.1f ms",
-                 (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu,
+                 "CleverFlash v%u.%u.%u (%s) | %s | SWF v%u %s | Frame %u/%u | %.0f FPS | CPU %.1f ms | GPU %.1f ms",
+                 (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu, cf_gpu_backend_label(),
                  sess.label, tel.swf_version, tel.is_avm2 ? "AVM2" : "AVM1",
                  tel.cur_frame + 1u, tel.total_frames, fps, avg_cm, avg_gm);
       }
@@ -1980,8 +2061,8 @@ int main(int argc, char **argv) {
       SetWindowTextA(g_win.hud2_hwnd, line2);
 
       char title[256];
-      snprintf(title, sizeof(title), "CleverFlash v%u.%u.%u - %s (%.0f FPS)",
-               (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu, sess.label, fps);
+      snprintf(title, sizeof(title), "CleverFlash v%u.%u.%u (%s) - %s (%.0f FPS)",
+               (ver >> 16) & 0xFFu, (ver >> 8) & 0xFFu, ver & 0xFFu, cf_gpu_backend_label(), sess.label, fps);
       SetWindowTextA(hwnd, title);
 
       hud_ms = now;
@@ -1994,7 +2075,7 @@ int main(int argc, char **argv) {
 
   session_free(&sess);
   cf_audio_shutdown();
-  cf_d3d11_shutdown();
+  cf_gpu_shutdown();
   cf_io_shutdown();
   DestroyWindow(hwnd);
   if (g_win.ui_font) DeleteObject(g_win.ui_font);

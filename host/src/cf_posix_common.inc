@@ -116,12 +116,60 @@ static void cf_posix_session_free(CfPosixSession *s) {
   if (s->handle != 0u) { cfSessionDestroy(s->handle); s->handle = 0u; }
 }
 
+static void cf_posix_gpu_clear_resources(void) {
+#ifdef CF_HAVE_WGPU
+  cf_wgpu_clear_resources();
+#else
+  cf_gl_clear_resources();
+#endif
+}
+
+static bool cf_posix_gpu_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
+#ifdef CF_HAVE_WGPU
+  return cf_wgpu_execute_cmdbuf(cmd, cmd_len, present);
+#else
+  return cf_gl_execute_cmdbuf(cmd, cmd_len, present);
+#endif
+}
+
+static bool cf_posix_gpu_resize(uint32_t w, uint32_t h) {
+#ifdef CF_HAVE_WGPU
+  return cf_wgpu_resize(w, h);
+#else
+  return cf_gl_resize(w, h);
+#endif
+}
+
+static bool cf_posix_gpu_save_bmp(const char *path) {
+#ifdef CF_HAVE_WGPU
+  return cf_wgpu_save_bmp(path);
+#else
+  return cf_gl_save_bmp(path);
+#endif
+}
+
+static const char *cf_posix_gpu_label(void) {
+#ifdef CF_HAVE_WGPU
+  return cf_wgpu_backend_label();
+#else
+  return "OpenGL 3.3";
+#endif
+}
+
+static void cf_posix_gpu_shutdown(void) {
+#ifdef CF_HAVE_WGPU
+  cf_wgpu_shutdown();
+#else
+  cf_gl_shutdown();
+#endif
+}
+
 static bool cf_posix_load_bytes(CfPosixSession *s, const uint8_t *raw, size_t len, const char *label) {
   cf_posix_session_free(s);
   g_app.mouse_q_h = g_app.mouse_q_t = 0u;
   g_app.key_q_h = g_app.key_q_t = 0u;
   g_app.has_stage_rect = false;
-  cf_gl_clear_resources();
+  cf_posix_gpu_clear_resources();
   cf_audio_reset();
   cf_io_reset_sockets();
   uint32_t sid = cfSessionCreate(raw, (uint64_t)len);
@@ -245,7 +293,7 @@ static bool cf_posix_step(
   if (trl > 0u) { fwrite(tr_ptr, 1u, trl, stdout); if (tr_ptr[trl - 1u] != '\n') putchar('\n'); fflush(stdout); }
   if (iol > 0u) cf_io_process_requests(io_ptr, iol);
   if (play_audio && al > 0u) cf_audio_submit_pcm(aud_ptr, al);
-  bool ok = exec_gpu ? cf_gl_execute_cmdbuf(cmd_ptr, cl, present) : true;
+  bool ok = exec_gpu ? cf_posix_gpu_execute_cmdbuf(cmd_ptr, cl, present) : true;
   clv_drop(env);
   return ok;
 }
