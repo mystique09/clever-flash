@@ -41,7 +41,7 @@
 **CleverFlash** is a clean-slate, high-performance **Adobe Flash (SWF) emulator** supporting both **AVM1 (ActionScript 1/2)** and **AVM2 (ActionScript 3)**, pure-CleverLang **MP3 / AAC / Nellymoser / Speex / ADPCM audio**, **GPU pixel filters & blend modes**, **live networking / AMF0+AMF3 / persistent `.sol` SharedObjects**, **multi-SWF `Loader`**, **9-slice scaling**, **interactive `TextField`**, **Stage3D AGAL transpilation**, and an **AVM2 ABC → WebAssembly 1.0 JIT**.
 
 The entire emulator core is written in **100% pure CleverLang** (`0 unsafe`, `0 extern`, `caps = []`), compiling from a single codebase to:
-- **Native Desktop** — Windows (Direct3D 11 + `winmm` + async `WinHTTP` + `WinSock2`), Linux (OpenGL 3.3 Core + X11/GLX + POSIX sockets), and macOS (OpenGL 3.3 Core + Cocoa + POSIX sockets)
+- **Native Desktop (`wgpu`)** — Unified `wgpu-native` backend across **Windows** (Direct3D 12 / Vulkan, with automatic Direct3D 11 / WARP fallback via `--backend wgpu|d3d11|auto`), **Linux** (Vulkan / OpenGL + X11 + POSIX sockets), and **macOS** (native Apple Metal via `CAMetalLayer` + Cocoa + POSIX sockets; optional `CF_USE_WGPU=0` OpenGL 3.3 Core fallback)
 - **WebAssembly + WebGPU / WebGL2** — zero-import `wasm32-freestanding` browser player preferring native WebGPU (with automatic WebGL2 fallback), Web Audio, & `fetch`/`WebSocket` I/O
 - **Chrome Extension (MV3)** — drop-in browser extension that automatically detects and replaces `<object>` / `<embed>` Flash embeds on web pages, plus a standalone `.swf` player tab
 
@@ -75,8 +75,8 @@ src/swf/ (Zero-copy parser + 30-slot O(1) CFSW v4 + DefineScalingGrid 9-Slice)
   ▼
 src/runtime/ (Persistent Live Session + 256 MiB LRU + 4,096-Slot Multi-SWF + CFFR v3/v4 + 121B telemetry)
   │
-  ├──▶ Windows Desktop ──▶ host/src/cf_d3d11.c + cf_io.c + cf_main.c (Win32 + D3D11 + winmm + async WinHTTP + WinSock2)
-  ├──▶ Linux / macOS   ──▶ host/src/cf_gl.c + cf_main_linux.c / cf_main_macos.m + cf_io_posix.c (OpenGL 3.3 Core + X11/Cocoa + POSIX I/O)
+  ├──▶ Windows Desktop ──▶ host/src/cf_wgpu.c (DX12/Vulkan) + cf_d3d11.c (fallback) + cf_io.c + cf_main.c
+  ├──▶ Linux / macOS   ──▶ host/src/cf_wgpu.c (Vulkan/Metal) + cf_gl.c (optional) + cf_main_linux.c / cf_main_macos.m
   ├──▶ Web Player      ──▶ web/ (WASM + WebGPU/WebGL2 + Web Audio + fetch/WebSocket/localStorage)
   └──▶ Chrome Ext MV3  ──▶ extension/ (Auto-replaces <object>/<embed> Flash embeds + standalone SWF player tab)
 ```
@@ -104,8 +104,10 @@ Pre-built installers, portable builds, and the Chrome Extension are published on
 ### 2. Run Desktop Native Player
 
 ```powershell
-# Launch interactive Desktop GUI (URL bar, Open .SWF, Drag & Drop, Demos, Console)
+# Launch interactive Desktop GUI (auto-selects native wgpu DX12/Vulkan, falls back to Direct3D 11)
 .\dist\CleverFlash.exe
+.\dist\CleverFlash.exe --backend wgpu
+.\dist\CleverFlash.exe --backend d3d11
 
 # Built-in showcase demos (0..5)
 .\dist\CleverFlash.exe --demo 4
@@ -126,13 +128,11 @@ Pre-built installers, portable builds, and the Chrome Extension are published on
 .\dist\CleverFlash.exe --demo 5 --frames 15 --offline --type "!!" --capture screenshots\demo5.bmp --width 960 --height 600
 ```
 
-### 3. Build Desktop Player on Linux or macOS (OpenGL 3.3 Core)
+### 3. Build Desktop Player on Linux or macOS (`wgpu` Vulkan / Metal)
 
 ```bash
-# Generate C core from pure CleverLang
-clever c src/clever_flash.clvr -o build/clever_flash.c
-
-# Build native OpenGL 3.3 desktop player (Linux X11/GLX or macOS Cocoa/OpenGL)
+# Build native wgpu desktop player (Linux X11 + Vulkan/GL, or macOS Cocoa + CAMetalLayer/Metal)
+# Automatically fetches wgpu-native into build/wgpu/; pass CF_USE_WGPU=0 for legacy OpenGL 3.3 Core.
 ./tools/build_desktop_posix.sh
 ./dist/CleverFlash path/to/movie.swf
 ```

@@ -3,7 +3,7 @@
 ;   ISCC.exe /DAppVersion=1.0.1 /DRepoRoot=. tools\installer\cleverflash.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef RepoRoot
   #define RepoRoot "..\.."
@@ -44,6 +44,7 @@ Name: "assocswf"; Description: "Associate .swf files with CleverFlash"; GroupDes
 
 [Files]
 Source: "{#RepoRoot}\dist\CleverFlash.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\dist\wgpu_native.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#RepoRoot}\dist\cf_tcp_bridge.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\host\shaders\flash.hlsl"; DestDir: "{app}\host\shaders"; Flags: ignoreversion
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

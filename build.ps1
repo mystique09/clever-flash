@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-  Builds and verifies CleverFlash v1.0.0 (Desktop D3D11 + WebAssembly + Formal BV Proofs):
+  Builds and verifies CleverFlash v1.1.0 (Desktop wgpu + D3D11 + WebAssembly + Formal BV Proofs):
     1. clever check + 142 machine-checked BV proofs (`--verify` + property tests)
-    2. dist/CleverFlash.exe    (Native Windows GUI Direct3D 11 + Filters + Stage3D AGAL + WinHTTP/WinSock2/LSO + winmm audio)
+    2. dist/CleverFlash.exe    (Native Windows GUI wgpu DX12/Vulkan + Direct3D 11 fallback + Filters + Stage3D AGAL + WinHTTP/WinSock2/LSO + winmm audio)
     3. dist/clever_flash.wasm  (Pure-CleverLang wasm32-freestanding module via zig cc)
 #>
 [CmdletBinding()]
@@ -10,6 +10,7 @@ param(
   [switch]$SkipProofs,
   [switch]$SkipDesktop,
   [switch]$SkipWasm,
+  [switch]$SkipWgpu,
   [switch]$UsePrebuiltC
 )
 
@@ -90,7 +91,30 @@ try {
   }
 
   if (-not $SkipDesktop) {
-    Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/CleverFlash.exe..." -ForegroundColor Cyan
+    $useWgpu = -not $SkipWgpu
+    if ($useWgpu) {
+      Write-Host "[3/4] Building Native Desktop player (wgpu DX12/Vulkan + D3D11 fallback) -> dist/CleverFlash.exe..." -ForegroundColor Cyan
+      if (-not (Test-Path build\wgpu\lib\libwgpu_native.dll.a) -or -not (Test-Path build\wgpu\include\webgpu\wgpu.h)) {
+        $py = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
+        if ($py) {
+          & $py.Source tools\fetch_wgpu.py
+          if ($LASTEXITCODE -ne 0) { throw "tools/fetch_wgpu.py failed" }
+        } else {
+          $wgpuVer = if ($env:WGPU_NATIVE_VERSION) { $env:WGPU_NATIVE_VERSION } else { "v29.0.1.1" }
+          $wgpuZip = Join-Path $Root "build\wgpu\wgpu-windows-x86_64-gnu-release.zip"
+          New-Item -ItemType Directory -Force (Join-Path $Root "build\wgpu") | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/$wgpuVer/wgpu-windows-x86_64-gnu-release.zip" -OutFile $wgpuZip
+          Expand-Archive -Path $wgpuZip -DestinationPath (Join-Path $Root "build\wgpu") -Force
+        }
+      }
+      if (-not (Test-Path build\wgpu\lib\libwgpu_native.dll.a) -or -not (Test-Path build\wgpu\lib\wgpu_native.dll)) {
+        throw "wgpu-native SDK missing in build\wgpu\lib (run python tools\fetch_wgpu.py or pass -SkipWgpu)"
+      }
+    } else {
+      Write-Host "[3/4] Building Native Desktop Direct3D 11 player -> dist/CleverFlash.exe..." -ForegroundColor Cyan
+    }
+
     if (-not $UsePrebuiltC) {
       clever c src\clever_flash.clvr -o build\clever_flash.c
       if ($LASTEXITCODE -ne 0) { throw "clever c failed" }
@@ -101,12 +125,20 @@ try {
 
     clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_d3d11.c -o build\cf_d3d11.o
     if ($LASTEXITCODE -ne 0) { throw "clang cf_d3d11.c failed" }
+    if ($useWgpu) {
+      clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -Ibuild\wgpu\include -c host\src\cf_wgpu.c -o build\cf_wgpu.o
+      if ($LASTEXITCODE -ne 0) { throw "clang cf_wgpu.c failed" }
+    }
     clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_io.c -o build\cf_io.o
     if ($LASTEXITCODE -ne 0) { throw "clang cf_io.c failed" }
-    clang -std=c11 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -Ihost\include -c host\src\cf_main.c -o build\cf_main.o
+    $mainFlags = @("-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Ihost\include")
+    if ($useWgpu) { $mainFlags += "-DCF_HAVE_WGPU" }
+    clang @mainFlags -c host\src\cf_main.c -o build\cf_main.o
     if ($LASTEXITCODE -ne 0) { throw "clang cf_main.c failed" }
-    clang -std=c11 -O3 -DCLV_STACK_FOREIGN=8388608u -Wno-everything -c build\clever_flash.c -o build\clever_flash.o
-    if ($LASTEXITCODE -ne 0) { throw "clang clever_flash.c failed" }
+    if (-not ($UsePrebuiltC -and (Test-Path build\clever_flash.o) -and ((Get-Item build\clever_flash.o).LastWriteTimeUtc -ge (Get-Item build\clever_flash.c).LastWriteTimeUtc))) {
+      clang -std=c11 -O3 -DCLV_STACK_FOREIGN=8388608u -Wno-everything -c build\clever_flash.c -o build\clever_flash.o
+      if ($LASTEXITCODE -ne 0) { throw "clang clever_flash.c failed" }
+    }
 
     $resInput = $null
     if (Test-Path host\res\cleverflash.rc) {
@@ -122,11 +154,20 @@ try {
     }
 
     $linkInputs = @("build\cf_main.o", "build\cf_d3d11.o", "build\cf_io.o", "build\clever_flash.o")
+    if ($useWgpu) {
+      $linkInputs += "build\cf_wgpu.o"
+      $linkInputs += "build\wgpu\lib\libwgpu_native.dll.a"
+    }
     if ($resInput) { $linkInputs += $resInput }
     clang -O3 -mwindows "-Wl,--stack,16777216" @linkInputs `
       -ld3d11 -ldxgi -luser32 -lgdi32 -lcomdlg32 -lshell32 -lpsapi -lole32 -lwindowscodecs -lwinmm -lwinhttp -lws2_32 -lm `
       -o dist\CleverFlash.exe
     if ($LASTEXITCODE -ne 0) { throw "link CleverFlash.exe failed" }
+    if ($useWgpu) {
+      Copy-Item -Force build\wgpu\lib\wgpu_native.dll dist\wgpu_native.dll
+    } elseif (Test-Path dist\wgpu_native.dll) {
+      Remove-Item -Force dist\wgpu_native.dll
+    }
     if (Test-Path dist\clever_flash.exe) { Remove-Item -Force dist\clever_flash.exe }
 
     if (Test-Path tools\cf_tcp_bridge.c) {
@@ -153,7 +194,8 @@ try {
 
   $exeKb = if (Test-Path dist\CleverFlash.exe) { [Math]::Round((Get-Item dist\CleverFlash.exe).Length / 1024, 1) } else { 0 }
   $wasmKb = if (Test-Path dist\clever_flash.wasm) { [Math]::Round((Get-Item dist\clever_flash.wasm).Length / 1024, 1) } else { 0 }
-  Write-Host ("DONE! Desktop D3D11: {0} KB | WASM: {1} KB | 0 unsafe, 0 extern, 0 external DLLs" -f $exeKb, $wasmKb) -ForegroundColor Green
+  $deskLbl = if ($SkipWgpu) { "Desktop D3D11" } else { "Desktop wgpu+D3D11" }
+  Write-Host ("DONE! {0}: {1} KB | WASM: {2} KB | 0 unsafe, 0 extern" -f $deskLbl, $exeKb, $wasmKb) -ForegroundColor Green
 }
 finally {
   Pop-Location

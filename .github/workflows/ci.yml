@@ -108,3 +108,29 @@ jobs:
           bun install
           bun run typecheck
           bun test
+
+  host-wgpu-compile:
+    name: Native wgpu Host Compile Check (Linux)
+    runs-on: ubicloud-standard-4
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang & X11/libjpeg headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libx11-dev libcurl4-openssl-dev libasound2-dev libjpeg-dev
+
+      - name: Fetch wgpu-native & compile Linux wgpu host (-Wall -Wextra -Werror)
+        run: |
+          python3 tools/fetch_wgpu.py
+          mkdir -p build
+          clang -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -DCF_HAVE_LIBJPEG \
+            -Ihost/include -Ibuild/wgpu/include -c host/src/cf_wgpu.c -o build/cf_wgpu.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -DCF_HAVE_WGPU \
+            -Ihost/include -Ibuild/wgpu/include -c host/src/cf_main_linux.c -o build/cf_main_linux.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -DCF_HAVE_ALSA \
+            -Ihost/include -c host/src/cf_audio_posix.c -o build/cf_audio_posix.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Ihost/include -c host/src/cf_io_posix.c -o build/cf_io_posix.o

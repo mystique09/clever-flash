@@ -188,7 +188,7 @@ jobs:
           python3 tools/gh_release_asset.py upload --release-id "${{ needs.verify.outputs.release_id }}" --file dist/CleverFlash-web-wasm.zip
 
   build-linux:
-    name: Build Linux x64 Desktop (OpenGL 3.3)
+    name: Build Linux x64 Desktop (wgpu Vulkan/GL)
     needs: verify
     runs-on: ubicloud-standard-4
     timeout-minutes: 20
@@ -205,11 +205,11 @@ jobs:
             --out build/clever_flash.c \
             --gunzip
 
-      - name: Install X11, OpenGL, libcurl, ALSA & libjpeg dev headers
+      - name: Install X11, libcurl, ALSA & libjpeg dev headers
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang libx11-dev libgl-dev libcurl4-openssl-dev libasound2-dev libjpeg-dev
+            clang libx11-dev libcurl4-openssl-dev libasound2-dev libjpeg-dev
 
       - name: Build & upload Linux Desktop Player, .deb installer & TCP Bridge
         env:
@@ -217,8 +217,9 @@ jobs:
         run: |
           chmod +x tools/build_desktop_posix.sh tools/installer/build_deb.sh
           CF_REBUILD_CORE=0 ./tools/build_desktop_posix.sh
+          test -f dist/libwgpu_native.so
           mkdir -p build/pkg-linux
-          cp dist/CleverFlash dist/cf_tcp_bridge LICENSE README.md build/pkg-linux/
+          cp dist/CleverFlash dist/libwgpu_native.so dist/cf_tcp_bridge LICENSE README.md build/pkg-linux/
           tar -czf dist/CleverFlash-linux-x64.tar.gz -C build/pkg-linux .
           ./tools/installer/build_deb.sh "${{ needs.verify.outputs.tag }}"
           python3 tools/gh_release_asset.py upload \
@@ -229,7 +230,7 @@ jobs:
             --file dist/CleverFlash-linux-x64.deb
 
   build-windows:
-    name: Build Windows x64 Desktop (Direct3D 11 + WARP)
+    name: Build Windows x64 Desktop (wgpu DX12/Vulkan + D3D11)
     needs: verify
     runs-on: windows-latest
     timeout-minutes: 25
@@ -268,8 +269,9 @@ jobs:
           $env:Path = "$clangBin;" + $env:Path
           clang --version
           .\build.ps1 -SkipProofs -SkipWasm -UsePrebuiltC
+          if (-not (Test-Path dist\wgpu_native.dll)) { throw "dist\wgpu_native.dll missing after build" }
           New-Item -ItemType Directory -Force build\pkg-win\host\shaders | Out-Null
-          Copy-Item dist\CleverFlash.exe, dist\cf_tcp_bridge.exe, LICENSE, README.md build\pkg-win\
+          Copy-Item dist\CleverFlash.exe, dist\wgpu_native.dll, dist\cf_tcp_bridge.exe, LICENSE, README.md build\pkg-win\
           Copy-Item host\shaders\flash.hlsl build\pkg-win\host\shaders\
           python tools/gh_release_asset.py zip-dir --src build/pkg-win --out dist/CleverFlash-windows-x64.zip
           $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
@@ -279,7 +281,7 @@ jobs:
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
           $appVer = ("${{ needs.verify.outputs.tag }}" -replace '^v', '')
-          if (-not $appVer -or $appVer -notmatch '^[0-9]') { $appVer = "1.0.0" }
+          if (-not $appVer -or $appVer -notmatch '^[0-9]') { $appVer = "1.1.0" }
           & $iscc "/DAppVersion=$appVer" "/DRepoRoot=$((Get-Location).Path)" tools\installer\cleverflash.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC Windows installer build failed" }
           python tools/gh_release_asset.py upload `
@@ -290,7 +292,7 @@ jobs:
             --file dist/CleverFlash-windows-x64.zip
 
   build-macos:
-    name: Build macOS arm64 Desktop (Cocoa + OpenGL 3.3)
+    name: Build macOS arm64 Desktop (Cocoa + wgpu Metal)
     needs: verify
     runs-on: macos-15
     timeout-minutes: 20
@@ -313,9 +315,10 @@ jobs:
         run: |
           chmod +x tools/build_desktop_posix.sh tools/installer/build_dmg.sh
           CF_REBUILD_CORE=0 ./tools/build_desktop_posix.sh
+          test -f dist/libwgpu_native.dylib
           mkdir -p build/pkg-macos
           cp -R dist/CleverFlash.app build/pkg-macos/
-          cp dist/CleverFlash dist/cf_tcp_bridge LICENSE README.md build/pkg-macos/
+          cp dist/CleverFlash dist/libwgpu_native.dylib dist/cf_tcp_bridge LICENSE README.md build/pkg-macos/
           tar -czf dist/CleverFlash-macos-arm64.tar.gz -C build/pkg-macos .
           ./tools/installer/build_dmg.sh
           python3 tools/gh_release_asset.py upload \
