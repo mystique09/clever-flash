@@ -208,10 +208,96 @@ class ExtensionCfioEngine extends BrowserCfioEngine {
   constructor(logFn, targetEl, options = {}) {
     super(logFn, targetEl, options);
     this.baseUrl = options.baseUrl || "";
+    this.isEmbed = Boolean(options.isEmbed);
+    this.eiChannel = String(options.eiChannel || "");
+    this.pendingExtCalls = new Map();
+    this._eiEnabled = Boolean(
+      this.isEmbed &&
+      this.eiChannel &&
+      typeof window !== "undefined" &&
+      window.parent &&
+      window.parent !== window
+    );
+    if (this._eiEnabled) {
+      this._onHostMessage = (ev) => {
+        if (!ev || ev.source !== window.parent) return;
+        const d = ev.data;
+        if (!d || typeof d !== "object" || d.channel !== this.eiChannel) return;
+        if (d.type === "cfExtResult") {
+          const reqId = Number(d.reqId) >>> 0;
+          const rec = this.pendingExtCalls.get(reqId);
+          if (!rec) return;
+          this.pendingExtCalls.delete(reqId);
+          if (rec.gen !== this.sessionGen) return;
+          this.pendingIoResps.push({
+            kind: 4, // IO_RESP_EXT_RESULT
+            reqId,
+            ok: d.ok ? 1 : 0,
+            resultStr: typeof d.resultStr === "string" ? d.resultStr : "",
+          });
+        } else if (d.type === "cfExtInvoke") {
+          const fnName = typeof d.fnName === "string" ? d.fnName : "";
+          if (!fnName) return;
+          const args = Array.isArray(d.args) ? d.args : [];
+          this.invokeExtCallback(fnName, args);
+        }
+      };
+      window.addEventListener("message", this._onHostMessage);
+    }
     this.setSocketTransport(createExtensionSocketTransport(() => this.socketProxy, options.isDebug));
+  }
+  reset() {
+    super.reset();
+    if (this.pendingExtCalls) this.pendingExtCalls.clear();
   }
   setBaseUrl(u) {
     this.baseUrl = u || "";
+  }
+  registerExtCallback(fnName) {
+    super.registerExtCallback(fnName);
+    if (!fnName || !this._eiEnabled) return;
+    try {
+      window.parent.postMessage(
+        { type: "cfExtRegister", channel: this.eiChannel, fnName: String(fnName) },
+        "*"
+      );
+    } catch {}
+  }
+  handleExtCall(req) {
+    if (!this._eiEnabled) {
+      return super.handleExtCall(req);
+    }
+    const fnName = req.fnName || "";
+    if (req.reqId === 0xFFFFFFFE && fnName === "__cfRegisterCallback") {
+      this.registerExtCallback(req.argsJson || "");
+      return;
+    }
+    let args = [];
+    if (req.argsJson && req.argsJson.length > 0) {
+      try {
+        const parsed = JSON.parse(req.argsJson);
+        args = Array.isArray(parsed) ? parsed : [parsed];
+      } catch {
+        args = [];
+      }
+    }
+    const reqId = Number(req.reqId) >>> 0;
+    this.pendingExtCalls.set(reqId, { gen: this.sessionGen, fnName });
+    try {
+      window.parent.postMessage(
+        { type: "cfExtCall", channel: this.eiChannel, reqId, fnName, args },
+        "*"
+      );
+    } catch (err) {
+      this.pendingExtCalls.delete(reqId);
+      this.log(`[CFIO ExternalInterface] postMessage ${fnName} failed: ${err && err.message ? err.message : err}`);
+      this.pendingIoResps.push({
+        kind: 4, // IO_RESP_EXT_RESULT
+        reqId,
+        ok: 0,
+        resultStr: "",
+      });
+    }
   }
   _resolveUrl(raw) {
     if (!raw) return raw;
@@ -298,6 +384,7 @@ function parseFlashVars(qs) {
 async function bootExtensionPlayer() {
   const params = parseHashParams();
   const isEmbed = params.get("embed") === "1";
+  const eiChannel = params.get("eiChannel") || "";
   if (isEmbed) {
     document.body.classList.remove("standalone");
     document.body.classList.add("embed");
@@ -347,7 +434,7 @@ async function bootExtensionPlayer() {
   const ioEngine = new ExtensionCfioEngine(
     (line) => { if (debugLogs) console.log("[CleverFlash]", line); },
     canvas,
-    { socketProxy: storedProxy, isDebug: () => debugLogs }
+    { socketProxy: storedProxy, isDebug: () => debugLogs, isEmbed, eiChannel }
   );
   if (debugLogs && storedProxy) {
     console.log("[CleverFlash] Socket proxy configured:", storedProxy);
@@ -559,7 +646,14 @@ async function bootExtensionPlayer() {
     if (urlInput) urlInput.value = initialSwf;
     await loadSwfUrl(initialSwf, params.get("base") || "", params.get("flashvars") || "");
   } else {
-    setHud("CleverFlash v1.0.0 — Ready (open a .swf, enter a URL, or choose a demo)");
+    let ver = "1.0.3";
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function") {
+        const m = chrome.runtime.getManifest();
+        if (m && m.version) ver = m.version;
+      }
+    } catch {}
+    setHud(`CleverFlash v${ver} — Ready (open a .swf, enter a URL, or choose a demo)`);
   }
 
   let lastTs = performance.now();

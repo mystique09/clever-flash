@@ -7,9 +7,44 @@
   const FLASH_MIME = "application/x-shockwave-flash";
   const FLASH_CLSID = "clsid:d27cdb6e-ae6d-11cf-96b8-444553540000";
   const REPLACED_ATTR = "data-cleverflash-replaced";
+  const IGNORE_SELECTOR = "[data-cleverflash-ignore], [data-cleverflash-selfhosted]";
   const hudEntries = [];
   let showHud = true;
   let replacedCount = 0;
+
+  function generateChannelToken() {
+    try {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID();
+      }
+    } catch {}
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+  }
+
+  function isPageDisabled() {
+    try {
+      if (window.CleverFlashRuntime) return true;
+      // Probe MAIN-world `window.CleverFlashRuntime` synchronously via plugin_polyfill.js
+      if (typeof CustomEvent === "function") {
+        document.dispatchEvent(new CustomEvent("__cfCheckSelfHosted"));
+      }
+      const root = document.documentElement;
+      if (root && (root.hasAttribute("data-cleverflash-disable") || root.hasAttribute("data-cleverflash-selfhosted"))) {
+        return true;
+      }
+      if (document.querySelector("[data-cleverflash-selfhosted]")) {
+        return true;
+      }
+      const metas = document.querySelectorAll('meta[name="cleverflash-extension" i]');
+      for (const m of metas) {
+        const val = String(m.getAttribute("content") || "").trim().toLowerCase();
+        if (val === "disable" || val === "disabled" || val === "false" || val === "off") {
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
 
   window.addEventListener("message", (ev) => {
     const d = ev.data;
@@ -95,6 +130,8 @@
 
   function replaceFlashElement(el, socketProxy) {
     if (!el || !el.parentNode || el.hasAttribute(REPLACED_ATTR)) return false;
+    if (isPageDisabled()) return false;
+    if (typeof el.closest === "function" && el.closest(IGNORE_SELECTOR)) return false;
     // Skip <embed> nested inside an already-matched <object>
     if (el.tagName.toLowerCase() === "embed" && el.closest("object")) {
       const parentObj = el.closest("object");
@@ -113,9 +150,11 @@
       ? (/^\d+$/.test(info.height) ? `${info.height}px` : info.height)
       : (rect.height > 0 ? `${Math.round(rect.height)}px` : "550px");
 
+    const eiChannel = generateChannelToken();
     const params = new URLSearchParams();
     params.set("embed", "1");
     params.set("swf", info.swfUrl);
+    params.set("eiChannel", eiChannel);
     if (info.flashvars) params.set("flashvars", info.flashvars);
     if (info.baseUrl) params.set("base", info.baseUrl);
     if (socketProxy) params.set("socketProxy", socketProxy);
@@ -135,6 +174,7 @@
     const frame = document.createElement("iframe");
     frame.src = `${chrome.runtime.getURL("player.html")}#${params.toString()}`;
     frame.className = "cleverflash-embed-frame";
+    frame.dataset.cfEiChannel = eiChannel;
     frame.setAttribute("allow", "autoplay; fullscreen");
     frame.style.width = "100%";
     if (isPctH) {
@@ -148,9 +188,11 @@
     frame.style.display = "block";
     frame.style.visibility = "visible";
     frame.style.background = "#0a0d16";
-    if (el.id) frame.id = el.id;
-    const elName = el.getAttribute("name");
-    if (elName) frame.name = elName;
+    const nestedEmbed = el.tagName.toLowerCase() === "object" ? el.querySelector("embed") : null;
+    const preservedId = el.id || (nestedEmbed ? nestedEmbed.id : "");
+    const preservedName = el.getAttribute("name") || (nestedEmbed ? nestedEmbed.getAttribute("name") : "");
+    if (preservedId) frame.id = preservedId;
+    if (preservedName) frame.name = preservedName;
 
     const hudEl = document.createElement("div");
     hudEl.className = "cleverflash-hud";
@@ -207,6 +249,7 @@
   }
 
   function scanTree(root, socketProxy) {
+    if (isPageDisabled()) return;
     let added = 0;
     const nodes = [];
     if (root instanceof Element && (root.tagName === "OBJECT" || root.tagName === "EMBED")) {
@@ -225,10 +268,17 @@
     }
   }
 
-  chrome.storage.local.get(["enabled", "showHud", "socketProxy"]).then((cfg) => {
+  chrome.storage.local.get(["enabled", "disabledHosts", "showHud", "socketProxy"]).then((cfg) => {
     const enabled = cfg.enabled !== false;
     showHud = cfg.showHud !== false;
     if (!enabled) return;
+
+    const curHost = String(window.location.hostname || "").trim().toLowerCase();
+    const disabledHosts = Array.isArray(cfg.disabledHosts)
+      ? cfg.disabledHosts.map((h) => String(h || "").trim().toLowerCase())
+      : [];
+    if (curHost && disabledHosts.includes(curHost)) return;
+    if (isPageDisabled()) return;
 
     if (chrome.storage && chrome.storage.onChanged) {
       chrome.storage.onChanged.addListener((changes, area) => {
