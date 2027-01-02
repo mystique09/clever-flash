@@ -143,6 +143,12 @@ clever c src/clever_flash.clvr -o build/clever_flash.c
 2. Open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked** → select `build/extension/` (or extract the release zip).
 3. Visit any page with Flash `<object>`/`<embed>` content, or click the CleverFlash toolbar icon → **Open Player Tab** to load local `.swf` files or URLs directly.
 
+**Opt-out & Self-Hosted Coexistence:**
+- Users can disable the extension globally or per-site from the extension popup; when disabled, the `Shockwave Flash` plugin polyfill (`plugin_polyfill.js`) is dynamically unregistered via `chrome.scripting` so `navigator.plugins` stays untouched.
+- Pages can opt out of extension replacement with `<meta name="cleverflash-extension" content="disable">`, `<html data-cleverflash-disable>`, or per-element `data-cleverflash-ignore` (on the `<object>`/`<embed>` or any ancestor).
+- Sites that self-host CleverFlash WASM can set `window.CleverFlashRuntime` or `data-cleverflash-selfhosted` to prevent extension hijacking. When checking `navigator.plugins` for native Flash, self-hosted sites should ignore the extension polyfill by checking `window.__cleverFlashPluginPolyfill` or `plugin.filename === "cleverflash.js"` (matching Ruffle's `ruffle.js` convention).
+- Embedded SWFs support two-way `ExternalInterface` (`ExternalInterface.call` including dotted host paths and Promise/sync return values, plus `ExternalInterface.addCallback` exposed on the host `<iframe id="...">` element) across the extension iframe boundary via a per-embed verified `postMessage` channel.
+
 ### 5. Run WebAssembly + WebGL2 Browser Player
 
 Serve the project root over HTTP and open `http://localhost:8080/web/`:

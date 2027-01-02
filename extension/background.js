@@ -2,12 +2,83 @@
 
 const DEFAULT_SETTINGS = {
   enabled: true,
+  disabledHosts: [],
   showHud: true,
   debugLogs: false,
   socketProxy: "",
 };
 
+const POLYFILL_SCRIPT_ID = "cf-plugin-polyfill";
 const tabEmbedCounts = new Map();
+let polyfillSyncChain = Promise.resolve();
+
+function normalizeHost(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || /[\s/*?\\#@]/.test(s)) return "";
+  return s;
+}
+
+function normalizeDisabledHosts(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const h = normalizeHost(item);
+    if (h && !seen.has(h)) {
+      seen.add(h);
+      out.push(h);
+    }
+  }
+  return out;
+}
+
+function syncPolyfillRegistration() {
+  polyfillSyncChain = polyfillSyncChain
+    .catch(() => {})
+    .then(async () => {
+      if (!chrome.scripting || typeof chrome.scripting.registerContentScripts !== "function") {
+        return;
+      }
+      const cfg = await chrome.storage.local.get(["enabled", "disabledHosts"]);
+      const isEnabled = cfg.enabled !== false;
+      const disabledHosts = normalizeDisabledHosts(cfg.disabledHosts);
+
+      try {
+        await chrome.scripting.unregisterContentScripts({ ids: [POLYFILL_SCRIPT_ID] });
+      } catch {
+        // Not currently registered
+      }
+
+      if (!isEnabled) return;
+
+      const excludeMatches = [];
+      for (const host of disabledHosts) {
+        excludeMatches.push(`*://${host}/*`);
+      }
+
+      const scriptDef = {
+        id: POLYFILL_SCRIPT_ID,
+        matches: ["<all_urls>"],
+        js: ["plugin_polyfill.js"],
+        runAt: "document_start",
+        world: "MAIN",
+        allFrames: true,
+        persistAcrossSessions: true,
+      };
+      if (excludeMatches.length > 0) {
+        scriptDef.excludeMatches = excludeMatches;
+      }
+
+      try {
+        await chrome.scripting.registerContentScripts([scriptDef]);
+      } catch {
+        // Fallback without excludeMatches if any host pattern was rejected by the browser
+        delete scriptDef.excludeMatches;
+        await chrome.scripting.registerContentScripts([scriptDef]).catch(() => {});
+      }
+    });
+  return polyfillSyncChain;
+}
 
 chrome.runtime.onInstalled.addListener(async () => {
   const cur = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
@@ -18,7 +89,20 @@ chrome.runtime.onInstalled.addListener(async () => {
   if (Object.keys(next).length > 0) {
     await chrome.storage.local.set(next);
   }
+  await syncPolyfillRegistration();
 });
+
+chrome.runtime.onStartup.addListener(() => {
+  void syncPolyfillRegistration();
+});
+
+if (chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && (changes.enabled || changes.disabledHosts)) {
+      void syncPolyfillRegistration();
+    }
+  });
+}
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabEmbedCounts.delete(tabId);
@@ -61,6 +145,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const count = msg.tabId != null ? (tabEmbedCounts.get(msg.tabId) || 0) : 0;
     sendResponse({ count });
     return false;
+  }
+
+  if (msg.type === "cfSyncPolyfill") {
+    syncPolyfillRegistration()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) }));
+    return true;
   }
 
   if (msg.type === "cfFetchBinary") {
