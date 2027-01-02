@@ -474,8 +474,10 @@ private fun cfSessionStepAvm2(
   val newLoads = avm2DrainChildSwfLoads(vm)
   for (li in 0u64 until newLoads.len) {
     val ld = newLoads[li].share()
-    pushChildSwfSlotCapped(vm.heap, childSwfs, 0u64, ChildSwfSlot(ld.slotIdx, ld.url.share(), Bytes(), ld.metaBytes.share(), ld.body.share()))
     val cMovieOpt = decodeSwfMovieMeta(ld.metaBytes)
+    // Omit serialized `metaBytes` from `childSwfs` once decoded into `childMovies` to avoid retaining duplicate metadata RAM.
+    val keepMeta = if (cMovieOpt != null) { Bytes() } else { ld.metaBytes.share() }
+    pushChildSwfSlotCapped(vm.heap, childSwfs, 0u64, ChildSwfSlot(ld.slotIdx, ld.url.share(), Bytes(), keepMeta, ld.body.share()))
     if (cMovieOpt != null) {
       val su64 = ld.slotIdx.toU64()
       var replaced = false
@@ -531,15 +533,17 @@ private fun cfSessionStepAvm2(
 
   // Periodic garbage collection keeping pending IO owners rooted; clear prop cache on sweep.
   if (ranExec) {
-    val avm2GcThresh = if (vm.heap.objs.len > 4096u64) {
-      val prop = (vm.heap.objs.len >> 4u64).truncU32()
-      if (prop > 4096u32) { 4096u32 } else { prop }
+    val avm2GcThresh = if (vm.heap.objs.len > 16384u64) {
+      val prop = (vm.heap.objs.len >> 3u64).truncU32()
+      if (prop > 16384u32) { 16384u32 } else { prop }
+    } else if (vm.heap.objs.len > 4096u64) {
+      2048u32
     } else {
-      128u32
+      256u32
     }
     if (vm.heap.gcAllocSinceSweep >= avm2GcThresh ||
         newLoads.len > 0u64 ||
-        (vm.heap.gcAllocSinceSweep > 0u32 && vm.heap.objs.len > avm2WmObjCnt + 512u64 && (frameTick & 31u32) == 0u32)) {
+        (vm.heap.gcAllocSinceSweep >= 512u32 && vm.heap.objs.len > avm2WmObjCnt + 1024u64 && (frameTick & 127u32) == 0u32)) {
       val savedIoLen = vm.ioReqs.len
       for (pi in 0u64 until pendingIoReqs.len) {
         val pr = pendingIoReqs[pi].share()
@@ -903,18 +907,19 @@ fun cfSessionStepBuf(
   val rootParentMat = if ((previewFlags & 0x03u8) != 0u8) { previewMat } else { affineIdentity() }
   val emptyS9 = SwfScalingGridTag(0u16, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
 
+  // Bound persistent incremental sprite-timeline cache so long sessions stay memory-flat
+  if (spriteFrameCache.multiCount >= 4096u32 || spriteFrameCache.keys.len >= 16384u64) {
+    spriteFrameCache = spriteFrameCacheNew()
+  }
+  val prevLruEvictions = lruBudget.evictions
+
   renderSpriteList(
-    movie, swfBody, nextTick, timelineTick, lruBudget, resources, sprites, 0u32,
+    movie, swfBody, nextTick, timelineTick, lruBudget, resources, sprites, spriteFrameCache, 0u32,
     rootParentMat, cxformIdentity(),
     0u8, false, mouseX, mouseY, mouseDown, false, emptyS9, editOverrides,
     audioChannels, nextAudioChanId, 16u32,
     cmd, curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
   )
-
-  // Bound persistent `spriteFrameCache` so long sessions stay memory-flat without thrashing 20-player scenes!
-  if (spriteFrameCache.keys.len >= 32768u64) {
-    spriteFrameCache = spriteFrameCacheNew()
-  }
 
   val emptyBankBytes = Bytes()
   val emptyBankSpans = Buf<ChildBankSpan>()
@@ -1045,6 +1050,9 @@ fun cfSessionStepBuf(
   if (curBlend != 0u8) {
     cmdSetBlend(cmd, 0u8)
     curBlend = 0u8
+  }
+  if (lruBudget.evictions != prevLruEvictions) {
+    childResMap = childResMapBuild(resources)
   }
 
   cmdEndFrame(cmd)

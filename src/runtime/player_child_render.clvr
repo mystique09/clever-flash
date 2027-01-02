@@ -198,14 +198,9 @@ fun pointInChildCharHit(
     val sIdx = findSpriteDefIdx(cMovie, charId)
     if (sIdx < cMovie.sprites.len) {
       val entry = cMovie.sprites[sIdx]
-      val cacheKey = spriteFrameCacheKey(slotIdx, charId, 0u32)
-      var cacheSlot = spriteFrameCacheFind(spriteCache, cacheKey)
-      if (cacheSlot >= spriteCache.keys.len) {
-        val ops = decodeSpriteFrameOpsAt(cBody, entry.off, entry.len, 0u32)
-        val evaled = evalTimelineOpsUpToFrame(ops, 0u32)
-        cacheSlot = spriteFrameCachePut(spriteCache, cacheKey, evaled)
-      }
-      val nodes = spriteCache.nodes[cacheSlot].share()
+      val nodes = spriteFrameCacheEvalSprite(
+        spriteCache, slotIdx, charId, entry.frameCount, cBody, entry.off, entry.len, 0u32
+      )
       for (ni in 0u64 until nodes.len) {
         val nd = nodes[ni].share()
         if (nd.charId > 0u16 && nd.clipDepth == 0u16) {
@@ -392,6 +387,9 @@ fun renderChildNodeList(
     if (inDepthSlice && nd.visible && nd.charId > 0u16 && !nodeInSkipList(skipNames, nd.name, nd.charId, nd.depth)) {
       val wm = affineMul(parentMat, nd.matrix)
       val wcx = cxformMul(parentCx, nd.cxform)
+      if (!forceMaskPush && !isMaskNode && wcx.aMul <= 0i16 && wcx.aAdd <= 0i16 && !swfFiltersCanGenerateAlpha(nd.filters)) {
+        continue
+      }
       val effFilts = if (!forceMaskPush && !isMaskNode && nd.filters.len > 0u64) { swfStripNoOpFilters(nd.filters) } else { Buf<SwfFilter>() }
       val hasFilt = effFilts.len > 0u64
       val ownBlend = normBlendMode(nd.blendMode)
@@ -546,18 +544,9 @@ fun renderChildCharRec(
       val entry = cMovie.sprites[sIdx]
       val sfc = if (entry.frameCount > 0u16) { entry.frameCount.toU32() } else { 1u32 }
       val targetF = spriteFrame0 % sfc
-      val cacheKey = spriteFrameCacheKey(slotIdx, charId, targetF)
-      var cacheSlot = spriteFrameCacheFind(spriteCache, cacheKey)
-      if (cacheSlot >= spriteCache.keys.len) {
-        val ops = if (targetF == 0u32) {
-          decodeSpriteFrameOpsAt(cBody, entry.off, entry.len, 0u32)
-        } else {
-          parseSpriteTimeline(cBody, entry.off.toU64(), entry.off.toU64() + entry.len.toU64(), charId, entry.frameCount).ops.share()
-        }
-        val evaled = evalTimelineOpsUpToFrame(ops, targetF)
-        cacheSlot = spriteFrameCachePut(spriteCache, cacheKey, evaled)
-      }
-      val resolvedNodes = spriteCache.nodes[cacheSlot].share()
+      val resolvedNodes = spriteFrameCacheEvalSprite(
+        spriteCache, slotIdx, charId, entry.frameCount, cBody, entry.off, entry.len, targetF
+      )
       renderChildNodeList(
         cMovie, cBody, slotIdx, resolvedNodes, minDepth, maxDepth, topSkipNames, worldMat, worldCx,
         clipLevel, isMaskPush, mouseX, mouseY, mouseDown, frameTick, timelineTick,
@@ -626,13 +615,9 @@ fun renderChildSwfDrawWithBody(
     val rootF0 = targetFrame0 % tf
     val ops = cMovie.rootTimeline.ops.share()
     if (ops.len > 0u64) {
-      val rootKey = spriteFrameCacheKey(su, 0u16, rootF0)
-      var cacheSlot = spriteFrameCacheFind(spriteCache, rootKey)
-      if (cacheSlot >= spriteCache.keys.len) {
-        val evaled = evalTimelineOpsUpToFrame(ops, rootF0)
-        cacheSlot = spriteFrameCachePut(spriteCache, rootKey, evaled)
-      }
-      val resolvedNodes = spriteCache.nodes[cacheSlot].share()
+      val resolvedNodes = spriteFrameCacheEvalOps(
+        spriteCache, su, 0u16, ops, cMovie.frameCount, rootF0
+      )
       renderChildNodeList(
         cMovie, cBody, su, resolvedNodes, minDepth, maxDepth, skipNames, worldMat, worldCx,
         baseClipLevel, forceMaskPush, mouseX, mouseY, mouseDown, frameTick, timelineTick,
@@ -797,18 +782,9 @@ fun renderParentSymDraw(
       val entry = movie.sprites[sIdx]
       val sfc = if (entry.frameCount > 0u16) { entry.frameCount.toU32() } else { 1u32 }
       val targetF = symFrame0 % sfc
-      val pKey = spriteFrameCacheKey(0xFFFFu16, charId, targetF)
-      var cacheSlot = spriteFrameCacheFind(spriteCache, pKey)
-      if (cacheSlot >= spriteCache.keys.len) {
-        val frameOps = if (targetF == 0u32) {
-          decodeSpriteFrameOpsAt(swfBody, entry.off, entry.len, 0u32)
-        } else {
-          parseSpriteTimeline(swfBody, entry.off.toU64(), entry.off.toU64() + entry.len.toU64(), charId, entry.frameCount).ops.share()
-        }
-        val evaled = evalTimelineOpsUpToFrame(frameOps, targetF)
-        cacheSlot = spriteFrameCachePut(spriteCache, pKey, evaled)
-      }
-      val resolvedNodes = spriteCache.nodes[cacheSlot].share()
+      val resolvedNodes = spriteFrameCacheEvalSprite(
+        spriteCache, 0xFFFFu16, charId, entry.frameCount, swfBody, entry.off, entry.len, targetF
+      )
       var nextHasS9 = hasScale9
       var nextS9 = ovS9.share()
       val s9Idx = scale9FindGridForChar(movie.scalingGrids, charId)
@@ -846,6 +822,9 @@ fun renderParentSymDraw(
         if (inDepthSlice && nd.visible && nd.charId > 0u16 && !nodeInSkipList(skipNames, nd.name, nd.charId, nd.depth)) {
           val cm = affineMul(worldMat, nd.matrix)
           val ccx = cxformMul(worldCx, nd.cxform)
+          if (!forceMaskPush && !isMaskNode && ccx.aMul <= 0i16 && ccx.aAdd <= 0i16 && !swfFiltersCanGenerateAlpha(nd.filters)) {
+            continue
+          }
           activeNodes = activeNodes + 1u32
           val effFilts = if (!forceMaskPush && !isMaskNode && nd.filters.len > 0u64) { swfStripNoOpFilters(nd.filters) } else { Buf<SwfFilter>() }
           val hasFilt = effFilts.len > 0u64
@@ -865,7 +844,7 @@ fun renderParentSymDraw(
 
           if (isMaskNode) {
             renderCharRec(
-              movie, swfBody, frameTick, timelineTick, timelineTick, lruBudget, resources, sprites,
+              movie, swfBody, frameTick, timelineTick, timelineTick, lruBudget, resources, sprites, spriteCache,
               nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, true,
               mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
               audioChannels, nextAudioChanId, 32u32, cmd,
@@ -876,7 +855,7 @@ fun renderParentSymDraw(
           } else if (hasFilt) {
             var innerBlend = 0u8
             renderCharRec(
-              movie, swfBody, frameTick, timelineTick, timelineTick, lruBudget, resources, sprites,
+              movie, swfBody, frameTick, timelineTick, timelineTick, lruBudget, resources, sprites, spriteCache,
               nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, forceMaskPush,
               mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
               audioChannels, nextAudioChanId, 32u32, cmd,
@@ -885,7 +864,7 @@ fun renderParentSymDraw(
             if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
           } else {
             renderCharRec(
-              movie, swfBody, frameTick, timelineTick, timelineTick, lruBudget, resources, sprites,
+              movie, swfBody, frameTick, timelineTick, timelineTick, lruBudget, resources, sprites, spriteCache,
               nd.charId, nd.ratio, NO_SPRITE, 0u32, nd.depth, cm, ccx, curClip, forceMaskPush,
               mouseX, mouseY, mouseDown, nextHasS9, nextS9, editOverrides,
               audioChannels, nextAudioChanId, 32u32, cmd,
@@ -923,7 +902,7 @@ fun renderParentSymDraw(
   }
   if (minDepth > 0u16) { return }
   renderCharRec(
-    movie, swfBody, frameTick, timelineTick, symFrame0, lruBudget, resources, sprites,
+    movie, swfBody, frameTick, timelineTick, symFrame0, lruBudget, resources, sprites, spriteCache,
     charId, 0u16, NO_SPRITE, 0u32, 0u16, worldMat, worldCx, baseClipLevel, forceMaskPush,
     mouseX, mouseY, mouseDown, hasScale9, ovS9, editOverrides,
     audioChannels, nextAudioChanId, 32u32, cmd,

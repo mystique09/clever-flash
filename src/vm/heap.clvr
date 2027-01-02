@@ -873,13 +873,20 @@ fun vmGetXmlStore(heap: &VmHeap): VmXmlStore =
   if (heap.xmlStoreBuf.len > 0u64) { heap.xmlStoreBuf[0u64].share() } else { xmlStoreNew() }
 
 fun vmAllocTextField(heap: &mut VmHeap, objId: U32, widthPx: F32, heightPx: F32): U32 {
+  val fresh = tfNew(objId, widthPx, heightPx)
+  for (i in 0u64 until heap.textFields.len) {
+    if (!heap.textFields[i].alive) {
+      heap.textFields[i] = fresh
+      return i.truncU32()
+    }
+  }
   val id = heap.textFields.len.truncU32()
-  heap.textFields.push(tfNew(objId, widthPx, heightPx))
+  heap.textFields.push(fresh)
   id
 }
 
 fun vmTextFieldValid(heap: &VmHeap, tfId: U32): Bool =
-  tfId != NO_HANDLE && tfId.toU64() < heap.textFields.len
+  tfId != NO_HANDLE && tfId.toU64() < heap.textFields.len && heap.textFields[tfId.toU64()].alive
 
 fun vmAllocStyleSheet(heap: &mut VmHeap): U32 {
   val id = heap.styleSheets.len.truncU32()
@@ -1040,6 +1047,31 @@ fun vmCollectGarbageWithEdges(
     }
   }
 
+  // 1c. Build O(N + L) singly-linked adjacency index over live event listeners
+  //     (eliminates quadratic O(liveObjs * listeners) scan inside the BFS mark loop!)
+  val listCount = heap.listeners.len
+  var listHead = Buf<I32>()
+  var listNext = Buf<I32>()
+  if (listCount > 0u64) {
+    listHead = Buf<I32>.withCapacity(objCount)
+    for (i in 0u64 until objCount) { listHead.push(-1i32) }
+    listNext = Buf<I32>.withCapacity(listCount)
+    for (li in 0u64 until listCount) {
+      val ln = heap.listeners[li]
+      if (ln.alive && ln.targetObj != NO_OBJ) {
+        val tu = ln.targetObj.toU64()
+        if (tu < objCount) {
+          listNext.push(listHead[tu])
+          listHead[tu] = li.truncI32()
+        } else {
+          listNext.push(-1i32)
+        }
+      } else {
+        listNext.push(-1i32)
+      }
+    }
+  }
+
   // 2. Seed BFS mark queue from roots (mark-on-enqueue guarantees queue.len <= objCount)
   var queue = Buf<U32>()
   for (i in 0u64 until roots.len) {
@@ -1072,12 +1104,18 @@ fun vmCollectGarbageWithEdges(
           }
         }
       }
-      // Keep event callbacks attached to live targets alive
-      for (li in 0u64 until heap.listeners.len) {
-        val ln = heap.listeners[li]
-        if (ln.alive && ln.targetObj == oid) {
+      // Keep event callbacks attached to live targets alive in O(deg(oid))!
+      if (listCount > 0u64 && u < listHead.len) {
+        var curList = listHead[u]
+        var lGuard = listCount + 1u64
+        while (curList >= 0i32 && lGuard > 0u64) decreases (lGuard) {
+          lGuard = lGuard - 1u64
+          val lu = curList.truncU32().toU64()
+          if (lu >= listCount) { break }
+          val ln = heap.listeners[lu]
           gcTryEnqueueVal(heap, queue, ln.callbackVal)
           gcTryEnqueueVal(heap, queue, ln.thisVal)
+          curList = listNext[lu]
         }
       }
       // Trace external VM edges attached to this live object (e.g. DisplayMirror children/frameScripts/mask)
