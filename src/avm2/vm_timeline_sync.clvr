@@ -106,7 +106,7 @@ fun avm2SyncMovieClipFrameWithBody(
   val kColorXform = vmFindStr(vm.heap, "colorTransform")
   var newChildren = Buf<U32>()
   for (ai in 0u64 until active.len) {
-    if (boundCnt >= 256u32) { break }
+    if (boundCnt >= 512u32) { break }
     val e = active[ai].share()
     val hasName = e.name.utf8.len > 0u64
     val hasClip = e.clipDepth > 0u16
@@ -143,8 +143,15 @@ fun avm2SyncMovieClipFrameWithBody(
     }
 
     val symNm = if (existChild == NO_OBJ && e.charId > 0u16) { avm2FindSymbolNameForSlotChar(vm, e.charId, slotIdx) } else { "" }
-    val isPassiveCand = existChild == NO_OBJ && !hasName && symNm.utf8.len == 0u64 && !hasClip && bindPassiveLeaves && e.charId > 0u16
-    if (existChild != NO_OBJ || hasName || symNm.utf8.len > 0u64 || hasClip || isPassiveCand) {
+    var hasScriptedDesc = false
+    if (existChild == NO_OBJ && !hasName && symNm.utf8.len == 0u64 && !hasClip && e.charId > 0u16) {
+      val spPre = avm2FindSwfSprite(vm, slotIdx, e.charId)
+      if (spPre >= 0i32) {
+        hasScriptedDesc = avm2SwfSpriteHasScriptedDescendant(vm, tlBody, slotIdx, spPre, 16u32)
+      }
+    }
+    val isPassiveCand = existChild == NO_OBJ && !hasName && symNm.utf8.len == 0u64 && !hasClip && !hasScriptedDesc && bindPassiveLeaves && e.charId > 0u16
+    if (existChild != NO_OBJ || hasName || symNm.utf8.len > 0u64 || hasClip || hasScriptedDesc || isPassiveCand) {
       val m = e.mat
       var sx = 1.0f32
       var sy = 1.0f32
@@ -175,6 +182,9 @@ fun avm2SyncMovieClipFrameWithBody(
           val lockT = (ed.scriptFlags & DISP_SCRIPT_TRANSFORM) != 0u8
           val lockC = (ed.scriptFlags & DISP_SCRIPT_CXFORM) != 0u8
           val lockV = (ed.scriptFlags & DISP_SCRIPT_VISIBLE) != 0u8
+          val lockB = (ed.scriptFlags & DISP_SCRIPT_BLEND) != 0u8
+          val lockF = (ed.scriptFlags & DISP_SCRIPT_FILTERS) != 0u8
+          val tlBlendStr = if (e.blendMode != 0u8) { avm2BlendCodeToStr(e.blendMode) } else { "normal" }
           var tlTx = m.tx
           var tlTy = m.ty
           if (!lockT && vmTextFieldValid(vm.heap, ed.tfId) && (kEtOx != NO_STR || kEtOy != NO_STR)) {
@@ -199,12 +209,16 @@ fun avm2SyncMovieClipFrameWithBody(
             rotation = if (lockT) { ed.rotation } else { rotDeg },
             alpha = if (lockC) { ed.alpha } else { alpha01 },
             visible = if (lockV) { ed.visible } else { vis },
+            blendMode = if (lockB) { ed.blendMode.share() } else { tlBlendStr },
             hasTlMat = if (lockT) { ed.hasTlMat } else { e.hasMat },
             tlA = if (lockT) { ed.tlA } else { m.a },
             tlB = if (lockT) { ed.tlB } else { m.b },
             tlC = if (lockT) { ed.tlC } else { m.c },
             tlD = if (lockT) { ed.tlD } else { m.d },
-            tlClipDepth = e.clipDepth
+            tlClipDepth = e.clipDepth,
+            hasTlCx = if (lockC) { ed.hasTlCx } else { e.hasCx },
+            tlCx = if (lockC) { ed.tlCx } else if (e.hasCx) { e.cx } else { cxformIdentity() },
+            tlFilters = if (lockF) { ed.tlFilters.share() } else { e.filters.share() }
           )
           if (!lockC && kXform != NO_STR && kColorXform != NO_STR) {
             val tv = vmGetPropOwn(vm.heap, existChild, kXform, false)
@@ -277,6 +291,8 @@ fun avm2SyncMovieClipFrameWithBody(
             }
           } else if (hasClip) {
             chosenCls = avm2FindClassByNativeId(vm, NCLS_SHAPE)
+          } else if (hasScriptedDesc) {
+            chosenCls = avm2FindClassByNativeId(vm, NCLS_MOVIECLIP)
           } else if (isPassiveCand && !isBtn && !isTf && (spRecIdx < 0i32 || (active.len <= 8u64 && tf == 1u32))) {
             chosenCls = avm2FindClassByNativeId(vm, if (spRecIdx >= 0i32) { NCLS_MOVIECLIP } else { NCLS_SHAPE })
             isPassive = true
@@ -298,12 +314,14 @@ fun avm2SyncMovieClipFrameWithBody(
           val cu = cdi.truncU32().toU64()
           val effName = if (hasName) { e.name.share() } else { vm.displays[cu].name.share() }
           val effSpriteIdx = if (slotIdx < 0i32) { 0xFFFFFFFEu32 } else { NO_OBJ }
+          val tlBlendStrNew = if (e.blendMode != 0u8) { avm2BlendCodeToStr(e.blendMode) } else { "normal" }
           val updChild = vm.displays[cu].share().copy(
             parentObj = mcObjId,
             name = effName,
             x = m.tx, y = m.ty, scaleX = sx, scaleY = sy,
             rotation = rotDeg, alpha = alpha01, visible = vis,
             curFrame = 1u32, totalFrames = tf,
+            blendMode = tlBlendStrNew,
             childSlotIdx = slotIdx,
             symbolCharId = e.charId,
             spriteIdx = effSpriteIdx,
@@ -312,7 +330,10 @@ fun avm2SyncMovieClipFrameWithBody(
             hasTlMat = e.hasMat,
             tlA = m.a, tlB = m.b, tlC = m.c, tlD = m.d,
             tlClipDepth = e.clipDepth,
-            isChildSwfRoot = false
+            isChildSwfRoot = false,
+            hasTlCx = e.hasCx,
+            tlCx = if (e.hasCx) { e.cx } else { cxformIdentity() },
+            tlFilters = e.filters.share()
           )
           vm.displays[cu] = updChild
           vmSetPropForce(vm.heap, childObj, kTlDepth, valInt32(e.depth.toI32()), PROP_DONT_ENUM, false)
@@ -333,8 +354,8 @@ fun avm2SyncMovieClipFrameWithBody(
             vmSetPropStr(vm.heap, mcObjId, e.name, valObj(childObj), false)
           }
 
-          if (!isPassive && !hasClip && spRecIdx >= 0i32 && depth > 4u32) {
-            avm2PrebindSpriteFrame0(vm, execBody, childObj, e.charId, slotIdx, depth - 1u32)
+          if (!isPassive && !hasClip && spRecIdx >= 0i32 && depth > 3u32) {
+            avm2PrebindSpriteFrame0WithBody(vm, execBody, tlBody, childObj, e.charId, slotIdx, depth - 1u32)
           }
           if (!isPassive && clsU.toU64() < vm.classes.len && !vm.classes[clsU.toU64()].isNative && depth > 4u32 && vm.budgetBuf[0u64] > 0u64) {
             val cDef = vm.classes[clsU.toU64()].share()

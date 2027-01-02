@@ -4956,7 +4956,7 @@ fun testPersistentSessionAndMasksCode(): U32 {
   var draws3 = Buf<VmDynDrawCmd>()
   val mask3 = avm2BuildMaskObjSet(vm3)
   avm2CollectDisplayRec(
-    vm3, Bytes(), vm3.stageObj, -1i32, false, affineIdentity(), cxformIdentity(), mask3, false, false,
+    vm3, Bytes(), vm3.stageObj, -1i32, false, affineIdentity(), cxformIdentity(), 0u8, mask3, false, false,
     Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru3, res3, cmap3, cmd3, draws3, 32u32
   )
   if (draws3.len != 0u64) { return 65u32 }
@@ -5272,7 +5272,7 @@ fun testTimelineMasksKeyboardAndJpegCode(): U32 {
   var draws1 = Buf<VmDynDrawCmd>()
   val mset1 = avm2BuildMaskObjSet(vm1)
   avm2CollectDisplayRec(
-    vm1, Bytes(), portObj, 0i32, false, affineIdentity(), cxformIdentity(), mset1, false, false,
+    vm1, Bytes(), portObj, 0i32, false, affineIdentity(), cxformIdentity(), 0u8, mset1, false, false,
     Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru1, res1, cmap1, cmd1, draws1, 32u32
   )
   var sawPush = false; var sawEnd = false; var sawPop = false
@@ -6551,7 +6551,7 @@ fun testScrollRectFiltersTextDateCode(): U32 {
   var drawsHi = Buf<VmDynDrawCmd>()
   val msetHi = avm2BuildMaskObjSet(vm)
   avm2CollectDisplayRec(
-    vm, Bytes(), hiSp, -1i32, false, affineIdentity(), cxformIdentity(), msetHi, false, false,
+    vm, Bytes(), hiSp, -1i32, false, affineIdentity(), cxformIdentity(), 0u8, msetHi, false, false,
     Bytes(), Buf<VmBmpCarryEntry>(), 3u32, lru, res, cmap, cmd, drawsHi, 32u32
   )
   if (drawsHi.len != 1u64 || drawsHi[0u64].kind != DYN_DRAW_SHAPE || drawsHi[0u64].tris == 0u32) { return 12u32 }
@@ -6594,7 +6594,7 @@ fun testScrollRectFiltersTextDateCode(): U32 {
   var draws2 = Buf<VmDynDrawCmd>()
   val mset2 = avm2BuildMaskObjSet(vm2)
   avm2CollectDisplayRec(
-    vm2, Bytes(), vm2.stageObj, -1i32, false, affineIdentity(), cxformIdentity(), mset2, false, false,
+    vm2, Bytes(), vm2.stageObj, -1i32, false, affineIdentity(), cxformIdentity(), 0u8, mset2, false, false,
     Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru2, res2, cmap2, cmd2, draws2, 32u32
   )
   // Expect: CLIP_PUSH, unit-quad(100,50 scaled 80x40), CLIP_END_MASK, child shape(ty=70), CLIP_POP
@@ -6626,7 +6626,7 @@ fun testScrollRectFiltersTextDateCode(): U32 {
   val _sft = avm2SetNativeProp(vm2, valObj(cont), "filters", valObj(fArr))
   var drawsF = Buf<VmDynDrawCmd>()
   avm2CollectDisplayRec(
-    vm2, Bytes(), cont, -1i32, false, affineIdentity(), cxformIdentity(), mset2, false, false,
+    vm2, Bytes(), cont, -1i32, false, affineIdentity(), cxformIdentity(), 0u8, mset2, false, false,
     Bytes(), Buf<VmBmpCarryEntry>(), 2u32, lru2, res2, cmap2, cmd2, drawsF, 32u32
   )
   var sawFPush = false; var sawFPop = false
@@ -6639,7 +6639,7 @@ fun testScrollRectFiltersTextDateCode(): U32 {
   val _sef = avm2SetNativeProp(vm2, valObj(emptyFiltCont), "filters", valObj(fArr))
   var drawsEmptyF = Buf<VmDynDrawCmd>()
   avm2CollectDisplayRec(
-    vm2, Bytes(), emptyFiltCont, -1i32, false, affineIdentity(), cxformIdentity(), mset2, false, false,
+    vm2, Bytes(), emptyFiltCont, -1i32, false, affineIdentity(), cxformIdentity(), 0u8, mset2, false, false,
     Bytes(), Buf<VmBmpCarryEntry>(), 2u32, lru2, res2, cmap2, cmd2, drawsEmptyF, 32u32
   )
   if (drawsEmptyF.len != 0u64) { return 31u32 }
@@ -7045,7 +7045,7 @@ fun testNestedAnimationsAndPlaybackCode(): U32 {
   var cmap6 = childResMapBuild(res6)
   var cmd6 = Buf<U8>()
   avm2CollectDisplayRec(
-    vm, Bytes(), c1Obj, 0i32, false, affineIdentity(), cxformIdentity(),
+    vm, Bytes(), c1Obj, 0i32, false, affineIdentity(), cxformIdentity(), 0u8,
     Buf<U32>(), false, false, Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru6, res6, cmap6, cmd6, draws6, 16u32
   )
   var sawParentSym = false
@@ -7192,3 +7192,330 @@ fun testNestedAnimationsAndPlaybackCode(): U32 {
 
 fun testNestedAnimationsAndPlayback(): Bool =
   testNestedAnimationsAndPlaybackCode() == 0u32
+
+// ---- Regression Tests: Unnamed Wrapper SymbolClass Binding, PlaceObject3 Preservation & Filter Blends ----
+
+private fun buildPlace3WithCxform(
+  depth: U16,
+  charId: U16,
+  rm: I32, gm: I32, bm: I32, am: I32,
+  ra: I32, ga: I32, ba: I32, aa: I32,
+  blendMode: U8,
+  filterListBytes: &Bytes
+): Bytes {
+  var bw = bwNew()
+  // flags1: HasCharacter(0x02) | HasColorTransform(0x08)
+  bwPushU8(bw, 0x0Au8)
+  var flags2 = 0u8
+  if (filterListBytes.len > 0u64) { flags2 = flags2 | 0x01u8 }
+  if (blendMode > 0u8) { flags2 = flags2 | 0x02u8 }
+  bwPushU8(bw, flags2)
+  bwPushU16(bw, depth)
+  bwPushU16(bw, charId)
+  bwWriteCxformAlpha(bw, rm, gm, bm, am, ra, ga, ba, aa)
+  if (filterListBytes.len > 0u64) { bwAppendBytes(bw, filterListBytes) }
+  if (blendMode > 0u8) { bwPushU8(bw, blendMode) }
+  bwFlush(bw)
+  bw.buf.share()
+}
+
+// Builds an AVM2 SWF with:
+//   - Shape 1 & Shape 2
+//   - DefineSprite cid=3 (3 frames, SymbolClass "VariantClip"): ABC frame1 runs `gotoAndStop(2)`
+//   - DefineSprite cid=4 (1 frame, UNNAMED wrapper): places cid=3 unnamed with PlaceObject3
+//     (MULTIPLY blend=3, BlurFilter(4,4,1), RGB cxform (128,192,64,256)+(10,20,30,0))
+//   - DefineSprite cid=5 (1 frame, SymbolClass "OuterHolder"): places unnamed wrapper cid=4 at d=1
+//     and an untouched semi-transparent passive shape cid=1 at d=2 (alpha=0.5)
+//   - Root places "OuterHolder" (cid=5) as "holder" at d=1
+private fun buildNestedWrapperPlace3Swf(): Bytes {
+  var tags = Bytes.withCapacity(2048u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(1u16, 24i32, 24i32, 200u8, 200u8, 200u8, 255u8))
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(2u16, 36i32, 36i32, 255u8, 128u8, 0u8, 255u8))
+
+  // Sprite cid=3 ("VariantClip", 3 frames): frame 0=Shape 1, frame 1=Shape 2, frame 2=Shape 1
+  var sp3 = Bytes.withCapacity(160u64)
+  binPushU16(sp3, 3u16); binPushU16(sp3, 3u16)
+  writeSwfTag(sp3, 26u16, buildPlace2NamedClip(1u16, 1u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp3, 1u16, Bytes())
+  writeSwfTag(sp3, 26u16, buildPlace2NamedClip(1u16, 2u16, true, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp3, 1u16, Bytes())
+  writeSwfTag(sp3, 26u16, buildPlace2NamedClip(1u16, 1u16, true, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp3, 1u16, Bytes())
+  writeSwfTag(sp3, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp3)
+
+  // Sprite cid=4 (unnamed 1-frame wrapper): places cid=3 unnamed with PlaceObject3 (MULTIPLY + Blur + RGB cxform)
+  val fBlur = buildFilterListBlur(4.0f32, 4.0f32, 1u8)
+  var sp4 = Bytes.withCapacity(128u64)
+  binPushU16(sp4, 4u16); binPushU16(sp4, 1u16)
+  writeSwfTag(sp4, 70u16, buildPlace3WithCxform(1u16, 3u16, 128i32, 192i32, 64i32, 256i32, 10i32, 20i32, 30i32, 0i32, 3u8, fBlur))
+  writeSwfTag(sp4, 1u16, Bytes())
+  writeSwfTag(sp4, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp4)
+
+  // Sprite cid=5 ("OuterHolder", 1 frame): places unnamed wrapper cid=4 at d=1 and semi-transparent leaf cid=1 at d=2
+  var sp5 = Bytes.withCapacity(128u64)
+  binPushU16(sp5, 5u16); binPushU16(sp5, 1u16)
+  writeSwfTag(sp5, 26u16, buildPlace2NamedClip(1u16, 4u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp5, 70u16, buildPlace3WithCxform(2u16, 1u16, 256i32, 256i32, 256i32, 128i32, 0i32, 0i32, 0i32, 0i32, 0u8, Bytes()))
+  writeSwfTag(sp5, 1u16, Bytes())
+  writeSwfTag(sp5, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp5)
+
+  // Root places OuterHolder at d=1 named "holder"
+  writeSwfTag(tags, 26u16, buildPlace2NamedClip(1u16, 5u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "holder", 0u16))
+
+  // ABC defining `VariantClip` (calls `addFrameScript(0, frame1)` where `frame1` runs `gotoAndStop(2)`),
+  // `OuterHolder`, and document class `WrapperTestDoc`
+  var strs = Buf<String>()
+  val sEmpty  = d4AddStr(strs, "")
+  val sFd     = d4AddStr(strs, "flash.display")
+  val sMc     = d4AddStr(strs, "MovieClip")
+  val sVar    = d4AddStr(strs, "VariantClip")
+  val sOuter  = d4AddStr(strs, "OuterHolder")
+  val sDoc    = d4AddStr(strs, "WrapperTestDoc")
+  val sAddFS  = d4AddStr(strs, "addFrameScript")
+  val sFrame1 = d4AddStr(strs, "frame1")
+  val sGotoS  = d4AddStr(strs, "gotoAndStop")
+  var mnBuf = Buf<U8>(); var mnCnt = 0u32
+  val mnMc     = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 2u32, sMc)
+  val mnVar    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sVar)
+  val mnOuter  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sOuter)
+  val mnDoc    = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sDoc)
+  val mnAddFS  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sAddFS)
+  val mnFrame1 = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sFrame1)
+  val mnGotoS  = d4AddMnQ(mnBuf, mnCnt, ABC_CONST_QNAME, 1u32, sGotoS)
+
+  var abc = Bytes.withCapacity(768u64)
+  binPushU16(abc, 16u16); binPushU16(abc, 46u16)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, strs.len.truncU32() + 1u32)
+  for (si in 0u64 until strs.len) {
+    val sb = strs[si].share().utf8
+    d4EmitU30(abc, sb.len.truncU32()); abc.append(sb)
+  }
+  d4EmitU30(abc, 3u32)
+  abc.push(0x16u8); d4EmitU30(abc, sEmpty)
+  abc.push(0x16u8); d4EmitU30(abc, sFd)
+  d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, mnCnt + 1u32); for (i in 0u64 until mnBuf.len) { abc.push(mnBuf[i]) }
+  // 8 methods: 0=script, 1=Var.cinit, 2=Var.iinit, 3=Var.frame1, 4=Outer.cinit, 5=Outer.iinit, 6=Doc.cinit, 7=Doc.iinit
+  d4EmitU30(abc, 8u32)
+  for (mi in 0u32 until 8u32) { d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32); abc.push(0u8) }
+  d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 3u32)
+  // Inst 0: VariantClip extends MovieClip (1 method trait: frame1 -> method 3)
+  d4EmitU30(abc, mnVar); d4EmitU30(abc, mnMc); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnFrame1); abc.push(ABC_TRAIT_METHOD); d4EmitU30(abc, 0u32); d4EmitU30(abc, 3u32)
+  // Inst 1: OuterHolder extends MovieClip
+  d4EmitU30(abc, mnOuter); d4EmitU30(abc, mnMc); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 0u32)
+  // Inst 2: WrapperTestDoc extends MovieClip
+  d4EmitU30(abc, mnDoc); d4EmitU30(abc, mnMc); abc.push(0u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 7u32); d4EmitU30(abc, 0u32)
+  // Classes (3)
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 4u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, 6u32); d4EmitU30(abc, 0u32)
+  // Scripts (1): exports VariantClip, OuterHolder, WrapperTestDoc
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, mnVar);   abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 1u32); d4EmitU30(abc, 0u32)
+  d4EmitU30(abc, mnOuter); abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32)
+  d4EmitU30(abc, mnDoc);   abc.push(ABC_TRAIT_CLASS); d4EmitU30(abc, 3u32); d4EmitU30(abc, 2u32)
+  // Method bodies (8)
+  d4EmitU30(abc, 8u32)
+  // Body 0: script init creating all 3 classes
+  var b0 = Buf<U8>()
+  b0.push(0xD0u8); b0.push(0x30u8)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMc); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMc); b0.push(0x58u8); d4EmitU30(b0, 0u32); b0.push(0x1Du8); b0.push(0x68u8); d4EmitU30(b0, mnVar)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMc); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMc); b0.push(0x58u8); d4EmitU30(b0, 1u32); b0.push(0x1Du8); b0.push(0x68u8); d4EmitU30(b0, mnOuter)
+  b0.push(0x65u8); b0.push(0u8); b0.push(0x60u8); d4EmitU30(b0, mnMc); b0.push(0x30u8)
+  b0.push(0x60u8); d4EmitU30(b0, mnMc); b0.push(0x58u8); d4EmitU30(b0, 2u32); b0.push(0x1Du8); b0.push(0x68u8); d4EmitU30(b0, mnDoc)
+  b0.push(0x47u8)
+  d4EmitU30(abc, 0u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b0.len.truncU32()); for (i in 0u64 until b0.len) { abc.push(b0[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 1: Var.cinit
+  d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8); d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 2: Var.iinit -> super(); this.addFrameScript(0, this.frame1);
+  var b2 = Buf<U8>()
+  b2.push(0xD0u8); b2.push(0x30u8); b2.push(0xD0u8); b2.push(0x49u8); d4EmitU30(b2, 0u32)
+  b2.push(0xD0u8); b2.push(0x24u8); b2.push(0u8); b2.push(0xD0u8); b2.push(0x66u8); d4EmitU30(b2, mnFrame1)
+  b2.push(0x4Fu8); d4EmitU30(b2, mnAddFS); d4EmitU30(b2, 2u32); b2.push(0x47u8)
+  d4EmitU30(abc, 2u32); d4EmitU30(abc, 5u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b2.len.truncU32()); for (i in 0u64 until b2.len) { abc.push(b2[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Body 3: Var.frame1 -> this.gotoAndStop(2);
+  var b3 = Buf<U8>()
+  b3.push(0xD0u8); b3.push(0x30u8); b3.push(0xD0u8); b3.push(0x24u8); b3.push(2u8)
+  b3.push(0x4Fu8); d4EmitU30(b3, mnGotoS); d4EmitU30(b3, 1u32); b3.push(0x47u8)
+  d4EmitU30(abc, 3u32); d4EmitU30(abc, 4u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+  d4EmitU30(abc, b3.len.truncU32()); for (i in 0u64 until b3.len) { abc.push(b3[i]) }; d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  // Bodies 4..7: cinit / iinit for OuterHolder and WrapperTestDoc
+  for (mi in 4u32 until 8u32) {
+    d4EmitU30(abc, mi); d4EmitU30(abc, 2u32); d4EmitU30(abc, 1u32); d4EmitU30(abc, 2u32); d4EmitU30(abc, 3u32)
+    if (mi == 4u32 || mi == 6u32) {
+      d4EmitU30(abc, 3u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0x47u8)
+    } else {
+      d4EmitU30(abc, 6u32); abc.push(0xD0u8); abc.push(0x30u8); abc.push(0xD0u8); abc.push(0x49u8); abc.push(0u8); abc.push(0x47u8)
+    }
+    d4EmitU30(abc, 0u32); d4EmitU30(abc, 0u32)
+  }
+
+  var abcTag = Bytes.withCapacity(32u64 + abc.len)
+  binPushU32(abcTag, 1u32); abcTag.append("WrapperTestDoc".utf8); abcTag.push(0u8); abcTag.append(abc)
+  writeSwfTag(tags, 82u16, abcTag)
+  var sym = Bytes.withCapacity(96u64)
+  binPushU16(sym, 3u16)
+  binPushU16(sym, 0u16); sym.append("WrapperTestDoc".utf8); sym.push(0u8)
+  binPushU16(sym, 3u16); sym.append("VariantClip".utf8); sym.push(0u8)
+  binPushU16(sym, 5u16); sym.append("OuterHolder".utf8); sym.push(0u8)
+  writeSwfTag(tags, 76u16, sym)
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 200i32, 200i32, 24u16, 1u16, tags)
+}
+
+fun testNestedSymbolWrappersAndPlace3Code(): U32 {
+  // ---- 1. Unnamed wrapper DefineSprite binds nested SymbolClass clip & preserves PlaceObject3 attrs ----
+  val wrapSwf = buildNestedWrapperPlace3Swf()
+  var vm = avm2VmNew()
+  val wm = captureWatermark(vm.heap, vm.classes.len)
+  val ldrCls = avm2FindClassByNativeId(vm, NCLS_LOADER).truncU32()
+  val ldr = avm2AllocInstanceRaw(vm, ldrCls)
+  avm2InitNativeInstance(vm, Bytes(), ldr, ldrCls, NCLS_LOADER, Buf<U64>())
+  val _la = avm2DisplayAddChildAt(vm, vm.stageObj, ldr, 0i32)
+  if (!avm2LoadChildSwfBytes(vm, Bytes(), ldr, "nested_wrapper.swf", wrapSwf, AVM2_MAX_CALL_DEPTH)) { return 1u32 }
+  val cVal = vmGetPropByName(vm.heap, ldr, "content", false)
+  if (valTag(cVal) != VAL_TAG_OBJ) { return 2u32 }
+  val cObj = valPayloadU32(cVal)
+  val holderV = vmGetPropByName(vm.heap, cObj, "holder", false)
+  if (valTag(holderV) != VAL_TAG_OBJ) { return 3u32 }
+  val holderObj = valPayloadU32(holderV)
+  val holderDi = avm2GetObjDisplayIdx(vm, holderObj)
+  if (holderDi < 0i32) { return 4u32 }
+  val holderD = vm.displays[holderDi.truncU32().toU64()].share()
+  // Expect 2 children: unnamed wrapper cid=4 (non-passive) and semi-transparent leaf cid=1 (passive, alpha=0.5)
+  if (holderD.children.len != 2u64) { return 5u32 }
+  val wrapObj = holderD.children[0u64]
+  val leafObj = holderD.children[1u64]
+  val wrapDi = avm2GetObjDisplayIdx(vm, wrapObj)
+  val leafDi = avm2GetObjDisplayIdx(vm, leafObj)
+  if (wrapDi < 0i32 || leafDi < 0i32) { return 6u32 }
+  val wrapD = vm.displays[wrapDi.truncU32().toU64()].share()
+  val leafD = vm.displays[leafDi.truncU32().toU64()].share()
+  if (avm2IsUntouchedPassiveTlChild(vm, wrapD) || wrapD.symbolCharId != 4u16 || wrapD.children.len != 1u64) { return 7u32 }
+  // Untouched passive leaf with alpha=0.5 MUST stay eligible for batched timeline rendering
+  if ((leafD.alpha - 0.5f32).abs() > 0.02f32) { return 8u32 }
+  if (!avm2IsUntouchedPassiveTlChild(vm, leafD)) { return 9u32 }
+
+  // Nested `VariantClip` (cid=3) inside unnamed wrapper cid=4
+  val varObj = wrapD.children[0u64]
+  val varDi = avm2GetObjDisplayIdx(vm, varObj)
+  if (varDi < 0i32) { return 10u32 }
+  // Flush / tick twice and ensure `VariantClip.frame1` ran `gotoAndStop(2)` and remains stopped at frame 2!
+  avm2TickFrame(vm, Bytes(), 42.0f32)
+  avm2TickFrame(vm, Bytes(), 42.0f32)
+  val varD = vm.displays[varDi.truncU32().toU64()].share()
+  if (varD.symbolCharId != 3u16 || varD.totalFrames != 3u32) { return 11u32 }
+  if (varD.curFrame != 2u32 || varD.playing) { return 12u32 }
+  if (!avm2StrEqLit(varD.blendMode, b"multiply")) { return 13u32 }
+  if (!varD.hasTlCx || varD.tlCx.rMul != 128i16 || varD.tlCx.gMul != 192i16 || varD.tlCx.bMul != 64i16 || varD.tlCx.rAdd != 10i16) {
+    return 14u32
+  }
+  if (varD.tlFilters.len != 1u64 || varD.tlFilters[0u64].kind != FILTER_BLUR) { return 15u32 }
+
+  // Lazy `transform.colorTransform` getter initializes from `tlCx`
+  val xfProp = avm2GetNativeProp(vm, Bytes(), valObj(varObj), "transform")
+  if (!xfProp.found || valTag(xfProp.value) != VAL_TAG_OBJ) { return 16u32 }
+  val ctVal = vmGetPropByName(vm.heap, valPayloadU32(xfProp.value), "colorTransform", false)
+  if (valTag(ctVal) != VAL_TAG_OBJ) { return 17u32 }
+  val ctRead = vmCxRead(vm.heap, valPayloadU32(ctVal))
+  if ((ctRead.redMultiplier - 0.5f64).abs() > 0.02f64 || (ctRead.redOffset - 10.0f64).abs() > 0.5f64) { return 18u32 }
+
+  // Display collection emits FILTER_PUSH (blendMode=3 MULTIPLY, BlurFilter) + RGB worldCx + FILTER_POP
+  var lru = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
+  var res = Buf<CachedResource>()
+  var cmap = childResMapBuild(res)
+  var cmd = Buf<U8>()
+  var draws = Buf<VmDynDrawCmd>()
+  val mset = avm2BuildMaskObjSet(vm)
+  avm2CollectDisplayRec(
+    vm, Bytes(), holderObj, 0i32, false, affineIdentity(), cxformIdentity(), 0u8, mset, false, false,
+    Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru, res, cmap, cmd, draws, 48u32
+  )
+  var sawMulFilt = false; var sawRgbDraw = false; var sawFiltPop = false
+  for (di in 0u64 until draws.len) {
+    val dd = draws[di].share()
+    if (dd.kind == DYN_DRAW_FILTER_PUSH && dd.blendMode == 3u8 && dd.filters.len == 1u64 && dd.filters[0u64].kind == FILTER_BLUR) {
+      sawMulFilt = true
+    }
+    if (dd.kind == DYN_DRAW_CHILD_SWF && dd.charId == 3u16 && dd.worldCx.rMul == 128i16 && dd.worldCx.rAdd == 10i16) {
+      sawRgbDraw = true
+    }
+    if (dd.kind == DYN_DRAW_FILTER_POP) { sawFiltPop = true }
+  }
+  if (!sawMulFilt || !sawRgbDraw || !sawFiltPop) { return 19u32 }
+
+  // ---- 2. AVM2 delta codec round-trip preserves `hasTlCx`, `tlCx`, and `tlFilters` ----
+  val encoded = encodeAvm2VmDelta(
+    vm, wm, CFVM_FLAG_BOOT_DONE, 1u32, 0u32, Bytes(),
+    Buf<VmBaCarryEntry>(), Buf<VmBmpCarryEntry>(), Buf<Bool>(), vmEmptyFrozenCarry()
+  )
+  var vmDec = avm2VmNew()
+  var baOut = Buf<VmBaCarryEntry>()
+  var bmpOut = Buf<VmBmpCarryEntry>()
+  var frOut = vmEmptyFrozenCarry()
+  decodeAvm2VmDelta(encoded, false, false, vmDec, baOut, bmpOut, frOut)
+  val decDi = avm2GetObjDisplayIdx(vmDec, varObj)
+  if (decDi < 0i32) { return 20u32 }
+  val decD = vmDec.displays[decDi.truncU32().toU64()].share()
+  if (!decD.hasTlCx || decD.tlCx.rMul != 128i16 || decD.tlCx.bMul != 64i16 || decD.tlCx.rAdd != 10i16) { return 21u32 }
+  if (decD.tlFilters.len != 1u64 || decD.tlFilters[0u64].kind != FILTER_BLUR) { return 22u32 }
+
+  // ---- 3. `cmdFilterBegin` ALWAYS emits an immediate leading `CMD_SET_BLEND` before inner child blends ----
+  var fTags = Bytes.withCapacity(512u64)
+  writeSwfTag(fTags, 32u16, buildSolidRectShape3Tag(1u16, 40i32, 40i32, 255u8, 255u8, 255u8, 255u8))
+  // Sprite 2: places Shape 1 with ADD blend (8)
+  var fSp2 = Bytes.withCapacity(96u64)
+  binPushU16(fSp2, 2u16); binPushU16(fSp2, 1u16)
+  writeSwfTag(fSp2, 70u16, buildPlace3(1u16, 1u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 8u8, Bytes()))
+  writeSwfTag(fSp2, 1u16, Bytes())
+  writeSwfTag(fSp2, 0u16, Bytes())
+  writeSwfTag(fTags, 39u16, fSp2)
+  // Root places Sprite 2 with MULTIPLY blend (3) + BlurFilter(4,4,1)
+  val fBlur3 = buildFilterListBlur(4.0f32, 4.0f32, 1u8)
+  writeSwfTag(fTags, 70u16, buildPlace3(1u16, 2u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 3u8, fBlur3))
+  writeSwfTag(fTags, 1u16, Bytes())
+  writeSwfTag(fTags, 0u16, Bytes())
+  val fSwf = finalizeFwsSwf(10u8, 100i32, 100i32, 24u16, 1u16, fTags)
+  var fBox = cfSessionAllocBuf(fSwf)
+  val fEnv = cfSessionStepBuf(fBox, 0.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  var fc = binCurNew(4u64)
+  val fStateLen = curReadU32(fEnv, fc).toU64()
+  val fCmdLen = curReadU32(fEnv, fc).toU64()
+  val fCmdOff = 28u64 + fStateLen
+  // Locate CMD_FILTER_BEGIN (10) in CFGR body (after 24-byte CFGR header) and verify the VERY NEXT op is CMD_SET_BLEND(3)!
+  var foundLeadingMul = false
+  if (fCmdLen > 24u64 && fCmdOff + fCmdLen <= fEnv.len) {
+    var pi = fCmdOff + 24u64
+    val pEnd = fCmdOff + fCmdLen
+    while (pi + 3u64 < pEnd) decreases (pEnd - pi) {
+      val b0 = fEnv.get(pi)
+      val b2 = fEnv.get(pi + 2u64)
+      val b3 = fEnv.get(pi + 3u64)
+      if (b0 != null && b0 == CMD_FILTER_BEGIN && b2 != null && b2 == CMD_SET_BLEND && b3 != null && b3 == 3u8) {
+        foundLeadingMul = true
+        break
+      }
+      pi = pi + 1u64
+    }
+  }
+  if (!foundLeadingMul) { return 30u32 }
+
+  0u32
+}
+
+fun testNestedSymbolWrappersAndPlace3(): Bool =
+  testNestedSymbolWrappersAndPlace3Code() == 0u32

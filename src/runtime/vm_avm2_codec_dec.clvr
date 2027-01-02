@@ -160,7 +160,8 @@ fun decodeAvm2VmDeltaFromBody(
         false, false, false, false, false, false, false,
         -1i32, 0u16, NO_HANDLE, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
         0u8, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0u16, false,
-        false, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+        false, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        false, cxformIdentity(), Buf<SwfFilter>()
       ))
     } else {
       val dfl2 = curReadU8(src, cur)
@@ -213,6 +214,27 @@ fun decodeAvm2VmDeltaFromBody(
         srX = curReadF32(src, cur); srY = curReadF32(src, cur)
         srW = curReadF32(src, cur); srH = curReadF32(src, cur)
       }
+      val hasTlCx = (dfl3 & 0x02u8) != 0u8
+      var tlCx = cxformIdentity()
+      if (hasTlCx) {
+        val rm = curReadU16(src, cur).truncI16()
+        val gm = curReadU16(src, cur).truncI16()
+        val bm = curReadU16(src, cur).truncI16()
+        val am = curReadU16(src, cur).truncI16()
+        val ra = curReadU16(src, cur).truncI16()
+        val ga = curReadU16(src, cur).truncI16()
+        val ba = curReadU16(src, cur).truncI16()
+        val aa = curReadU16(src, cur).truncI16()
+        tlCx = SwfCxform(rm, gm, bm, am, ra, ga, ba, aa)
+      }
+      var tlFilts = Buf<SwfFilter>()
+      if ((dfl3 & 0x04u8) != 0u8) {
+        val fCnt = curReadU8(src, cur).toU64()
+        val capped = if (fCnt > 8u64) { 8u64 } else { fCnt }
+        for (fi in 0u64 until capped) {
+          tlFilts.push(decodeSwfFilter(src, cur))
+        }
+      }
       displays.push(Avm2DisplayMirror(
         true, oid, par, children, nm, x, y, sx, sy, rot, al,
         (dfl & 0x02u8) != 0u8, w, h, cf, tf, (dfl & 0x04u8) != 0u8,
@@ -222,7 +244,8 @@ fun decodeAvm2VmDeltaFromBody(
         (dfl2 & 1u8) != 0u8, (dfl2 & 2u8) != 0u8, (dfl & 0x80u8) != 0u8,
         cSlotIdx, symCid, tfId, (dfl2 & 4u8) != 0u8, hasS9, s9x0, s9y0, s9x1, s9y1,
         sFlags, hasTlM, tlA, tlB, tlC, tlD, tlClip, isRootC,
-        hasSr, srX, srY, srW, srH
+        hasSr, srX, srY, srW, srH,
+        hasTlCx, tlCx, tlFilts
       ))
     }
   }

@@ -117,9 +117,11 @@ fun avm2DisplayNeedsOwnParentSymDraw(
 }
 
 fun avm2IsUntouchedPassiveTlChild(vm: &Avm2Vm, cd: &Avm2DisplayMirror): Bool {
-  if (!cd.alive || !cd.visible || !(cd.alpha > 0.999f32) || cd.tlClipDepth > 0u16 ||
+  val hasGfx = cd.gfxId != NO_HANDLE && cd.gfxId.toU64() < vm.heap.graphics.len &&
+               vm.heap.graphics[cd.gfxId.toU64()].alive && vm.heap.graphics[cd.gfxId.toU64()].cmds.len > 0u64
+  if (!cd.alive || !cd.visible || cd.tlClipDepth > 0u16 ||
       cd.scriptFlags != 0u8 || cd.dirty || cd.children.len > 0u64 ||
-      cd.gfxId != NO_HANDLE || cd.tfId != NO_HANDLE || cd.bitmapDataId != NO_HANDLE ||
+      hasGfx || cd.tfId != NO_HANDLE || cd.bitmapDataId != NO_HANDLE ||
       cd.maskObj != NO_OBJ || cd.hasScrollRect) {
     return false
   }
@@ -380,6 +382,12 @@ fun avm2ExtractDisplayCxform(vm: &Avm2Vm, d: &Avm2DisplayMirror): SwfCxform {
       }
     }
   }
+  if (d.hasTlCx && (d.scriptFlags & DISP_SCRIPT_CXFORM) == 0u8) {
+    return SwfCxform(
+      d.tlCx.rMul, d.tlCx.gMul, d.tlCx.bMul, aMul,
+      d.tlCx.rAdd, d.tlCx.gAdd, d.tlCx.bAdd, d.tlCx.aAdd
+    )
+  }
   SwfCxform(256i16, 256i16, 256i16, aMul, 0i16, 0i16, 0i16, 0i16)
 }
 
@@ -496,6 +504,7 @@ fun avm2CollectDisplayRec(
   forceDynParentSym: Bool,
   parentMat: &Affine2D,
   parentCx: &SwfCxform,
+  inheritedBlend: U8,
   maskSet: &Buf<U32>,
   inMaskRender: Bool,
   ignoreSelfVis: Bool,
@@ -535,7 +544,7 @@ fun avm2CollectDisplayRec(
       val pushIdx = draws.len
       avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_PUSH)
       avm2CollectDisplayRec(
-        vm, parentSwfBody, d.maskObj, -1i32, false, maskParentMat, cxformIdentity(), maskSet, true, true,
+        vm, parentSwfBody, d.maskObj, -1i32, false, maskParentMat, cxformIdentity(), 0u8, maskSet, true, true,
         vmBytesIn, bmpCarry, frameTick, lruBudget, resources, childMap, cmd, draws,
         if (depthLimit > 1u32) { depthLimit - 1u32 } else { 0u32 }
       )
@@ -573,8 +582,17 @@ fun avm2CollectDisplayRec(
     contentMat = affineMul(worldMat, Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32 - d.srX, 0.0f32 - d.srY))
   }
 
-  val blendCode = avm2BlendStrToCode(d.blendMode)
-  var filts = if (!inMaskRender) { avm2ExtractDisplayFilters(vm, d.objId) } else { Buf<SwfFilter>() }
+  val ownBlendCode = avm2BlendStrToCode(d.blendMode)
+  val blendCode = if (ownBlendCode != 0u8) { ownBlendCode } else { inheritedBlend }
+  var filts = if (!inMaskRender) {
+    if ((d.scriptFlags & DISP_SCRIPT_FILTERS) != 0u8) {
+      avm2ExtractDisplayFilters(vm, d.objId)
+    } else if (d.tlFilters.len > 0u64) {
+      d.tlFilters.share()
+    } else {
+      avm2ExtractDisplayFilters(vm, d.objId)
+    }
+  } else { Buf<SwfFilter>() }
 
   // Ensure any DisplacementMapFilter mapBitmap textures are uploaded with collision-free GPU texture IDs!
   if (filts.len > 0u64) {
@@ -744,7 +762,7 @@ fun avm2CollectDisplayRec(
           maskForceSym = avm2SkipNamesMatchesChild(vm, skipNames, vm.displays[cdiPre.truncU32().toU64()])
         }
         avm2CollectDisplayRec(
-          vm, parentSwfBody, childObj, nextChildSlot, maskForceSym, contentMat, cxformIdentity(), maskSet, true, true,
+          vm, parentSwfBody, childObj, nextChildSlot, maskForceSym, contentMat, cxformIdentity(), 0u8, maskSet, true, true,
           vmBytesIn, bmpCarry, frameTick, lruBudget, resources, childMap, cmd, draws, depthLimit - 1u32
         )
         avm2PushDynClipCmd(draws, DYN_DRAW_CLIP_END_MASK)
@@ -816,7 +834,7 @@ fun avm2CollectDisplayRec(
         }
       }
       avm2CollectDisplayRec(
-        vm, parentSwfBody, childObj, nextChildSlot, childForceSym, contentMat, wCx, maskSet, inMaskRender, false,
+        vm, parentSwfBody, childObj, nextChildSlot, childForceSym, contentMat, wCx, innerBlend, maskSet, inMaskRender, false,
         vmBytesIn, bmpCarry, frameTick, lruBudget, resources, childMap, cmd, draws, depthLimit - 1u32
       )
     }
@@ -836,7 +854,7 @@ fun avm2CollectDisplayRec(
   } else {
     for (ci in 0u64 until d.children.len) {
       avm2CollectDisplayRec(
-        vm, parentSwfBody, d.children[ci], nextChildSlot, false, contentMat, wCx, maskSet, inMaskRender, false,
+        vm, parentSwfBody, d.children[ci], nextChildSlot, false, contentMat, wCx, innerBlend, maskSet, inMaskRender, false,
         vmBytesIn, bmpCarry, frameTick, lruBudget, resources, childMap, cmd, draws, depthLimit - 1u32
       )
     }
