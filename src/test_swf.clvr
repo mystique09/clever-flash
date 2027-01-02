@@ -7514,6 +7514,127 @@ fun testNestedSymbolWrappersAndPlace3Code(): U32 {
   }
   if (!foundLeadingMul) { return 30u32 }
 
+  // ---- 4. `ApplicationDomain.parentDomain` inheritance & sibling child-domain isolation ----
+  var vmAd = avm2VmNew()
+  val ldrClsAd = avm2FindClassByNativeId(vmAd, NCLS_LOADER).truncU32()
+  val adClsAd = avm2FindClassByNativeId(vmAd, NCLS_APP_DOMAIN).truncU32()
+  val lcClsAd = avm2FindClassByNativeId(vmAd, NCLS_LOADER_CONTEXT).truncU32()
+  val baClsAd = avm2FindClassByNativeId(vmAd, NCLS_BYTEARRAY).truncU32()
+
+  // Helper closure-free SWF builders: 3 distinct single-class SWFs
+  var tMain = Bytes.withCapacity(512u64)
+  var faM = Bytes.withCapacity(4u64); binPushU32(faM, 0x08u32); writeSwfTag(tMain, 69u16, faM)
+  val abcMain = buildMinimalAbcMovieClipDoc("MainLibClip")
+  var tagAbcM = Bytes.withCapacity(24u64 + abcMain.len)
+  binPushU32(tagAbcM, 1u32); tagAbcM.append("MainLibClip".utf8); tagAbcM.push(0u8); tagAbcM.append(abcMain)
+  writeSwfTag(tMain, 82u16, tagAbcM)
+  var symM = Bytes.withCapacity(32u64); binPushU16(symM, 1u16); binPushU16(symM, 0u16); symM.append("MainLibClip".utf8); symM.push(0u8)
+  writeSwfTag(tMain, 76u16, symM); writeSwfTag(tMain, 1u16, Bytes()); writeSwfTag(tMain, 0u16, Bytes())
+  val swfMain = finalizeFwsSwf(10u8, 100i32, 100i32, 24u16, 1u16, tMain)
+
+  var tChA = Bytes.withCapacity(512u64)
+  writeSwfTag(tChA, 69u16, faM)
+  val abcChA = buildMinimalAbcMovieClipDoc("ChildAClip")
+  var tagAbcA = Bytes.withCapacity(24u64 + abcChA.len)
+  binPushU32(tagAbcA, 1u32); tagAbcA.append("ChildAClip".utf8); tagAbcA.push(0u8); tagAbcA.append(abcChA)
+  writeSwfTag(tChA, 82u16, tagAbcA)
+  var symA = Bytes.withCapacity(32u64); binPushU16(symA, 1u16); binPushU16(symA, 0u16); symA.append("ChildAClip".utf8); symA.push(0u8)
+  writeSwfTag(tChA, 76u16, symA); writeSwfTag(tChA, 1u16, Bytes()); writeSwfTag(tChA, 0u16, Bytes())
+  val swfChA = finalizeFwsSwf(10u8, 100i32, 100i32, 24u16, 1u16, tChA)
+
+  var tChB = Bytes.withCapacity(512u64)
+  writeSwfTag(tChB, 69u16, faM)
+  val abcChB = buildMinimalAbcMovieClipDoc("ChildBClip")
+  var tagAbcB = Bytes.withCapacity(24u64 + abcChB.len)
+  binPushU32(tagAbcB, 1u32); tagAbcB.append("ChildBClip".utf8); tagAbcB.push(0u8); tagAbcB.append(abcChB)
+  writeSwfTag(tChB, 82u16, tagAbcB)
+  var symB = Bytes.withCapacity(32u64); binPushU16(symB, 1u16); binPushU16(symB, 0u16); symB.append("ChildBClip".utf8); symB.push(0u8)
+  writeSwfTag(tChB, 76u16, symB); writeSwfTag(tChB, 1u16, Bytes()); writeSwfTag(tChB, 0u16, Bytes())
+  val swfChB = finalizeFwsSwf(10u8, 100i32, 100i32, 24u16, 1u16, tChB)
+
+  // Load `MainLibClip` into `ApplicationDomain.currentDomain`
+  val ldrM = avm2AllocInstanceRaw(vmAd, ldrClsAd)
+  avm2InitNativeInstance(vmAd, Bytes(), ldrM, ldrClsAd, NCLS_LOADER, Buf<U64>())
+  val ctxM = avm2AllocInstanceRaw(vmAd, lcClsAd)
+  var lcMArgs = Buf<U64>(); lcMArgs.push(valBool(false)); lcMArgs.push(valObj(vmAd.appDomainObj))
+  avm2InitNativeInstance(vmAd, Bytes(), ctxM, lcClsAd, NCLS_LOADER_CONTEXT, lcMArgs)
+  val baM = avm2AllocInstanceRaw(vmAd, baClsAd)
+  avm2InitNativeInstance(vmAd, Bytes(), baM, baClsAd, NCLS_BYTEARRAY, Buf<U64>())
+  val baMId = vmObjNativeHandle(vmAd.heap, baM)
+  for (bi in 0u64 until swfMain.len) { val bv = swfMain.get(bi); vmBaWriteByte(vmAd.heap, baMId, if (bv != null) { bv.toI32() } else { 0i32 }) }
+  var lbM = Buf<U64>(); lbM.push(valObj(baM)); lbM.push(valObj(ctxM))
+  val _rlM = avm2CallNativeMethod(vmAd, Bytes(), valObj(ldrM), "loadBytes", lbM, AVM2_MAX_CALL_DEPTH)
+
+  // Load `ChildAClip` into `childAdA = new ApplicationDomain(ApplicationDomain.currentDomain)`
+  val childAdA = avm2AllocInstanceRaw(vmAd, adClsAd)
+  var adAArgs = Buf<U64>(); adAArgs.push(valObj(vmAd.appDomainObj))
+  avm2InitNativeInstance(vmAd, Bytes(), childAdA, adClsAd, NCLS_APP_DOMAIN, adAArgs)
+  val pdAV = vmGetPropByName(vmAd.heap, childAdA, "parentDomain", false)
+  if (valTag(pdAV) != VAL_TAG_OBJ || valPayloadU32(pdAV) != vmAd.appDomainObj) { return 40u32 }
+  val ldrA = avm2AllocInstanceRaw(vmAd, ldrClsAd)
+  avm2InitNativeInstance(vmAd, Bytes(), ldrA, ldrClsAd, NCLS_LOADER, Buf<U64>())
+  val ctxA = avm2AllocInstanceRaw(vmAd, lcClsAd)
+  var lcAArgs = Buf<U64>(); lcAArgs.push(valBool(false)); lcAArgs.push(valObj(childAdA))
+  avm2InitNativeInstance(vmAd, Bytes(), ctxA, lcClsAd, NCLS_LOADER_CONTEXT, lcAArgs)
+  val baA = avm2AllocInstanceRaw(vmAd, baClsAd)
+  avm2InitNativeInstance(vmAd, Bytes(), baA, baClsAd, NCLS_BYTEARRAY, Buf<U64>())
+  val baAId = vmObjNativeHandle(vmAd.heap, baA)
+  for (bi in 0u64 until swfChA.len) { val bv = swfChA.get(bi); vmBaWriteByte(vmAd.heap, baAId, if (bv != null) { bv.toI32() } else { 0i32 }) }
+  var lbA = Buf<U64>(); lbA.push(valObj(baA)); lbA.push(valObj(ctxA))
+  val _rlA = avm2CallNativeMethod(vmAd, Bytes(), valObj(ldrA), "loadBytes", lbA, AVM2_MAX_CALL_DEPTH)
+
+  // Load `ChildBClip` with NO LoaderContext (default child domain -> parentDomain == currentDomain)
+  val ldrB = avm2AllocInstanceRaw(vmAd, ldrClsAd)
+  avm2InitNativeInstance(vmAd, Bytes(), ldrB, ldrClsAd, NCLS_LOADER, Buf<U64>())
+  val baB = avm2AllocInstanceRaw(vmAd, baClsAd)
+  avm2InitNativeInstance(vmAd, Bytes(), baB, baClsAd, NCLS_BYTEARRAY, Buf<U64>())
+  val baBId = vmObjNativeHandle(vmAd.heap, baB)
+  for (bi in 0u64 until swfChB.len) { val bv = swfChB.get(bi); vmBaWriteByte(vmAd.heap, baBId, if (bv != null) { bv.toI32() } else { 0i32 }) }
+  var lbB = Buf<U64>(); lbB.push(valObj(baB))
+  val _rlB = avm2CallNativeMethod(vmAd, Bytes(), valObj(ldrB), "loadBytes", lbB, AVM2_MAX_CALL_DEPTH)
+  val liBV = vmGetPropByName(vmAd.heap, ldrB, "contentLoaderInfo", false)
+  if (valTag(liBV) != VAL_TAG_OBJ) { return 41u32 }
+  val defAdBV = vmGetPropByName(vmAd.heap, valPayloadU32(liBV), "applicationDomain", false)
+  if (valTag(defAdBV) != VAL_TAG_OBJ) { return 42u32 }
+  val defAdB = valPayloadU32(defAdBV)
+  val pdBV = vmGetPropByName(vmAd.heap, defAdB, "parentDomain", false)
+  if (valTag(pdBV) != VAL_TAG_OBJ || valPayloadU32(pdBV) != vmAd.appDomainObj) { return 43u32 }
+
+  // Isolated domain `isoAd = new ApplicationDomain(null)`
+  val isoAd = avm2AllocInstanceRaw(vmAd, adClsAd)
+  var isoArgs = Buf<U64>(); isoArgs.push(valNull())
+  avm2InitNativeInstance(vmAd, Bytes(), isoAd, adClsAd, NCLS_APP_DOMAIN, isoArgs)
+
+  var qMain = Buf<U64>(); qMain.push(avm2InternVal(vmAd, "MainLibClip"))
+  var qChA = Buf<U64>(); qChA.push(avm2InternVal(vmAd, "ChildAClip"))
+  var qChB = Buf<U64>(); qChB.push(avm2InternVal(vmAd, "ChildBClip"))
+
+  // Child domain A inherits `MainLibClip` from `parentDomain`, sees own `ChildAClip`, does NOT see sibling `ChildBClip`!
+  val haMain = avm2CallNativeMethod(vmAd, Bytes(), valObj(childAdA), "hasDefinition", qMain, 16u32)
+  val haOwn = avm2CallNativeMethod(vmAd, Bytes(), valObj(childAdA), "hasDefinition", qChA, 16u32)
+  val haSib = avm2CallNativeMethod(vmAd, Bytes(), valObj(childAdA), "hasDefinition", qChB, 16u32)
+  if (!haMain.found || !vmToBool(vmAd.heap, haMain.value)) { return 44u32 }
+  if (!haOwn.found || !vmToBool(vmAd.heap, haOwn.value)) { return 45u32 }
+  if (!haSib.found || vmToBool(vmAd.heap, haSib.value)) { return 46u32 }
+  val gdMain = avm2CallNativeMethod(vmAd, Bytes(), valObj(childAdA), "getDefinition", qMain, 16u32)
+  if (vmAd.hasException || valTag(gdMain.value) != VAL_TAG_OBJ) { return 47u32 }
+  // Missing sibling definition throws ReferenceError #1065
+  val _gdSib = avm2CallNativeMethod(vmAd, Bytes(), valObj(childAdA), "getDefinition", qChB, 16u32)
+  if (!vmAd.hasException) { return 48u32 }
+  vmAd = vmAd.copy(heap = vmAd.heap.share(), hasException = false)
+
+  // Default child domain B inherits `MainLibClip` from `currentDomain` and sees own `ChildBClip`
+  val hbMain = avm2CallNativeMethod(vmAd, Bytes(), valObj(defAdB), "hasDefinition", qMain, 16u32)
+  val hbOwn = avm2CallNativeMethod(vmAd, Bytes(), valObj(defAdB), "hasDefinition", qChB, 16u32)
+  val hbSib = avm2CallNativeMethod(vmAd, Bytes(), valObj(defAdB), "hasDefinition", qChA, 16u32)
+  if (!hbMain.found || !vmToBool(vmAd.heap, hbMain.value)) { return 49u32 }
+  if (!hbOwn.found || !vmToBool(vmAd.heap, hbOwn.value)) { return 50u32 }
+  if (!hbSib.found || vmToBool(vmAd.heap, hbSib.value)) { return 51u32 }
+
+  // Isolated `new ApplicationDomain(null)` does NOT inherit `MainLibClip`
+  val hiMain = avm2CallNativeMethod(vmAd, Bytes(), valObj(isoAd), "hasDefinition", qMain, 16u32)
+  if (!hiMain.found || vmToBool(vmAd.heap, hiMain.value)) { return 52u32 }
+
   0u32
 }
 
