@@ -16,7 +16,7 @@ fun avm2SyncMovieClipFrameWithBody(
   targetFrame1: U32,
   depth: U32
 ) decreases (depth) {
-  if (depth <= 3u32 || tlBody.len < 8u64 || vm.budgetBuf[0u64] == 0u64) { return }
+  if (depth <= 3u32 || tlBody.len < 8u64) { return }
   val pdi = avm2GetObjDisplayIdx(vm, mcObjId)
   if (pdi < 0i32 || pdi.truncU32().toU64() >= vm.displays.len) { return }
   val pd = vm.displays[pdi.truncU32().toU64()].share()
@@ -60,7 +60,7 @@ fun avm2SyncMovieClipFrameWithBody(
     val chObj = oldCh[ci]
     val dv = if (vmObjValid(vm.heap, chObj)) { vmGetPropOwn(vm.heap, chObj, kTlDepth, false) } else { valUndefined() }
     val cv = if (vmObjValid(vm.heap, chObj)) { vmGetPropOwn(vm.heap, chObj, kTlCid, false) } else { valUndefined() }
-    if (valTag(dv) == VAL_TAG_INT32 && valTag(cv) == VAL_TAG_INT32) {
+    if (valTag(dv) == VAL_TAG_INT32 && valTag(cv) == VAL_TAG_INT32 && valPayloadI32(dv) >= 0i32) {
       val chDepth = valPayloadI32(dv).truncU32().truncU16()
       val chCid = valPayloadI32(cv).truncU32().truncU16()
       var stillActive = false
@@ -75,7 +75,7 @@ fun avm2SyncMovieClipFrameWithBody(
         if (cdi >= 0i32 && cdi.truncU32().toU64() < vm.displays.len) {
           val cdu = cdi.truncU32().toU64()
           val cdName = vm.displays[cdu].name.share()
-          val updRem = vm.displays[cdu].share().copy(parentObj = NO_OBJ)
+          val updRem = vm.displays[cdu].share().copy(parentObj = NO_OBJ, playing = false)
           vm.displays[cdu] = updRem
           if (cdName.utf8.len > 0u64) {
             val curProp = vmGetPropByName(vm.heap, mcObjId, cdName, false)
@@ -106,7 +106,7 @@ fun avm2SyncMovieClipFrameWithBody(
   val kColorXform = vmFindStr(vm.heap, "colorTransform")
   var newChildren = Buf<U32>()
   for (ai in 0u64 until active.len) {
-    if (boundCnt >= 256u32 || vm.budgetBuf[0u64] == 0u64) { break }
+    if (boundCnt >= 256u32) { break }
     val e = active[ai].share()
     val hasName = e.name.utf8.len > 0u64
     val hasClip = e.clipDepth > 0u16
@@ -278,7 +278,7 @@ fun avm2SyncMovieClipFrameWithBody(
           } else if (hasClip) {
             chosenCls = avm2FindClassByNativeId(vm, NCLS_SHAPE)
           } else if (isPassiveCand && !isBtn && !isTf && (spRecIdx < 0i32 || (active.len <= 8u64 && tf == 1u32))) {
-            chosenCls = avm2FindClassByNativeId(vm, NCLS_SHAPE)
+            chosenCls = avm2FindClassByNativeId(vm, if (spRecIdx >= 0i32) { NCLS_MOVIECLIP } else { NCLS_SHAPE })
             isPassive = true
           } else {
             skipChild = true
@@ -490,7 +490,7 @@ fun avm2SyncMovieClipFrame(
   targetFrame1: U32,
   depth: U32
 ) decreases (depth) {
-  if (depth <= 3u32 || mcObjId == NO_OBJ || targetFrame1 == 0u32 || vm.budgetBuf[0u64] == 0u64) { return }
+  if (depth <= 3u32 || mcObjId == NO_OBJ || targetFrame1 == 0u32) { return }
   val pdi = avm2GetObjDisplayIdx(vm, mcObjId)
   if (pdi < 0i32 || pdi.truncU32().toU64() >= vm.displays.len) { return }
   val pd = vm.displays[pdi.truncU32().toU64()].share()
@@ -568,10 +568,22 @@ fun avm2GotoMovieClipFrame(
   val clamped = if (targetFrame1 < 1u32) { 1u32 } else if (targetFrame1 > tf) { tf } else { targetFrame1 }
   val prevFrame = prevD.curFrame
   vm.displays[du] = prevD.copy(curFrame = clamped, playing = playAfter)
+  if (clamped != 1u32 && vmObjValid(vm.heap, mcObjId)) {
+    val pfKey = vmFindStr(vm.heap, "__cf_pending_f0")
+    if (pfKey != NO_STR) {
+      val pfV = vmGetPropOwn(vm.heap, mcObjId, pfKey, false)
+      if (valTag(pfV) == VAL_TAG_BOOL && valPayloadU32(pfV) != 0u32) {
+        vmSetPropForce(vm.heap, mcObjId, pfKey, valBool(false), PROP_DONT_ENUM, false)
+      }
+    }
+  }
   if (clamped != prevFrame) {
     avm2SyncMovieClipFrame(vm, swfBody, mcObjId, clamped, depth - 1u32)
     val diNow = avm2GetObjDisplayIdx(vm, mcObjId)
-    if (diNow >= 0i32 && diNow.truncU32().toU64() < vm.displays.len && vm.budgetBuf[0u64] > 0u64) {
+    if (diNow >= 0i32 && diNow.truncU32().toU64() < vm.displays.len &&
+        vm.displays[diNow.truncU32().toU64()].alive &&
+        vm.displays[diNow.truncU32().toU64()].curFrame == clamped &&
+        vm.budgetBuf[0u64] > 0u64) {
       val zeroFrame = clamped - 1u32
       val scripts = vm.displays[diNow.truncU32().toU64()].frameScripts.share()
       for (fi in 0u64 until scripts.len) {
@@ -917,14 +929,25 @@ fun avm2TickFrame(vm: &mut Avm2Vm, swfBody: &Bytes, dtMs: F32) {
   }
 
   // 3. Advance playing MovieClips, sync newly entered timeline frames & execute frame scripts
+  //    Reserve a dedicated bounded budget floor so heavy ENTER_FRAME listeners cannot starve MovieClip playback.
+  if (vm.budgetBuf[0u64] < 2000000u64) {
+    vm.budgetBuf[0u64] = 2000000u64
+  }
+  val pfStep3Key = vmFindStr(vm.heap, "__cf_pending_f0")
   for (i in 0u64 until dispCount) {
-    if (vm.budgetBuf[0u64] == 0u64) { break }
     if (i < vm.displays.len && vm.displays[i].alive && vm.displays[i].playing && vm.displays[i].totalFrames > 1u32) {
       val d = vm.displays[i].share()
+      // Do not advance a detached clip whose deferred frame-0 script has not flushed yet!
+      if (pfStep3Key != NO_STR && vmObjValid(vm.heap, d.objId)) {
+        val pfv3 = vmGetPropOwn(vm.heap, d.objId, pfStep3Key, false)
+        if (valTag(pfv3) == VAL_TAG_BOOL && valPayloadU32(pfv3) != 0u32 && !avm2DisplayIsOnStage(vm, d.objId)) {
+          continue
+        }
+      }
       val nextF = if (d.curFrame >= d.totalFrames) { 1u32 } else { d.curFrame + 1u32 }
       vm.displays[i] = d.copy(curFrame = nextF)
       avm2SyncMovieClipFrame(vm, swfBody, d.objId, nextF, AVM2_MAX_CALL_DEPTH)
-      if (i < vm.displays.len && vm.displays[i].alive) {
+      if (i < vm.displays.len && vm.displays[i].alive && vm.displays[i].curFrame == nextF && vm.budgetBuf[0u64] > 0u64) {
         val zeroFrame = nextF - 1u32
         val scripts = vm.displays[i].frameScripts.share()
         for (fi in 0u64 until scripts.len) {
