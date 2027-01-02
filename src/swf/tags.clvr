@@ -621,12 +621,27 @@ fun swfFilterIsNoOp(f: &SwfFilter): Bool {
     return true
   }
   if (f.kind == FILTER_BLUR) {
-    return f.blurX <= 1.0f32 && f.blurY <= 1.0f32
+    return f.blurX <= 1.01f32 && f.blurY <= 1.01f32
   }
   if (f.kind == FILTER_GLOW || f.kind == FILTER_DROPSHADOW) {
     val isKnockout = (f.flags & 0x02u8) != 0u8
     val compSrc = (f.flags & 0x04u8) != 0u8
     return !isKnockout && compSrc && (f.strength <= 0.001f32 || f.a == 0u8)
+  }
+  false
+}
+
+// Returns true only when a filter in `filters` can produce non-zero alpha from an all-zero source
+// (ColorMatrixFilter with positive alpha offset `m[19]` or ConvolutionFilter with positive bias).
+fun swfFiltersCanGenerateAlpha(filters: &Buf<SwfFilter>): Bool {
+  for (i in 0u64 until filters.len) {
+    val f = filters[i].share()
+    if (f.kind == FILTER_COLORMATRIX && f.matrix.len >= 20u64 && f.matrix[19u64] > 0.001f32) {
+      return true
+    }
+    if (f.kind == FILTER_CONVOLUTION && f.convBias > 0.001f32) {
+      return true
+    }
   }
   false
 }

@@ -512,6 +512,15 @@ private fun findOrAddNonOverlappingColorBucket(
   for (i in 0u64 until buckets.len) {
     val c = buckets[i].color
     if (c.r == col.r && c.g == col.g && c.b == col.b && c.a == col.a) {
+      // O(1) bucket union-bounds fast rejection: avoids scanning all prior glyph boxes
+      // for strictly advancing left-to-right runs and fresh lines.
+      if (!buckets[i].hasBounds ||
+          gx1 - 0.05f32 <= buckets[i].minX ||
+          gx0 + 0.05f32 >= buckets[i].maxX ||
+          gy1 - 0.05f32 <= buckets[i].minY ||
+          gy0 + 0.05f32 >= buckets[i].maxY) {
+        return i
+      }
       if (!bucketOverlapsGlyphBox(buckets[i].glyphBoxes, gx0, gy0, gx1, gy1)) {
         return i
       }
@@ -1143,10 +1152,21 @@ private fun decodeUtf8CodeUnits(bytes: &Bytes): Buf<U16> {
 }
 
 fun findCodeGlyphIdx(codes: &Buf<U16>, code: U16): U64 {
-  for (gi in 0u64 until codes.len) {
+  val n = codes.len
+  if (n >= 16u64 && codes[0u64] <= codes[n - 1u64]) {
+    var lo = 0u64
+    var hi = n
+    while (lo < hi) decreases (hi - lo) {
+      val mid = lo + ((hi - lo) >> 1u64)
+      val mv = codes[mid]
+      if (mv == code) { return mid }
+      if (mv < code) { lo = mid + 1u64 } else { hi = mid }
+    }
+  }
+  for (gi in 0u64 until n) {
     if (codes[gi] == code) { return gi }
   }
-  codes.len
+  n
 }
 
 private fun editTextCharHasOutline(

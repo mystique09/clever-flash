@@ -146,7 +146,8 @@ data VmGraphicsState(
   val hasStroke: Bool,
   val fillStyles: Buf<SwfFillStyle>,
   val lineStyles: Buf<SwfLineStyle>,
-  val cmds: Buf<VmGfxCmd>
+  val cmds: Buf<VmGfxCmd>,
+  val resUid: U32
 )
 
 data VmEventListener(
@@ -183,7 +184,8 @@ data VmBitmapData(
   val transparent: Bool,
   val pixels: Buf<U8>,
   val dirty: Bool,
-  val gpuTexId: U16
+  val gpuTexId: U16,
+  val resUid: U32
 )
 
 data VmHeap(
@@ -209,7 +211,8 @@ data VmHeap(
   val gcCollections: U32,
   val diagFlags: U8,
   val diagSeen: Buf<U32>,
-  val lazyBlobMiss: Bool
+  val lazyBlobMiss: Bool,
+  val nextResUid: U32
 )
 
 // ---- Heap Construction -----------------------------------------------------
@@ -268,8 +271,17 @@ fun vmHeapNew(): VmHeap {
     0u32,
     0u8,
     Buf<U32>(),
-    false
+    false,
+    1u32
   )
+}
+
+fun vmNextResUid(heap: &mut VmHeap): U32 {
+  val id = if (heap.nextResUid == 0u32) { 1u32 } else { heap.nextResUid }
+  var nxt = (id +% 1u32) & 0x0FFFFFFFu32
+  if (nxt == 0u32) { nxt = 1u32 }
+  heap = heap.copy(nextResUid = nxt)
+  id
 }
 
 fun vmBaCheckLazy(heap: &mut VmHeap, baId: U32): Bool {
@@ -787,9 +799,10 @@ fun vmAllocByteArray(heap: &mut VmHeap): U32 {
 }
 
 fun vmAllocGraphics(heap: &mut VmHeap): U32 {
+  val uid = vmNextResUid(heap)
   val fresh = VmGraphicsState(
     true, false, 1u32, 0.0f32, 0.0f32, false, false,
-    Buf<SwfFillStyle>(), Buf<SwfLineStyle>(), Buf<VmGfxCmd>()
+    Buf<SwfFillStyle>(), Buf<SwfLineStyle>(), Buf<VmGfxCmd>(), uid
   )
   for (i in 0u64 until heap.graphics.len) {
     if (!heap.graphics[i].alive) {
@@ -839,7 +852,8 @@ fun vmAllocBitmapData(
   for (i in 0u64 until pixelCount) {
     px.push(r); px.push(g); px.push(b); px.push(a)
   }
-  val fresh = VmBitmapData(true, w, h, transparent, px, true, 0u16)
+  val uid = vmNextResUid(heap)
+  val fresh = VmBitmapData(true, w, h, transparent, px, true, 0u16, uid)
   for (i in 0u64 until heap.bitmapDatas.len) {
     if (!heap.bitmapDatas[i].alive) {
       heap.bitmapDatas[i] = fresh
@@ -873,13 +887,21 @@ fun vmGetXmlStore(heap: &VmHeap): VmXmlStore =
   if (heap.xmlStoreBuf.len > 0u64) { heap.xmlStoreBuf[0u64].share() } else { xmlStoreNew() }
 
 fun vmAllocTextField(heap: &mut VmHeap, objId: U32, widthPx: F32, heightPx: F32): U32 {
+  val uid = vmNextResUid(heap)
+  val fresh = tfNew(objId, widthPx, heightPx).copy(resUid = uid)
+  for (i in 0u64 until heap.textFields.len) {
+    if (!heap.textFields[i].alive) {
+      heap.textFields[i] = fresh
+      return i.truncU32()
+    }
+  }
   val id = heap.textFields.len.truncU32()
-  heap.textFields.push(tfNew(objId, widthPx, heightPx))
+  heap.textFields.push(fresh)
   id
 }
 
 fun vmTextFieldValid(heap: &VmHeap, tfId: U32): Bool =
-  tfId != NO_HANDLE && tfId.toU64() < heap.textFields.len
+  tfId != NO_HANDLE && tfId.toU64() < heap.textFields.len && heap.textFields[tfId.toU64()].alive
 
 fun vmAllocStyleSheet(heap: &mut VmHeap): U32 {
   val id = heap.styleSheets.len.truncU32()
@@ -1040,6 +1062,31 @@ fun vmCollectGarbageWithEdges(
     }
   }
 
+  // 1c. Build O(N + L) singly-linked adjacency index over live event listeners
+  //     (eliminates quadratic O(liveObjs * listeners) scan inside the BFS mark loop!)
+  val listCount = heap.listeners.len
+  var listHead = Buf<I32>()
+  var listNext = Buf<I32>()
+  if (listCount > 0u64) {
+    listHead = Buf<I32>.withCapacity(objCount)
+    for (i in 0u64 until objCount) { listHead.push(-1i32) }
+    listNext = Buf<I32>.withCapacity(listCount)
+    for (li in 0u64 until listCount) {
+      val ln = heap.listeners[li]
+      if (ln.alive && ln.targetObj != NO_OBJ) {
+        val tu = ln.targetObj.toU64()
+        if (tu < objCount) {
+          listNext.push(listHead[tu])
+          listHead[tu] = li.truncI32()
+        } else {
+          listNext.push(-1i32)
+        }
+      } else {
+        listNext.push(-1i32)
+      }
+    }
+  }
+
   // 2. Seed BFS mark queue from roots (mark-on-enqueue guarantees queue.len <= objCount)
   var queue = Buf<U32>()
   for (i in 0u64 until roots.len) {
@@ -1072,12 +1119,18 @@ fun vmCollectGarbageWithEdges(
           }
         }
       }
-      // Keep event callbacks attached to live targets alive
-      for (li in 0u64 until heap.listeners.len) {
-        val ln = heap.listeners[li]
-        if (ln.alive && ln.targetObj == oid) {
+      // Keep event callbacks attached to live targets alive in O(deg(oid))!
+      if (listCount > 0u64 && u < listHead.len) {
+        var curList = listHead[u]
+        var lGuard = listCount + 1u64
+        while (curList >= 0i32 && lGuard > 0u64) decreases (lGuard) {
+          lGuard = lGuard - 1u64
+          val lu = curList.truncU32().toU64()
+          if (lu >= listCount) { break }
+          val ln = heap.listeners[lu]
           gcTryEnqueueVal(heap, queue, ln.callbackVal)
           gcTryEnqueueVal(heap, queue, ln.thisVal)
+          curList = listNext[lu]
         }
       }
       // Trace external VM edges attached to this live object (e.g. DisplayMirror children/frameScripts/mask)
@@ -1137,12 +1190,19 @@ fun vmCollectGarbageWithEdges(
     }
   }
 
-  // Sweep dead listeners
+  // Sweep dead listeners and compact live entries so event dispatch scans stay tight
+  var lw = 0u64
   for (i in 0u64 until heap.listeners.len) {
     val ln = heap.listeners[i]
-    if (ln.alive && !vmObjValid(heap, ln.targetObj)) {
-      heap.listeners[i] = VmEventListener(false, NO_OBJ, NO_STR, valUndefined(), valUndefined(), false, 0i32)
+    if (ln.alive && vmObjValid(heap, ln.targetObj)) {
+      if (lw != i) {
+        heap.listeners[lw] = ln
+      }
+      lw = lw + 1u64
     }
+  }
+  if (lw < heap.listeners.len) {
+    heap.listeners.truncate(lw)
   }
 
   // Sweep unreferenced auxiliary resources (leaving `heap.graphics` intact)
@@ -1164,7 +1224,7 @@ fun vmCollectGarbageWithEdges(
   }
   for (i in 0u64 until heap.bitmapDatas.len) {
     if (heap.bitmapDatas[i].alive && !bmpUsed[i]) {
-      heap.bitmapDatas[i] = VmBitmapData(false, 0u32, 0u32, false, Buf<U8>(), false, 0u16)
+      heap.bitmapDatas[i] = VmBitmapData(false, 0u32, 0u32, false, Buf<U8>(), false, 0u16, 0u32)
     }
   }
 

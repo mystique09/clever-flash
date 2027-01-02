@@ -29,6 +29,7 @@ fun avm2HasTickListeners(vm: &Avm2Vm): Bool {
   for (i in 0u64 until vm.timers.len) {
     if (vm.timers[i].alive && vm.timers[i].running) { return true }
   }
+  if (vm.pendingF0Objs.len > 0u64) { return true }
   for (i in 0u64 until vm.displays.len) {
     if (vm.displays[i].alive && vm.displays[i].playing && vm.displays[i].totalFrames > 1u32) {
       return true
@@ -361,6 +362,8 @@ fun encodeAvm2VmDelta(
       binPushU8(out, dfl2)
       var dfl3 = 0u8
       if (d.hasScrollRect) { dfl3 = dfl3 | 0x01u8 }
+      if (d.hasTlCx) { dfl3 = dfl3 | 0x02u8 }
+      if (d.tlFilters.len > 0u64) { dfl3 = dfl3 | 0x04u8 }
       binPushU8(out, dfl3)
       binPushU32(out, d.objId)
       binPushU32(out, d.parentObj)
@@ -400,6 +403,21 @@ fun encodeAvm2VmDelta(
       if (d.hasScrollRect) {
         binPushF32(out, d.srX); binPushF32(out, d.srY)
         binPushF32(out, d.srW); binPushF32(out, d.srH)
+      }
+      if (d.hasTlCx) {
+        binPushU16(out, d.tlCx.rMul.truncU16()); binPushU16(out, d.tlCx.gMul.truncU16())
+        binPushU16(out, d.tlCx.bMul.truncU16()); binPushU16(out, d.tlCx.aMul.truncU16())
+        binPushU16(out, d.tlCx.rAdd.truncU16()); binPushU16(out, d.tlCx.gAdd.truncU16())
+        binPushU16(out, d.tlCx.bAdd.truncU16()); binPushU16(out, d.tlCx.aAdd.truncU16())
+      }
+      if (d.tlFilters.len > 0u64) {
+        val fCnt = if (d.tlFilters.len > 8u64) { 8u8 } else { d.tlFilters.len.truncU8() }
+        binPushU8(out, fCnt)
+        var fb = Buf<U8>()
+        for (fi in 0u64 until fCnt.toU64()) {
+          encodeSwfFilter(fb, d.tlFilters[fi])
+        }
+        for (bi in 0u64 until fb.len) { out.push(fb[bi]) }
       }
     }
   }

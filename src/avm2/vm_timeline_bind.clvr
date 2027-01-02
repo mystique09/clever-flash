@@ -169,7 +169,7 @@ fun avm2PopulateSwfDictFromMovie(vm: &mut Avm2Vm, body: &Bytes, movie: &SwfMovie
     val sp = movie.sprites[i]
     val sPos = sp.off.toU64()
     val ePos = sPos + sp.len.toU64()
-    avm2PushSwfSprite(vm, Avm2SwfSpriteRec(slotIdx, sp.charId, sp.frameCount, sPos, ePos))
+    avm2PushSwfSprite(vm, Avm2SwfSpriteRec(slotIdx, sp.charId, sp.frameCount, sPos, ePos, 0u8))
   }
   for (i in 0u64 until movie.buttons.len) {
     val bt = movie.buttons[i]
@@ -241,7 +241,7 @@ fun avm2EnsureSwfDictIndexed(vm: &mut Avm2Vm, body: &Bytes, slotIdx: I32) {
     if (tagType == 39u16 && actualLen >= 4u64) {
       val cid = u16LeAt(body, pos)
       val fc = u16LeAt(body, pos + 2u64)
-      avm2PushSwfSprite(vm, Avm2SwfSpriteRec(slotIdx, cid, fc, pos + 4u64, tagEnd))
+      avm2PushSwfSprite(vm, Avm2SwfSpriteRec(slotIdx, cid, fc, pos + 4u64, tagEnd, 0u8))
     } else if ((tagType == 7u16 || tagType == 34u16) && actualLen >= 2u64) {
       val cid = u16LeAt(body, pos)
       avm2PushSwfBtn(vm, Avm2SwfBtnSpan(slotIdx, cid, tagType == 34u16, pos, actualLen))
@@ -793,21 +793,122 @@ fun avm2FindSymbolNameForSlotChar(vm: &mut Avm2Vm, charId: U16, slotIdx: I32): S
   ""
 }
 
+fun avm2BlendCodeToStr(code: U8): String {
+  if (code == 2u8) { return "layer" }
+  if (code == 3u8) { return "multiply" }
+  if (code == 4u8) { return "screen" }
+  if (code == 5u8) { return "lighten" }
+  if (code == 6u8) { return "darken" }
+  if (code == 7u8) { return "difference" }
+  if (code == 8u8) { return "add" }
+  if (code == 9u8) { return "subtract" }
+  if (code == 10u8) { return "invert" }
+  if (code == 11u8) { return "alpha" }
+  if (code == 12u8) { return "erase" }
+  if (code == 13u8) { return "overlay" }
+  if (code == 14u8) { return "hardlight" }
+  "normal"
+}
+
+// Memoized O(tags) check: returns true iff `DefineSprite(spRecIdx)` directly or transitively
+// places any named child, PlaceObject3 className, or SymbolClass-linked character so AVM2
+// binds unnamed wrapper sprites whose descendants carry frame scripts or instance names.
+fun avm2SwfSpriteHasScriptedDescendant(
+  vm: &mut Avm2Vm,
+  tlBody: &Bytes,
+  slotIdx: I32,
+  spRecIdx: I32,
+  depthLimit: U32
+): Bool decreases (depthLimit) {
+  if (depthLimit == 0u32 || spRecIdx < 0i32) { return false }
+  val su = spRecIdx.truncU32().toU64()
+  if (su >= vm.swfSprites.len) { return false }
+  val st = vm.swfSprites[su].symDescState
+  if (st != 0u8) { return st == 2u8 }
+
+  // Mark 1 (no scripted descendants) BEFORE scanning to break any cyclic DefineSprite safely.
+  val sp = vm.swfSprites[su]
+  vm.swfSprites[su] = sp.copy(symDescState = 1u8)
+  if (tlBody.len < 8u64 || sp.startPos >= sp.endPos) { return false }
+
+  val lim = if (sp.endPos <= tlBody.len) { sp.endPos } else { tlBody.len }
+  var pos = sp.startPos
+  var found = false
+  while (pos + 2u64 <= lim) decreases (lim - pos) {
+    val hdr = u16LeAt(tlBody, pos)
+    pos = pos + 2u64
+    val tagType = hdr >> 6
+    var tagLen = (hdr & 0x3Fu16).toU64()
+    if (tagLen == 0x3Fu64) {
+      if (pos + 4u64 > lim) { break }
+      tagLen = u32LeAt(tlBody, pos).toU64()
+      pos = pos + 4u64
+    }
+    if (tagType == 0u16) { break }
+    val tagEnd = if (pos + tagLen <= lim) { pos + tagLen } else { lim }
+    val actualLen = tagEnd - pos
+
+    if ((tagType == 26u16 || tagType == 70u16 || tagType == 94u16) && actualLen >= 3u64) {
+      val is3 = tagType == 70u16 || tagType == 94u16
+      val f1 = tlBody[pos]
+      val f2 = if (is3 && actualLen >= 4u64) { tlBody[pos + 1u64] } else { 0u8 }
+      if ((f1 & 0x20u8) != 0u8) {
+        found = true
+        break
+      }
+      val hasChar = (f1 & 0x02u8) != 0u8
+      val hasCls = is3 && (((f2 & 0x08u8) != 0u8) || (((f2 & 0x10u8) != 0u8) && hasChar))
+      if (is3 && (f2 & 0x08u8) != 0u8) {
+        found = true
+        break
+      }
+      if (hasChar) {
+        var r = pos + (if (is3) { 4u64 } else { 3u64 })
+        if (hasCls) {
+          while (r < tagEnd && tlBody[r] != 0u8) decreases (tagEnd - r) { r = r + 1u64 }
+          if (r < tagEnd) { r = r + 1u64 }
+        }
+        if (r + 2u64 <= tagEnd) {
+          val cid = u16LeAt(tlBody, r)
+          if (cid > 0u16) {
+            val sNm = avm2FindSymbolNameForSlotChar(vm, cid, slotIdx)
+            if (sNm.utf8.len > 0u64) {
+              found = true
+              break
+            }
+            val subIdx = avm2FindSwfSprite(vm, slotIdx, cid)
+            if (subIdx >= 0i32 && subIdx != spRecIdx &&
+                avm2SwfSpriteHasScriptedDescendant(vm, tlBody, slotIdx, subIdx, depthLimit - 1u32)) {
+              found = true
+              break
+            }
+          }
+        }
+      }
+    }
+    pos = tagEnd
+  }
+  if (found) {
+    vm.swfSprites[su] = vm.swfSprites[su].copy(symDescState = 2u8)
+  }
+  found
+}
+
 // Pre-binds frame-0 timeline placements (`ops`) onto `parentObj` BEFORE `parentObj`'s `iinit` runs:
-// - Binds ALL named `PlaceObject2/3` children (`op.name != ""`) AND unnamed `SymbolClass`-linked placements
-//   (e.g. `shopping-cart-hero-3.swf`'s child SWF `PlaceObject2(cid=743 -> Game, name="")`!)
-// - Recursively pre-binds nested `DefineSprite` children (`_logo -> animation / progressBar -> progressBarMask`)
-// - Propagates `childSlotIdx` and sets real `totalFrames` from `DefineSprite`
+// - Binds ALL named `PlaceObject2/3` children (`op.name != ""`), unnamed `SymbolClass`-linked placements,
+//   and unnamed `DefineSprite` wrappers that transitively contain SymbolClass or named descendants.
+// - Recursively pre-binds nested `DefineSprite` children and preserves PlaceObject3 blend/filters/cxform.
 // - Invokes custom ABC `iinit` constructors on newly bound SymbolClass timeline children!
 fun avm2PrebindTimelineOpsFrame0(
   vm: &mut Avm2Vm,
   swfBody: &Bytes,
+  tlBody: &Bytes,
   ops: &Buf<SwfTimelineOp>,
   parentObj: U32,
   slotIdx: I32,
   depth: U32
 ) decreases (depth) {
-  if (depth <= 3u32 || parentObj == NO_OBJ || ops.len == 0u64 || vm.budgetBuf[0u64] == 0u64) { return }
+  if (depth <= 2u32 || parentObj == NO_OBJ || ops.len == 0u64 || vm.budgetBuf[0u64] == 0u64) { return }
   val tlFrameKey = vmIntern(vm.heap, "__cf_tl_frame")
   vmSetPropForce(vm.heap, parentObj, tlFrameKey, valInt32(1i32), PROP_DONT_ENUM, false)
   var frame0Places = 0u64
@@ -815,10 +916,10 @@ fun avm2PrebindTimelineOpsFrame0(
     if (ops[fi].frameIdx > 0u32) { break }
     if (ops[fi].kind == OP_PLACE) { frame0Places = frame0Places + 1u64 }
   }
-  val bindPassiveLeaves = frame0Places <= 128u64
+  val bindPassiveLeaves = frame0Places <= 32u64
   var boundCnt = 0u32
   for (i in 0u64 until ops.len) {
-    if (boundCnt >= 256u32 || vm.budgetBuf[0u64] == 0u64) { break }
+    if (boundCnt >= 512u32 || vm.budgetBuf[0u64] == 0u64) { break }
     val op = ops[i].share()
     if (op.frameIdx > 0u32) { break }
     if (op.kind == OP_PLACE) {
@@ -828,8 +929,15 @@ fun avm2PrebindTimelineOpsFrame0(
       if (op.charId > 0u16) {
         symNm = avm2FindSymbolNameForSlotChar(vm, op.charId, slotIdx)
       }
-      val isPassiveCand = !hasName && symNm.utf8.len == 0u64 && !hasClip && bindPassiveLeaves && op.charId > 0u16
-      if (hasName || symNm.utf8.len > 0u64 || hasClip || isPassiveCand) {
+      var hasScriptedDesc = false
+      if (!hasName && symNm.utf8.len == 0u64 && !hasClip && op.charId > 0u16) {
+        val spPre = avm2FindSwfSprite(vm, slotIdx, op.charId)
+        if (spPre >= 0i32) {
+          hasScriptedDesc = avm2SwfSpriteHasScriptedDescendant(vm, tlBody, slotIdx, spPre, 16u32)
+        }
+      }
+      val isPassiveCand = !hasName && symNm.utf8.len == 0u64 && !hasClip && !hasScriptedDesc && bindPassiveLeaves && op.charId > 0u16
+      if (hasName || symNm.utf8.len > 0u64 || hasClip || hasScriptedDesc || isPassiveCand) {
         // Skip if removed later on frame 0
         var removed = false
         for (j in i + 1u64 until ops.len) {
@@ -910,8 +1018,10 @@ fun avm2PrebindTimelineOpsFrame0(
               }
             } else if (hasClip) {
               chosenCls = avm2FindClassByNativeId(vm, NCLS_SHAPE)
+            } else if (hasScriptedDesc) {
+              chosenCls = avm2FindClassByNativeId(vm, NCLS_MOVIECLIP)
             } else if (isPassiveCand && !isBtn && !isTf && (spRecIdx < 0i32 || (frame0Places <= 8u64 && tf == 1u32))) {
-              chosenCls = avm2FindClassByNativeId(vm, NCLS_SHAPE)
+              chosenCls = avm2FindClassByNativeId(vm, if (spRecIdx >= 0i32) { NCLS_MOVIECLIP } else { NCLS_SHAPE })
               isPassive = true
             } else {
               skipChild = true
@@ -921,7 +1031,7 @@ fun avm2PrebindTimelineOpsFrame0(
             if (chosenCls < 0i32) { chosenCls = 0i32 }
             val clsU = chosenCls.truncU32()
 
-            // Check if named child already bound on parentObj
+            // Check if named child already bound and attached on parentObj
             var alreadyBound = false
             if (hasName) {
               val existVal = vmGetPropByName(vm.heap, parentObj, op.name, false)
@@ -930,7 +1040,12 @@ fun avm2PrebindTimelineOpsFrame0(
                 if (vmObjValid(vm.heap, existObj)) {
                   val ek = vmObjKind(vm.heap, existObj)
                   if (ek == OBJ_DISPLAY || ek == OBJ_TEXTFIELD) {
-                    alreadyBound = true
+                    val ediE = avm2GetObjDisplayIdx(vm, existObj)
+                    if (ediE >= 0i32 && ediE.truncU32().toU64() < vm.displays.len &&
+                        vm.displays[ediE.truncU32().toU64()].alive &&
+                        vm.displays[ediE.truncU32().toU64()].parentObj == parentObj) {
+                      alreadyBound = true
+                    }
                   }
                 }
               }
@@ -948,6 +1063,11 @@ fun avm2PrebindTimelineOpsFrame0(
               val effName = if (hasName) { op.name.share() } else { vm.displays[cu].name.share() }
               val effSpriteIdx = if (slotIdx < 0i32) { 0xFFFFFFFEu32 } else { NO_OBJ }
               val hasMatOp = (op.flags & 0x04u8) != 0u8
+              val hasCxOp = (op.flags & 0x08u8) != 0u8
+              val hasBlendOp = (op.flags2 & 0x02u8) != 0u8
+              val hasFiltOp = (op.flags2 & 0x01u8) != 0u8
+              val tlBlendStr = if (hasBlendOp) { avm2BlendCodeToStr(op.blendMode) } else { "normal" }
+              val tlFiltsVal = if (hasFiltOp) { op.filters.share() } else { Buf<SwfFilter>() }
               val clipD = if (hasClip) { op.clipDepth } else { 0u16 }
               val updC = vm.displays[cu].share().copy(
                 parentObj = parentObj,
@@ -955,6 +1075,7 @@ fun avm2PrebindTimelineOpsFrame0(
                 x = m.tx, y = m.ty, scaleX = sx, scaleY = sy,
                 rotation = rotDeg, alpha = alpha01, visible = vis,
                 curFrame = 1u32, totalFrames = tf,
+                blendMode = tlBlendStr,
                 childSlotIdx = slotIdx,
                 symbolCharId = op.charId,
                 spriteIdx = effSpriteIdx,
@@ -963,7 +1084,10 @@ fun avm2PrebindTimelineOpsFrame0(
                 hasTlMat = hasMatOp,
                 tlA = m.a, tlB = m.b, tlC = m.c, tlD = m.d,
                 tlClipDepth = clipD,
-                isChildSwfRoot = false
+                isChildSwfRoot = false,
+                hasTlCx = hasCxOp,
+                tlCx = if (hasCxOp) { op.cxform } else { cxformIdentity() },
+                tlFilters = tlFiltsVal
               )
               vm.displays[cu] = updC
               val kTlDepth = vmIntern(vm.heap, "__cf_tl_depth")
@@ -987,8 +1111,8 @@ fun avm2PrebindTimelineOpsFrame0(
               }
 
               // Recursively pre-bind nested DefineSprite children BEFORE invoking child `iinit`!
-              if (!isPassive && !hasClip && spRecIdx >= 0i32 && depth > 4u32) {
-                avm2PrebindSpriteFrame0(vm, swfBody, childObj, op.charId, slotIdx, depth - 1u32)
+              if (!isPassive && !hasClip && spRecIdx >= 0i32 && depth > 3u32) {
+                avm2PrebindSpriteFrame0WithBody(vm, swfBody, tlBody, childObj, op.charId, slotIdx, depth - 1u32)
               }
 
               // Invoke custom ABC constructor `iinit` on newly instantiated SymbolClass timeline child!
@@ -1119,7 +1243,7 @@ fun avm2PrebindSpriteFrame0WithBody(
   }
   val ops = parseSpriteFrameOps(tlBody, sp.startPos, sp.endPos, 0u32)
   if (ops.len > 0u64) {
-    avm2PrebindTimelineOpsFrame0(vm, execBody, ops, parentObj, slotIdx, depth - 1u32)
+    avm2PrebindTimelineOpsFrame0(vm, execBody, tlBody, ops, parentObj, slotIdx, depth - 1u32)
   } else {
     val shKey = vmIntern(vm.heap, "__cf_tl_has_self_hit")
     vmSetPropForce(vm.heap, parentObj, shKey, valBool(false), PROP_DONT_ENUM, false)
@@ -1170,7 +1294,7 @@ fun avm2PrebindRootTimelineFrame0(
     return
   }
   val ops = movie.rootTimeline.ops.share()
-  avm2PrebindTimelineOpsFrame0(vm, execBody, ops, rootObj, slotIdx, depth - 1u32)
+  avm2PrebindTimelineOpsFrame0(vm, execBody, tlBody, ops, rootObj, slotIdx, depth - 1u32)
 }
 
 data Avm2ActiveTlEntry(
@@ -1182,7 +1306,9 @@ data Avm2ActiveTlEntry(
   val cx: SwfCxform,
   val hasCx: Bool,
   val flags2: U8,
-  val clipDepth: U16
+  val clipDepth: U16,
+  val blendMode: U8,
+  val filters: Buf<SwfFilter>
 )
 
 fun avm2SpriteTlHashBucket(key: U32): U64 =
@@ -1232,11 +1358,41 @@ fun avm2GetOrParseSpriteTl(
   }
   fStart.push(ops.len.truncU32())
   val idx = vm.spriteTls.len
-  vm.spriteTls.push(Avm2CachedSpriteTl(key, ops, tl.labels.share(), fStart, -1i32, Buf<Avm2ActiveTlEntry>()))
+  vm.spriteTls.push(Avm2CachedSpriteTl(
+    key, ops, tl.labels.share(), fStart,
+    Buf<I32>(), Buf<Buf<Avm2ActiveTlEntry>>(), 0u32,
+    Buf<U32>(), Buf<Buf<Avm2ActiveTlEntry>>()
+  ))
   vm.spriteTlNext.push(vm.spriteTlHead[b])
   vm.spriteTlHead[b] = idx.truncU32().truncI32()
   idx
 }
+
+private fun avm2FindActiveDepthIdx(active: &Buf<Avm2ActiveTlEntry>, depth: U16): U64 {
+  val n = active.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val d = active[mid].depth
+    if (d == depth) { return mid }
+    if (d < depth) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+private fun avm2CloneActiveEntries(src: &Buf<Avm2ActiveTlEntry>): Buf<Avm2ActiveTlEntry> {
+  var out = Buf<Avm2ActiveTlEntry>.withCapacity(src.len)
+  for (i in 0u64 until src.len) { out.push(src[i].share()) }
+  out
+}
+
+private fun avm2EmptyCachedSpriteTl(): Avm2CachedSpriteTl =
+  Avm2CachedSpriteTl(
+    0u32, Buf<SwfTimelineOp>(), Buf<SwfFrameLabel>(), Buf<U32>(),
+    Buf<I32>(), Buf<Buf<Avm2ActiveTlEntry>>(), 0u32,
+    Buf<U32>(), Buf<Buf<Avm2ActiveTlEntry>>()
+  )
 
 fun avm2ApplyTimelineOpRange(
   ops: &Buf<SwfTimelineOp>,
@@ -1245,15 +1401,20 @@ fun avm2ApplyTimelineOpRange(
   targetZero: U32,
   active: &mut Buf<Avm2ActiveTlEntry>
 ) {
-  for (oi in startIdx until endIdx) {
+  val lim = if (endIdx <= ops.len) { endIdx } else { ops.len }
+  for (oi in startIdx until lim) {
     val op = ops[oi].share()
     if (op.frameIdx > targetZero) { break }
     if (op.kind == OP_REMOVE) {
-      var nextAct = Buf<Avm2ActiveTlEntry>.withCapacity(active.len)
-      for (ai in 0u64 until active.len) {
-        if (active[ai].depth != op.depth) { nextAct.push(active[ai].share()) }
+      val remIdx = avm2FindActiveDepthIdx(active, op.depth)
+      if (remIdx < active.len) {
+        val last = active.len - 1u64
+        for (k in remIdx until last) {
+          val nxt = active[k + 1u64].share()
+          active[k] = nxt
+        }
+        active.truncate(last)
       }
-      active = nextAct
     } else if (op.kind == OP_PLACE) {
       val hasMove = (op.flags & 0x01u8) != 0u8
       val hasChar = (op.flags & 0x02u8) != 0u8
@@ -1261,19 +1422,22 @@ fun avm2ApplyTimelineOpRange(
       val hasCx = (op.flags & 0x08u8) != 0u8
       val hasName = (op.flags & 0x10u8) != 0u8
       val hasClip = (op.flags & 0x20u8) != 0u8
-      var foundIdx = -1i32
-      for (ai in 0u64 until active.len) {
-        if (active[ai].depth == op.depth) { foundIdx = ai.truncI32(); break }
-      }
-      if (foundIdx >= 0i32) {
-        val fu = foundIdx.truncU32().toU64()
+      val hasFilt = (op.flags2 & 0x01u8) != 0u8
+      val hasBlend = (op.flags2 & 0x02u8) != 0u8
+      val fu = avm2FindActiveDepthIdx(active, op.depth)
+      if (fu < active.len) {
         val old = active[fu].share()
         if (hasChar && (!hasMove || op.charId != old.charId)) {
+          val inhName = if (hasName) { op.name.share() } else if (hasMove) { old.name.share() } else { "" }
+          val inhMat = if (hasMat) { op.matrix } else if (hasMove) { old.mat } else { affineIdentity() }
+          val inhHasMat = if (hasMat) { true } else if (hasMove) { old.hasMat } else { false }
+          val inhCx = if (hasCx) { op.cxform } else if (hasMove) { old.cx } else { cxformIdentity() }
+          val inhHasCx = if (hasCx) { true } else if (hasMove) { old.hasCx } else { false }
+          val inhClip = if (hasClip) { op.clipDepth } else if (hasMove) { old.clipDepth } else { 0u16 }
+          val inhBlend = if (hasBlend) { op.blendMode } else if (hasMove) { old.blendMode } else { 0u8 }
+          val inhFilts = if (hasFilt) { op.filters.share() } else if (hasMove) { old.filters.share() } else { Buf<SwfFilter>() }
           active[fu] = Avm2ActiveTlEntry(
-            op.depth, op.charId, if (hasName) { op.name.share() } else { "" },
-            if (hasMat) { op.matrix } else { affineIdentity() }, hasMat,
-            if (hasCx) { op.cxform } else { cxformIdentity() }, hasCx, op.flags2,
-            if (hasClip) { op.clipDepth } else { 0u16 }
+            op.depth, op.charId, inhName, inhMat, inhHasMat, inhCx, inhHasCx, op.flags2, inhClip, inhBlend, inhFilts
           )
         } else {
           val nName = if (hasName) { op.name.share() } else { old.name.share() }
@@ -1283,8 +1447,10 @@ fun avm2ApplyTimelineOpRange(
             (old.flags2 & 0xE7u8) | (op.flags2 & 0x18u8)
           } else { old.flags2 }
           val nClip = if (hasClip) { op.clipDepth } else { old.clipDepth }
+          val nBlend = if (hasBlend) { op.blendMode } else { old.blendMode }
+          val nFilts = if (hasFilt) { op.filters.share() } else { old.filters.share() }
           active[fu] = Avm2ActiveTlEntry(
-            old.depth, old.charId, nName, nMat, old.hasMat || hasMat, nCx, old.hasCx || hasCx, nFl2, nClip
+            old.depth, old.charId, nName, nMat, old.hasMat || hasMat, nCx, old.hasCx || hasCx, nFl2, nClip, nBlend, nFilts
           )
         }
       } else if (hasChar) {
@@ -1292,7 +1458,9 @@ fun avm2ApplyTimelineOpRange(
           op.depth, op.charId, if (hasName) { op.name.share() } else { "" },
           if (hasMat) { op.matrix } else { affineIdentity() }, hasMat,
           if (hasCx) { op.cxform } else { cxformIdentity() }, hasCx, op.flags2,
-          if (hasClip) { op.clipDepth } else { 0u16 }
+          if (hasClip) { op.clipDepth } else { 0u16 },
+          if (hasBlend) { op.blendMode } else { 0u8 },
+          if (hasFilt) { op.filters.share() } else { Buf<SwfFilter>() }
         ))
         var j = active.len - 1u64
         while (j > 0u64 && active[j - 1u64].depth > active[j].depth) decreases (j) {
@@ -1307,34 +1475,137 @@ fun avm2ApplyTimelineOpRange(
   }
 }
 
+private fun avm2SpriteTlOpEnd(opsLen: U64, fStart: &Buf<U32>, frameZero: U32): U64 =
+  if (frameZero.toU64() + 1u64 < fStart.len) {
+    fStart[frameZero.toU64() + 1u64].toU64()
+  } else {
+    opsLen
+  }
+
+// Multi-cursor (16-slot ring) + lazy 32-frame sparse checkpoint timeline evaluator.
+// Eliminates O(totalOps) frame-0 thrashing when many instances share a long multi-frame
+// sprite at distinct animation frames!
 fun avm2EvalCachedSpriteTl(
   vm: &mut Avm2Vm,
   tlIdx: U64,
   targetZero: U32
 ): Buf<Avm2ActiveTlEntry> {
-  val entry = vm.spriteTls[tlIdx].share()
-  if (entry.lastFrame >= 0i32 && entry.lastFrame.truncU32() == targetZero) {
-    return entry.lastActive.share()
+  // Fast O(1) read-only exact ring hit before detaching entry
+  val rLen0 = vm.spriteTls[tlIdx].ringFrames.len
+  for (ri in 0u64 until rLen0) {
+    val rf = vm.spriteTls[tlIdx].ringFrames[ri]
+    if (rf >= 0i32 && rf.truncU32() == targetZero) {
+      return vm.spriteTls[tlIdx].ringActives[ri].share()
+    }
   }
+
+  // Detach entry to RC=1 so ring & checkpoint buffers mutate in-place with zero COW copies
+  var entry = vm.spriteTls[tlIdx].share()
+  vm.spriteTls[tlIdx] = avm2EmptyCachedSpriteTl()
+  val key = entry.key
   val ops = entry.ops.share()
+  val labels = entry.labels.share()
   val fStart = entry.frameStart.share()
-  val endIdx = if (targetZero.toU64() + 1u64 < fStart.len) {
-    fStart[targetZero.toU64() + 1u64].toU64()
-  } else {
-    ops.len
+  var ringFrames = entry.ringFrames.share()
+  var ringActives = entry.ringActives.share()
+  var ringCursor = entry.ringCursor
+  var ckptFrames = entry.ckptFrames.share()
+  var ckptActives = entry.ckptActives.share()
+  entry = avm2EmptyCachedSpriteTl()
+
+  // Find closest prior state <= targetZero across both active ring cursors & 32-frame checkpoints
+  var bestRing = -1i32
+  var bestRingF = 0u32
+  for (ri in 0u64 until ringFrames.len) {
+    val rf = ringFrames[ri]
+    if (rf >= 0i32) {
+      val rfu = rf.truncU32()
+      if (rfu < targetZero && (bestRing < 0i32 || rfu > bestRingF)) {
+        bestRing = ri.truncI32()
+        bestRingF = rfu
+      }
+    }
   }
+  var bestCkpt = -1i32
+  var bestCkptF = 0u32
+  for (ci in 0u64 until ckptFrames.len) {
+    val cf = ckptFrames[ci]
+    if (cf <= targetZero && (bestCkpt < 0i32 || cf > bestCkptF)) {
+      bestCkpt = ci.truncI32()
+      bestCkptF = cf
+    }
+  }
+
   var active = Buf<Avm2ActiveTlEntry>()
-  var startIdx = 0u64
-  if (entry.lastFrame >= 0i32 && targetZero > entry.lastFrame.truncU32() &&
-      entry.lastFrame.truncU32().toU64() + 1u64 < fStart.len) {
-    active = entry.lastActive.share()
-    startIdx = fStart[entry.lastFrame.truncU32().toU64() + 1u64].toU64()
+  var curF = 0u32
+  var hasBase = false
+  var advanceRingSlot = -1i32
+  if (bestCkpt >= 0i32 && (bestRing < 0i32 || bestCkptF >= bestRingF)) {
+    if (bestCkptF == targetZero) {
+      active = ckptActives[bestCkpt.truncU32().toU64()].share()
+      hasBase = true
+      curF = targetZero
+    } else if (bestCkptF.toU64() + 1u64 < fStart.len) {
+      active = avm2CloneActiveEntries(ckptActives[bestCkpt.truncU32().toU64()])
+      hasBase = true
+      curF = bestCkptF
+    }
+  } else if (bestRing >= 0i32 && bestRingF.toU64() + 1u64 < fStart.len) {
+    active = avm2CloneActiveEntries(ringActives[bestRing.truncU32().toU64()])
+    hasBase = true
+    curF = bestRingF
+    if (targetZero - bestRingF <= 4u32) {
+      advanceRingSlot = bestRing
+    }
   }
-  avm2ApplyTimelineOpRange(ops, startIdx, endIdx, targetZero, active)
-  // Save incremental cursor (detach active clone before storing so future incremental step is fast)
-  var snap = Buf<Avm2ActiveTlEntry>.withCapacity(active.len)
-  for (i in 0u64 until active.len) { snap.push(active[i].share()) }
-  vm.spriteTls[tlIdx] = entry.copy(lastFrame = targetZero.truncI32(), lastActive = snap)
+
+  if (!hasBase || curF < targetZero) {
+    var startIdx = if (hasBase) { fStart[curF.toU64() + 1u64].toU64() } else { 0u64 }
+    // Lazily populate 32-frame sparse checkpoints while walking across large frame spans
+    if (ckptFrames.len < 128u64 && targetZero >= 32u32) {
+      var nextCkpt = if (hasBase) { ((curF >> 5u32) + 1u32) << 5u32 } else { 32u32 }
+      var cGuard = 128u32
+      while (nextCkpt <= targetZero && ckptFrames.len < 128u64 && cGuard > 0u32) decreases (cGuard) {
+        cGuard = cGuard - 1u32
+        val ckEnd = avm2SpriteTlOpEnd(ops.len, fStart, nextCkpt)
+        avm2ApplyTimelineOpRange(ops, startIdx, ckEnd, nextCkpt, active)
+        startIdx = ckEnd
+        var dupCk = false
+        for (ci in 0u64 until ckptFrames.len) {
+          if (ckptFrames[ci] == nextCkpt) { dupCk = true; break }
+        }
+        if (!dupCk) {
+          ckptFrames.push(nextCkpt)
+          ckptActives.push(avm2CloneActiveEntries(active))
+        }
+        curF = nextCkpt
+        nextCkpt = nextCkpt + 32u32
+      }
+    }
+    val finalEnd = avm2SpriteTlOpEnd(ops.len, fStart, targetZero)
+    if (startIdx < finalEnd) {
+      avm2ApplyTimelineOpRange(ops, startIdx, finalEnd, targetZero, active)
+    }
+  }
+
+  // Update active cursor ring (in-place when stepping a playing instance, else ring-rotate across 16 slots)
+  val snap = active.share()
+  if (advanceRingSlot >= 0i32 && advanceRingSlot.truncU32().toU64() < ringFrames.len) {
+    val su = advanceRingSlot.truncU32().toU64()
+    ringFrames[su] = targetZero.truncI32()
+    ringActives[su] = snap
+  } else if (ringFrames.len < 16u64) {
+    ringFrames.push(targetZero.truncI32())
+    ringActives.push(snap)
+  } else {
+    val victim = (ringCursor & 15u32).toU64()
+    ringFrames[victim] = targetZero.truncI32()
+    ringActives[victim] = snap
+    ringCursor = ringCursor +% 1u32
+  }
+  vm.spriteTls[tlIdx] = Avm2CachedSpriteTl(
+    key, ops, labels, fStart, ringFrames, ringActives, ringCursor, ckptFrames, ckptActives
+  )
   active
 }
 

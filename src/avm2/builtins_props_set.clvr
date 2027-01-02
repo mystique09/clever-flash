@@ -498,7 +498,7 @@ fun avm2SetNativeProp(
       return true
     }
     if (avm2StrEqLit(propName, b"blendMode")) {
-      vm.displays[du] = d.copy(blendMode = vmToString(vm.heap, val64, VM_MODE_AS3), dirty = true)
+      vm.displays[du] = d.copy(blendMode = vmToString(vm.heap, val64, VM_MODE_AS3), dirty = true, scriptFlags = d.scriptFlags | DISP_SCRIPT_BLEND)
       return true
     }
     if (avm2StrEqLit(propName, b"mouseEnabled")) { vm.displays[du] = d.copy(mouseEnabled = vmToBool(vm.heap, val64)); return true }
@@ -552,7 +552,11 @@ fun avm2SetNativeProp(
       }
       return true
     }
-    if (avm2StrEqLit(propName, b"filters")) { vmSetPropStr(vm.heap, oid, "__filters", val64, false); return true }
+    if (avm2StrEqLit(propName, b"filters")) {
+      vmSetPropStr(vm.heap, oid, "__filters", val64, false)
+      vm.displays[du] = d.copy(dirty = true, scriptFlags = d.scriptFlags | DISP_SCRIPT_FILTERS)
+      return true
+    }
     if (oid == vm.stageObj && avm2StrEqLit(propName, b"frameRate")) {
       val fps = vmToF64(vm.heap, val64, VM_MODE_AS3).toF32()
       if (fps > 0.0f32) { vm = vm.copy(heap = vm.heap.share(), frameRate = fps) }
@@ -961,21 +965,74 @@ fun avm2DispatchEvent(
   vmSetPropStr(vm.heap, evtObj, "eventPhase", valInt32(2i32), false)
   vmSetPropStr(vm.heap, evtObj, "__stopImmediate", valBool(false), false)
 
-  val list = vmGetListenersForEvent(vm.heap, targetObj, typeId, false)
-  for (i in 0u64 until list.len) {
-    if (vm.hasException) { break }
-    val stopImm = vmGetPropByName(vm.heap, evtObj, "__stopImmediate", false)
-    if (valTag(stopImm) == VAL_TAG_BOOL && valPayloadBool(stopImm)) { break }
-    val ln = list[i]
-    var cArgs = Buf<U64>()
-    cArgs.push(eventVal)
-    val _r = avm2CallValue(vm, swfBody, ln.callbackVal, ln.thisVal, cArgs, depth - 1u32)
+  val bubVal = vmGetPropByName(vm.heap, evtObj, "bubbles", false)
+  val bubbles = vmToBool(vm.heap, bubVal)
+
+  // Fast exit when no listener in the VM is registered for `typeId` at all.
+  if (!vmHasAnyEventListener(vm.heap, typeId)) {
+    if (bubbles) {
+      var cur = targetObj
+      var lastAnc = NO_OBJ
+      var guard = 32u32
+      while (guard > 0u32) decreases (guard) {
+        guard = guard - 1u32
+        val di = avm2GetObjDisplayIdx(vm, cur)
+        if (di < 0i32) { break }
+        val parent = vm.displays[di.truncU32().toU64()].parentObj
+        if (parent == NO_OBJ) { break }
+        cur = parent
+        lastAnc = cur
+      }
+      if (lastAnc != NO_OBJ) {
+        val stopP0 = vmGetPropByName(vm.heap, evtObj, "__stopProp", false)
+        if (!(valTag(stopP0) == VAL_TAG_BOOL && valPayloadBool(stopP0))) {
+          vmSetPropStr(vm.heap, evtObj, "currentTarget", valObj(lastAnc), false)
+          vmSetPropStr(vm.heap, evtObj, "eventPhase", valInt32(3i32), false)
+        }
+      }
+    }
+    val defPrev0 = vmGetPropByName(vm.heap, evtObj, "__defaultPrevented", false)
+    return !(valTag(defPrev0) == VAL_TAG_BOOL && valPayloadBool(defPrev0))
+  }
+
+  // Pre-collect `[target, parent1, ..., stage]` and scan `heap.listeners` ONCE
+  // so bubbling events skip intermediate containers with zero listeners!
+  var chain = Buf<U32>()
+  chain.push(targetObj)
+  if (bubbles) {
+    var cur = targetObj
+    var guard = 32u32
+    while (guard > 0u32) decreases (guard) {
+      guard = guard - 1u32
+      val di = avm2GetObjDisplayIdx(vm, cur)
+      if (di < 0i32) { break }
+      val parent = vm.displays[di.truncU32().toU64()].parentObj
+      if (parent == NO_OBJ) { break }
+      chain.push(parent)
+      cur = parent
+    }
+  }
+  val hasOnChain = vmMarkTargetsWithListeners(vm.heap, typeId, false, chain)
+
+  var listenersMutated = false
+  if (hasOnChain[0u64]) {
+    val list = vmGetListenersForEvent(vm.heap, targetObj, typeId, false)
+    for (i in 0u64 until list.len) {
+      if (vm.hasException) { break }
+      val stopImm = vmGetPropByName(vm.heap, evtObj, "__stopImmediate", false)
+      if (valTag(stopImm) == VAL_TAG_BOOL && valPayloadBool(stopImm)) { break }
+      listenersMutated = true
+      val ln = list[i]
+      var cArgs = Buf<U64>()
+      cArgs.push(eventVal)
+      val _r = avm2CallValue(vm, swfBody, ln.callbackVal, ln.thisVal, cArgs, depth - 1u32)
+    }
   }
 
   // Bubbling up DisplayObject parent chain when `event.bubbles == true`
-  val bubVal = vmGetPropByName(vm.heap, evtObj, "bubbles", false)
-  if (!vm.hasException && vmToBool(vm.heap, bubVal)) {
+  if (!vm.hasException && bubbles) {
     var cur = targetObj
+    var stepIdx = 1u64
     var guard = 32u32
     while (guard > 0u32 && !vm.hasException) decreases (guard) {
       guard = guard - 1u32
@@ -985,20 +1042,31 @@ fun avm2DispatchEvent(
           (valTag(stopI) == VAL_TAG_BOOL && valPayloadBool(stopI))) {
         break
       }
-      val di = avm2GetObjDisplayIdx(vm, cur)
-      if (di < 0i32) { break }
-      val parent = vm.displays[di.truncU32().toU64()].parentObj
+      val parent = if (!listenersMutated && stepIdx < chain.len) {
+        chain[stepIdx]
+      } else {
+        val di = avm2GetObjDisplayIdx(vm, cur)
+        if (di < 0i32) { NO_OBJ } else { vm.displays[di.truncU32().toU64()].parentObj }
+      }
       if (parent == NO_OBJ) { break }
       cur = parent
-      vmSetPropStr(vm.heap, evtObj, "currentTarget", valObj(cur), false)
-      vmSetPropStr(vm.heap, evtObj, "eventPhase", valInt32(3i32), false)
-      val pList = vmGetListenersForEvent(vm.heap, cur, typeId, false)
-      for (pi in 0u64 until pList.len) {
-        if (vm.hasException) { break }
-        val ln = pList[pi]
-        var cArgs = Buf<U64>()
-        cArgs.push(eventVal)
-        val _r = avm2CallValue(vm, swfBody, ln.callbackVal, ln.thisVal, cArgs, depth - 1u32)
+      val needScan = listenersMutated || stepIdx >= hasOnChain.len || hasOnChain[stepIdx]
+      stepIdx = stepIdx + 1u64
+      if (needScan) {
+        vmSetPropStr(vm.heap, evtObj, "currentTarget", valObj(cur), false)
+        vmSetPropStr(vm.heap, evtObj, "eventPhase", valInt32(3i32), false)
+        val pList = vmGetListenersForEvent(vm.heap, cur, typeId, false)
+        for (pi in 0u64 until pList.len) {
+          if (vm.hasException) { break }
+          listenersMutated = true
+          val ln = pList[pi]
+          var cArgs = Buf<U64>()
+          cArgs.push(eventVal)
+          val _r = avm2CallValue(vm, swfBody, ln.callbackVal, ln.thisVal, cArgs, depth - 1u32)
+        }
+      } else if (stepIdx == chain.len) {
+        vmSetPropStr(vm.heap, evtObj, "currentTarget", valObj(cur), false)
+        vmSetPropStr(vm.heap, evtObj, "eventPhase", valInt32(3i32), false)
       }
     }
   }

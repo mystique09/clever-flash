@@ -1086,9 +1086,9 @@ export class WebGL2FlashRenderer {
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
         gl.blendFuncSeparate(srcRgb, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 3: // MULTIPLY -> (S*a)*D + D*(1-a) = lerp(D, S*D, a)
+      case 3: // MULTIPLY -> (S*a)*D + D*(1-a) = lerp(D, S*D, a); preserve D_a in offscreen filter RTs
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
         break;
       case 4: // SCREEN -> P + D*(1-P)
       case 14: // HARDLIGHT -> P + D*(1-P)
@@ -1127,9 +1127,9 @@ export class WebGL2FlashRenderer {
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
         gl.blendFuncSeparate(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case 13: // OVERLAY -> D*(1 + P)
+      case 13: // OVERLAY -> D*(1 + P); preserve D_a in offscreen filter RTs
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE, gl.ZERO, gl.ONE);
         break;
       default:
         gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
@@ -1458,14 +1458,18 @@ export class WebGL2FlashRenderer {
             const scnt = cmdBytes[p];
             p += 1 + scnt * 5;
             const np = Math.max(1, Math.min(3, passes | 0));
-            const px = bx > 0.25 ? Math.ceil(Math.max(bx * sc, 3.0)) * np : 0;
-            const py = by > 0.25 ? Math.ceil(Math.max(by * sc, 3.0)) * np : 0;
+            const sxp = this.flashBlurStepPx(bx * sc);
+            const syp = this.flashBlurStepPx(by * sc);
+            const px = sxp > 0.0 ? Math.ceil(sxp * 4.0 + 1.0) * np : 0;
+            const py = syp > 0.0 ? Math.ceil(syp * 4.0 + 1.0) * np : 0;
             const dp = Math.ceil(Math.abs(dist * sc));
             outerPadX += px + dp + 4; outerPadY += py + dp + 4;
           } else {
             const np = Math.max(1, Math.min(3, passes | 0));
-            const px = bx > 0.25 ? Math.ceil(Math.max(bx * sc, 3.0)) * np : 0;
-            const py = by > 0.25 ? Math.ceil(Math.max(by * sc, 3.0)) * np : 0;
+            const sxp = this.flashBlurStepPx(bx * sc);
+            const syp = this.flashBlurStepPx(by * sc);
+            const px = sxp > 0.0 ? Math.ceil(sxp * 4.0 + 1.0) * np : 0;
+            const py = syp > 0.0 ? Math.ceil(syp * 4.0 + 1.0) * np : 0;
             const dp = (kind === 1) ? 0 : Math.ceil(Math.abs(dist * sc));
             outerPadX += px + dp + 4; outerPadY += py + dp + 4;
           }
@@ -1530,10 +1534,19 @@ export class WebGL2FlashRenderer {
     };
   }
 
+  // Flash BlurFilter(r) runs 1D box blurs of width r (sigma = sqrt((r^2 - 1) / 12), r <= 1 is identity).
+  // Match that sigma with our 9-tap Gaussian kernel (sigma_kernel = 1.689 taps).
+  flashBlurStepPx(r) {
+    return r > 1.01 ? (Math.sqrt((r * r - 1.0) / 12.0) / 1.689) : 0.0;
+  }
+
   runSeparableBlur(srcIdx, tmpIdx, dstIdx, blurX, blurY, passes, scale, cw, ch, scRect) {
     const gl = this.gl;
-    const stepX = blurX > 0.25 ? Math.max((blurX * scale) / 6.0, 0.5) / cw : 0.0;
-    const stepY = blurY > 0.25 ? Math.max((blurY * scale) / 6.0, 0.5) / ch : 0.0;
+    const stepX = this.flashBlurStepPx(blurX * scale) / cw;
+    const stepY = this.flashBlurStepPx(blurY * scale) / ch;
+    if (stepX <= 0.0 && stepY <= 0.0) {
+      return srcIdx;
+    }
     const nPasses = Math.max(1, Math.min(3, passes | 0));
 
     this.useProg(this.pBlur);
@@ -1554,21 +1567,27 @@ export class WebGL2FlashRenderer {
     gl.uniform1i(this.uBlur.tex, 0);
 
     let inIdx = srcIdx;
+    let outA = tmpIdx;
+    let outB = dstIdx;
     for (let p = 0; p < nPasses; p++) {
-      // Horizontal pass: inIdx -> tmpIdx
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpIdx].fbo);
-      gl.bindTexture(gl.TEXTURE_2D, this.filterPp[inIdx].tex);
-      gl.uniform2f(this.uBlur.dir, stepX, 0.0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      // Vertical pass: tmpIdx -> dstIdx
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[dstIdx].fbo);
-      gl.bindTexture(gl.TEXTURE_2D, this.filterPp[tmpIdx].tex);
-      gl.uniform2f(this.uBlur.dir, 0.0, stepY);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      inIdx = dstIdx;
+      if (stepX > 0.0) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[outA].fbo);
+        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[inIdx].tex);
+        gl.uniform2f(this.uBlur.dir, stepX, 0.0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        inIdx = outA;
+        const sw = outA; outA = outB; outB = sw;
+      }
+      if (stepY > 0.0) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[outA].fbo);
+        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[inIdx].tex);
+        gl.uniform2f(this.uBlur.dir, 0.0, stepY);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        inIdx = outA;
+        const sw = outA; outA = outB; outB = sw;
+      }
     }
+    return inIdx;
   }
 
   applyFilterChainAndComposite(frame, filters, scale, cw, ch, vpX, vpY, vpW, vpH) {
@@ -1607,8 +1626,10 @@ export class WebGL2FlashRenderer {
         haloX += cp; haloY += cp;
       } else if (flt.kind === 0 || flt.kind === 1 || flt.kind === 2 || flt.kind === 3 || flt.kind === 7 || flt.kind === 8) {
         const np = Math.max(1, Math.min(3, flt.passes | 0));
-        const bx = flt.blurX > 0.25 ? Math.ceil(Math.max(flt.blurX * scale, 3.0)) * np : 0;
-        const by = flt.blurY > 0.25 ? Math.ceil(Math.max(flt.blurY * scale, 3.0)) * np : 0;
+        const sxp = this.flashBlurStepPx(flt.blurX * scale);
+        const syp = this.flashBlurStepPx(flt.blurY * scale);
+        const bx = sxp > 0.0 ? Math.ceil(sxp * 4.0 + 1.0) * np : 0;
+        const by = syp > 0.0 ? Math.ceil(syp * 4.0 + 1.0) * np : 0;
         const dist = (flt.kind === 1) ? 0 : Math.ceil(Math.abs(flt.distance * scale));
         padX += bx + dist + 2;
         padY += by + dist + 2;
@@ -1683,18 +1704,19 @@ export class WebGL2FlashRenderer {
     for (const flt of filters) {
       const [tmpA, tmpB] = otherTwo(cur);
       if (flt.kind === 1) {
-        // BlurFilter: cur -> tmpA -> cur (repeated `passes` times)
-        this.runSeparableBlur(cur, tmpA, cur, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        // BlurFilter: ping-pong between cur and tmpA (skipping zero-radius axes)
+        cur = this.runSeparableBlur(cur, tmpA, cur, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
       } else if (flt.kind === 0 || flt.kind === 2 || flt.kind === 3) {
         // DropShadow (0) / Glow (2) / Bevel (3):
-        // Preserve unblurred source in `cur`, blur into `tmpB`, composite into `tmpA`
-        this.runSeparableBlur(cur, tmpA, tmpB, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        // Preserve unblurred source in `cur`, blur into `tmpA`/`tmpB`, composite into unused scratch slot
+        const blurIdx = this.runSeparableBlur(cur, tmpA, tmpB, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        const compIdx = (blurIdx === tmpA) ? tmpB : tmpA;
 
         const distPx = flt.distance * scale;
         const offU = (Math.cos(flt.angleRad) * distPx) / cw;
         const offV = (Math.sin(flt.angleRad) * distPx) / ch;
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[compIdx].fbo);
         gl.viewport(0, 0, cw, ch);
         this.disableBlend();
         this.useProg(this.pGlowShadow);
@@ -1703,7 +1725,7 @@ export class WebGL2FlashRenderer {
         gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
         gl.uniform1i(this.uGlowShadow.src, 0);
         gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[tmpB].tex);
+        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[blurIdx].tex);
         gl.uniform1i(this.uGlowShadow.blur, 1);
         gl.uniform4f(this.uGlowShadow.color, flt.r / 255, flt.g / 255, flt.b / 255, flt.a / 255);
         gl.uniform4f(this.uGlowShadow.params, flt.strength, offU, offV, flt.kind);
@@ -1715,7 +1737,7 @@ export class WebGL2FlashRenderer {
           0
         );
         gl.drawArrays(gl.TRIANGLES, 0, 3);
-        cur = tmpA;
+        cur = compIdx;
       } else if (flt.kind === 4 && flt.matrix && flt.matrix.length === 20) {
         // ColorMatrixFilter (4x5): cur -> tmpA
         const m = flt.matrix;
@@ -1813,14 +1835,15 @@ export class WebGL2FlashRenderer {
         }
       } else if (flt.kind === 7 || flt.kind === 8) {
         // GradientGlowFilter (7) / GradientBevelFilter (8):
-        // Preserve unblurred source in `cur`, blur into `tmpB`, composite gradient into `tmpA`
-        this.runSeparableBlur(cur, tmpA, tmpB, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        // Preserve unblurred source in `cur`, blur into `tmpA`/`tmpB`, composite gradient into unused scratch slot
+        const blurIdx = this.runSeparableBlur(cur, tmpA, tmpB, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        const compIdx = (blurIdx === tmpA) ? tmpB : tmpA;
 
         const distPx = flt.distance * scale;
         const offU = (Math.cos(flt.angleRad) * distPx) / cw;
         const offV = (Math.sin(flt.angleRad) * distPx) / ch;
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[compIdx].fbo);
         gl.viewport(0, 0, cw, ch);
         this.disableBlend();
         this.useProg(this.pGradientFilter);
@@ -1829,7 +1852,7 @@ export class WebGL2FlashRenderer {
         gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
         gl.uniform1i(this.uGradientFilter.src, 0);
         gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[tmpB].tex);
+        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[blurIdx].tex);
         gl.uniform1i(this.uGradientFilter.blur, 1);
         gl.uniform4f(this.uGradientFilter.fallbackColor, flt.r / 255, flt.g / 255, flt.b / 255, flt.a / 255);
         gl.uniform4f(this.uGradientFilter.params, flt.strength, offU, offV, flt.kind);
@@ -1844,7 +1867,7 @@ export class WebGL2FlashRenderer {
         gl.uniform1fv(this.uGradientFilter.gradRatios, flt.gradRatios);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.activeTexture(gl.TEXTURE0);
-        cur = tmpA;
+        cur = compIdx;
       }
     }
 
@@ -2241,6 +2264,7 @@ export class WebGL2FlashRenderer {
     let filterOverflow = 0;
     let directCmMat = null;
     let directCmEnd = -1;
+    let directCmSavedBlend = 0;
     this.coverCmState = -1;
     this.strokeCmState = -1;
 
@@ -2436,30 +2460,28 @@ export class WebGL2FlashRenderer {
           } else {
             top.stencilInit = true;
           }
-          if (top.blendChangedAfterDraw) {
-            top.compositeBlend = top.savedParentBlend;
-            top.capturedLeading = false;
-          }
           drawBlend = top.innerBlend;
-          top.drawnYet = true;
-          if (sh.minX <= sh.maxX && sh.minY <= sh.maxY) {
-            const x0 = sh.minX, y0 = sh.minY, x1 = sh.maxX, y1 = sh.maxY;
-            const s0x = ma * x0 + mc * y0 + mtx, s0y = mb * x0 + md * y0 + mty;
-            const s1x = ma * x1 + mc * y0 + mtx, s1y = mb * x1 + md * y0 + mty;
-            const s2x = ma * x1 + mc * y1 + mtx, s2y = mb * x1 + md * y1 + mty;
-            const s3x = ma * x0 + mc * y1 + mtx, s3y = mb * x0 + md * y1 + mty;
-            const loX = Math.min(s0x, s1x, s2x, s3x);
-            const hiX = Math.max(s0x, s1x, s2x, s3x);
-            const loY = Math.min(s0y, s1y, s2y, s3y);
-            const hiY = Math.max(s0y, s1y, s2y, s3y);
-            const pMinX = vpX + (loX - minX) * sc;
-            const pMaxX = vpX + (hiX - minX) * sc;
-            const pMinY = vpY + vpH - (hiY - minY) * sc;
-            const pMaxY = vpY + vpH - (loY - minY) * sc;
-            if (pMinX < top.minX) top.minX = pMinX;
-            if (pMaxX > top.maxX) top.maxX = pMaxX;
-            if (pMinY < top.minY) top.minY = pMinY;
-            if (pMaxY > top.maxY) top.maxY = pMaxY;
+          if (!isMaskPush) {
+            top.drawnYet = true;
+            if (sh.minX <= sh.maxX && sh.minY <= sh.maxY) {
+              const x0 = sh.minX, y0 = sh.minY, x1 = sh.maxX, y1 = sh.maxY;
+              const s0x = ma * x0 + mc * y0 + mtx, s0y = mb * x0 + md * y0 + mty;
+              const s1x = ma * x1 + mc * y0 + mtx, s1y = mb * x1 + md * y0 + mty;
+              const s2x = ma * x1 + mc * y1 + mtx, s2y = mb * x1 + md * y1 + mty;
+              const s3x = ma * x0 + mc * y1 + mtx, s3y = mb * x0 + md * y1 + mty;
+              const loX = Math.min(s0x, s1x, s2x, s3x);
+              const hiX = Math.max(s0x, s1x, s2x, s3x);
+              const loY = Math.min(s0y, s1y, s2y, s3y);
+              const hiY = Math.max(s0y, s1y, s2y, s3y);
+              const pMinX = vpX + (loX - minX) * sc;
+              const pMaxX = vpX + (hiX - minX) * sc;
+              const pMinY = vpY + vpH - (hiY - minY) * sc;
+              const pMaxY = vpY + vpH - (loY - minY) * sc;
+              if (pMinX < top.minX) top.minX = pMinX;
+              if (pMaxX > top.maxX) top.maxX = pMaxX;
+              if (pMinY < top.minY) top.minY = pMinY;
+              if (pMaxY > top.maxY) top.maxY = pMaxY;
+            }
           }
         }
 
@@ -2620,15 +2642,16 @@ export class WebGL2FlashRenderer {
         // CMD_SET_BLEND
         const blendMode = u8();
         activeBlend = blendMode;
-        if (filterStack.length > 0) {
+        if (filterStack.length > 0 && filterOverflow === 0) {
           const top = filterStack[filterStack.length - 1];
           if (!top.drawnYet && !top.capturedLeading) {
             top.compositeBlend = blendMode;
             top.capturedLeading = true;
           } else {
             top.innerBlend = blendMode;
-            if (top.drawnYet) top.blendChangedAfterDraw = true;
           }
+        } else if (filterStack.length > 0) {
+          filterStack[filterStack.length - 1].innerBlend = blendMode;
         }
       } else if (op === 10) {
         // CMD_FILTER_BEGIN
@@ -2646,6 +2669,7 @@ export class WebGL2FlashRenderer {
             if (scan.canDirectCm) {
               directCmMat = scan.outerSingleCm;
               directCmEnd = scan.endFilterStart;
+              directCmSavedBlend = activeBlend;
               continue;
             }
             if (filterStack.length === 0 && scan.cacheKey) {
@@ -2664,14 +2688,10 @@ export class WebGL2FlashRenderer {
             }
           }
         }
-        if (filterStack.length < MAX_FILTER_DEPTH && this.ensureFilterPool(cw, ch)) {
+        if (filterOverflow === 0 && filterStack.length < MAX_FILTER_DEPTH && this.ensureFilterPool(cw, ch)) {
           let parentEffectiveBlend = activeBlend;
           if (filterStack.length > 0) {
             const ptop = filterStack[filterStack.length - 1];
-            if (ptop.blendChangedAfterDraw) {
-              ptop.compositeBlend = ptop.savedParentBlend;
-              ptop.capturedLeading = false;
-            }
             parentEffectiveBlend = ptop.innerBlend;
             ptop.drawnYet = true;
           }
@@ -2684,7 +2704,6 @@ export class WebGL2FlashRenderer {
             innerBlend: 0,
             drawnYet: false,
             capturedLeading: false,
-            blendChangedAfterDraw: false,
             stencilInit: false,
             parentClipLvl: 0,
             minX: Infinity,
@@ -2737,6 +2756,8 @@ export class WebGL2FlashRenderer {
           }
           directCmMat = null;
           directCmEnd = -1;
+          activeBlend = directCmSavedBlend;
+          this.enableBlendMode(activeBlend, true);
           continue;
         }
         const cnt = u8();
@@ -2804,9 +2825,6 @@ export class WebGL2FlashRenderer {
           filterOverflow--;
         } else if (filterStack.length > 0) {
           const frame = filterStack.pop();
-          if (frame.blendChangedAfterDraw) {
-            frame.compositeBlend = frame.savedParentBlend;
-          }
           const outRect = this.applyFilterChainAndComposite(frame, filters, sc, cw, ch, vpX, vpY, vpW, vpH);
           if (outRect && filterStack.length > 0) {
             const ptop = filterStack[filterStack.length - 1];

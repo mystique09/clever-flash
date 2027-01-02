@@ -317,6 +317,7 @@ fun stepPlayerFrameCore(
   var audioFracSamples = st0.audioFracSamples
   var pendingIoReqs = st0.pendingIoReqs.share()
   var expiredIoReqIds = st0.expiredIoReqIds.share()
+  var timelineTick = st0.timelineTick
   // Drop `st0`'s refs so buffers have unique RC=1 (in-place mutation!)
   st0 = PlayerState(
     0u32, 0.0f32, false, lruBudgetNew(0u64),
@@ -324,7 +325,7 @@ fun stepPlayerFrameCore(
     -1000.0f32, -1000.0f32, 0u8, 0u32,
     Buf<ActiveAudioChannel>(), 1.0f32, 1u32, 0xFFFFFFFFu32,
     Buf<ChildSwfSlot>(), 0xFFFFFFFFu32, 0u16, Buf<SwfEditTextOverride>(),
-    false, affineIdentity(), 0.0f32, Buf<PendingIoReq>(), Buf<U32>()
+    false, affineIdentity(), 0.0f32, Buf<PendingIoReq>(), Buf<U32>(), 0u32
   )
 
   if ((ctrlFlags & 0x01u8) != 0u8) { playing = !playing }
@@ -354,6 +355,7 @@ fun stepPlayerFrameCore(
   var vmFrameTicks = 0u32
 
   if (didReset) {
+    timelineTick = 0u32
     if (sprites.len > 0u64 && sprites[0u64].alive) {
       val oldN = sprites[0u64].nodes.share()
       for (ni in 0u64 until oldN.len) {
@@ -401,6 +403,7 @@ fun stepPlayerFrameCore(
     val tf = if (sprites.len > 0u64 && sprites[0u64].totalFrames > 0u32) { sprites[0u64].totalFrames } else { 1u32 }
     val prevF = if (curF == 0u32) { tf - 1u32 } else { curF - 1u32 }
     seekRootFrame(movie, swfBody, sprites, prevF)
+    if (timelineTick > 0u32) { timelineTick = timelineTick - 1u32 }
     accumMs = 0.0f32
   } else if (playing && dtMs > 0.0f32) {
     val needInitialVmBoot = vmBytesIn.len == 0u64 && (movie.avm1Count > 0u32 || movie.avm2Count > 0u32)
@@ -422,6 +425,7 @@ fun stepPlayerFrameCore(
       }
     }
   }
+  if (vmFrameTicks > 0u32) { timelineTick = timelineTick +% vmFrameTicks }
 
   val curRootFPre = if (sprites.len > 0u64) { sprites[0u64].curFrame } else { 0u32 }
   if ((movie.startSounds.len > 0u64 || movie.startSound2s.len > 0u64) && curRootFPre != lastSoundFrame) {
@@ -577,8 +581,9 @@ fun stepPlayerFrameCore(
   val rootParentMat = if ((previewFlags & 0x03u8) != 0u8) { previewMat } else { affineIdentity() }
   val emptyS9 = SwfScalingGridTag(0u16, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
 
+  var spriteFrameCache = spriteFrameCacheNew()
   renderSpriteList(
-    movie, swfBody, nextTick, lruBudget, resources, sprites, 0u32,
+    movie, swfBody, nextTick, timelineTick, lruBudget, resources, sprites, spriteFrameCache, 0u32,
     rootParentMat, cxformIdentity(),
     0u8, false, mouseX, mouseY, mouseDown, false, emptyS9, editOverrides,
     audioChannels, nextAudioChanId, 16u32,
@@ -588,7 +593,6 @@ fun stepPlayerFrameCore(
   // Composite dynamic AVM1/AVM2 visuals (Graphics, TextFields, BitmapData, Child SWFs, Parent Symbols, DisplayObject.mask/scrollRect/filters)
   var childMovieCache = Buf<DecodedChildMovieCacheEntry>()
   var childMovieBySlot = Buf<I32>()
-  var spriteFrameCache = spriteFrameCacheNew()
   var dynClipLevel = 0u8
   var dynMaskPush = false
   var dynFiltBlendStack = Buf<U8>()
@@ -614,9 +618,8 @@ fun stepPlayerFrameCore(
       val fCnt = if (dd.filters.len > 8u64) { 8u8 } else { dd.filters.len.truncU8() }
       cmdFilterBegin(cmd, fCnt)
       val ownB = normBlendMode(dd.blendMode)
-      if (ownB != 0u8 && ownB != curBlend) {
-        cmdSetBlend(cmd, ownB)
-      }
+      val compB = if (ownB != 0u8) { ownB } else { curBlend }
+      cmdSetBlend(cmd, compB)
       dynFiltBlendStack.push(curBlend)
       curBlend = 0u8
       continue
@@ -646,10 +649,10 @@ fun stepPlayerFrameCore(
     if (hasFilt) {
       val fCnt = if (effFilts.len > 8u64) { 8u8 } else { effFilts.len.truncU8() }
       cmdFilterBegin(cmd, fCnt)
-    }
-    if (changedBlend) {
       cmdSetBlend(cmd, tb)
-      if (!hasFilt) { curBlend = tb }
+    } else if (changedBlend) {
+      cmdSetBlend(cmd, tb)
+      curBlend = tb
     }
     if (dd.kind == DYN_DRAW_CHILD_SWF) {
       if (hasFilt) {
@@ -657,7 +660,7 @@ fun stepPlayerFrameCore(
         renderChildSwfDraw(
           childSwfs, childBankBytes, childBankSpans, useChildBank, childMovieCache, childMovieBySlot,
           dd.childSlotIdx, dd.charId, dd.curFrame, dd.minDepth, dd.maxDepth, dd.skipNames, dd.worldMat, dd.worldCx,
-          dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
+          dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, timelineTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
           innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
         )
         if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
@@ -665,7 +668,7 @@ fun stepPlayerFrameCore(
         renderChildSwfDraw(
           childSwfs, childBankBytes, childBankSpans, useChildBank, childMovieCache, childMovieBySlot,
           dd.childSlotIdx, dd.charId, dd.curFrame, dd.minDepth, dd.maxDepth, dd.skipNames, dd.worldMat, dd.worldCx,
-          dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
+          dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, timelineTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
           curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
         )
       }
@@ -675,7 +678,7 @@ fun stepPlayerFrameCore(
       if (hasFilt) {
         var innerBlend = 0u8
         renderParentSymDraw(
-          movie, swfBody, nextTick, symFrame0, dd.minDepth, dd.maxDepth, lruBudget, resources, sprites, spriteFrameCache,
+          movie, swfBody, nextTick, timelineTick, symFrame0, dd.minDepth, dd.maxDepth, lruBudget, resources, sprites, spriteFrameCache,
           dd.charId, dd.skipNames, dd.worldMat, dd.worldCx,
           dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, dd.hasScale9, ovS9, editOverrides,
           audioChannels, nextAudioChanId, cmd,
@@ -684,7 +687,7 @@ fun stepPlayerFrameCore(
         if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
       } else {
         renderParentSymDraw(
-          movie, swfBody, nextTick, symFrame0, dd.minDepth, dd.maxDepth, lruBudget, resources, sprites, spriteFrameCache,
+          movie, swfBody, nextTick, timelineTick, symFrame0, dd.minDepth, dd.maxDepth, lruBudget, resources, sprites, spriteFrameCache,
           dd.charId, dd.skipNames, dd.worldMat, dd.worldCx,
           dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, dd.hasScale9, ovS9, editOverrides,
           audioChannels, nextAudioChanId, cmd,
@@ -749,7 +752,7 @@ fun stepPlayerFrameCore(
     audioChannels, audioMasterVol, nextAudioChanId, lastSoundFrame,
     stateChildSwfs, streamLastFrame, focusedEditCharId, editOverrides,
     previewInited, previewMat, audioFracSamples,
-    pendingIoReqs, expiredIoReqIds
+    pendingIoReqs, expiredIoReqIds, timelineTick
   )
   val nextStateBytes = encodePlayerState(nextState)
   val tel = FrameTelemetry(

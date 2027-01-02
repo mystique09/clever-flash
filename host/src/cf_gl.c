@@ -489,7 +489,10 @@ typedef struct {
 typedef struct {
   uint8_t entry_clip_level;
   uint8_t entry_blend;
-  GLuint prev_fbo;
+  uint8_t composite_blend;
+  bool    captured_blend;
+  bool    has_drawn;
+  GLuint  prev_fbo;
 } GlFilterFrame;
 
 static struct {
@@ -507,6 +510,7 @@ static struct {
   GlRt filt_pp[2];
   GlFilterFrame fstack[MAX_FILTER_DEPTH];
   uint32_t fdepth;
+  uint32_t foverflow;
   GLuint active_fbo;
   uint8_t cur_blend;
 
@@ -675,9 +679,9 @@ static bool create_targets(uint32_t w, uint32_t h) {
 static void apply_blend_mode(uint8_t mode) {
   glEnable(GL_BLEND);
   switch (mode) {
-    case 3u: /* multiply */
+    case 3u: /* multiply: preserve D_a in offscreen filter RTs */
       glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-      glBlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+      glBlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
       break;
     case 4u: /* screen */
       glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
@@ -712,9 +716,9 @@ static void apply_blend_mode(uint8_t mode) {
       glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
       glBlendFuncSeparate(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
       break;
-    case 13u: /* overlay */
+    case 13u: /* overlay: preserve D_a in offscreen filter RTs */
       glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-      glBlendFuncSeparate(GL_DST_COLOR, GL_ONE, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+      glBlendFuncSeparate(GL_DST_COLOR, GL_ONE, GL_ZERO, GL_ONE);
       break;
     case 14u: /* hardlight */
       glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
@@ -841,6 +845,12 @@ static void upload_tex_jpeg(uint16_t id, const uint8_t *jpg, uint32_t jlen, cons
 
 /* ---- Filter Group Execution ---- */
 
+/* Flash BlurFilter(r) runs 1D box blurs of width r (sigma = sqrt((r^2 - 1) / 12), r <= 1 is identity).
+ * Match that sigma with our 9-tap Gaussian kernel (sigma_kernel = 1.689 taps). */
+static float flash_blur_step_px(float r) {
+  return (r > 1.01f) ? (sqrtf((r * r - 1.0f) / 12.0f) / 1.689f) : 0.0f;
+}
+
 static void run_blur_pass(GLuint src_tex, GLuint dst_fbo, float dx, float dy) {
   glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
   glViewport(0, 0, (GLsizei)g_gl.w, (GLsizei)g_gl.h);
@@ -871,31 +881,47 @@ static void execute_filter_group(const GlFilterSpec *filters, uint32_t count, fl
   for (uint32_t fi = 0u; fi < count; fi++) {
     const GlFilterSpec *f = &filters[fi];
     if (f->kind == FILTER_BLUR) {
-      float rx = f->blur_x * stage_scale * 0.25f;
-      float ry = f->blur_y * stage_scale * 0.25f;
+      float rx = flash_blur_step_px(f->blur_x * stage_scale);
+      float ry = flash_blur_step_px(f->blur_y * stage_scale);
       uint32_t passes = f->passes ? f->passes : 1u;
+      if (passes > 3u) passes = 3u;
       for (uint32_t p = 0u; p < passes; p++) {
-        run_blur_pass(cur_tex, g_gl.filt_pp[pp_idx].fbo, rx * inv_w, 0.0f);
-        cur_tex = g_gl.filt_pp[pp_idx].tex; pp_idx ^= 1;
-        run_blur_pass(cur_tex, g_gl.filt_pp[pp_idx].fbo, 0.0f, ry * inv_h);
-        cur_tex = g_gl.filt_pp[pp_idx].tex; pp_idx ^= 1;
+        if (rx > 0.0f) {
+          run_blur_pass(cur_tex, g_gl.filt_pp[pp_idx].fbo, rx * inv_w, 0.0f);
+          cur_tex = g_gl.filt_pp[pp_idx].tex; pp_idx ^= 1;
+        }
+        if (ry > 0.0f) {
+          run_blur_pass(cur_tex, g_gl.filt_pp[pp_idx].fbo, 0.0f, ry * inv_h);
+          cur_tex = g_gl.filt_pp[pp_idx].tex; pp_idx ^= 1;
+        }
       }
     } else if (f->kind == FILTER_GLOW || f->kind == FILTER_DROPSHADOW || f->kind == FILTER_BEVEL ||
                f->kind == FILTER_GRADIENT_GLOW || f->kind == FILTER_GRADIENT_BEVEL) {
       GLuint orig_tex = cur_tex;
       GLuint blur_tex = orig_tex;
-      float rx = f->blur_x * stage_scale * 0.25f;
-      float ry = f->blur_y * stage_scale * 0.25f;
+      GlRt *tmp_a = (orig_tex == g_gl.filt_pp[0].tex) ? &g_gl.filt_stack[slot] : &g_gl.filt_pp[0];
+      GlRt *tmp_b = (orig_tex == g_gl.filt_pp[1].tex) ? &g_gl.filt_stack[slot] : &g_gl.filt_pp[1];
+      int cur_tmp = 0;
+      float rx = flash_blur_step_px(f->blur_x * stage_scale);
+      float ry = flash_blur_step_px(f->blur_y * stage_scale);
       uint32_t passes = f->passes ? f->passes : 1u;
+      if (passes > 3u) passes = 3u;
       for (uint32_t p = 0u; p < passes; p++) {
-        run_blur_pass(blur_tex, g_gl.filt_pp[pp_idx].fbo, rx * inv_w, 0.0f);
-        blur_tex = g_gl.filt_pp[pp_idx].tex; pp_idx ^= 1;
-        run_blur_pass(blur_tex, g_gl.filt_pp[pp_idx].fbo, 0.0f, ry * inv_h);
-        blur_tex = g_gl.filt_pp[pp_idx].tex; pp_idx ^= 1;
+        if (rx > 0.0f) {
+          GlRt *dst = (cur_tmp == 0) ? tmp_a : tmp_b;
+          run_blur_pass(blur_tex, dst->fbo, rx * inv_w, 0.0f);
+          blur_tex = dst->tex; cur_tmp ^= 1;
+        }
+        if (ry > 0.0f) {
+          GlRt *dst = (cur_tmp == 0) ? tmp_a : tmp_b;
+          run_blur_pass(blur_tex, dst->fbo, 0.0f, ry * inv_h);
+          blur_tex = dst->tex; cur_tmp ^= 1;
+        }
       }
-      GLuint dst_fbo = (orig_tex == g_gl.filt_pp[0].tex) ? g_gl.filt_stack[slot].fbo : g_gl.filt_pp[pp_idx].fbo;
-      GLuint dst_tex = (orig_tex == g_gl.filt_pp[0].tex) ? g_gl.filt_stack[slot].tex : g_gl.filt_pp[pp_idx].tex;
-      if (dst_fbo == g_gl.filt_pp[pp_idx].fbo) pp_idx ^= 1;
+      GlRt *out_rt = (blur_tex == tmp_a->tex) ? tmp_b : tmp_a;
+      GLuint dst_fbo = out_rt->fbo;
+      GLuint dst_tex = out_rt->tex;
+      pp_idx = (dst_tex == g_gl.filt_pp[0].tex) ? 1 : 0;
 
       float ox = (f->kind == FILTER_DROPSHADOW || f->kind == FILTER_BEVEL)
         ? (cosf(f->angle_rad) * f->distance * stage_scale * inv_w) : 0.0f;
@@ -944,7 +970,7 @@ static void execute_filter_group(const GlFilterSpec *filters, uint32_t count, fl
   glBindFramebuffer(GL_FRAMEBUFFER, g_gl.active_fbo);
   glViewport(0, 0, (GLsizei)g_gl.w, (GLsizei)g_gl.h);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  apply_blend_mode(fr.entry_blend);
+  apply_blend_mode(fr.composite_blend);
   if (fr.entry_clip_level > 0u) {
     glEnable(GL_STENCIL_TEST);
     glStencilFuncSeparate(GL_FRONT_AND_BACK, GL_EQUAL, (GLint)(fr.entry_clip_level << 1), 0xFEu);
@@ -959,6 +985,8 @@ static void execute_filter_group(const GlFilterSpec *filters, uint32_t count, fl
   glUniform1i(g_gl.cp_tex, 0);
   glBindVertexArray(g_gl.dummy_vao);
   glDrawArrays(GL_TRIANGLES, 0, 3);
+  g_gl.cur_blend = fr.entry_blend;
+  apply_blend_mode(fr.entry_blend);
 }
 
 /* ---- Public OpenGL 3.3 Renderer API ---- */
@@ -1069,6 +1097,7 @@ bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
   int vp_y = ((int)g_gl.h - vp_h) / 2;
 
   g_gl.fdepth = 0u;
+  g_gl.foverflow = 0u;
   g_gl.active_fbo = g_gl.msaa_fbo;
   g_gl.cur_blend = 0u;
   uint8_t cur_clip_level = 0u;
@@ -1202,8 +1231,21 @@ bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
         }
       }
     } else if (op == CMD_SET_BLEND) {
-      g_gl.cur_blend = r_u8(&r);
-      apply_blend_mode(g_gl.cur_blend);
+      uint8_t mode = r_u8(&r);
+      if (mode > 14u) mode = 0u;
+      if (g_gl.fdepth > 0u && g_gl.foverflow == 0u) {
+        GlFilterFrame *top = &g_gl.fstack[g_gl.fdepth - 1u];
+        if (!top->has_drawn && !top->captured_blend) {
+          top->composite_blend = mode;
+          top->captured_blend = true;
+        } else {
+          g_gl.cur_blend = mode;
+          apply_blend_mode(g_gl.cur_blend);
+        }
+      } else {
+        g_gl.cur_blend = mode;
+        apply_blend_mode(g_gl.cur_blend);
+      }
     } else if (op == CMD_CLIP_POP) {
       uint8_t target_lvl = r_u8(&r);
       cur_clip_level = target_lvl;
@@ -1219,10 +1261,16 @@ bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       glStencilMaskSeparate(GL_FRONT_AND_BACK, 0x00u);
     } else if (op == CMD_FILTER_BEGIN) {
       (void)r_u8(&r);
-      if (g_gl.fdepth < MAX_FILTER_DEPTH) {
+      if (g_gl.foverflow == 0u && g_gl.fdepth < MAX_FILTER_DEPTH) {
+        if (g_gl.fdepth > 0u) {
+          g_gl.fstack[g_gl.fdepth - 1u].has_drawn = true;
+        }
         uint32_t slot = g_gl.fdepth++;
         g_gl.fstack[slot].entry_clip_level = cur_clip_level;
         g_gl.fstack[slot].entry_blend = g_gl.cur_blend;
+        g_gl.fstack[slot].composite_blend = g_gl.cur_blend;
+        g_gl.fstack[slot].captured_blend = false;
+        g_gl.fstack[slot].has_drawn = false;
         g_gl.fstack[slot].prev_fbo = g_gl.active_fbo;
         g_gl.active_fbo = g_gl.filt_stack[slot].fbo;
         glBindFramebuffer(GL_FRAMEBUFFER, g_gl.active_fbo);
@@ -1233,7 +1281,10 @@ bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
         glClearStencil(cur_clip_level << 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
         glViewport(vp_x, vp_y, vp_w, vp_h);
+        g_gl.cur_blend = 0u;
         apply_blend_mode(0u);
+      } else {
+        g_gl.foverflow++;
       }
     } else if (op == CMD_FILTER_END) {
       uint8_t cnt = r_u8(&r);
@@ -1277,8 +1328,12 @@ bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
         }
         if (kept < MAX_FILTERS_PER_GROUP) specs[kept++] = sp;
       }
-      execute_filter_group(specs, kept, sc);
-      glViewport(vp_x, vp_y, vp_w, vp_h);
+      if (g_gl.foverflow > 0u) {
+        g_gl.foverflow--;
+      } else {
+        execute_filter_group(specs, kept, sc);
+        glViewport(vp_x, vp_y, vp_w, vp_h);
+      }
     } else if (op == CMD_STAGE3D_STREAM) {
       uint32_t slen = r_u32(&r);
       r.pos += slen;
@@ -1289,7 +1344,10 @@ bool cf_gl_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       float ma = r_f32(&r), mb = r_f32(&r), mc = r_f32(&r), md = r_f32(&r), mtx = r_f32(&r), mty = r_f32(&r);
       float cxm[4] = { r_f32(&r), r_f32(&r), r_f32(&r), r_f32(&r) };
       float cxa[4] = { r_f32(&r), r_f32(&r), r_f32(&r), r_f32(&r) };
-      if (!is_mask) cur_clip_level = clip_lvl;
+      if (!is_mask) {
+        cur_clip_level = clip_lvl;
+        if (g_gl.fdepth > 0u) g_gl.fstack[g_gl.fdepth - 1u].has_drawn = true;
+      }
       GlShape *sh = &g_gl.shapes[cid];
       if (!sh->used) continue;
 

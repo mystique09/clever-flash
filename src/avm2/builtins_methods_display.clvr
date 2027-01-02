@@ -8,6 +8,258 @@ import self.net.*
 import std.math.*
 import std.strings.*
 
+fun avm2SlotToken(slotIdx: I32): String {
+  var sb = stringBuilder()
+  sb.add(",")
+  if (slotIdx < 0i32) {
+    sb.add("-")
+    sb.addU64((0i32 - slotIdx).truncU32().toU64())
+  } else {
+    sb.addU64(slotIdx.truncU32().toU64())
+  }
+  sb.add(",")
+  sb.build()
+}
+
+fun avm2AppDomainAddToListProp(vm: &mut Avm2Vm, objId: U32, propName: &String, slotIdx: I32) {
+  if (objId == NO_OBJ || slotIdx < 0i32 || !vmObjValid(vm.heap, objId)) { return }
+  val k = vmIntern(vm.heap, propName)
+  val curV = vmGetPropOwn(vm.heap, objId, k, false)
+  val tok = avm2SlotToken(slotIdx)
+  if (valTag(curV) == VAL_TAG_STR) {
+    val curList = vmGetStr(vm.heap, valPayloadU32(curV))
+    if (strIndexOf(curList, tok, 0i32) < 0i32) {
+      var sb = stringBuilder()
+      sb.add(curList)
+      sb.addU64(slotIdx.truncU32().toU64())
+      sb.add(",")
+      val nextVal = avm2InternVal(vm, sb.build())
+      vmSetPropForce(vm.heap, objId, k, nextVal, PROP_DONT_ENUM, false)
+    }
+  } else {
+    val initVal = avm2InternVal(vm, tok)
+    vmSetPropForce(vm.heap, objId, k, initVal, PROP_DONT_ENUM, false)
+  }
+}
+
+fun avm2AppDomainAttachSlot(vm: &mut Avm2Vm, adObj: U32, slotIdx: I32) {
+  if (adObj == NO_OBJ || !vmObjValid(vm.heap, adObj)) { return }
+  if (adObj != vm.appDomainObj && vm.appDomainObj != NO_OBJ && slotIdx >= 0i32) {
+    avm2AppDomainAddToListProp(vm, vm.appDomainObj, "__cf_child_slots", slotIdx)
+  }
+  val slKey = vmIntern(vm.heap, "__cf_slot_idx")
+  val listKey = vmIntern(vm.heap, "__cf_slot_list")
+  val listV = vmGetPropOwn(vm.heap, adObj, listKey, false)
+  if (valTag(listV) == VAL_TAG_STR) {
+    val curList = vmGetStr(vm.heap, valPayloadU32(listV))
+    val tok = avm2SlotToken(slotIdx)
+    if (strIndexOf(curList, tok, 0i32) < 0i32) {
+      var sb = stringBuilder()
+      sb.add(curList)
+      if (slotIdx >= 0i32) { sb.addU64(slotIdx.truncU32().toU64()) }
+      sb.add(",")
+      val nextList = sb.build()
+      val nextVal = avm2InternVal(vm, nextList)
+      vmSetPropForce(vm.heap, adObj, listKey, nextVal, PROP_DONT_ENUM, false)
+    }
+    return
+  }
+  val curV = vmGetPropOwn(vm.heap, adObj, slKey, false)
+  if (valTag(curV) == VAL_TAG_INT32) {
+    val prevSlot = valPayloadI32(curV)
+    if (prevSlot == slotIdx) { return }
+    var sb = stringBuilder()
+    sb.add(",")
+    if (prevSlot >= 0i32) { sb.addU64(prevSlot.truncU32().toU64()) }
+    sb.add(",")
+    if (slotIdx >= 0i32) { sb.addU64(slotIdx.truncU32().toU64()) }
+    sb.add(",")
+    val initList = sb.build()
+    val initVal = avm2InternVal(vm, initList)
+    vmSetPropForce(vm.heap, adObj, listKey, initVal, PROP_DONT_ENUM, false)
+  } else {
+    vmSetPropForce(vm.heap, adObj, slKey, valInt32(slotIdx), PROP_DONT_ENUM, false)
+  }
+}
+
+fun avm2AppDomainOwnHasSlot(vm: &Avm2Vm, adObj: U32, slotIdx: I32): Bool {
+  if (adObj == NO_OBJ || !vmObjValid(vm.heap, adObj)) { return false }
+  val listKey = vmFindStr(vm.heap, "__cf_slot_list")
+  if (listKey != NO_STR) {
+    val listV = vmGetPropOwn(vm.heap, adObj, listKey, false)
+    if (valTag(listV) == VAL_TAG_STR) {
+      val curList = vmGetStr(vm.heap, valPayloadU32(listV))
+      if (strIndexOf(curList, avm2SlotToken(slotIdx), 0i32) >= 0i32) { return true }
+    }
+  }
+  val slKey = vmFindStr(vm.heap, "__cf_slot_idx")
+  if (slKey != NO_STR) {
+    val slV = vmGetPropOwn(vm.heap, adObj, slKey, false)
+    if (valTag(slV) == VAL_TAG_INT32 && valPayloadI32(slV) == slotIdx) { return true }
+  }
+  if (adObj == vm.appDomainObj) {
+    if (slotIdx < 0i32) { return true }
+    val childKey = vmFindStr(vm.heap, "__cf_child_slots")
+    if (childKey != NO_STR) {
+      val chV = vmGetPropOwn(vm.heap, adObj, childKey, false)
+      if (valTag(chV) == VAL_TAG_STR) {
+        val chList = vmGetStr(vm.heap, valPayloadU32(chV))
+        if (strIndexOf(chList, avm2SlotToken(slotIdx), 0i32) >= 0i32) { return false }
+      }
+    }
+    return true
+  }
+  false
+}
+
+fun avm2AppDomainSlotAllowed(vm: &Avm2Vm, adObj: U32, slotIdx: I32): Bool {
+  if (slotIdx < 0i32 || adObj == NO_OBJ || !vmObjValid(vm.heap, adObj)) {
+    return true
+  }
+  val pdKey = vmFindStr(vm.heap, "parentDomain")
+  var cur = adObj
+  var guard = 16u32
+  while (cur != NO_OBJ && guard > 0u32 && vmObjValid(vm.heap, cur)) decreases (guard) {
+    guard = guard - 1u32
+    if (avm2AppDomainOwnHasSlot(vm, cur, slotIdx)) { return true }
+    if (pdKey == NO_STR) { break }
+    val pdV = vmGetPropOwn(vm.heap, cur, pdKey, false)
+    if (valTag(pdV) != VAL_TAG_OBJ) { break }
+    val nextAd = valPayloadU32(pdV)
+    if (nextAd == cur) { break }
+    cur = nextAd
+  }
+  false
+}
+
+fun avm2AppDomainFindInOwnSlots(
+  vm: &mut Avm2Vm,
+  swfBody: &Bytes,
+  adObj: U32,
+  nm: &String,
+  depth: U32
+): U64 decreases (depth) {
+  if (depth <= 1u32 || adObj == NO_OBJ || !vmObjValid(vm.heap, adObj)) { return valUndefined() }
+  val listKey = vmFindStr(vm.heap, "__cf_slot_list")
+  if (listKey != NO_STR) {
+    val listV = vmGetPropOwn(vm.heap, adObj, listKey, false)
+    if (valTag(listV) == VAL_TAG_STR) {
+      val curList = vmGetStr(vm.heap, valPayloadU32(listV))
+      var pos = 0u64
+      val nLen = curList.utf8.len
+      while (pos < nLen) decreases (nLen - pos) {
+        val b0 = curList.utf8.get(pos)
+        if (b0 == null || b0 == 44u8) {
+          pos = pos + 1u64
+        } else {
+          var acc = 0i32
+          var hasDig = false
+          while (pos < nLen) decreases (nLen - pos) {
+            val bd = curList.utf8.get(pos)
+            if (bd != null && bd >= 48u8 && bd <= 57u8) {
+              acc = acc * 10i32 + (bd - 48u8).toI32()
+              hasDig = true
+              pos = pos + 1u64
+            } else {
+              break
+            }
+          }
+          if (hasDig) {
+            val _ranS = avm2EnsureScriptForQualifiedInSlot(vm, swfBody, nm, acc, depth - 1u32)
+            val sc = avm2FindClassInSlot(vm, nm, acc)
+            if (sc >= 0i32) {
+              return valObj(vm.classes[sc.truncU32().toU64()].classObjId)
+            }
+          }
+          val bEnd = curList.utf8.get(pos)
+          if (pos < nLen && (bEnd == null || bEnd != 44u8)) { pos = pos + 1u64 }
+        }
+      }
+    }
+  }
+  val slKey = vmFindStr(vm.heap, "__cf_slot_idx")
+  if (slKey != NO_STR) {
+    val slV = vmGetPropOwn(vm.heap, adObj, slKey, false)
+    if (valTag(slV) == VAL_TAG_INT32) {
+      val sl = valPayloadI32(slV)
+      val _ranS = avm2EnsureScriptForQualifiedInSlot(vm, swfBody, nm, sl, depth - 1u32)
+      val sc = avm2FindClassInSlot(vm, nm, sl)
+      if (sc >= 0i32) {
+        return valObj(vm.classes[sc.truncU32().toU64()].classObjId)
+      }
+    }
+  }
+  if (adObj == vm.appDomainObj) {
+    val _ranRoot = avm2EnsureScriptForQualifiedInSlot(vm, swfBody, nm, -1i32, depth - 1u32)
+    val rc = avm2FindClassInSlot(vm, nm, -1i32)
+    if (rc >= 0i32) {
+      return valObj(vm.classes[rc.truncU32().toU64()].classObjId)
+    }
+    val gVal = vmGetPropByName(vm.heap, vm.globalObj, nm, false)
+    if (valTag(gVal) != VAL_TAG_UNDEF && valTag(gVal) != VAL_TAG_NULL) {
+      var gOk = true
+      if (valTag(gVal) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(gVal)) &&
+          vmObjKind(vm.heap, valPayloadU32(gVal)) == OBJ_CLASS) {
+        val gci = vmObjNativeHandle(vm.heap, valPayloadU32(gVal)).toU64()
+        if (gci < vm.classes.len && !avm2AppDomainOwnHasSlot(vm, vm.appDomainObj, vm.classes[gci].childSlotIdx)) {
+          gOk = false
+        }
+      }
+      if (gOk) { return gVal }
+    }
+    // Check any loaded class/ABC not owned by an isolated child ApplicationDomain
+    for (ci in 0u64 until vm.classes.len) {
+      val c = vm.classes[ci].share()
+      if (avm2AppDomainOwnHasSlot(vm, vm.appDomainObj, c.childSlotIdx) && avm2MatchClassName(c.ns, c.name, nm)) {
+        return valObj(c.classObjId)
+      }
+    }
+    for (ai in 0u64 until vm.abcs.len) {
+      val abcSlot = if (ai < vm.abcSlotIdx.len) { vm.abcSlotIdx[ai] } else { -1i32 }
+      if (!avm2AppDomainOwnHasSlot(vm, vm.appDomainObj, abcSlot)) { continue }
+      val _ok = avm2EnsureAbcParsed(vm, swfBody, ai.truncU32())
+      if (abcFindClassByName(vm.abcs[ai], nm) >= 0i32 || abcFindScriptForName(vm.abcs[ai], nm) >= 0i32) {
+        val _ranU = avm2EnsureScriptForQualifiedInSlot(vm, swfBody, nm, abcSlot, depth - 1u32)
+        val scU = avm2FindClassInSlot(vm, nm, abcSlot)
+        if (scU >= 0i32) {
+          return valObj(vm.classes[scU.truncU32().toU64()].classObjId)
+        }
+      }
+    }
+  }
+  valUndefined()
+}
+
+fun avm2ApplyLoaderContext(vm: &mut Avm2Vm, loaderObj: U32, args: &Buf<U64>) {
+  val ctxAdKey = vmIntern(vm.heap, "__cf_ctx_app_domain")
+  vmSetPropForce(vm.heap, loaderObj, ctxAdKey, valNull(), PROP_DONT_ENUM, false)
+  if (args.len < 2u64 || valTag(args[1u64]) != VAL_TAG_OBJ) { return }
+  val ctxObj = valPayloadU32(args[1u64])
+  if (!vmObjValid(vm.heap, ctxObj)) { return }
+  val adV = vmGetPropByName(vm.heap, ctxObj, "applicationDomain", false)
+  if (valTag(adV) == VAL_TAG_OBJ && vmObjValid(vm.heap, valPayloadU32(adV))) {
+    vmSetPropForce(vm.heap, loaderObj, ctxAdKey, adV, PROP_DONT_ENUM, false)
+  }
+  val pVal = vmGetPropByName(vm.heap, ctxObj, "parameters", false)
+  if (valTag(pVal) == VAL_TAG_OBJ) {
+    val srcParams = valPayloadU32(pVal)
+    val liVal = vmGetPropByName(vm.heap, loaderObj, "contentLoaderInfo", false)
+    if (valTag(liVal) == VAL_TAG_OBJ) {
+      val liObj = valPayloadU32(liVal)
+      val dstParams = avm2AllocInstanceRaw(vm, 0u32)
+      val pKeys = vmEnumPropKeys(vm.heap, srcParams, false)
+      for (pki in 0u64 until pKeys.len) {
+        val pkId = pKeys[pki]
+        val pv = vmGetPropOwn(vm.heap, srcParams, pkId, false)
+        val pvStr = avm2ValToStrAvm2(vm, pv)
+        val iv = avm2InternVal(vm, pvStr)
+        vmSetProp(vm.heap, dstParams, pkId, iv, false)
+      }
+      vmSetPropStr(vm.heap, liObj, "parameters", valObj(dstParams), false)
+    }
+  }
+}
+
 fun avm2CallNativeMethodDisplay(
   vm: &mut Avm2Vm,
   swfBody: &Bytes,
@@ -93,6 +345,13 @@ fun avm2CallNativeMethodDisplay(
       val res = avm2DisplayAddChildAt(vm, oid, chObj, idx)
       avm2EmitBubblingEvent(vm, swfBody, chObj, "added", depth - 1u32)
       if (!wasOnStage && avm2DisplayIsOnStage(vm, oid)) {
+        val cdiSync = avm2GetObjDisplayIdx(vm, chObj)
+        if (cdiSync >= 0i32 && cdiSync.truncU32().toU64() < vm.displays.len &&
+            vm.displays[cdiSync.truncU32().toU64()].alive &&
+            vm.displays[cdiSync.truncU32().toU64()].totalFrames > 1u32) {
+          val cfSync = vm.displays[cdiSync.truncU32().toU64()].curFrame
+          avm2SyncMovieClipFrame(vm, swfBody, chObj, cfSync, depth - 1u32)
+        }
         avm2EmitFrameConstructedRec(vm, swfBody, chObj, depth - 1u32)
         avm2FlushPendingFrame0Rec(vm, swfBody, chObj, depth - 1u32)
         avm2EmitAddedToStageRec(vm, swfBody, chObj, depth - 1u32)
@@ -106,6 +365,13 @@ fun avm2CallNativeMethodDisplay(
       val res = avm2DisplayAddChildAt(vm, oid, chObj, avm2ArgI32(vm.heap, args, 1u64, 0i32))
       avm2EmitBubblingEvent(vm, swfBody, chObj, "added", depth - 1u32)
       if (!wasOnStage && avm2DisplayIsOnStage(vm, oid)) {
+        val cdiSync = avm2GetObjDisplayIdx(vm, chObj)
+        if (cdiSync >= 0i32 && cdiSync.truncU32().toU64() < vm.displays.len &&
+            vm.displays[cdiSync.truncU32().toU64()].alive &&
+            vm.displays[cdiSync.truncU32().toU64()].totalFrames > 1u32) {
+          val cfSync = vm.displays[cdiSync.truncU32().toU64()].curFrame
+          avm2SyncMovieClipFrame(vm, swfBody, chObj, cfSync, depth - 1u32)
+        }
         avm2EmitFrameConstructedRec(vm, swfBody, chObj, depth - 1u32)
         avm2FlushPendingFrame0Rec(vm, swfBody, chObj, depth - 1u32)
         avm2EmitAddedToStageRec(vm, swfBody, chObj, depth - 1u32)
@@ -269,12 +535,31 @@ fun avm2CallNativeMethodDisplay(
       return Avm2PropResult(true, valUndefined())
     }
     if (avm2StrEqLit(methodName, b"addFrameScript")) {
-      // AS3 `addFrameScript(frame0, fn0, frame1, fn1, ...)` (0-based frame indices!)
+      // AS3 `addFrameScript(frame0, fn0, frame1, fn1, ...)` (0-based frame indices!):
+      // Replaces an existing script on `fIdx`, or removes it when `fnVal` is null/undefined.
       var i = 0u64
       while (i + 1u64 < args.len) decreases (args.len - i) {
         val fIdx = vmToUint32(vm.heap, args[i])
         val fnVal = args[i + 1u64]
-        vm.displays[du].frameScripts.push(Avm2FrameScript(fIdx, fnVal))
+        val isCallable = valTag(fnVal) == VAL_TAG_OBJ
+        val curScripts = vm.displays[du].frameScripts.share()
+        var nextScripts = Buf<Avm2FrameScript>.withCapacity(curScripts.len + 1u64)
+        var replaced = false
+        for (si in 0u64 until curScripts.len) {
+          if (curScripts[si].frame == fIdx) {
+            if (isCallable && !replaced) {
+              nextScripts.push(Avm2FrameScript(fIdx, fnVal))
+              replaced = true
+            }
+          } else {
+            nextScripts.push(curScripts[si])
+          }
+        }
+        if (isCallable && !replaced) {
+          nextScripts.push(Avm2FrameScript(fIdx, fnVal))
+        }
+        val updFs = vm.displays[du].share().copy(frameScripts = nextScripts)
+        vm.displays[du] = updFs
         i = i + 2u64
       }
       return Avm2PropResult(true, valUndefined())
@@ -465,6 +750,7 @@ fun avm2CallNativeMethodDisplay(
     // Loader methods (`load` -> CFIO HTTP, `loadBytes` -> live synchronous ChildSwfSlot!)
     if (avm2ClassInheritsNative(vm, clsIdx, NCLS_LOADER)) {
       if (avm2StrEqLit(methodName, b"load") && args.len >= 1u64) {
+        avm2ApplyLoaderContext(vm, oid, args)
         val req = avm2ExtractUrlReq(vm, args[0u64])
         val rid = avm2NextIoReqId(vm)
         avm2PushIoReq(vm, hostIoReqHttp(rid, req.method, IO_OWNER_LOADER, oid, req.url, req.contentType, req.body))
@@ -478,28 +764,8 @@ fun avm2CallNativeMethodDisplay(
         var loadOk = false
         if (args.len >= 1u64 && arg0Tag == VAL_TAG_OBJ && arg0Kind == OBJ_BYTEARRAY) {
           val baObj = arg0Oid
-          // Copy `LoaderContext.parameters` (if provided) onto `loader.contentLoaderInfo.parameters` BEFORE child boot!
-          if (args.len >= 2u64 && valTag(args[1u64]) == VAL_TAG_OBJ) {
-            val ctxObj = valPayloadU32(args[1u64])
-            val pVal = vmGetPropByName(vm.heap, ctxObj, "parameters", false)
-            if (valTag(pVal) == VAL_TAG_OBJ) {
-              val srcParams = valPayloadU32(pVal)
-              val liVal = vmGetPropByName(vm.heap, oid, "contentLoaderInfo", false)
-              if (valTag(liVal) == VAL_TAG_OBJ) {
-                val liObj = valPayloadU32(liVal)
-                val dstParams = avm2AllocInstanceRaw(vm, 0u32)
-                val pKeys = vmEnumPropKeys(vm.heap, srcParams, false)
-                for (pki in 0u64 until pKeys.len) {
-                  val pkId = pKeys[pki]
-                  val pv = vmGetPropOwn(vm.heap, srcParams, pkId, false)
-                  val pvStr = avm2ValToStrAvm2(vm, pv)
-                  val iv = avm2InternVal(vm, pvStr)
-                  vmSetProp(vm.heap, dstParams, pkId, iv, false)
-                }
-                vmSetPropStr(vm.heap, liObj, "parameters", valObj(dstParams), false)
-              }
-            }
-          }
+          // Apply `LoaderContext.applicationDomain` & `parameters` BEFORE child boot!
+          avm2ApplyLoaderContext(vm, oid, args)
           val loadBaId = vmObjNativeHandle(vm.heap, baObj)
           val _lm = vmBaCheckLazy(vm.heap, loadBaId)
           val raw = vmBaToBytes(vm.heap, loadBaId)
@@ -598,11 +864,20 @@ fun avm2CallNativeMethodDisplay(
   if (avm2ClassInheritsNative(vm, clsIdx, NCLS_APP_DOMAIN)) {
     if (avm2StrEqLit(methodName, b"hasDefinition") && args.len >= 1u64) {
       val nm = vmToString(vm.heap, args[0u64], VM_MODE_AS3)
-      if (avm2FindClass(vm, nm) >= 0i32) { return Avm2PropResult(true, valBool(true)) }
+      for (ci in 0u64 until vm.classes.len) {
+        val c = vm.classes[ci].share()
+        if (avm2AppDomainSlotAllowed(vm, oid, c.childSlotIdx) && avm2MatchClassName(c.ns, c.name, nm)) {
+          return Avm2PropResult(true, valBool(true))
+        }
+      }
       for (si in 0u64 until vm.symbols.len) {
-        if (avm2StrEq(vm.symbols[si].name, nm)) { return Avm2PropResult(true, valBool(true)) }
+        if (avm2AppDomainSlotAllowed(vm, oid, vm.symbols[si].slotIdx) && avm2StrEq(vm.symbols[si].name, nm)) {
+          return Avm2PropResult(true, valBool(true))
+        }
       }
       for (ai in 0u64 until vm.abcs.len) {
+        val abcSlot = if (ai < vm.abcSlotIdx.len) { vm.abcSlotIdx[ai] } else { -1i32 }
+        if (!avm2AppDomainSlotAllowed(vm, oid, abcSlot)) { continue }
         val _ok = avm2EnsureAbcParsed(vm, swfBody, ai.truncU32())
         if (abcFindClassByName(vm.abcs[ai], nm) >= 0i32 || abcFindScriptForName(vm.abcs[ai], nm) >= 0i32) {
           return Avm2PropResult(true, valBool(true))
@@ -612,17 +887,34 @@ fun avm2CallNativeMethodDisplay(
     }
     if (avm2StrEqLit(methodName, b"getDefinition") && args.len >= 1u64) {
       val nm = vmToString(vm.heap, args[0u64], VM_MODE_AS3)
-      val slKey = vmFindStr(vm.heap, "__cf_slot_idx")
-      if (slKey != NO_STR) {
-        val slV = vmGetPropOwn(vm.heap, oid, slKey, false)
-        if (valTag(slV) == VAL_TAG_INT32) {
-          val slotDef = avm2ResolveDefinitionInSlot(vm, swfBody, nm, valPayloadI32(slV), depth - 1u32)
-          if (valTag(slotDef) != VAL_TAG_UNDEF && valTag(slotDef) != VAL_TAG_NULL) {
-            return Avm2PropResult(true, slotDef)
-          }
+      val pdKey = vmFindStr(vm.heap, "parentDomain")
+      var cur = oid
+      var guard = 16u32
+      while (cur != NO_OBJ && guard > 0u32 && vmObjValid(vm.heap, cur)) decreases (guard) {
+        guard = guard - 1u32
+        val hit = avm2AppDomainFindInOwnSlots(vm, swfBody, cur, nm, depth - 1u32)
+        if (valTag(hit) != VAL_TAG_UNDEF && valTag(hit) != VAL_TAG_NULL) {
+          return Avm2PropResult(true, hit)
         }
+        if (pdKey == NO_STR) { break }
+        val pdV = vmGetPropOwn(vm.heap, cur, pdKey, false)
+        if (valTag(pdV) != VAL_TAG_OBJ) { break }
+        val nextAd = valPayloadU32(pdV)
+        if (nextAd == cur) { break }
+        cur = nextAd
       }
-      return Avm2PropResult(true, avm2ResolveDefinition(vm, swfBody, nm, depth - 1u32))
+      // System/root domain classes (`slotIdx == -1`) are always reachable from any ApplicationDomain
+      val sysCls = avm2FindClassInSlot(vm, nm, -1i32)
+      if (sysCls >= 0i32) {
+        return Avm2PropResult(true, valObj(vm.classes[sysCls.truncU32().toU64()].classObjId))
+      }
+      var msgSb = stringBuilder()
+      msgSb.add("Error #1065: Variable ")
+      msgSb.add(nm)
+      msgSb.add(" is not defined.")
+      val msg = msgSb.build()
+      avm2ThrowReferenceError(vm, msg)
+      return Avm2PropResult(true, valUndefined())
     }
   }
 

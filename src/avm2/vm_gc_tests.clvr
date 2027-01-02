@@ -80,7 +80,8 @@ fun avm2SyncObjMetaAfterGc(vm: &mut Avm2Vm) {
       vm.objActBody[i] = -1i32
     }
   }
-  // Sweep detached display mirrors whose heap object was collected & compact trailing dead slots!
+  // Sweep detached display mirrors whose heap object was collected, compact trailing dead slots,
+  // rebuild O(1) `freeDisplays` list, and reclaim unreferenced `heap.graphics` / `heap.textFields`!
   for (i in 0u64 until vm.displays.len) {
     if (vm.displays[i].alive && !vmObjValid(vm.heap, vm.displays[i].objId)) {
       val deadD = vm.displays[i].share().copy(
@@ -92,13 +93,62 @@ fun avm2SyncObjMetaAfterGc(vm: &mut Avm2Vm) {
         maskObj = NO_OBJ,
         gfxId = NO_HANDLE,
         bitmapDataId = NO_HANDLE,
-        tfId = NO_HANDLE
+        tfId = NO_HANDLE,
+        tlFilters = Buf<SwfFilter>()
       )
       vm.displays[i] = deadD
     }
   }
   while (vm.displays.len > 1u64 && !vm.displays[vm.displays.len - 1u64].alive) decreases (vm.displays.len) {
     vm.displays.truncate(vm.displays.len - 1u64)
+  }
+  vm.freeDisplays.clear()
+  var fdi = vm.displays.len
+  while (fdi > 1u64) decreases (fdi) {
+    fdi = fdi - 1u64
+    if (!vm.displays[fdi].alive) {
+      vm.freeDisplays.push(fdi.truncU32())
+    }
+  }
+
+  // Reclaim dead `heap.graphics` and `heap.textFields` slots not referenced by any live display or VmObj
+  val gfxLen = vm.heap.graphics.len
+  val tfLen = vm.heap.textFields.len
+  if (gfxLen > 0u64 || tfLen > 0u64) {
+    var gfxUsed = Buf<Bool>.withCapacity(gfxLen)
+    for (gi in 0u64 until gfxLen) { gfxUsed.push(false) }
+    var tfUsed = Buf<Bool>.withCapacity(tfLen)
+    for (ti in 0u64 until tfLen) { tfUsed.push(false) }
+    for (di in 0u64 until vm.displays.len) {
+      val dm = vm.displays[di].share()
+      if (dm.alive) {
+        if (dm.gfxId != NO_HANDLE && dm.gfxId.toU64() < gfxLen) { gfxUsed[dm.gfxId.toU64()] = true }
+        if (dm.tfId != NO_HANDLE && dm.tfId.toU64() < tfLen) { tfUsed[dm.tfId.toU64()] = true }
+      }
+    }
+    for (oi in 0u64 until objLen) {
+      if (vm.heap.objs[oi].alive) {
+        val k = vm.heap.objs[oi].classKind
+        val h = vm.heap.objs[oi].nativeHandle
+        if (h != NO_HANDLE) {
+          if (k == OBJ_GRAPHICS && h.toU64() < gfxLen) { gfxUsed[h.toU64()] = true }
+          else if (k == OBJ_TEXTFIELD && h.toU64() < tfLen) { tfUsed[h.toU64()] = true }
+        }
+      }
+    }
+    for (gi in 0u64 until gfxLen) {
+      if (vm.heap.graphics[gi].alive && !gfxUsed[gi]) {
+        vm.heap.graphics[gi] = VmGraphicsState(
+          false, false, 1u32, 0.0f32, 0.0f32, false, false,
+          Buf<SwfFillStyle>(), Buf<SwfLineStyle>(), Buf<VmGfxCmd>(), 0u32
+        )
+      }
+    }
+    for (ti in 0u64 until tfLen) {
+      if (vm.heap.textFields[ti].alive && !tfUsed[ti]) {
+        vm.heap.textFields[ti] = tfNew(NO_OBJ, 0.0f32, 0.0f32).copy(alive = false, resUid = 0u32)
+      }
+    }
   }
 }
 

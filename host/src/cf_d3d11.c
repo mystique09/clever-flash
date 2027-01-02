@@ -140,19 +140,25 @@ typedef struct {
   float         grad_colors[16][4];
   float         grad_ratios[16];
   uint32_t      tri_count;
+  uint32_t      vb_cap;
+  bool          vb_dynamic;
   ID3D11Buffer *vb;
 } GpuFillBatch;
 
 typedef struct {
   float         color[4];
   uint32_t      tri_count;
+  uint32_t      vb_cap;
+  bool          vb_dynamic;
   ID3D11Buffer *vb;
 } GpuStrokeBatch;
 
 typedef struct {
   uint16_t        fill_count;
+  uint16_t        fill_cap;
   GpuFillBatch   *fills;
   uint16_t        stroke_count;
+  uint16_t        stroke_cap;
   GpuStrokeBatch *strokes;
 } GpuShapeLayer;
 
@@ -161,6 +167,7 @@ typedef struct {
   uint8_t        flags;
   bool           has_bbox;
   uint16_t       layer_count;
+  uint16_t       layer_cap;
   float          bbox[4]; /* union of all fills & strokes in shape-local px */
   GpuShapeLayer *layers;
 } GpuShape;
@@ -618,13 +625,16 @@ static CfD3DCompileFn ensure_s3d_compiler(void) {
 
 static void free_gpu_shape(GpuShape *s) {
   if (!s) return;
-  for (uint16_t li = 0; li < s->layer_count; li++) {
+  uint16_t llim = (s->layer_cap > s->layer_count) ? s->layer_cap : s->layer_count;
+  for (uint16_t li = 0; li < llim; li++) {
     GpuShapeLayer *l = &s->layers[li];
-    for (uint16_t fi = 0; fi < l->fill_count; fi++) {
+    uint16_t flim = (l->fill_cap > l->fill_count) ? l->fill_cap : l->fill_count;
+    for (uint16_t fi = 0; fi < flim; fi++) {
       SAFE_RELEASE(ID3D11Buffer, l->fills[fi].vb);
     }
     free(l->fills);
-    for (uint16_t si = 0; si < l->stroke_count; si++) {
+    uint16_t slim = (l->stroke_cap > l->stroke_count) ? l->stroke_cap : l->stroke_count;
+    for (uint16_t si = 0; si < slim; si++) {
       SAFE_RELEASE(ID3D11Buffer, l->strokes[si].vb);
     }
     free(l->strokes);
@@ -879,10 +889,10 @@ static void init_flash_blend_states(void) {
   g_rd.bs_blend[2] = make_blend_state(
     D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
     D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
-  /* 3: multiply -> (S*a)*D + D*(1-a) = lerp(D, S*D, a) */
+  /* 3: multiply -> (S*a)*D + D*(1-a) = lerp(D, S*D, a); preserve D_a in offscreen filter RTs */
   g_rd.bs_blend[3] = make_blend_state(
     D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
-    D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
+    D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD);
   /* 4: screen -> (S*a) + D*(1 - S*a) = lerp(D, S + D - S*D, a) */
   g_rd.bs_blend[4] = make_blend_state(
     D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_OP_ADD,
@@ -919,10 +929,10 @@ static void init_flash_blend_states(void) {
   g_rd.bs_blend[12] = make_blend_state(
     D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
     D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
-  /* 13: overlay -> D*(1 + P) zero-stall contrast boost */
+  /* 13: overlay -> D*(1 + P) zero-stall contrast boost; preserve D_a in offscreen filter RTs */
   g_rd.bs_blend[13] = make_blend_state(
     D3D11_BLEND_DEST_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-    D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
+    D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD);
   /* 14: hardlight -> P + D*(1 - P) zero-stall screen/highlight approximation */
   g_rd.bs_blend[14] = make_blend_state(
     D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_OP_ADD,
@@ -1313,6 +1323,38 @@ static ID3D11Buffer *create_immutable_vb(const void *data, size_t byte_len) {
   return vb;
 }
 
+static void upload_dynamic_vb(ID3D11Buffer **vb_inout, uint32_t *cap_inout, bool *dyn_inout,
+                              const void *data, size_t byte_len) {
+  if (!data || byte_len == 0u) return;
+  if (!*vb_inout || !*dyn_inout || (size_t)(*cap_inout) < byte_len) {
+    SAFE_RELEASE(ID3D11Buffer, *vb_inout);
+    size_t alloc_bytes = byte_len;
+    if (alloc_bytes < 4096u) alloc_bytes = 4096u;
+    if (*cap_inout > 0u && alloc_bytes < (size_t)(*cap_inout) * 2u) {
+      alloc_bytes = (size_t)(*cap_inout) * 2u;
+    }
+    D3D11_BUFFER_DESC bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.ByteWidth = (UINT)alloc_bytes;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(ID3D11Device_CreateBuffer(g_rd.device, &bd, NULL, vb_inout))) {
+      *cap_inout = 0u;
+      *dyn_inout = false;
+      return;
+    }
+    *cap_inout = (uint32_t)alloc_bytes;
+    *dyn_inout = true;
+  }
+  D3D11_MAPPED_SUBRESOURCE m;
+  if (SUCCEEDED(ID3D11DeviceContext_Map(g_rd.ctx, (ID3D11Resource *)(*vb_inout), 0,
+                                        D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+    memcpy(m.pData, data, byte_len);
+    ID3D11DeviceContext_Unmap(g_rd.ctx, (ID3D11Resource *)(*vb_inout), 0);
+  }
+}
+
 static void update_cb(const FlashDrawCB *cb) {
   D3D11_MAPPED_SUBRESOURCE m;
   if (SUCCEEDED(ID3D11DeviceContext_Map(g_rd.ctx, (ID3D11Resource *)g_rd.draw_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -1369,13 +1411,18 @@ typedef struct {
   uint8_t entry_clip_lvl;
   bool    captured_blend;
   bool    has_drawn;
-  bool    blend_changed_after_draw;
   bool    has_dirty;
   float   dirty_x0;
   float   dirty_y0;
   float   dirty_x1;
   float   dirty_y1;
 } CfFilterStackFrame;
+
+/* Flash BlurFilter(r) runs 1D box blurs of width r (sigma = sqrt((r^2 - 1) / 12), r <= 1 is identity).
+ * Match that sigma with our 9-tap Gaussian kernel (sigma_kernel = 1.689 taps). */
+static float flash_blur_step_px(float r) {
+  return (r > 1.01f) ? (sqrtf((r * r - 1.0f) / 12.0f) / 1.689f) : 0.0f;
+}
 
 static void filt_union_dirty(CfFilterStackFrame *fr, float x0, float y0, float x1, float y1) {
   if (!fr->has_dirty) {
@@ -1530,26 +1577,52 @@ static void execute_filter_chain(
     if (sp->kind == 1u) { /* FILTER_BLUR */
       float rx = sp->blur_x * scale;
       float ry = sp->blur_y * scale;
-      float sx = (rx > 0.01f) ? (fmaxf(rx * 0.25f, 0.5f) * inv_w) : 0.0f;
-      float sy = (ry > 0.01f) ? (fmaxf(ry * 0.25f, 0.5f) * inv_h) : 0.0f;
-      for (uint32_t p = 0; p < passes; p++) {
-        run_blur_pass(cur, tmpA, sx, 0.0f, rx, out_rc, inv_w, inv_h);
-        run_blur_pass(tmpA, cur, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+      float step_px_x = flash_blur_step_px(rx);
+      float step_px_y = flash_blur_step_px(ry);
+      float sx = step_px_x * inv_w;
+      float sy = step_px_y * inv_h;
+      if (step_px_x > 0.0f || step_px_y > 0.0f) {
+        int dst_slot = tmpA;
+        for (uint32_t p = 0; p < passes; p++) {
+          if (step_px_x > 0.0f) {
+            run_blur_pass(cur, dst_slot, sx, 0.0f, rx, out_rc, inv_w, inv_h);
+            int sw = cur; cur = dst_slot; dst_slot = sw;
+          }
+          if (step_px_y > 0.0f) {
+            run_blur_pass(cur, dst_slot, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+            int sw = cur; cur = dst_slot; dst_slot = sw;
+          }
+        }
       }
     } else if (sp->kind == 0u || sp->kind == 2u || sp->kind == 3u) { /* DROPSHADOW / GLOW / BEVEL */
       float rx = sp->blur_x * scale;
       float ry = sp->blur_y * scale;
-      float sx = (rx > 0.01f) ? (fmaxf(rx * 0.25f, 0.5f) * inv_w) : 0.0f;
-      float sy = (ry > 0.01f) ? (fmaxf(ry * 0.25f, 0.5f) * inv_h) : 0.0f;
-      for (uint32_t p = 0; p < passes; p++) {
-        int blur_in = (p == 0u) ? cur : tmpB;
-        run_blur_pass(blur_in, tmpA, sx, 0.0f, rx, out_rc, inv_w, inv_h);
-        run_blur_pass(tmpA, tmpB, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+      float step_px_x = flash_blur_step_px(rx);
+      float step_px_y = flash_blur_step_px(ry);
+      float sx = step_px_x * inv_w;
+      float sy = step_px_y * inv_h;
+      int blur_src = cur;
+      if (step_px_x > 0.0f || step_px_y > 0.0f) {
+        int scratch_dst = tmpA;
+        int scratch_alt = tmpB;
+        for (uint32_t p = 0; p < passes; p++) {
+          if (step_px_x > 0.0f) {
+            run_blur_pass(blur_src, scratch_dst, sx, 0.0f, rx, out_rc, inv_w, inv_h);
+            blur_src = scratch_dst;
+            int sw = scratch_dst; scratch_dst = scratch_alt; scratch_alt = sw;
+          }
+          if (step_px_y > 0.0f) {
+            run_blur_pass(blur_src, scratch_dst, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+            blur_src = scratch_dst;
+            int sw = scratch_dst; scratch_dst = scratch_alt; scratch_alt = sw;
+          }
+        }
       }
+      int comp_dst = (blur_src == tmpA) ? tmpB : tmpA;
 
-      /* Composite shifted/blurred silhouette with original sharp source `cur` -> `tmpA` */
+      /* Composite shifted/blurred silhouette with original sharp source `cur` -> `comp_dst` */
       ID3D11DeviceContext_PSSetShaderResources(g_rd.ctx, 0, 3, null_srvs);
-      ID3D11DeviceContext_OMSetRenderTargets(g_rd.ctx, 1, &g_rd.filt_pp_rtv[tmpA], NULL);
+      ID3D11DeviceContext_OMSetRenderTargets(g_rd.ctx, 1, &g_rd.filt_pp_rtv[comp_dst], NULL);
 
       FlashFilterCB fcb;
       memset(&fcb, 0, sizeof(fcb));
@@ -1563,11 +1636,11 @@ static void execute_filter_chain(
       fill_filter_rect_cb(&fcb, out_rc, inv_w, inv_h);
       update_filter_cb(&fcb);
 
-      ID3D11ShaderResourceView *pair[2] = { g_rd.filt_pp_srv[cur], g_rd.filt_pp_srv[tmpB] };
+      ID3D11ShaderResourceView *pair[2] = { g_rd.filt_pp_srv[cur], g_rd.filt_pp_srv[blur_src] };
       ID3D11DeviceContext_PSSetShader(g_rd.ctx, g_rd.ps_filt_glow, NULL, 0);
       ID3D11DeviceContext_PSSetShaderResources(g_rd.ctx, 0, 2, pair);
       ID3D11DeviceContext_Draw(g_rd.ctx, 6u, 0);
-      cur = tmpA;
+      cur = comp_dst;
     } else if (sp->kind == 4u) { /* FILTER_COLORMATRIX */
       ID3D11DeviceContext_PSSetShaderResources(g_rd.ctx, 0, 3, null_srvs);
       ID3D11DeviceContext_OMSetRenderTargets(g_rd.ctx, 1, &g_rd.filt_pp_rtv[tmpA], NULL);
@@ -1656,16 +1729,31 @@ static void execute_filter_chain(
     } else if (sp->kind == 7u || sp->kind == 8u) { /* FILTER_GRADIENT_GLOW / FILTER_GRADIENT_BEVEL */
       float rx = sp->blur_x * scale;
       float ry = sp->blur_y * scale;
-      float sx = (rx > 0.01f) ? (fmaxf(rx * 0.25f, 0.5f) * inv_w) : 0.0f;
-      float sy = (ry > 0.01f) ? (fmaxf(ry * 0.25f, 0.5f) * inv_h) : 0.0f;
-      for (uint32_t p = 0; p < passes; p++) {
-        int blur_in = (p == 0u) ? cur : tmpB;
-        run_blur_pass(blur_in, tmpA, sx, 0.0f, rx, out_rc, inv_w, inv_h);
-        run_blur_pass(tmpA, tmpB, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+      float step_px_x = flash_blur_step_px(rx);
+      float step_px_y = flash_blur_step_px(ry);
+      float sx = step_px_x * inv_w;
+      float sy = step_px_y * inv_h;
+      int blur_src = cur;
+      if (step_px_x > 0.0f || step_px_y > 0.0f) {
+        int scratch_dst = tmpA;
+        int scratch_alt = tmpB;
+        for (uint32_t p = 0; p < passes; p++) {
+          if (step_px_x > 0.0f) {
+            run_blur_pass(blur_src, scratch_dst, sx, 0.0f, rx, out_rc, inv_w, inv_h);
+            blur_src = scratch_dst;
+            int sw = scratch_dst; scratch_dst = scratch_alt; scratch_alt = sw;
+          }
+          if (step_px_y > 0.0f) {
+            run_blur_pass(blur_src, scratch_dst, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+            blur_src = scratch_dst;
+            int sw = scratch_dst; scratch_dst = scratch_alt; scratch_alt = sw;
+          }
+        }
       }
+      int comp_dst = (blur_src == tmpA) ? tmpB : tmpA;
 
       ID3D11DeviceContext_PSSetShaderResources(g_rd.ctx, 0, 3, null_srvs);
-      ID3D11DeviceContext_OMSetRenderTargets(g_rd.ctx, 1, &g_rd.filt_pp_rtv[tmpA], NULL);
+      ID3D11DeviceContext_OMSetRenderTargets(g_rd.ctx, 1, &g_rd.filt_pp_rtv[comp_dst], NULL);
 
       FlashFilterCB fcb;
       memset(&fcb, 0, sizeof(fcb));
@@ -1685,11 +1773,11 @@ static void execute_filter_chain(
       fill_filter_rect_cb(&fcb, out_rc, inv_w, inv_h);
       update_filter_cb(&fcb);
 
-      ID3D11ShaderResourceView *pair[2] = { g_rd.filt_pp_srv[cur], g_rd.filt_pp_srv[tmpB] };
+      ID3D11ShaderResourceView *pair[2] = { g_rd.filt_pp_srv[cur], g_rd.filt_pp_srv[blur_src] };
       ID3D11DeviceContext_PSSetShader(g_rd.ctx, g_rd.ps_filt_grad, NULL, 0);
       ID3D11DeviceContext_PSSetShaderResources(g_rd.ctx, 0, 2, pair);
       ID3D11DeviceContext_Draw(g_rd.ctx, 6u, 0);
-      cur = tmpA;
+      cur = comp_dst;
     }
   }
 
@@ -2238,6 +2326,80 @@ static void execute_stage3d_stream(
   ID3D11DeviceContext_PSSetSamplers(g_rd.ctx, 0, 1, &g_rd.samp_linear);
 }
 
+/* ---- 2D D3D11 Pipeline State Cache ---- */
+
+typedef struct {
+  ID3D11InputLayout        *il;
+  bool                      il_valid;
+  ID3D11VertexShader       *vs;
+  ID3D11PixelShader        *ps;
+  ID3D11BlendState         *bs;
+  ID3D11DepthStencilState  *ds;
+  UINT                      ds_ref;
+  ID3D11ShaderResourceView *srv0;
+  bool                      srv0_valid;
+  ID3D11Buffer             *vb0;
+  UINT                      vb0_stride;
+} CfD3dPipeCache;
+
+static void d3d_pipe_reset(CfD3dPipeCache *pc) {
+  memset(pc, 0, sizeof(*pc));
+}
+
+static void d3d_pipe_set_il(CfD3dPipeCache *pc, ID3D11InputLayout *il) {
+  if (!pc->il_valid || pc->il != il) {
+    ID3D11DeviceContext_IASetInputLayout(g_rd.ctx, il);
+    pc->il = il;
+    pc->il_valid = true;
+  }
+}
+
+static void d3d_pipe_set_vs(CfD3dPipeCache *pc, ID3D11VertexShader *vs) {
+  if (pc->vs != vs) {
+    ID3D11DeviceContext_VSSetShader(g_rd.ctx, vs, NULL, 0);
+    pc->vs = vs;
+  }
+}
+
+static void d3d_pipe_set_ps(CfD3dPipeCache *pc, ID3D11PixelShader *ps) {
+  if (pc->ps != ps) {
+    ID3D11DeviceContext_PSSetShader(g_rd.ctx, ps, NULL, 0);
+    pc->ps = ps;
+  }
+}
+
+static void d3d_pipe_set_bs(CfD3dPipeCache *pc, ID3D11BlendState *bs, const float zero_blend[4]) {
+  if (pc->bs != bs) {
+    ID3D11DeviceContext_OMSetBlendState(g_rd.ctx, bs, zero_blend, 0xFFFFFFFFu);
+    pc->bs = bs;
+  }
+}
+
+static void d3d_pipe_set_ds(CfD3dPipeCache *pc, ID3D11DepthStencilState *ds, UINT ref) {
+  if (pc->ds != ds || pc->ds_ref != ref) {
+    ID3D11DeviceContext_OMSetDepthStencilState(g_rd.ctx, ds, ref);
+    pc->ds = ds;
+    pc->ds_ref = ref;
+  }
+}
+
+static void d3d_pipe_set_srv0(CfD3dPipeCache *pc, ID3D11ShaderResourceView *srv) {
+  if (!pc->srv0_valid || pc->srv0 != srv) {
+    ID3D11DeviceContext_PSSetShaderResources(g_rd.ctx, 0, 1, &srv);
+    pc->srv0 = srv;
+    pc->srv0_valid = true;
+  }
+}
+
+static void d3d_pipe_set_vb0(CfD3dPipeCache *pc, ID3D11Buffer *vb, UINT stride) {
+  if (pc->vb0 != vb || pc->vb0_stride != stride) {
+    UINT offset = 0u;
+    ID3D11DeviceContext_IASetVertexBuffers(g_rd.ctx, 0, 1, &vb, &stride, &offset);
+    pc->vb0 = vb;
+    pc->vb0_stride = stride;
+  }
+}
+
 /* ---- CFGR v1..3 Command-Buffer Execution ---- */
 
 bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
@@ -2280,6 +2442,8 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
     g_rd.ctx, g_rd.msaa_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0u);
 
   const float zero_blend[4] = { 0, 0, 0, 0 };
+  CfD3dPipeCache pc;
+  d3d_pipe_reset(&pc);
   uint8_t cur_blend = 0u; /* Reset to Normal at every frame start */
   uint8_t cur_clip_lvl = 0u;
   CfFilterStackFrame filt_stack[CF_FILTER_MAX_DEPTH];
@@ -2297,7 +2461,7 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       clr[2] = (float)rd_u8(&r) / 255.0f;
       clr[3] = (float)rd_u8(&r) / 255.0f;
       ID3D11DeviceContext_ClearRenderTargetView(g_rd.ctx, cur_rtv, clr);
-      if (filt_depth > 0u && filt_overflow == 0u) {
+      if (filt_depth > 0u) {
         CfFilterStackFrame *top = &filt_stack[filt_depth - 1u];
         top->has_drawn = true;
         filt_union_dirty(top, 0.0f, 0.0f, (float)g_rd.width, (float)g_rd.height);
@@ -2310,6 +2474,7 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       if (!rd_has(&r, blen)) break;
       if ((size_t)blen >= (size_t)tw * (size_t)th * 4u) {
         upload_rgba_texture(tid, tw, th, r.p + r.pos);
+        pc.srv0_valid = false;
       }
       r.pos += blen;
     } else if (op == 3u) { /* CMD_UPLOAD_TEX_JPEG */
@@ -2322,24 +2487,52 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       const uint8_t *jp = r.p + r.pos; r.pos += jlen;
       const uint8_t *ap = (alen > 0) ? (r.p + r.pos) : NULL; r.pos += alen;
       upload_jpeg_texture(tid, jp, jlen, ap, alen);
+      pc.srv0_valid = false;
     } else if (op == 4u) { /* CMD_EVICT_TEX */
       uint16_t tid = rd_u16(&r);
       if (g_rd.textures[tid]) { free_gpu_texture(g_rd.textures[tid]); g_rd.textures[tid] = NULL; }
+      pc.srv0_valid = false;
     } else if (op == 5u) { /* CMD_UPLOAD_SHAPE */
       uint16_t cid = rd_u16(&r);
       uint8_t flags = rd_u8(&r);
       uint16_t lcnt = rd_u16(&r);
-      if (g_rd.shapes[cid]) { free_gpu_shape(g_rd.shapes[cid]); g_rd.shapes[cid] = NULL; }
-      GpuShape *sh = (GpuShape *)calloc(1, sizeof(GpuShape));
-      sh->char_id = cid;
-      sh->flags = flags;
-      sh->layer_count = lcnt;
-      sh->layers = lcnt ? (GpuShapeLayer *)calloc(lcnt, sizeof(GpuShapeLayer)) : NULL;
+      bool use_dynamic = (cid >= 0xE800u);
+      GpuShape *sh = NULL;
+      if (use_dynamic && g_rd.shapes[cid]) {
+        sh = g_rd.shapes[cid];
+        sh->flags = flags;
+        sh->has_bbox = false;
+        sh->layer_count = lcnt;
+        if (lcnt > sh->layer_cap) {
+          GpuShapeLayer *nl = (GpuShapeLayer *)realloc(sh->layers, (size_t)lcnt * sizeof(GpuShapeLayer));
+          if (!nl) { free_gpu_shape(sh); g_rd.shapes[cid] = NULL; break; }
+          memset(nl + sh->layer_cap, 0, (size_t)(lcnt - sh->layer_cap) * sizeof(GpuShapeLayer));
+          sh->layers = nl;
+          sh->layer_cap = lcnt;
+        }
+      } else {
+        if (g_rd.shapes[cid]) { free_gpu_shape(g_rd.shapes[cid]); g_rd.shapes[cid] = NULL; }
+        sh = (GpuShape *)calloc(1, sizeof(GpuShape));
+        sh->char_id = cid;
+        sh->flags = flags;
+        sh->layer_count = lcnt;
+        sh->layer_cap = lcnt;
+        sh->layers = lcnt ? (GpuShapeLayer *)calloc(lcnt, sizeof(GpuShapeLayer)) : NULL;
+        g_rd.shapes[cid] = sh;
+      }
+      pc.vb0 = NULL;
       for (uint16_t li = 0; li < lcnt; li++) {
         GpuShapeLayer *ly = &sh->layers[li];
-        ly->fill_count = rd_u16(&r);
-        ly->fills = ly->fill_count ? (GpuFillBatch *)calloc(ly->fill_count, sizeof(GpuFillBatch)) : NULL;
-        for (uint16_t fi = 0; fi < ly->fill_count; fi++) {
+        uint16_t fcnt = rd_u16(&r);
+        ly->fill_count = fcnt;
+        if (fcnt > ly->fill_cap) {
+          GpuFillBatch *nf = (GpuFillBatch *)realloc(ly->fills, (size_t)fcnt * sizeof(GpuFillBatch));
+          if (!nf) { ly->fill_count = 0; break; }
+          memset(nf + ly->fill_cap, 0, (size_t)(fcnt - ly->fill_cap) * sizeof(GpuFillBatch));
+          ly->fills = nf;
+          ly->fill_cap = fcnt;
+        }
+        for (uint16_t fi = 0; fi < fcnt; fi++) {
           GpuFillBatch *fb = &ly->fills[fi];
           fb->fill_kind = rd_u8(&r);
           fb->spread_mode = rd_u8(&r);
@@ -2369,7 +2562,11 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           size_t vbytes = (size_t)fb->tri_count * 3u * 4u * sizeof(float);
           if (!rd_has(&r, vbytes)) { fb->tri_count = 0; break; }
           if (vbytes > 0) {
-            fb->vb = create_immutable_vb(r.p + r.pos, vbytes);
+            if (use_dynamic) {
+              upload_dynamic_vb(&fb->vb, &fb->vb_cap, &fb->vb_dynamic, r.p + r.pos, vbytes);
+            } else {
+              fb->vb = create_immutable_vb(r.p + r.pos, vbytes);
+            }
             if (!sh->has_bbox) {
               memcpy(sh->bbox, fb->bbox, sizeof(sh->bbox));
               sh->has_bbox = true;
@@ -2382,9 +2579,16 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           }
           r.pos += vbytes;
         }
-        ly->stroke_count = rd_u16(&r);
-        ly->strokes = ly->stroke_count ? (GpuStrokeBatch *)calloc(ly->stroke_count, sizeof(GpuStrokeBatch)) : NULL;
-        for (uint16_t si = 0; si < ly->stroke_count; si++) {
+        uint16_t scnt = rd_u16(&r);
+        ly->stroke_count = scnt;
+        if (scnt > ly->stroke_cap) {
+          GpuStrokeBatch *ns = (GpuStrokeBatch *)realloc(ly->strokes, (size_t)scnt * sizeof(GpuStrokeBatch));
+          if (!ns) { ly->stroke_count = 0; break; }
+          memset(ns + ly->stroke_cap, 0, (size_t)(scnt - ly->stroke_cap) * sizeof(GpuStrokeBatch));
+          ly->strokes = ns;
+          ly->stroke_cap = scnt;
+        }
+        for (uint16_t si = 0; si < scnt; si++) {
           GpuStrokeBatch *sb = &ly->strokes[si];
           sb->color[0] = (float)rd_u8(&r) / 255.0f;
           sb->color[1] = (float)rd_u8(&r) / 255.0f;
@@ -2394,7 +2598,11 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           size_t vbytes = (size_t)sb->tri_count * 3u * 2u * sizeof(float);
           if (!rd_has(&r, vbytes)) { sb->tri_count = 0; break; }
           if (vbytes > 0) {
-            sb->vb = create_immutable_vb(r.p + r.pos, vbytes);
+            if (use_dynamic) {
+              upload_dynamic_vb(&sb->vb, &sb->vb_cap, &sb->vb_dynamic, r.p + r.pos, vbytes);
+            } else {
+              sb->vb = create_immutable_vb(r.p + r.pos, vbytes);
+            }
             const uint8_t *sp = r.p + r.pos;
             uint32_t vcnt = sb->tri_count * 3u;
             for (uint32_t vi = 0; vi < vcnt; vi++) {
@@ -2415,10 +2623,10 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           r.pos += vbytes;
         }
       }
-      g_rd.shapes[cid] = sh;
     } else if (op == 6u) { /* CMD_EVICT_SHAPE */
       uint16_t cid = rd_u16(&r);
       if (g_rd.shapes[cid]) { free_gpu_shape(g_rd.shapes[cid]); g_rd.shapes[cid] = NULL; }
+      pc.vb0 = NULL;
     } else if (op == 7u) { /* CMD_DRAW_SHAPE */
       uint16_t cid = rd_u16(&r);
       uint8_t clip_lvl = rd_u8(&r);
@@ -2433,12 +2641,8 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       GpuShape *sh = g_rd.shapes[cid];
       if (!sh) continue;
 
-      if (filt_depth > 0u && filt_overflow == 0u && !is_mask_push) {
+      if (filt_depth > 0u && !is_mask_push) {
         CfFilterStackFrame *top = &filt_stack[filt_depth - 1u];
-        if (top->blend_changed_after_draw) {
-          top->composite_blend = top->saved_blend;
-          top->captured_blend = false;
-        }
         top->has_drawn = true;
         if (sh->has_bbox) {
           float bx0 = sh->bbox[0], by0 = sh->bbox[1], bx1 = sh->bbox[2], by1 = sh->bbox[3];
@@ -2508,27 +2712,26 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           update_cb(&cb);
 
           /* Pass 1: Loop-Blinn Stencil Invert on bit 0 (ColorWriteEnable = 0!) */
-          UINT stride = 16u, offset = 0u;
-          ID3D11DeviceContext_IASetInputLayout(g_rd.ctx, g_rd.il_stencil);
-          ID3D11DeviceContext_IASetVertexBuffers(g_rd.ctx, 0, 1, &fb->vb, &stride, &offset);
-          ID3D11DeviceContext_VSSetShader(g_rd.ctx, g_rd.vs_stencil, NULL, 0);
-          ID3D11DeviceContext_PSSetShader(g_rd.ctx, g_rd.ps_stencil, NULL, 0);
-          ID3D11DeviceContext_OMSetBlendState(g_rd.ctx, g_rd.bs_none, zero_blend, 0xFFFFFFFFu);
-          ID3D11DeviceContext_OMSetDepthStencilState(g_rd.ctx, g_rd.ds_pass1_invert, ref_pass1);
+          d3d_pipe_set_il(&pc, g_rd.il_stencil);
+          d3d_pipe_set_vb0(&pc, fb->vb, 16u);
+          d3d_pipe_set_vs(&pc, g_rd.vs_stencil);
+          d3d_pipe_set_ps(&pc, g_rd.ps_stencil);
+          d3d_pipe_set_bs(&pc, g_rd.bs_none, zero_blend);
+          d3d_pipe_set_ds(&pc, g_rd.ds_pass1_invert, ref_pass1);
           ID3D11DeviceContext_Draw(g_rd.ctx, fb->tri_count * 3u, 0);
 
           /* Pass 2: Cover Quad (normal shaded fill with active BlendMode OR atomic clip-mask push!) */
-          ID3D11DeviceContext_IASetInputLayout(g_rd.ctx, NULL);
-          ID3D11DeviceContext_VSSetShader(g_rd.ctx, g_rd.vs_cover, NULL, 0);
+          d3d_pipe_set_il(&pc, NULL);
+          d3d_pipe_set_vs(&pc, g_rd.vs_cover);
           if (is_mask_push) {
-            ID3D11DeviceContext_PSSetShader(g_rd.ctx, g_rd.ps_noop, NULL, 0);
-            ID3D11DeviceContext_OMSetBlendState(g_rd.ctx, g_rd.bs_none, zero_blend, 0xFFFFFFFFu);
-            ID3D11DeviceContext_OMSetDepthStencilState(g_rd.ctx, g_rd.ds_clip_push, ref_pass2);
+            d3d_pipe_set_ps(&pc, g_rd.ps_noop);
+            d3d_pipe_set_bs(&pc, g_rd.bs_none, zero_blend);
+            d3d_pipe_set_ds(&pc, g_rd.ds_clip_push, ref_pass2);
           } else {
-            ID3D11DeviceContext_PSSetShader(g_rd.ctx, g_rd.ps_cover, NULL, 0);
-            ID3D11DeviceContext_PSSetShaderResources(g_rd.ctx, 0, 1, &srv);
-            ID3D11DeviceContext_OMSetBlendState(g_rd.ctx, active_bs, zero_blend, 0xFFFFFFFFu);
-            ID3D11DeviceContext_OMSetDepthStencilState(g_rd.ctx, g_rd.ds_pass2_cover, ref_pass2);
+            d3d_pipe_set_ps(&pc, g_rd.ps_cover);
+            d3d_pipe_set_srv0(&pc, srv);
+            d3d_pipe_set_bs(&pc, active_bs, zero_blend);
+            d3d_pipe_set_ds(&pc, g_rd.ds_pass2_cover, ref_pass2);
           }
           ID3D11DeviceContext_Draw(g_rd.ctx, 6u, 0);
         }
@@ -2541,13 +2744,12 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
             memcpy(cb.solid_color, sb->color, sizeof(sb->color));
             update_cb(&cb);
 
-            UINT stride = 8u, offset = 0u;
-            ID3D11DeviceContext_IASetInputLayout(g_rd.ctx, g_rd.il_stroke);
-            ID3D11DeviceContext_IASetVertexBuffers(g_rd.ctx, 0, 1, &sb->vb, &stride, &offset);
-            ID3D11DeviceContext_VSSetShader(g_rd.ctx, g_rd.vs_stroke, NULL, 0);
-            ID3D11DeviceContext_PSSetShader(g_rd.ctx, g_rd.ps_stroke, NULL, 0);
-            ID3D11DeviceContext_OMSetBlendState(g_rd.ctx, active_bs, zero_blend, 0xFFFFFFFFu);
-            ID3D11DeviceContext_OMSetDepthStencilState(g_rd.ctx, g_rd.ds_stroke, ref_pass1);
+            d3d_pipe_set_il(&pc, g_rd.il_stroke);
+            d3d_pipe_set_vb0(&pc, sb->vb, 8u);
+            d3d_pipe_set_vs(&pc, g_rd.vs_stroke);
+            d3d_pipe_set_ps(&pc, g_rd.ps_stroke);
+            d3d_pipe_set_bs(&pc, active_bs, zero_blend);
+            d3d_pipe_set_ds(&pc, g_rd.ds_stroke, ref_pass1);
             ID3D11DeviceContext_Draw(g_rd.ctx, sb->tri_count * 3u, 0);
           }
         }
@@ -2555,11 +2757,11 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
     } else if (op == 8u) { /* CMD_CLIP_POP */
       uint8_t target_lvl = rd_u8(&r);
       cur_clip_lvl = target_lvl;
-      ID3D11DeviceContext_IASetInputLayout(g_rd.ctx, NULL);
-      ID3D11DeviceContext_VSSetShader(g_rd.ctx, g_rd.vs_full, NULL, 0);
-      ID3D11DeviceContext_PSSetShader(g_rd.ctx, g_rd.ps_noop, NULL, 0);
-      ID3D11DeviceContext_OMSetBlendState(g_rd.ctx, g_rd.bs_none, zero_blend, 0xFFFFFFFFu);
-      ID3D11DeviceContext_OMSetDepthStencilState(g_rd.ctx, g_rd.ds_clip_pop, (UINT)(target_lvl << 1));
+      d3d_pipe_set_il(&pc, NULL);
+      d3d_pipe_set_vs(&pc, g_rd.vs_full);
+      d3d_pipe_set_ps(&pc, g_rd.ps_noop);
+      d3d_pipe_set_bs(&pc, g_rd.bs_none, zero_blend);
+      d3d_pipe_set_ds(&pc, g_rd.ds_clip_pop, (UINT)(target_lvl << 1));
       ID3D11DeviceContext_Draw(g_rd.ctx, 3u, 0);
     } else if (op == 9u) { /* CMD_SET_BLEND */
       uint8_t mode = rd_u8(&r);
@@ -2572,7 +2774,6 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           top->captured_blend = true;
         } else {
           cur_blend = mode;
-          if (top->has_drawn) top->blend_changed_after_draw = true;
         }
       } else {
         cur_blend = mode;
@@ -2581,11 +2782,7 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       (void)rd_u8(&r); /* filterCount */
       if (filt_overflow == 0u && filt_depth < CF_FILTER_MAX_DEPTH && ensure_filter_level(filt_depth)) {
         if (filt_depth > 0u) {
-          CfFilterStackFrame *ptop = &filt_stack[filt_depth - 1u];
-          if (ptop->blend_changed_after_draw) {
-            ptop->composite_blend = ptop->saved_blend;
-            ptop->captured_blend = false;
-          }
+          filt_stack[filt_depth - 1u].has_drawn = true;
         }
         CfFilterStackFrame *fr = &filt_stack[filt_depth];
         fr->saved_blend = cur_blend;
@@ -2593,7 +2790,6 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
         fr->entry_clip_lvl = cur_clip_lvl;
         fr->captured_blend = false;
         fr->has_drawn = false;
-        fr->blend_changed_after_draw = false;
         fr->has_dirty = false;
         fr->dirty_x0 = 0.0f; fr->dirty_y0 = 0.0f; fr->dirty_x1 = 0.0f; fr->dirty_y1 = 0.0f;
         cur_blend = 0u; /* draw node into already-transparent offscreen RT using normal blend */
@@ -2670,9 +2866,6 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       } else if (filt_depth > 0u) {
         uint32_t lvl = --filt_depth;
         CfFilterStackFrame fe = filt_stack[lvl];
-        if (fe.blend_changed_after_draw) {
-          fe.composite_blend = fe.saved_blend;
-        }
         ID3D11RenderTargetView *parent_rtv = (filt_depth == 0u)
           ? g_rd.msaa_rtv : g_rd.filt_msaa_rtv[filt_depth - 1u];
 
@@ -2691,8 +2884,10 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           } else if (sp->kind != 4u) {
             float rx = sp->blur_x * scale;
             float ry = sp->blur_y * scale;
-            float bx_p = (rx > 0.01f) ? (ceilf(fmaxf(rx, 2.0f)) * (float)np) : 0.0f;
-            float by_p = (ry > 0.01f) ? (ceilf(fmaxf(ry, 2.0f)) * (float)np) : 0.0f;
+            float spx = flash_blur_step_px(rx);
+            float spy = flash_blur_step_px(ry);
+            float bx_p = (spx > 0.0f) ? (ceilf(spx * 4.0f + 1.0f) * (float)np) : 0.0f;
+            float by_p = (spy > 0.0f) ? (ceilf(spy * 4.0f + 1.0f) * (float)np) : 0.0f;
             float dp = (sp->kind == 1u || sp->kind == 2u) ? 0.0f : ceilf(fabsf(sp->distance * scale));
             pad_x += bx_p + dp + 4.0f;
             pad_y += by_p + dp + 4.0f;
@@ -2731,6 +2926,7 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           ID3D11DeviceContext_VSSetConstantBuffers(g_rd.ctx, 0, 1, &g_rd.draw_cb);
           ID3D11DeviceContext_PSSetConstantBuffers(g_rd.ctx, 0, 1, &g_rd.draw_cb);
           ID3D11DeviceContext_PSSetSamplers(g_rd.ctx, 0, 1, &g_rd.samp_linear);
+          d3d_pipe_reset(&pc);
         } else {
           /* Empty filter scope: filt_msaa_tex[lvl] is still untouched & transparent! */
           cur_rtv = parent_rtv;
@@ -2743,12 +2939,13 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       if (!rd_has(&r, slen)) break;
       const uint8_t *sptr = r.p + r.pos;
       r.pos += slen;
-      if (filt_depth > 0u && filt_overflow == 0u) {
+      if (filt_depth > 0u) {
         CfFilterStackFrame *top = &filt_stack[filt_depth - 1u];
         top->has_drawn = true;
         filt_union_dirty(top, 0.0f, 0.0f, (float)g_rd.width, (float)g_rd.height);
       }
       execute_stage3d_stream(sptr, slen, cur_rtv, &vp, filt_depth > 0u);
+      d3d_pipe_reset(&pc);
     } else {
       break;
     }

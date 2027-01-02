@@ -557,9 +557,34 @@ fun avm2AbstractEqVm(vm: &Avm2Vm, a: U64, b: U64): Bool {
 
 // ---- 6. Display Mirror Helpers ---------------------------------------------
 
+fun avm2EnsureDisplayGraphics(vm: &mut Avm2Vm, objId: U32): U32 {
+  if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return NO_HANDLE }
+  val di = avm2GetObjDisplayIdx(vm, objId)
+  if (di < 0i32 || di.truncU32().toU64() >= vm.displays.len) { return NO_HANDLE }
+  val du = di.truncU32().toU64()
+  val d = vm.displays[du].share()
+  if (!d.alive) { return NO_HANDLE }
+  if (d.gfxId != NO_HANDLE) { return d.gfxId }
+  val clsIdx = avm2GetObjClassIdx(vm, objId)
+  if (clsIdx < 0i32 || clsIdx.truncU32().toU64() >= vm.classes.len || !vm.classes[clsIdx.truncU32().toU64()].hasGraphics) {
+    return NO_HANDLE
+  }
+  val gid = vmAllocGraphics(vm.heap)
+  vm.displays[du] = d.copy(gfxId = gid)
+  val gfxClsIdx = avm2FindClassByNativeId(vm, NCLS_GRAPHICS)
+  val gfxProto = if (gfxClsIdx >= 0i32) { vm.classes[gfxClsIdx.truncU32().toU64()].protoObjId } else { NO_OBJ }
+  val gfxStr = vmIntern(vm.heap, "Graphics")
+  val gfxObj = vmAllocObj(vm.heap, OBJ_GRAPHICS, gfxProto, gfxStr, gid)
+  avm2SetObjClassIdx(vm, gfxObj, gfxClsIdx)
+  val gk = vmIntern(vm.heap, "__graphics")
+  vmSetPropForce(vm.heap, objId, gk, valObj(gfxObj), PROP_DONT_ENUM, false)
+  gid
+}
+
 fun avm2AllocDisplayMirror(vm: &mut Avm2Vm, objId: U32, clsIdx: U32): U32 {
   val c = vm.classes[clsIdx.toU64()].share()
-  val gfxId = if (c.hasGraphics) { vmAllocGraphics(vm.heap) } else { NO_HANDLE }
+  // Allocate `VmGraphics` + `Graphics` wrapper LAZILY on `.graphics` access (`avm2EnsureDisplayGraphics`)!
+  val gfxId = NO_HANDLE
   val tfId = if (c.isTextField) {
     val tid = vmAllocTextField(vm.heap, objId, 100.0f32, 100.0f32)
     vmObjSetNativeHandle(vm.heap, objId, tid)
@@ -567,9 +592,12 @@ fun avm2AllocDisplayMirror(vm: &mut Avm2Vm, objId: U32, clsIdx: U32): U32 {
   } else { NO_HANDLE }
   var dispIdx = vm.displays.len.truncU32()
   var reuseSlot = false
-  for (ri in 1u64 until vm.displays.len) {
-    if (!vm.displays[ri].alive) {
-      dispIdx = ri.truncU32()
+  while (vm.freeDisplays.len > 0u64) decreases (vm.freeDisplays.len) {
+    val lastIdx = vm.freeDisplays.len - 1u64
+    val cand = vm.freeDisplays[lastIdx]
+    vm.freeDisplays.truncate(lastIdx)
+    if (cand > 0u32 && cand.toU64() < vm.displays.len && !vm.displays[cand.toU64()].alive) {
+      dispIdx = cand
       reuseSlot = true
       break
     }
@@ -589,7 +617,8 @@ fun avm2AllocDisplayMirror(vm: &mut Avm2Vm, objId: U32, clsIdx: U32): U32 {
     true, true, false, true, false, true, true,
     initChildSlot, c.symbolCharId, tfId, false, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
     0u8, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0u16, false,
-    false, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+    false, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    false, cxformIdentity(), Buf<SwfFilter>()
   )
   if (reuseSlot) {
     vm.displays[dispIdx.toU64()] = freshDisp
@@ -597,16 +626,6 @@ fun avm2AllocDisplayMirror(vm: &mut Avm2Vm, objId: U32, clsIdx: U32): U32 {
     vm.displays.push(freshDisp)
   }
   avm2SetObjDisplayIdx(vm, objId, dispIdx.truncI32())
-  // Allocate linked Graphics object if Sprite/MovieClip/Shape
-  if (gfxId != NO_HANDLE) {
-    val gfxClsIdx = avm2FindClassByNativeId(vm, NCLS_GRAPHICS)
-    val gfxProto = if (gfxClsIdx >= 0i32) { vm.classes[gfxClsIdx.truncU32().toU64()].protoObjId } else { NO_OBJ }
-    val gfxStr = vmIntern(vm.heap, "Graphics")
-    val gfxObj = vmAllocObj(vm.heap, OBJ_GRAPHICS, gfxProto, gfxStr, gfxId)
-    avm2SetObjClassIdx(vm, gfxObj, gfxClsIdx)
-    val gk = vmIntern(vm.heap, "__graphics")
-    vmSetPropForce(vm.heap, objId, gk, valObj(gfxObj), PROP_DONT_ENUM, false)
-  }
   dispIdx
 }
 

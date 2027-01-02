@@ -69,10 +69,15 @@
 #define IO_RESP_LSO_DATA       3u
 #define IO_RESP_EXT_RESULT     4u
 
-#define CF_MAX_SOCKETS         16u
-#define CF_HTTP_WORKERS        4u
-#define CF_MAX_HTTP_BODY_BYTES (32u * 1024u * 1024u)
-#define CF_MAX_FILE_BYTES      (64u * 1024u * 1024u)
+#define CF_MAX_SOCKETS                    16u
+#define CF_HTTP_WORKERS                   4u
+#define CF_MAX_HTTP_BODY_BYTES            (32u * 1024u * 1024u)
+#define CF_MAX_FILE_BYTES                 (64u * 1024u * 1024u)
+#define CF_HTTP_PACE_HEAVY_THRESHOLD      (8u * 1024u)
+#define CF_HTTP_PACE_MAX_HEAVY_PER_FRAME  2u
+#define CF_HTTP_PACE_MAX_BYTES_PER_FRAME  (384u * 1024u)
+#define CF_HTTP_CACHE_MAX_BYTES           (32u * 1024u * 1024u)
+#define CF_HTTP_CACHE_MAX_ITEM            (4u * 1024u * 1024u)
 
 /* ---- Dynamic Byte Buffer ---- */
 
@@ -236,6 +241,14 @@ typedef struct CfHttpDone {
   struct CfHttpDone *next;
 } CfHttpDone;
 
+typedef struct CfHttpCacheEntry {
+  char                    *url;
+  uint8_t                 *data;
+  size_t                   len;
+  struct CfHttpCacheEntry *prev;
+  struct CfHttpCacheEntry *next;
+} CfHttpCacheEntry;
+
 static void free_http_job(CfHttpJob *j) {
   if (!j) return;
   free(j->url); free(j->content_type); free(j->body); free(j);
@@ -265,11 +278,111 @@ static struct {
   bool            http_stop;
   uint32_t        http_gen;
   pthread_t       http_threads[CF_HTTP_WORKERS];
-  CfHttpJob      *job_head;
-  CfHttpJob      *job_tail;
-  CfHttpDone     *done_head;
-  CfHttpDone     *done_tail;
+  CfHttpJob        *job_head;
+  CfHttpJob        *job_tail;
+  CfHttpDone       *done_head;
+  CfHttpDone       *done_tail;
+  CfHttpCacheEntry *cache_head;
+  CfHttpCacheEntry *cache_tail;
+  size_t            cache_bytes;
 } g_io;
+
+static bool is_cacheable_binary_asset(const uint8_t *data, size_t len) {
+  if (!data || len < 4u || len > CF_HTTP_CACHE_MAX_ITEM) return false;
+  if ((data[0] == 'F' || data[0] == 'C' || data[0] == 'Z') && data[1] == 'W' && data[2] == 'S') return true;
+  if (data[0] == 0x89u && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') return true;
+  if (data[0] == 0xFFu && data[1] == 0xD8u && data[2] == 0xFFu) return true;
+  return false;
+}
+
+static void http_cache_unlink_locked(CfHttpCacheEntry *e) {
+  if (e->prev) e->prev->next = e->next;
+  else g_io.cache_head = e->next;
+  if (e->next) e->next->prev = e->prev;
+  else g_io.cache_tail = e->prev;
+  e->prev = NULL;
+  e->next = NULL;
+}
+
+static void http_cache_push_front_locked(CfHttpCacheEntry *e) {
+  e->prev = NULL;
+  e->next = g_io.cache_head;
+  if (g_io.cache_head) g_io.cache_head->prev = e;
+  else g_io.cache_tail = e;
+  g_io.cache_head = e;
+}
+
+static bool http_cache_lookup_locked(const char *url, CfByteBuf *out_rx) {
+  if (!url || !url[0]) return false;
+  for (CfHttpCacheEntry *e = g_io.cache_head; e; e = e->next) {
+    if (strcmp(e->url, url) == 0) {
+      if (e != g_io.cache_head) {
+        http_cache_unlink_locked(e);
+        http_cache_push_front_locked(e);
+      }
+      uint8_t *copy = (uint8_t *)malloc(e->len);
+      if (!copy) return false;
+      memcpy(copy, e->data, e->len);
+      out_rx->data = copy;
+      out_rx->len  = e->len;
+      out_rx->cap  = e->len;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void http_cache_insert_locked(const char *url, const uint8_t *data, size_t len) {
+  if (!url || !url[0] || !is_cacheable_binary_asset(data, len)) return;
+  for (CfHttpCacheEntry *e = g_io.cache_head; e; e = e->next) {
+    if (strcmp(e->url, url) == 0) {
+      http_cache_unlink_locked(e);
+      g_io.cache_bytes -= e->len;
+      free(e->url);
+      free(e->data);
+      free(e);
+      break;
+    }
+  }
+  while (g_io.cache_tail && g_io.cache_bytes + len > CF_HTTP_CACHE_MAX_BYTES) {
+    CfHttpCacheEntry *victim = g_io.cache_tail;
+    http_cache_unlink_locked(victim);
+    g_io.cache_bytes -= victim->len;
+    free(victim->url);
+    free(victim->data);
+    free(victim);
+  }
+  size_t ulen = strlen(url);
+  CfHttpCacheEntry *e = (CfHttpCacheEntry *)calloc(1u, sizeof(CfHttpCacheEntry));
+  if (!e) return;
+  e->url  = (char *)malloc(ulen + 1u);
+  e->data = (uint8_t *)malloc(len);
+  if (!e->url || !e->data) {
+    free(e->url);
+    free(e->data);
+    free(e);
+    return;
+  }
+  memcpy(e->url, url, ulen + 1u);
+  memcpy(e->data, data, len);
+  e->len = len;
+  http_cache_push_front_locked(e);
+  g_io.cache_bytes += len;
+}
+
+static void http_cache_clear_locked(void) {
+  CfHttpCacheEntry *e = g_io.cache_head;
+  g_io.cache_head = NULL;
+  g_io.cache_tail = NULL;
+  g_io.cache_bytes = 0u;
+  while (e) {
+    CfHttpCacheEntry *n = e->next;
+    free(e->url);
+    free(e->data);
+    free(e);
+    e = n;
+  }
+}
 
 static void ensure_stage_header(void) {
   if (g_io.stage_buf.len < 10u) {
@@ -523,8 +636,21 @@ static void *http_worker_proc(void *arg) {
 
     CfByteBuf rx = { NULL, 0u, 0u };
     uint16_t status_code = 0u;
-    bool ok = curl_do_request(job->method, job->url, job->content_type,
-                              job->body, job->body_len, &rx, &status_code);
+    bool ok = false;
+    bool from_cache = false;
+    if (job->method == IO_HTTP_GET && job->url) {
+      pthread_mutex_lock(&g_io.http_mtx);
+      from_cache = http_cache_lookup_locked(job->url, &rx);
+      pthread_mutex_unlock(&g_io.http_mtx);
+      if (from_cache) {
+        status_code = 200u;
+        ok = true;
+      }
+    }
+    if (!from_cache) {
+      ok = curl_do_request(job->method, job->url, job->content_type,
+                           job->body, job->body_len, &rx, &status_code);
+    }
     CfHttpDone *done = (CfHttpDone *)calloc(1u, sizeof(CfHttpDone));
     if (done) {
       done->gen = job->gen;
@@ -536,6 +662,10 @@ static void *http_worker_proc(void *arg) {
       done->url = job->url; job->url = NULL;
       done->data = rx.data; done->len = rx.len;
       pthread_mutex_lock(&g_io.http_mtx);
+      if (!from_cache && job->method == IO_HTTP_GET && ok && status_code == 200u &&
+          done->url && is_cacheable_binary_asset(done->data, done->len)) {
+        http_cache_insert_locked(done->url, done->data, done->len);
+      }
       if (!g_io.http_stop && done->gen == g_io.http_gen) {
         if (g_io.done_tail) g_io.done_tail->next = done;
         else g_io.done_head = done;
@@ -573,11 +703,55 @@ static bool ensure_http_pool(void) {
 
 static void drain_async_http_responses(void) {
   if (!g_io.http_sync_ready) return;
+  CfHttpDone *list = NULL;
+  uint32_t cur_gen = 0u;
   pthread_mutex_lock(&g_io.http_mtx);
-  CfHttpDone *list = g_io.done_head;
-  g_io.done_head = NULL;
-  g_io.done_tail = NULL;
-  uint32_t cur_gen = g_io.http_gen;
+  cur_gen = g_io.http_gen;
+  if (g_io.headless) {
+    list = g_io.done_head;
+    g_io.done_head = NULL;
+    g_io.done_tail = NULL;
+  } else {
+    CfHttpDone *deliver_tail = NULL;
+    CfHttpDone *prev = NULL;
+    CfHttpDone *cur = g_io.done_head;
+    uint32_t heavy_count = 0u;
+    size_t heavy_bytes = 0u;
+    bool heavy_full = false;
+    while (cur) {
+      CfHttpDone *next = cur->next;
+      bool take = false;
+      if (cur->gen != cur_gen || cur->len <= CF_HTTP_PACE_HEAVY_THRESHOLD) {
+        take = true;
+      } else if (!heavy_full) {
+        if (heavy_count == 0u ||
+            (heavy_count < CF_HTTP_PACE_MAX_HEAVY_PER_FRAME &&
+             cur->len <= CF_HTTP_PACE_MAX_BYTES_PER_FRAME - heavy_bytes)) {
+          take = true;
+          heavy_count++;
+          heavy_bytes += cur->len;
+          if (heavy_count >= CF_HTTP_PACE_MAX_HEAVY_PER_FRAME ||
+              heavy_bytes >= CF_HTTP_PACE_MAX_BYTES_PER_FRAME) {
+            heavy_full = true;
+          }
+        } else {
+          heavy_full = true;
+        }
+      }
+      if (take) {
+        if (prev) prev->next = next;
+        else g_io.done_head = next;
+        if (!next) g_io.done_tail = prev;
+        cur->next = NULL;
+        if (deliver_tail) deliver_tail->next = cur;
+        else list = cur;
+        deliver_tail = cur;
+      } else {
+        prev = cur;
+      }
+      cur = next;
+    }
+  }
   pthread_mutex_unlock(&g_io.http_mtx);
   while (list) {
     CfHttpDone *d = list;
@@ -1127,6 +1301,9 @@ void cf_io_shutdown(void) {
     g_io.http_pool_started = false;
   }
   if (g_io.http_sync_ready) {
+    pthread_mutex_lock(&g_io.http_mtx);
+    http_cache_clear_locked();
+    pthread_mutex_unlock(&g_io.http_mtx);
     pthread_cond_destroy(&g_io.http_cv);
     pthread_mutex_destroy(&g_io.http_mtx);
     g_io.http_sync_ready = false;
