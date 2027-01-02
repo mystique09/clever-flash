@@ -82,8 +82,8 @@ if [ "$OS" = "Darwin" ]; then
   <key>CFBundleName</key><string>CleverFlash</string>
   <key>CFBundleDisplayName</key><string>CleverFlash</string>
   <key>CFBundleIdentifier</key><string>org.cleverflash.player</string>
-  <key>CFBundleVersion</key><string>1.0.2</string>
-  <key>CFBundleShortVersionString</key><string>1.0.2</string>
+  <key>CFBundleVersion</key><string>1.0.3</string>
+  <key>CFBundleShortVersionString</key><string>1.0.3</string>
   <key>CFBundleExecutable</key><string>CleverFlash</string>
   <key>CFBundleIconFile</key><string>cleverflash.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>

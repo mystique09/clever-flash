@@ -160,7 +160,7 @@ int main(int argc, char **argv) {
     XFree(vi);
     wm_del = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_del, 1);
-    XStoreName(dpy, win, "CleverFlash v1.0.0");
+    XStoreName(dpy, win, "CleverFlash v1.0.3");
     XMapWindow(dpy, win);
     glXMakeCurrent(dpy, win, ctx);
     cf_audio_init();
@@ -264,7 +264,7 @@ int main(int argc, char **argv) {
       if (now - hud_ms >= 400.0) {
         double fps = (double)fps_frames * 1000.0 / (now - hud_ms);
         char title[384];
-        snprintf(title, sizeof(title), "CleverFlash v1.0.0 - %s (%.0f FPS | Draws %u)",
+        snprintf(title, sizeof(title), "CleverFlash v1.0.3 - %s (%.0f FPS | Draws %u)",
                  g_app.sess.label, fps, tel.draw_calls);
         XStoreName(dpy, win, title);
         hud_ms = now;
