@@ -1175,12 +1175,19 @@ fun vmCollectGarbageWithEdges(
     }
   }
 
-  // Sweep dead listeners
+  // Sweep dead listeners and compact live entries so event dispatch scans stay tight
+  var lw = 0u64
   for (i in 0u64 until heap.listeners.len) {
     val ln = heap.listeners[i]
-    if (ln.alive && !vmObjValid(heap, ln.targetObj)) {
-      heap.listeners[i] = VmEventListener(false, NO_OBJ, NO_STR, valUndefined(), valUndefined(), false, 0i32)
+    if (ln.alive && vmObjValid(heap, ln.targetObj)) {
+      if (lw != i) {
+        heap.listeners[lw] = ln
+      }
+      lw = lw + 1u64
     }
+  }
+  if (lw < heap.listeners.len) {
+    heap.listeners.truncate(lw)
   }
 
   // Sweep unreferenced auxiliary resources (leaving `heap.graphics` intact)

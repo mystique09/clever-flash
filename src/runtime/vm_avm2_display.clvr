@@ -42,7 +42,7 @@ fun avm2CharIdSkipToken(charId: U16): String {
 
 fun avm2ParseRemovedNamesInto(vm: &Avm2Vm, objId: U32, out: &mut Buf<String>) {
   if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return }
-  val rk = vmFindStr(vm.heap, "__cf_removed_names")
+  val rk = avm2CachedStr(vm, 10u64, "__cf_removed_names")
   if (rk == NO_STR) { return }
   val rv = vmGetPropOwn(vm.heap, objId, rk, false)
   if (valTag(rv) != VAL_TAG_STR) { return }
@@ -67,7 +67,7 @@ fun avm2ParseRemovedNamesInto(vm: &Avm2Vm, objId: U32, out: &mut Buf<String>) {
 
 fun avm2HasRemovedNames(vm: &Avm2Vm, objId: U32): Bool {
   if (objId == NO_OBJ || !vmObjValid(vm.heap, objId)) { return false }
-  val rk = vmFindStr(vm.heap, "__cf_removed_names")
+  val rk = avm2CachedStr(vm, 10u64, "__cf_removed_names")
   if (rk == NO_STR) { return false }
   val rv = vmGetPropOwn(vm.heap, objId, rk, false)
   if (valTag(rv) != VAL_TAG_STR) { return false }
@@ -129,7 +129,7 @@ fun avm2IsUntouchedPassiveTlChild(vm: &Avm2Vm, cd: &Avm2DisplayMirror): Bool {
       cd.maskObj != NO_OBJ || cd.hasScrollRect) {
     return false
   }
-  val kp = vmFindStr(vm.heap, "__cf_tl_passive")
+  val kp = avm2CachedStr(vm, 9u64, "__cf_tl_passive")
   if (kp == NO_STR || !vmObjValid(vm.heap, cd.objId)) { return false }
   val pv = vmGetPropOwn(vm.heap, cd.objId, kp, false)
   valTag(pv) == VAL_TAG_BOOL && valPayloadU32(pv) != 0u32
@@ -142,11 +142,14 @@ fun avm2CollectSkipNames(
   isParentSym: Bool
 ): Buf<String> {
   var skipNames = Buf<String>()
+  if (d.children.len == 0u64 && !avm2HasRemovedNames(vm, d.objId)) {
+    return skipNames
+  }
   // 1. Always skip timeline children explicitly removed via removeChild/removeChildAt/removeChildren
   avm2ParseRemovedNamesInto(vm, d.objId, skipNames)
 
   // 2. Skip live children that are hidden OR will be drawn separately by `avm2CollectDisplayRec`
-  val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
+  val kTlDepth = avm2CachedStr(vm, 8u64, "__cf_tl_depth")
   var seenVisibleSplit = false
   for (ci in 0u64 until d.children.len) {
     val cdi = avm2GetObjDisplayIdx(vm, d.children[ci])
@@ -204,7 +207,7 @@ fun avm2CollectSkipNames(
 
 fun avm2SkipNamesMatchesChild(vm: &Avm2Vm, skipNames: &Buf<String>, cd: &Avm2DisplayMirror): Bool {
   if (skipNames.len == 0u64) { return false }
-  val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
+  val kTlDepth = avm2CachedStr(vm, 8u64, "__cf_tl_depth")
   if (kTlDepth != NO_STR && vmObjValid(vm.heap, cd.objId)) {
     val dv = vmGetPropOwn(vm.heap, cd.objId, kTlDepth, false)
     if (valTag(dv) == VAL_TAG_INT32 && valPayloadI32(dv) >= 0i32) {
@@ -359,12 +362,12 @@ fun avm2SyncDisplaysToHostSprites(
 
 fun avm2ExtractDisplayCxform(vm: &Avm2Vm, d: &Avm2DisplayMirror): SwfCxform {
   val aMul = if (d.alpha != d.alpha) { 0i16 } else { clampI16I32((d.alpha * 256.0f32).truncI32()) }
-  val tk = vmFindStr(vm.heap, "__transform")
+  val tk = avm2CachedStr(vm, 5u64, "__transform")
   if (tk != NO_STR && vmObjValid(vm.heap, d.objId)) {
     val tv = vmGetPropOwn(vm.heap, d.objId, tk, false)
     if (valTag(tv) == VAL_TAG_OBJ) {
       val xfObj = valPayloadU32(tv)
-      val ck = vmFindStr(vm.heap, "colorTransform")
+      val ck = avm2CachedStr(vm, 6u64, "colorTransform")
       if (ck != NO_STR && vmObjValid(vm.heap, xfObj)) {
         val cxV = vmGetPropOwn(vm.heap, xfObj, ck, false)
         if (valTag(cxV) == VAL_TAG_OBJ) {
@@ -600,7 +603,7 @@ fun avm2CollectDisplayRec(
 
   // Ensure any DisplacementMapFilter mapBitmap textures are uploaded with collision-free GPU texture IDs!
   if (filts.len > 0u64) {
-    val fkDisp = vmFindStr(vm.heap, "__filters")
+    val fkDisp = avm2CachedStr(vm, 7u64, "__filters")
     val fvDisp = if (fkDisp != NO_STR && vmObjValid(vm.heap, d.objId)) { vmGetPropOwn(vm.heap, d.objId, fkDisp, false) } else { valUndefined() }
     val hasDispArr = valTag(fvDisp) == VAL_TAG_OBJ
     val dispArr = if (hasDispArr) { valPayloadU32(fvDisp) } else { NO_OBJ }
@@ -715,7 +718,7 @@ fun avm2CollectDisplayRec(
       }
     }
     val skipNames = avm2CollectSkipNames(vm, d, emitChildSwf, emitParentSym)
-    val kTlDepth = vmFindStr(vm.heap, "__cf_tl_depth")
+    val kTlDepth = avm2CachedStr(vm, 8u64, "__cf_tl_depth")
     var tlDepths = Buf<I32>.withCapacity(d.children.len)
     var lastTlIdx = -1i32
     for (ci in 0u64 until d.children.len) {

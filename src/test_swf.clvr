@@ -7809,6 +7809,129 @@ fun testNestedSymbolWrappersAndPlace3Code(): U32 {
   if (vmObjValid(vmGc.heap, lastMc)) { return 87u32 }
   if (vmGc.heap.graphics[gfxBase].alive) { return 88u32 }
   if (vmTextFieldValid(vmGc.heap, deadTfId)) { return 89u32 }
+  // GC listener compaction MUST shrink `heap.listeners` down to only live entries!
+  if (vmGc.heap.listeners.len != 1u64) { return 91u32 }
+
+  // ---- 8. Multi-cursor ring + 32-frame sparse checkpoints on 100-frame shared sprite ----
+  var longTags = Bytes.withCapacity(4096u64)
+  writeSwfTag(longTags, 32u16, buildSolidRectShape3Tag(1u16, 16i32, 16i32, 0x40u8, 0x80u8, 0xC0u8, 255u8))
+  var spLong = Bytes.withCapacity(3072u64)
+  binPushU16(spLong, 20u16); binPushU16(spLong, 100u16)
+  for (fi in 0u32 until 100u32) {
+    val txF = (fi * 2u32).toF32()
+    if (fi == 0u32) {
+      writeSwfTag(spLong, 26u16, buildPlace2(1u16, 1u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, txF, 0.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+    } else {
+      writeSwfTag(spLong, 26u16, buildPlace2(1u16, 0u16, true, false, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, txF, 0.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+    }
+    if (fi == 20u32) {
+      writeSwfTag(spLong, 26u16, buildPlace2(2u16, 1u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 10.0f32, 5.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+    } else if (fi == 60u32) {
+      var rm2 = Bytes.withCapacity(2u64); binPushU16(rm2, 2u16)
+      writeSwfTag(spLong, 28u16, rm2)
+    }
+    if (fi == 40u32) {
+      writeSwfTag(spLong, 26u16, buildPlace2(3u16, 1u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 20.0f32, 8.0f32, false, 256i32, 256i32, 256i32, 256i32, 0u16))
+    }
+    writeSwfTag(spLong, 1u16, Bytes())
+  }
+  writeSwfTag(spLong, 0u16, Bytes())
+  writeSwfTag(longTags, 39u16, spLong)
+  writeSwfTag(longTags, 1u16, Bytes())
+  writeSwfTag(longTags, 0u16, Bytes())
+  val longSwf = finalizeFwsSwf(10u8, 240i32, 100i32, 24u16, 1u16, longTags)
+  val longParsed = parseSwfMovie(longSwf)
+  val longB = when (longParsed) { is Ok -> longParsed.value.share(); is Err -> { return 92u32 } }
+  val longDefIdx = findSpriteDefIdx(longB.movie, 20u16)
+  if (longDefIdx >= longB.movie.sprites.len) { return 93u32 }
+  val longDef = longB.movie.sprites[longDefIdx]
+
+  var probes = Buf<U32>()
+  probes.push(95u32); probes.push(5u32); probes.push(72u32); probes.push(18u32)
+  probes.push(88u32); probes.push(33u32); probes.push(41u32); probes.push(61u32)
+  probes.push(12u32); probes.push(99u32); probes.push(0u32); probes.push(59u32)
+  probes.push(60u32); probes.push(20u32); probes.push(19u32); probes.push(39u32)
+  probes.push(40u32); probes.push(77u32); probes.push(83u32); probes.push(64u32)
+
+  var longSfc = spriteFrameCacheNew()
+  var vmTl = avm2VmNew()
+  val spStart = longDef.off.toU64()
+  val spEnd = longDef.off.toU64() + longDef.len.toU64()
+  val tlIdx = avm2GetOrParseSpriteTl(vmTl, longB.body, -1i32, 20u16, spStart, spEnd, longDef.frameCount)
+  if (tlIdx >= vmTl.spriteTls.len) { return 94u32 }
+  // Run two full shuffled passes to exercise ring misses, sparse checkpoints, AND ring hits!
+  for (pass in 0u32 until 2u32) {
+    for (pi in 0u64 until probes.len) {
+      val f = probes[pi]
+      val expTx = (f * 2u32).toF32()
+      val expCnt = 1u64 + (if (f >= 20u32 && f < 60u32) { 1u64 } else { 0u64 }) + (if (f >= 40u32) { 1u64 } else { 0u64 })
+      val rNodes = spriteFrameCacheEvalSprite(longSfc, 7u16, 20u16, longDef.frameCount, longB.body, longDef.off, longDef.len, f)
+      if (rNodes.len != expCnt || (rNodes[0u64].matrix.tx - expTx).abs() > 0.1f32) { return 95u32 }
+      val vNodes = avm2EvalCachedSpriteTl(vmTl, tlIdx, f)
+      if (vNodes.len != expCnt || (vNodes[0u64].mat.tx - expTx).abs() > 0.1f32) { return 96u32 }
+    }
+  }
+  if (longSfc.entries[0u64].ckptFrames.len == 0u64 || vmTl.spriteTls[tlIdx].ckptFrames.len == 0u64) { return 97u32 }
+
+  // ---- 9. Empty focused TextField caret-off caching + binary-search glyph lookup + bubbling dispatch ----
+  var tfHeap = vmHeapNew()
+  val emptyTfId = vmAllocTextField(tfHeap, NO_OBJ, 200.0f32, 24.0f32)
+  {
+    val tf0 = tfHeap.textFields[emptyTfId.toU64()].share().copy(isInput = true, focused = true, dirty = true)
+    tfHeap.textFields[emptyTfId.toU64()] = tf0
+  }
+  var tfLru = lruBudgetNew(1048576u64)
+  var tfResBuf = Buf<CachedResource>()
+  var tfMap = childResMapBuild(tfResBuf)
+  var tfCmd0 = Buf<U8>()
+  val tfOffA = ensureVmTextFieldUploadedWithFonts(
+    tfHeap, emptyTfId, Buf<TfEmbeddedFont>(), -1i32, Bytes(), Buf<Bytes>(),
+    20u32, tfLru, tfResBuf, tfMap, tfCmd0
+  )
+  if (tfOffA != null || tfCmd0.len != 0u64 || tfResBuf.len != 1u64 || tfResBuf[0u64].ratio != 1u16) { return 98u32 }
+  // Second caret-off frame MUST hit cache without recompiling or mutating `tfResBuf`!
+  var tfCmd1 = Buf<U8>()
+  val tfOffB = ensureVmTextFieldUploadedWithFonts(
+    tfHeap, emptyTfId, Buf<TfEmbeddedFont>(), -1i32, Bytes(), Buf<Bytes>(),
+    21u32, tfLru, tfResBuf, tfMap, tfCmd1
+  )
+  if (tfOffB != null || tfCmd1.len != 0u64 || tfResBuf.len != 1u64 || tfResBuf[0u64].ratio != 1u16) { return 99u32 }
+  // Caret-on frame (`frameTick = 0`) MUST emit caret geometry!
+  var tfCmd2 = Buf<U8>()
+  val tfOn = ensureVmTextFieldUploadedWithFonts(
+    tfHeap, emptyTfId, Buf<TfEmbeddedFont>(), -1i32, Bytes(), Buf<Bytes>(),
+    0u32, tfLru, tfResBuf, tfMap, tfCmd2
+  )
+  if (tfOn == null || tfOn.tris == 0u32 || tfCmd2.len == 0u64) { return 100u32 }
+
+  // Binary search & unsorted fallback in `findCodeGlyphIdx`
+  var sortedCodes = Buf<U16>()
+  for (ci in 0u32 until 32u32) { sortedCodes.push((32u32 + ci * 3u32).truncU16()) }
+  if (findCodeGlyphIdx(sortedCodes, 32u16) != 0u64 ||
+      findCodeGlyphIdx(sortedCodes, 77u16) != 15u64 ||
+      findCodeGlyphIdx(sortedCodes, 125u16) != 31u64 ||
+      findCodeGlyphIdx(sortedCodes, 78u16) != 32u64) { return 101u32 }
+  var unsortedCodes = Buf<U16>()
+  unsortedCodes.push(90u16); unsortedCodes.push(65u16); unsortedCodes.push(77u16)
+  if (findCodeGlyphIdx(unsortedCodes, 65u16) != 1u64) { return 102u32 }
+
+  // Single-pass bubbling event dispatch with zero-listener early exit
+  val spClsB = avm2FindClassByNativeId(vmTl, NCLS_SPRITE).truncU32()
+  val evtClsB = avm2FindClassByNativeId(vmTl, NCLS_EVENT).truncU32()
+  val outerB = avm2AllocInstanceRaw(vmTl, spClsB)
+  val midB = avm2AllocInstanceRaw(vmTl, spClsB)
+  val innerB = avm2AllocInstanceRaw(vmTl, spClsB)
+  val _a1 = avm2DisplayAddChildAt(vmTl, vmTl.stageObj, outerB, 0i32)
+  val _a2 = avm2DisplayAddChildAt(vmTl, outerB, midB, 0i32)
+  val _a3 = avm2DisplayAddChildAt(vmTl, midB, innerB, 0i32)
+  val evNoList = avm2AllocInstanceRaw(vmTl, evtClsB)
+  val unheardV = avm2InternVal(vmTl, "unheardEvent")
+  vmSetPropStr(vmTl.heap, evNoList, "type", unheardV, false)
+  vmSetPropStr(vmTl.heap, evNoList, "bubbles", valBool(true), false)
+  val okNoList = avm2DispatchEvent(vmTl, Bytes(), innerB, valObj(evNoList), 16u32)
+  if (!okNoList) { return 103u32 }
+  val ctNoList = vmGetPropByName(vmTl.heap, evNoList, "currentTarget", false)
+  if (valTag(ctNoList) != VAL_TAG_OBJ || valPayloadU32(ctNoList) != vmTl.stageObj) { return 104u32 }
 
   0u32
 }

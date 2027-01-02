@@ -995,6 +995,41 @@ fun vmHasEventListener(heap: &VmHeap, targetObj: U32, typeStr: U32): Bool {
   false
 }
 
+fun vmHasAnyEventListener(heap: &VmHeap, typeStr: U32): Bool {
+  for (i in 0u64 until heap.listeners.len) {
+    val ln = heap.listeners[i]
+    if (ln.alive && ln.typeStr == typeStr) {
+      return true
+    }
+  }
+  false
+}
+
+// Scans `heap.listeners` once and marks which candidate targets have at least
+// one matching listener for `(typeStr, capturePhase)`.
+fun vmMarkTargetsWithListeners(
+  heap: &VmHeap,
+  typeStr: U32,
+  capturePhase: Bool,
+  targets: &Buf<U32>
+): Buf<Bool> {
+  var has = Buf<Bool>.withCapacity(targets.len)
+  for (ti in 0u64 until targets.len) { has.push(false) }
+  if (targets.len == 0u64) { return has }
+  for (i in 0u64 until heap.listeners.len) {
+    val ln = heap.listeners[i]
+    if (ln.alive && ln.typeStr == typeStr && ln.useCapture == capturePhase) {
+      for (ti in 0u64 until targets.len) {
+        if (targets[ti] == ln.targetObj) {
+          has[ti] = true
+          break
+        }
+      }
+    }
+  }
+  has
+}
+
 // Returns a snapshot of matching listeners stably sorted by descending `priority`.
 fun vmGetListenersForEvent(
   heap: &VmHeap,

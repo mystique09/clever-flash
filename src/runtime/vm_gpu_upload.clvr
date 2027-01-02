@@ -392,6 +392,7 @@ fun ensureVmTextFieldUploadedWithFonts(
   if (!needCompile) {
     val cur = resources[idx]
     if (cur.lastFrame != frameTick) { resources[idx] = cur.copy(lastFrame = frameTick) }
+    if (cur.tris == 0u32) { return null }
     return cur
   }
   val dynId = if (idx < resources.len) {
@@ -409,9 +410,18 @@ fun ensureVmTextFieldUploadedWithFonts(
     { val _u = heap.textFields[tu].share().copy(dirty = false); heap.textFields[tu] = _u }
   }
   if (compiled.totalTris == 0u32) {
+    val emptyRec = CachedResource(
+      RES_KIND_SHAPE, dynId, caretTag, 0u32, frameTick,
+      0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, srcKey
+    )
     idx = findResourceIdx(resources, RES_KIND_SHAPE, dynId)
     if (idx < resources.len && resources[idx].sourceKey == srcKey) {
-      resources[idx] = resources[idx].copy(ratio = 0u16, tris = 0u32, curves = 0u32, lastFrame = frameTick)
+      val adjusted = satSubU64(lruBudget.usedBytes, resources[idx].byteSize.toU64())
+      lruBudget = LruBudget(adjusted, lruBudget.limitBytes, lruBudget.peakBytes, lruBudget.evictions)
+      resources[idx] = emptyRec
+    } else if (idx >= resources.len) {
+      admitResource(frameTick, lruBudget, resources, emptyRec, cmd)
+      childResMapInsert(childMap, RES_KIND_SHAPE, srcKey, dynId)
     }
     return null
   }
