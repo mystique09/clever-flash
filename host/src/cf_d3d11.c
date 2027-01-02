@@ -879,10 +879,10 @@ static void init_flash_blend_states(void) {
   g_rd.bs_blend[2] = make_blend_state(
     D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
     D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
-  /* 3: multiply -> (S*a)*D + D*(1-a) = lerp(D, S*D, a) */
+  /* 3: multiply -> (S*a)*D + D*(1-a) = lerp(D, S*D, a); preserve D_a in offscreen filter RTs */
   g_rd.bs_blend[3] = make_blend_state(
     D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
-    D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
+    D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD);
   /* 4: screen -> (S*a) + D*(1 - S*a) = lerp(D, S + D - S*D, a) */
   g_rd.bs_blend[4] = make_blend_state(
     D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_OP_ADD,
@@ -919,10 +919,10 @@ static void init_flash_blend_states(void) {
   g_rd.bs_blend[12] = make_blend_state(
     D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
     D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
-  /* 13: overlay -> D*(1 + P) zero-stall contrast boost */
+  /* 13: overlay -> D*(1 + P) zero-stall contrast boost; preserve D_a in offscreen filter RTs */
   g_rd.bs_blend[13] = make_blend_state(
     D3D11_BLEND_DEST_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-    D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD);
+    D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD);
   /* 14: hardlight -> P + D*(1 - P) zero-stall screen/highlight approximation */
   g_rd.bs_blend[14] = make_blend_state(
     D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_OP_ADD,
@@ -1369,13 +1369,18 @@ typedef struct {
   uint8_t entry_clip_lvl;
   bool    captured_blend;
   bool    has_drawn;
-  bool    blend_changed_after_draw;
   bool    has_dirty;
   float   dirty_x0;
   float   dirty_y0;
   float   dirty_x1;
   float   dirty_y1;
 } CfFilterStackFrame;
+
+/* Flash BlurFilter(r) runs 1D box blurs of width r (sigma = sqrt((r^2 - 1) / 12), r <= 1 is identity).
+ * Match that sigma with our 9-tap Gaussian kernel (sigma_kernel = 1.689 taps). */
+static float flash_blur_step_px(float r) {
+  return (r > 1.01f) ? (sqrtf((r * r - 1.0f) / 12.0f) / 1.689f) : 0.0f;
+}
 
 static void filt_union_dirty(CfFilterStackFrame *fr, float x0, float y0, float x1, float y1) {
   if (!fr->has_dirty) {
@@ -1530,21 +1535,25 @@ static void execute_filter_chain(
     if (sp->kind == 1u) { /* FILTER_BLUR */
       float rx = sp->blur_x * scale;
       float ry = sp->blur_y * scale;
-      float sx = (rx > 0.01f) ? (fmaxf(rx * 0.25f, 0.5f) * inv_w) : 0.0f;
-      float sy = (ry > 0.01f) ? (fmaxf(ry * 0.25f, 0.5f) * inv_h) : 0.0f;
+      float step_px_x = flash_blur_step_px(rx);
+      float step_px_y = flash_blur_step_px(ry);
+      float sx = step_px_x * inv_w;
+      float sy = step_px_y * inv_h;
       for (uint32_t p = 0; p < passes; p++) {
-        run_blur_pass(cur, tmpA, sx, 0.0f, rx, out_rc, inv_w, inv_h);
-        run_blur_pass(tmpA, cur, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+        run_blur_pass(cur, tmpA, sx, 0.0f, (step_px_x > 0.0f) ? rx : 0.0f, out_rc, inv_w, inv_h);
+        run_blur_pass(tmpA, cur, 0.0f, sy, (step_px_y > 0.0f) ? ry : 0.0f, out_rc, inv_w, inv_h);
       }
     } else if (sp->kind == 0u || sp->kind == 2u || sp->kind == 3u) { /* DROPSHADOW / GLOW / BEVEL */
       float rx = sp->blur_x * scale;
       float ry = sp->blur_y * scale;
-      float sx = (rx > 0.01f) ? (fmaxf(rx * 0.25f, 0.5f) * inv_w) : 0.0f;
-      float sy = (ry > 0.01f) ? (fmaxf(ry * 0.25f, 0.5f) * inv_h) : 0.0f;
+      float step_px_x = flash_blur_step_px(rx);
+      float step_px_y = flash_blur_step_px(ry);
+      float sx = step_px_x * inv_w;
+      float sy = step_px_y * inv_h;
       for (uint32_t p = 0; p < passes; p++) {
         int blur_in = (p == 0u) ? cur : tmpB;
-        run_blur_pass(blur_in, tmpA, sx, 0.0f, rx, out_rc, inv_w, inv_h);
-        run_blur_pass(tmpA, tmpB, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+        run_blur_pass(blur_in, tmpA, sx, 0.0f, (step_px_x > 0.0f) ? rx : 0.0f, out_rc, inv_w, inv_h);
+        run_blur_pass(tmpA, tmpB, 0.0f, sy, (step_px_y > 0.0f) ? ry : 0.0f, out_rc, inv_w, inv_h);
       }
 
       /* Composite shifted/blurred silhouette with original sharp source `cur` -> `tmpA` */
@@ -1656,12 +1665,14 @@ static void execute_filter_chain(
     } else if (sp->kind == 7u || sp->kind == 8u) { /* FILTER_GRADIENT_GLOW / FILTER_GRADIENT_BEVEL */
       float rx = sp->blur_x * scale;
       float ry = sp->blur_y * scale;
-      float sx = (rx > 0.01f) ? (fmaxf(rx * 0.25f, 0.5f) * inv_w) : 0.0f;
-      float sy = (ry > 0.01f) ? (fmaxf(ry * 0.25f, 0.5f) * inv_h) : 0.0f;
+      float step_px_x = flash_blur_step_px(rx);
+      float step_px_y = flash_blur_step_px(ry);
+      float sx = step_px_x * inv_w;
+      float sy = step_px_y * inv_h;
       for (uint32_t p = 0; p < passes; p++) {
         int blur_in = (p == 0u) ? cur : tmpB;
-        run_blur_pass(blur_in, tmpA, sx, 0.0f, rx, out_rc, inv_w, inv_h);
-        run_blur_pass(tmpA, tmpB, 0.0f, sy, ry, out_rc, inv_w, inv_h);
+        run_blur_pass(blur_in, tmpA, sx, 0.0f, (step_px_x > 0.0f) ? rx : 0.0f, out_rc, inv_w, inv_h);
+        run_blur_pass(tmpA, tmpB, 0.0f, sy, (step_px_y > 0.0f) ? ry : 0.0f, out_rc, inv_w, inv_h);
       }
 
       ID3D11DeviceContext_PSSetShaderResources(g_rd.ctx, 0, 3, null_srvs);
@@ -2297,7 +2308,7 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       clr[2] = (float)rd_u8(&r) / 255.0f;
       clr[3] = (float)rd_u8(&r) / 255.0f;
       ID3D11DeviceContext_ClearRenderTargetView(g_rd.ctx, cur_rtv, clr);
-      if (filt_depth > 0u && filt_overflow == 0u) {
+      if (filt_depth > 0u) {
         CfFilterStackFrame *top = &filt_stack[filt_depth - 1u];
         top->has_drawn = true;
         filt_union_dirty(top, 0.0f, 0.0f, (float)g_rd.width, (float)g_rd.height);
@@ -2433,12 +2444,8 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       GpuShape *sh = g_rd.shapes[cid];
       if (!sh) continue;
 
-      if (filt_depth > 0u && filt_overflow == 0u && !is_mask_push) {
+      if (filt_depth > 0u && !is_mask_push) {
         CfFilterStackFrame *top = &filt_stack[filt_depth - 1u];
-        if (top->blend_changed_after_draw) {
-          top->composite_blend = top->saved_blend;
-          top->captured_blend = false;
-        }
         top->has_drawn = true;
         if (sh->has_bbox) {
           float bx0 = sh->bbox[0], by0 = sh->bbox[1], bx1 = sh->bbox[2], by1 = sh->bbox[3];
@@ -2572,7 +2579,6 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           top->captured_blend = true;
         } else {
           cur_blend = mode;
-          if (top->has_drawn) top->blend_changed_after_draw = true;
         }
       } else {
         cur_blend = mode;
@@ -2581,11 +2587,7 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       (void)rd_u8(&r); /* filterCount */
       if (filt_overflow == 0u && filt_depth < CF_FILTER_MAX_DEPTH && ensure_filter_level(filt_depth)) {
         if (filt_depth > 0u) {
-          CfFilterStackFrame *ptop = &filt_stack[filt_depth - 1u];
-          if (ptop->blend_changed_after_draw) {
-            ptop->composite_blend = ptop->saved_blend;
-            ptop->captured_blend = false;
-          }
+          filt_stack[filt_depth - 1u].has_drawn = true;
         }
         CfFilterStackFrame *fr = &filt_stack[filt_depth];
         fr->saved_blend = cur_blend;
@@ -2593,7 +2595,6 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
         fr->entry_clip_lvl = cur_clip_lvl;
         fr->captured_blend = false;
         fr->has_drawn = false;
-        fr->blend_changed_after_draw = false;
         fr->has_dirty = false;
         fr->dirty_x0 = 0.0f; fr->dirty_y0 = 0.0f; fr->dirty_x1 = 0.0f; fr->dirty_y1 = 0.0f;
         cur_blend = 0u; /* draw node into already-transparent offscreen RT using normal blend */
@@ -2670,9 +2671,6 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       } else if (filt_depth > 0u) {
         uint32_t lvl = --filt_depth;
         CfFilterStackFrame fe = filt_stack[lvl];
-        if (fe.blend_changed_after_draw) {
-          fe.composite_blend = fe.saved_blend;
-        }
         ID3D11RenderTargetView *parent_rtv = (filt_depth == 0u)
           ? g_rd.msaa_rtv : g_rd.filt_msaa_rtv[filt_depth - 1u];
 
@@ -2691,8 +2689,10 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
           } else if (sp->kind != 4u) {
             float rx = sp->blur_x * scale;
             float ry = sp->blur_y * scale;
-            float bx_p = (rx > 0.01f) ? (ceilf(fmaxf(rx, 2.0f)) * (float)np) : 0.0f;
-            float by_p = (ry > 0.01f) ? (ceilf(fmaxf(ry, 2.0f)) * (float)np) : 0.0f;
+            float spx = flash_blur_step_px(rx);
+            float spy = flash_blur_step_px(ry);
+            float bx_p = (spx > 0.0f) ? (ceilf(spx * 4.0f + 1.0f) * (float)np) : 0.0f;
+            float by_p = (spy > 0.0f) ? (ceilf(spy * 4.0f + 1.0f) * (float)np) : 0.0f;
             float dp = (sp->kind == 1u || sp->kind == 2u) ? 0.0f : ceilf(fabsf(sp->distance * scale));
             pad_x += bx_p + dp + 4.0f;
             pad_y += by_p + dp + 4.0f;
@@ -2743,7 +2743,7 @@ bool cf_d3d11_execute_cmdbuf(const uint8_t *cmd, size_t cmd_len, bool present) {
       if (!rd_has(&r, slen)) break;
       const uint8_t *sptr = r.p + r.pos;
       r.pos += slen;
-      if (filt_depth > 0u && filt_overflow == 0u) {
+      if (filt_depth > 0u) {
         CfFilterStackFrame *top = &filt_stack[filt_depth - 1u];
         top->has_drawn = true;
         filt_union_dirty(top, 0.0f, 0.0f, (float)g_rd.width, (float)g_rd.height);
