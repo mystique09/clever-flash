@@ -638,6 +638,7 @@ fun cfSessionStepBuf(
   var audioFracSamples = st0.audioFracSamples
   var pendingIoReqs = st0.pendingIoReqs.share()
   var expiredIoReqIds = st0.expiredIoReqIds.share()
+  var timelineTick = st0.timelineTick
 
   var childMovies = sess.childMovies.share()
   var childMovieBySlot = sess.childMovieBySlot.share()
@@ -651,7 +652,7 @@ fun cfSessionStepBuf(
     -1000.0f32, -1000.0f32, 0u8, 0u32,
     Buf<ActiveAudioChannel>(), 1.0f32, 1u32, 0xFFFFFFFFu32,
     Buf<ChildSwfSlot>(), 0xFFFFFFFFu32, 0u16, Buf<SwfEditTextOverride>(),
-    false, affineIdentity(), 0.0f32, Buf<PendingIoReq>(), Buf<U32>()
+    false, affineIdentity(), 0.0f32, Buf<PendingIoReq>(), Buf<U32>(), 0u32
   )
   st0 = emptySt
   sess = makeInvalidSession("")
@@ -674,12 +675,19 @@ fun cfSessionStepBuf(
     lastSoundFrame = initF
   }
 
-  val fps = if (movie.frameRate > 0.5f32) { movie.frameRate } else { 24.0f32 }
+  val fps = if (vmMode == VM_MODE_AVM2 && avm2VmBuf.len > 0u64 && avm2VmBuf[0u64].frameRate > 0.5f32) {
+    avm2VmBuf[0u64].frameRate
+  } else if (movie.frameRate > 0.5f32) {
+    movie.frameRate
+  } else {
+    24.0f32
+  }
   val frameDurMs = 1000.0f32 / fps
   val didReset = (ctrlFlags & 0x08u8) != 0u8
   var vmFrameTicks = 0u32
 
   if (didReset) {
+    timelineTick = 0u32
     if (sprites.len > 0u64 && sprites[0u64].alive) {
       val oldN = sprites[0u64].nodes.share()
       for (ni in 0u64 until oldN.len) {
@@ -736,6 +744,7 @@ fun cfSessionStepBuf(
     val tf = if (sprites.len > 0u64 && sprites[0u64].totalFrames > 0u32) { sprites[0u64].totalFrames } else { 1u32 }
     val prevF = if (curF == 0u32) { tf - 1u32 } else { curF - 1u32 }
     seekRootFrame(movie, swfBody, sprites, prevF)
+    if (timelineTick > 0u32) { timelineTick = timelineTick - 1u32 }
     accumMs = 0.0f32
   } else if (playing && dtMs > 0.0f32) {
     val needInitialVmBoot = (vmMode == VM_MODE_AVM2 && avm2VmBuf.len == 0u64) ||
@@ -757,6 +766,7 @@ fun cfSessionStepBuf(
       }
     }
   }
+  if (vmFrameTicks > 0u32) { timelineTick = timelineTick +% vmFrameTicks }
 
   val curRootFPre = if (sprites.len > 0u64) { sprites[0u64].curFrame } else { 0u32 }
   if ((movie.startSounds.len > 0u64 || movie.startSound2s.len > 0u64) && curRootFPre != lastSoundFrame) {
@@ -894,7 +904,7 @@ fun cfSessionStepBuf(
   val emptyS9 = SwfScalingGridTag(0u16, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
 
   renderSpriteList(
-    movie, swfBody, nextTick, lruBudget, resources, sprites, 0u32,
+    movie, swfBody, nextTick, timelineTick, lruBudget, resources, sprites, 0u32,
     rootParentMat, cxformIdentity(),
     0u8, false, mouseX, mouseY, mouseDown, false, emptyS9, editOverrides,
     audioChannels, nextAudioChanId, 16u32,
@@ -976,7 +986,7 @@ fun cfSessionStepBuf(
         renderChildSwfDraw(
           childSwfs, emptyBankBytes, emptyBankSpans, false, childMovies, childMovieBySlot,
           dd.childSlotIdx, dd.charId, dd.curFrame, dd.minDepth, dd.maxDepth, dd.skipNames, dd.worldMat, dd.worldCx,
-          dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
+          dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, timelineTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
           innerBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
         )
         if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
@@ -984,7 +994,7 @@ fun cfSessionStepBuf(
         renderChildSwfDraw(
           childSwfs, emptyBankBytes, emptyBankSpans, false, childMovies, childMovieBySlot,
           dd.childSlotIdx, dd.charId, dd.curFrame, dd.minDepth, dd.maxDepth, dd.skipNames, dd.worldMat, dd.worldCx,
-          dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
+          dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, nextTick, timelineTick, lruBudget, resources, childResMap, spriteFrameCache, cmd,
           curBlend, filterPassCount, activeNodes, drawCalls, visTris, visCurves
         )
       }
@@ -994,7 +1004,7 @@ fun cfSessionStepBuf(
       if (hasFilt) {
         var innerBlend = 0u8
         renderParentSymDraw(
-          movie, swfBody, nextTick, symFrame0, dd.minDepth, dd.maxDepth, lruBudget, resources, sprites, spriteFrameCache,
+          movie, swfBody, nextTick, timelineTick, symFrame0, dd.minDepth, dd.maxDepth, lruBudget, resources, sprites, spriteFrameCache,
           dd.charId, dd.skipNames, dd.worldMat, dd.worldCx,
           dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, dd.hasScale9, ovS9, editOverrides,
           audioChannels, nextAudioChanId, cmd,
@@ -1003,7 +1013,7 @@ fun cfSessionStepBuf(
         if (innerBlend != 0u8) { cmdSetBlend(cmd, 0u8) }
       } else {
         renderParentSymDraw(
-          movie, swfBody, nextTick, symFrame0, dd.minDepth, dd.maxDepth, lruBudget, resources, sprites, spriteFrameCache,
+          movie, swfBody, nextTick, timelineTick, symFrame0, dd.minDepth, dd.maxDepth, lruBudget, resources, sprites, spriteFrameCache,
           dd.charId, dd.skipNames, dd.worldMat, dd.worldCx,
           dynClipLevel, dynMaskPush, mouseX, mouseY, mouseDown, dd.hasScale9, ovS9, editOverrides,
           audioChannels, nextAudioChanId, cmd,
@@ -1062,8 +1072,13 @@ fun cfSessionStepBuf(
     audioChannels, audioMasterVol, nextAudioChanId, lastSoundFrame,
     childSwfs, streamLastFrame, focusedEditCharId, editOverrides,
     previewInited, previewMat, audioFracSamples,
-    pendingIoReqs, expiredIoReqIds
+    pendingIoReqs, expiredIoReqIds, timelineTick
   )
+  val repFps = if (vmMode == VM_MODE_AVM2 && avm2VmBuf.len > 0u64 && avm2VmBuf[0u64].frameRate > 0.5f32) {
+    avm2VmBuf[0u64].frameRate
+  } else {
+    movie.frameRate
+  }
   val tel = FrameTelemetry(
     movie.version,
     if (movie.isAvm2) { 1u8 } else { 0u8 },
@@ -1073,7 +1088,7 @@ fun cfSessionStepBuf(
     movie.frameCount.toU32(),
     movie.stageW,
     movie.stageH,
-    movie.frameRate,
+    repFps,
     activeNodes,
     drawCalls,
     visTris,

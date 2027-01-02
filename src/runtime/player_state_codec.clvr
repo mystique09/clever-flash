@@ -113,7 +113,8 @@ data PlayerState(
   val previewMat: Affine2D,
   val audioFracSamples: F32,
   val pendingIoReqs: Buf<PendingIoReq>,
-  val expiredIoReqIds: Buf<U32>
+  val expiredIoReqIds: Buf<U32>,
+  val timelineTick: U32
 )
 
 data FrameTelemetry(
@@ -181,7 +182,8 @@ fun createInitialPlayerState(movie: &SwfMovie): PlayerState {
     affineIdentity(),
     0.0f32,
     Buf<PendingIoReq>(),
-    Buf<U32>()
+    Buf<U32>(),
+    0u32
   )
 }
 
@@ -339,7 +341,7 @@ fun encodePlayerState(st: &PlayerState): Bytes {
     binPushBytes(out, cs.body)
   }
   binPushF32(out, st.audioFracSamples)
-  if (st.pendingIoReqs.len > 0u64 || st.expiredIoReqIds.len > 0u64) {
+  if (st.pendingIoReqs.len > 0u64 || st.expiredIoReqIds.len > 0u64 || st.timelineTick > 0u32) {
     val pCnt = if (st.pendingIoReqs.len > MAX_PENDING_IO_REQS) { MAX_PENDING_IO_REQS } else { st.pendingIoReqs.len }
     binPushU16(out, pCnt.truncU16())
     for (pi in 0u64 until pCnt) {
@@ -355,6 +357,7 @@ fun encodePlayerState(st: &PlayerState): Bytes {
     for (ei in 0u64 until eCnt) {
       binPushU32(out, st.expiredIoReqIds[ei])
     }
+    binPushU32(out, st.timelineTick)
   }
   out
 }
@@ -580,13 +583,17 @@ fun decodePlayerState(raw: &Bytes, movie: &SwfMovie): PlayerState {
       }
     }
   }
+  var timelineTick = 0u32
+  if (cur.pos + 4u64 <= raw.len) {
+    timelineTick = curReadU32(raw, cur)
+  }
 
   PlayerState(
     tick, accumMs, playing, LruBudget(lruUsed, lruLim, lruPeak, lruEv),
     resources, sprites, vmBytes, prevMx, prevMy, prevMb, prevKm,
     audChans, audMaster, nextAudId, lastSndF,
     childSwfs, streamLastF, focusedEditCid, editOverrides, previewInited, previewMat, audioFrac,
-    pendingIoReqs, expiredIoReqIds
+    pendingIoReqs, expiredIoReqIds, timelineTick
   )
 }
 
