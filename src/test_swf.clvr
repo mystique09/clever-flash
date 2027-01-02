@@ -7933,6 +7933,120 @@ fun testNestedSymbolWrappersAndPlace3Code(): U32 {
   val ctNoList = vmGetPropByName(vmTl.heap, evNoList, "currentTarget", false)
   if (valTag(ctNoList) != VAL_TAG_OBJ || valPayloadU32(ctNoList) != vmTl.stageObj) { return 104u32 }
 
+  // ---- 10. Monotonic resUid GPU cache isolation, post-GC eviction, and hit-test optimizations ----
+  var resHeap = vmHeapNew()
+  var resLru = lruBudgetNew(2097152u64)
+  var resBuf = Buf<CachedResource>()
+  var resMap = childResMapBuild(resBuf)
+  var resCmd = Buf<U8>()
+
+  val tfAId = vmAllocTextField(resHeap, NO_OBJ, 200.0f32, 30.0f32)
+  val tfAUid = resHeap.textFields[tfAId.toU64()].resUid
+  if (tfAUid == 0u32) { return 105u32 }
+  {
+    val u = resHeap.textFields[tfAId.toU64()].share().copy(text = "First Dynamic Label", dirty = true)
+    resHeap.textFields[tfAId.toU64()] = u
+  }
+  val tfResA = ensureVmTextFieldUploaded(resHeap, tfAId, 1u32, resLru, resBuf, resMap, resCmd)
+  if (tfResA == null || tfResA.tris == 0u32 || resBuf.len != 1u64) { return 106u32 }
+
+  // Simulate GC reclaiming `tfAId` slot and a hydrated timeline EditText reusing the exact same slot
+  // with `dirty = false` BEFORE GPU eviction: monotonic `resUid` MUST prevent stale GPU aliasing!
+  {
+    val deadA = resHeap.textFields[tfAId.toU64()].share().copy(alive = false, resUid = 0u32)
+    resHeap.textFields[tfAId.toU64()] = deadA
+  }
+  val tfBId = vmAllocTextField(resHeap, NO_OBJ, 200.0f32, 30.0f32)
+  val tfBUid = resHeap.textFields[tfBId.toU64()].resUid
+  if (tfBId != tfAId || tfBUid == 0u32 || tfBUid == tfAUid) { return 107u32 }
+  {
+    val u = resHeap.textFields[tfBId.toU64()].share().copy(text = "OK", dirty = false)
+    resHeap.textFields[tfBId.toU64()] = u
+  }
+  val tfResB = ensureVmTextFieldUploaded(resHeap, tfBId, 2u32, resLru, resBuf, resMap, resCmd)
+  if (tfResB == null || tfResB.tris == 0u32 || tfResB.charId == tfResA.charId || tfResB.tris == tfResA.tris) { return 108u32 }
+
+  // Post-GC `evictDeadDynVmResources` MUST evict dead `tfA` while retaining live `tfB`, then evict `tfB` when swept.
+  evictDeadDynVmResources(resHeap, resLru, resBuf, resMap, resCmd)
+  if (resBuf.len != 1u64 || resBuf[0u64].charId != tfResB.charId) { return 109u32 }
+  {
+    val deadB = resHeap.textFields[tfBId.toU64()].share().copy(alive = false, resUid = 0u32)
+    resHeap.textFields[tfBId.toU64()] = deadB
+  }
+  evictDeadDynVmResources(resHeap, resLru, resBuf, resMap, resCmd)
+  if (resBuf.len != 0u64 || resLru.usedBytes != 0u64) { return 110u32 }
+
+  // Graphics `resUid` preserved across `vmGfxClear`, isolated across slot reuse, and evicted with BitmapData on GC.
+  val gId0 = vmAllocGraphics(resHeap)
+  val gUid0 = resHeap.graphics[gId0.toU64()].resUid
+  vmGfxBeginFill(resHeap, gId0, 0xFF0000u32, 1.0f32)
+  vmGfxDrawRect(resHeap, gId0, 0.0f32, 0.0f32, 40.0f32, 20.0f32)
+  vmGfxEndFill(resHeap, gId0)
+  val gRes0 = ensureVmGfxUploaded(3u32, resLru, resBuf, resMap, resHeap, gId0, resCmd)
+  if (gRes0 == null || gRes0.tris == 0u32) { return 111u32 }
+  vmGfxClear(resHeap, gId0)
+  if (resHeap.graphics[gId0.toU64()].resUid != gUid0) { return 112u32 }
+
+  val bmpId0 = vmAllocBitmapData(resHeap, 8u32, 8u32, true, 0xFF336699u32)
+  val bmpRes0 = ensureVmBitmapQuadUploaded(resHeap, bmpId0, Bytes(), Buf<VmBmpCarryEntry>(), 3u32, resLru, resBuf, resMap, resCmd)
+  if (bmpRes0 == null || resBuf.len != 3u64) { return 113u32 }
+  {
+    val dg = resHeap.graphics[gId0.toU64()].share().copy(alive = false, resUid = 0u32)
+    resHeap.graphics[gId0.toU64()] = dg
+    val db = resHeap.bitmapDatas[bmpId0.toU64()].share().copy(alive = false, resUid = 0u32)
+    resHeap.bitmapDatas[bmpId0.toU64()] = db
+  }
+  evictDeadDynVmResources(resHeap, resLru, resBuf, resMap, resCmd)
+  if (resBuf.len != 0u64 || resLru.usedBytes != 0u64) { return 114u32 }
+  val gId1 = vmAllocGraphics(resHeap)
+  if (gId1 != gId0 || resHeap.graphics[gId1.toU64()].resUid == gUid0) { return 115u32 }
+
+  // Hit-test mask-set skip, inert subtree pruning (`!mouseEnabled && !mouseChildren`), and cached sprite hit-test
+  var vmHit = avm2VmNew()
+  val spClsH = avm2FindClassByNativeId(vmHit, NCLS_SPRITE).truncU32()
+  val mcClsH = avm2FindClassByNativeId(vmHit, NCLS_MOVIECLIP).truncU32()
+  val underSp = avm2AllocInstanceRaw(vmHit, spClsH)
+  val inertSp = avm2AllocInstanceRaw(vmHit, spClsH)
+  val maskSp = avm2AllocInstanceRaw(vmHit, spClsH)
+  val maskedSp = avm2AllocInstanceRaw(vmHit, spClsH)
+  val _h1 = avm2DisplayAddChildAt(vmHit, vmHit.stageObj, underSp, 0i32)
+  val _h2 = avm2DisplayAddChildAt(vmHit, vmHit.stageObj, inertSp, 1i32)
+  val _h3 = avm2DisplayAddChildAt(vmHit, vmHit.stageObj, maskSp, 2i32)
+  val _h4 = avm2DisplayAddChildAt(vmHit, vmHit.stageObj, maskedSp, 3i32)
+  val gUnder = vmAllocGraphics(vmHit.heap)
+  vmGfxBeginFill(vmHit.heap, gUnder, 0x00FF00u32, 1.0f32)
+  vmGfxDrawRect(vmHit.heap, gUnder, 0.0f32, 0.0f32, 50.0f32, 50.0f32)
+  vmGfxEndFill(vmHit.heap, gUnder)
+  val diUnder = avm2GetObjDisplayIdx(vmHit, underSp).truncU32().toU64()
+  { val u = vmHit.displays[diUnder].share().copy(gfxId = gUnder); vmHit.displays[diUnder] = u }
+  val gInert = vmAllocGraphics(vmHit.heap)
+  vmGfxBeginFill(vmHit.heap, gInert, 0xFF0000u32, 1.0f32)
+  vmGfxDrawRect(vmHit.heap, gInert, 0.0f32, 0.0f32, 50.0f32, 50.0f32)
+  vmGfxEndFill(vmHit.heap, gInert)
+  val gMask = vmAllocGraphics(vmHit.heap)
+  vmGfxBeginFill(vmHit.heap, gMask, 0x0000FFu32, 1.0f32)
+  vmGfxDrawRect(vmHit.heap, gMask, 0.0f32, 0.0f32, 50.0f32, 50.0f32)
+  vmGfxEndFill(vmHit.heap, gMask)
+  val diMask = avm2GetObjDisplayIdx(vmHit, maskSp).truncU32().toU64()
+  { val u = vmHit.displays[diMask].share().copy(gfxId = gMask); vmHit.displays[diMask] = u }
+  val diInert = avm2GetObjDisplayIdx(vmHit, inertSp).truncU32().toU64()
+  { val u = vmHit.displays[diInert].share().copy(gfxId = gInert, mouseEnabled = false, mouseChildren = false); vmHit.displays[diInert] = u }
+  val diMasked = avm2GetObjDisplayIdx(vmHit, maskedSp).truncU32().toU64()
+  { val u = vmHit.displays[diMasked].share().copy(x = 200.0f32, maskObj = maskSp); vmHit.displays[diMasked] = u }
+  val hitUnder = avm2HitTestPointRecEx(vmHit, Bytes(), vmHit.stageObj, 25.0f32, 25.0f32, affineIdentity(), true, false, 16u32)
+  if (!hitUnder.hit || hitUnder.targetObj != underSp) { return 116u32 }
+
+  // Multi-frame `DefineSprite` exact hit-test via cached checkpointed `avm2GetOrParseSpriteTl`
+  val spMc = avm2AllocInstanceRaw(vmHit, mcClsH)
+  val _h5 = avm2DisplayAddChildAt(vmHit, vmHit.stageObj, spMc, 4i32)
+  val diSpMc = avm2GetObjDisplayIdx(vmHit, spMc).truncU32().toU64()
+  { val u = vmHit.displays[diSpMc].share().copy(symbolCharId = 20u16, curFrame = 30u32, totalFrames = 100u32, width = 220.0f32, height = 30.0f32); vmHit.displays[diSpMc] = u }
+  val hitFrame30 = avm2HitTestPointRecEx(vmHit, longB.body, spMc, 64.0f32, 8.0f32, affineIdentity(), true, false, 16u32)
+  if (!hitFrame30.hit || hitFrame30.targetObj != spMc) { return 117u32 }
+  val missFrame30 = avm2HitTestPointRecEx(vmHit, longB.body, spMc, 180.0f32, 8.0f32, affineIdentity(), true, false, 16u32)
+  if (missFrame30.hit) { return 118u32 }
+  if (vmHit.spriteTls.len == 0u64) { return 119u32 }
+
   0u32
 }
 

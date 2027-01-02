@@ -22,7 +22,8 @@ fun avm2SyncMovieClipFrameWithBody(
   val pd = vm.displays[pdi.truncU32().toU64()].share()
   if (!pd.alive) { return }
   val slotIdx = pd.childSlotIdx
-  val tlFrameKey = vmIntern(vm.heap, "__cf_tl_frame")
+  val tlFrameCached = avm2CachedStr(vm, 19u64, "__cf_tl_frame")
+  val tlFrameKey = if (tlFrameCached != NO_STR) { tlFrameCached } else { vmIntern(vm.heap, "__cf_tl_frame") }
   avm2EnsureSwfDictIndexed(vm, tlBody, slotIdx)
 
   var startPos = 0u64
@@ -48,27 +49,36 @@ fun avm2SyncMovieClipFrameWithBody(
   val tlIdx = avm2GetOrParseSpriteTl(vm, tlBody, slotIdx, pd.symbolCharId, startPos, endPos, pd.totalFrames.truncU16())
   val active = avm2EvalCachedSpriteTl(vm, tlIdx, targetZero)
 
-  val kTlDepth = vmIntern(vm.heap, "__cf_tl_depth")
-  val kTlCid = vmIntern(vm.heap, "__cf_tl_cid")
+  val kTlDepthC = avm2CachedStr(vm, 8u64, "__cf_tl_depth")
+  val kTlDepth = if (kTlDepthC != NO_STR) { kTlDepthC } else { vmIntern(vm.heap, "__cf_tl_depth") }
+  val kTlCidC = avm2CachedStr(vm, 18u64, "__cf_tl_cid")
+  val kTlCid = if (kTlCidC != NO_STR) { kTlCidC } else { vmIntern(vm.heap, "__cf_tl_cid") }
 
   // 1. Detach timeline-placed children that were removed/replaced on `targetFrame1`
+  //    and record surviving children's `(depth, charId)` once for O(1) Step 2 matching!
   val pu0 = pdi.truncU32().toU64()
   val oldCh = vm.displays[pu0].children.share()
-  var keptCh = Buf<U32>()
+  var keptCh = Buf<U32>.withCapacity(oldCh.len)
+  var keptDepths = Buf<I32>.withCapacity(oldCh.len)
+  var keptCids = Buf<I32>.withCapacity(oldCh.len)
   var anyRemoved = false
   for (ci in 0u64 until oldCh.len) {
     val chObj = oldCh[ci]
     val dv = if (vmObjValid(vm.heap, chObj)) { vmGetPropOwn(vm.heap, chObj, kTlDepth, false) } else { valUndefined() }
     val cv = if (vmObjValid(vm.heap, chObj)) { vmGetPropOwn(vm.heap, chObj, kTlCid, false) } else { valUndefined() }
     if (valTag(dv) == VAL_TAG_INT32 && valTag(cv) == VAL_TAG_INT32 && valPayloadI32(dv) >= 0i32) {
-      val chDepth = valPayloadI32(dv).truncU32().truncU16()
-      val chCid = valPayloadI32(cv).truncU32().truncU16()
+      val chDepthI = valPayloadI32(dv)
+      val chCidI = valPayloadI32(cv)
+      val chDepth = chDepthI.truncU32().truncU16()
+      val chCid = chCidI.truncU32().truncU16()
       var stillActive = false
       for (ai in 0u64 until active.len) {
         if (active[ai].depth == chDepth && active[ai].charId == chCid) { stillActive = true; break }
       }
       if (stillActive) {
         keptCh.push(chObj)
+        keptDepths.push(chDepthI)
+        keptCids.push(chCidI)
       } else {
         anyRemoved = true
         val cdi = avm2GetObjDisplayIdx(vm, chObj)
@@ -93,10 +103,12 @@ fun avm2SyncMovieClipFrameWithBody(
       }
     } else {
       keptCh.push(chObj)
+      keptDepths.push(-1i32)
+      keptCids.push(-1i32)
     }
   }
   if (anyRemoved) {
-    val updKept = vm.displays[pu0].share().copy(children = keptCh)
+    val updKept = vm.displays[pu0].share().copy(children = keptCh.share())
     vm.displays[pu0] = updKept
   }
 
@@ -105,10 +117,10 @@ fun avm2SyncMovieClipFrameWithBody(
   var matchedExistingCnt = 0u64
   val parentOnStage = avm2DisplayIsOnStage(vm, mcObjId)
   val bindPassiveLeaves = !pd.playing && active.len <= 32u64
-  val kEtOx = vmFindStr(vm.heap, "__cf_et_ox")
-  val kEtOy = vmFindStr(vm.heap, "__cf_et_oy")
-  val kXform = vmFindStr(vm.heap, "__transform")
-  val kColorXform = vmFindStr(vm.heap, "colorTransform")
+  val kEtOx = avm2CachedStr(vm, 20u64, "__cf_et_ox")
+  val kEtOy = avm2CachedStr(vm, 21u64, "__cf_et_oy")
+  val kXform = avm2CachedStr(vm, 5u64, "__transform")
+  val kColorXform = avm2CachedStr(vm, 6u64, "colorTransform")
   var newChildren = Buf<U32>()
   for (ai in 0u64 until active.len) {
     if (boundCnt >= 512u32) { break }
@@ -116,19 +128,14 @@ fun avm2SyncMovieClipFrameWithBody(
     val hasName = e.name.utf8.len > 0u64
     val hasClip = e.clipDepth > 0u16
 
-    // Check existing bound child FIRST before looking up symbol names (O(1) fast-path for animation ticks!)
+    // Check existing bound child FIRST via pre-read `(keptDepths, keptCids)` (zero prop lookups!)
     var existChild = NO_OBJ
-    val curCh = vm.displays[pdi.truncU32().toU64()].children.share()
-    for (ci in 0u64 until curCh.len) {
-      val cObj = curCh[ci]
-      if (vmObjValid(vm.heap, cObj)) {
-        val dv = vmGetPropOwn(vm.heap, cObj, kTlDepth, false)
-        val cv = vmGetPropOwn(vm.heap, cObj, kTlCid, false)
-        if (valTag(dv) == VAL_TAG_INT32 && valTag(cv) == VAL_TAG_INT32 &&
-            valPayloadI32(dv) == e.depth.toI32() && valPayloadI32(cv) == e.charId.toI32()) {
-          existChild = cObj
-          break
-        }
+    val eDepthI = e.depth.toI32()
+    val eCidI = e.charId.toI32()
+    for (ci in 0u64 until keptCh.len) {
+      if (keptDepths[ci] == eDepthI && keptCids[ci] == eCidI) {
+        existChild = keptCh[ci]
+        break
       }
     }
     if (existChild == NO_OBJ && hasName) {
@@ -895,6 +902,8 @@ fun avm2TickFrame(vm: &mut Avm2Vm, swfBody: &Bytes, dtMs: F32) {
     stepBudget = AVM2_DEFAULT_BUDGET,
     hasException = false
   )
+
+  avm2EnsureCachedStrIds(vm)
 
   // 1. Fire Event.ENTER_FRAME in O(listeners) instead of scanning all vm.displays!
   avm2BroadcastDisplayEvent(vm, swfBody, "enterFrame", AVM2_MAX_CALL_DEPTH)
