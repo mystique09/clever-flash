@@ -650,9 +650,46 @@ export class BrowserCfioEngine {
 
   drainEncodedResponses() {
     if (this.pendingIoResps.length === 0) return new Uint8Array(0);
-    const batch = this.pendingIoResps;
-    this.pendingIoResps = [];
-    return encodeCfioResponses(batch);
+    const HEAVY_THRESHOLD = 8192;
+    const MAX_HEAVY_PER_FRAME = 2;
+    const MAX_HEAVY_BYTES = 384 * 1024;
+    const deliver = [];
+    const deferred = [];
+    let heavyCount = 0;
+    let heavyBytes = 0;
+    let heavyFull = false;
+    for (let i = 0; i < this.pendingIoResps.length; i++) {
+      const r = this.pendingIoResps[i];
+      const isHeavyHttp =
+        r &&
+        r.kind === IO_RESP_HTTP &&
+        r.body &&
+        r.body.length > HEAVY_THRESHOLD;
+      if (!isHeavyHttp) {
+        deliver.push(r);
+      } else if (!heavyFull) {
+        const blen = r.body.length;
+        if (
+          heavyCount === 0 ||
+          (heavyCount < MAX_HEAVY_PER_FRAME && heavyBytes + blen <= MAX_HEAVY_BYTES)
+        ) {
+          deliver.push(r);
+          heavyCount++;
+          heavyBytes += blen;
+          if (heavyCount >= MAX_HEAVY_PER_FRAME || heavyBytes >= MAX_HEAVY_BYTES) {
+            heavyFull = true;
+          }
+        } else {
+          heavyFull = true;
+          deferred.push(r);
+        }
+      } else {
+        deferred.push(r);
+      }
+    }
+    this.pendingIoResps = deferred;
+    if (deliver.length === 0) return new Uint8Array(0);
+    return encodeCfioResponses(deliver);
   }
 
   handleRequestBytes(ioOutBytes) {
