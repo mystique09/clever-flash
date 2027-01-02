@@ -647,7 +647,12 @@ fun ensureVmGfxUploaded(
   val ver32 = vmGfxVersion(heap, gfxId)
   val raw16 = (ver32 & 0xFFFFu32).truncU16()
   val verKey = if (raw16 == 0u16) { 1u16 } else { raw16 }
-  val srcKey = dynSourceKey(DYN_SRC_GFX, gfxId)
+  val gUid = if (gfxId.toU64() < heap.graphics.len && heap.graphics[gfxId.toU64()].resUid != 0u32) {
+    heap.graphics[gfxId.toU64()].resUid
+  } else {
+    gfxId +% 1u32
+  }
+  val srcKey = dynSourceKey(DYN_SRC_GFX, gUid)
   val idx = findResourceIdxBySourceKey(resources, childMap, RES_KIND_SHAPE, srcKey)
   if (idx < resources.len) {
     val cur = resources[idx]
@@ -712,6 +717,114 @@ fun evictDynamicVmShapes(
       lruBudget.evictions
     )
     resources = nextRes
+  }
+}
+
+private fun dynLiveSetInsert(table: &mut Buf<U32>, mask: U32, key: U32) {
+  if (key == 0u32) { return }
+  var slot = ((key ^ (key >> 13u32)) *% 2654435761u32) & mask
+  var guard = mask + 1u32
+  while (guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cur = table[slot.toU64()]
+    if (cur == 0u32 || cur == key) {
+      table[slot.toU64()] = key
+      return
+    }
+    slot = (slot + 1u32) & mask
+  }
+}
+
+private fun dynLiveSetContains(table: &Buf<U32>, mask: U32, key: U32): Bool {
+  if (key == 0u32 || table.len == 0u64) { return false }
+  var slot = ((key ^ (key >> 13u32)) *% 2654435761u32) & mask
+  var guard = mask + 1u32
+  while (guard > 0u32) decreases (guard) {
+    guard = guard - 1u32
+    val cur = table[slot.toU64()]
+    if (cur == 0u32) { return false }
+    if (cur == key) { return true }
+    slot = (slot + 1u32) & mask
+  }
+  false
+}
+
+// Immediately evicts GPU shapes/textures belonging to dynamic VM resources (`TextField`,
+// `Graphics`, `BitmapData`) that were reclaimed by GC, freeing both VRAM and LRU budget!
+fun evictDeadDynVmResources(
+  heap: &VmHeap,
+  lruBudget: &mut LruBudget,
+  resources: &mut Buf<CachedResource>,
+  childMap: &mut ChildResMap,
+  cmd: &mut Buf<U8>
+) {
+  var hasDyn = false
+  for (i in 0u64 until resources.len) {
+    val sk = resources[i].sourceKey
+    if (sk >= DYN_SRC_GFX && sk < DYN_SRC_UNIT_QUAD) {
+      hasDyn = true
+      break
+    }
+  }
+  if (!hasDyn) { return }
+
+  var liveCount = 0u64
+  for (i in 0u64 until heap.textFields.len) { if (heap.textFields[i].alive) { liveCount = liveCount + 1u64 } }
+  for (i in 0u64 until heap.graphics.len) { if (heap.graphics[i].alive) { liveCount = liveCount + 1u64 } }
+  for (i in 0u64 until heap.bitmapDatas.len) { if (heap.bitmapDatas[i].alive) { liveCount = liveCount + 2u64 } }
+  if (liveCount >= 30000u64) { return }
+
+  var cap = 64u64
+  while (cap < liveCount * 2u64 + 16u64 && cap < 65536u64) decreases (65536u64 - cap) {
+    cap = cap << 1u64
+  }
+  val mask = (cap - 1u64).truncU32()
+  var liveTable = Buf<U32>.withCapacity(cap)
+  for (i in 0u64 until cap) { liveTable.push(0u32) }
+
+  for (i in 0u64 until heap.textFields.len) {
+    if (heap.textFields[i].alive) {
+      val uid = if (heap.textFields[i].resUid != 0u32) { heap.textFields[i].resUid } else { i.truncU32() +% 1u32 }
+      dynLiveSetInsert(liveTable, mask, dynSourceKey(DYN_SRC_TF, uid))
+    }
+  }
+  for (i in 0u64 until heap.graphics.len) {
+    if (heap.graphics[i].alive) {
+      val uid = if (heap.graphics[i].resUid != 0u32) { heap.graphics[i].resUid } else { i.truncU32() +% 1u32 }
+      dynLiveSetInsert(liveTable, mask, dynSourceKey(DYN_SRC_GFX, uid))
+    }
+  }
+  for (i in 0u64 until heap.bitmapDatas.len) {
+    if (heap.bitmapDatas[i].alive) {
+      val uid = if (heap.bitmapDatas[i].resUid != 0u32) { heap.bitmapDatas[i].resUid } else { i.truncU32() +% 1u32 }
+      dynLiveSetInsert(liveTable, mask, dynSourceKey(DYN_SRC_BMP_TEX, uid))
+      dynLiveSetInsert(liveTable, mask, dynSourceKey(DYN_SRC_BMP_QUAD, uid))
+    }
+  }
+
+  var writeIdx = 0u64
+  var freed = 0u64
+  for (i in 0u64 until resources.len) {
+    val r = resources[i]
+    val sk = r.sourceKey
+    val isDeadDyn = sk >= DYN_SRC_GFX && sk < DYN_SRC_UNIT_QUAD && !dynLiveSetContains(liveTable, mask, sk)
+    if (isDeadDyn) {
+      if (r.kind == RES_KIND_SHAPE) { cmdEvictShape(cmd, r.charId) } else { cmdEvictTex(cmd, r.charId) }
+      freed = freed + r.byteSize.toU64()
+    } else {
+      if (writeIdx != i) { resources[writeIdx] = r }
+      writeIdx = writeIdx + 1u64
+    }
+  }
+  if (writeIdx < resources.len) {
+    resources.truncate(writeIdx)
+    lruBudget = LruBudget(
+      satSubU64(lruBudget.usedBytes, freed),
+      lruBudget.limitBytes,
+      lruBudget.peakBytes,
+      lruBudget.evictions
+    )
+    childMap = childResMapBuild(resources)
   }
 }
 

@@ -728,7 +728,8 @@ fun decodeVmHeapDeltaEx(
   heap.graphics.clear()
   for (i in 0u64 until gfxCnt) {
     if (cur.pos >= src.len) { break }
-    heap.graphics.push(decodeGfxState(src, cur))
+    val gs = decodeGfxState(src, cur)
+    heap.graphics.push(if (gs.alive) { gs.copy(resUid = i.truncU32() + 1u32) } else { gs })
   }
 
   // 7. ByteArrays (supports BOTH split carry-forward `baSection` + legacy inline!)
@@ -826,7 +827,7 @@ fun decodeVmHeapDeltaEx(
     if (cur.pos >= src.len) { break }
     val fl = curReadU8(src, cur)
     if ((fl & 1u8) == 0u8) {
-      heap.bitmapDatas.push(VmBitmapData(false, 0u32, 0u32, true, Buf<U8>(), false, 0u16))
+      heap.bitmapDatas.push(VmBitmapData(false, 0u32, 0u32, true, Buf<U8>(), false, 0u16, 0u32))
       bmpCarryOut.push(VmBmpCarryEntry(false, 0u32, 0u32, true, false, false, NO_HANDLE, 0u64, 0u64))
     } else {
       val transp = (fl & 2u8) != 0u8
@@ -903,7 +904,7 @@ fun decodeVmHeapDeltaEx(
       // Set `dirty = false` during VM step so only real per-frame BitmapData mutations mark `dirty = true`;
       // `vmSnapshotAndRestoreBmpGpuDirty` restores `origDirty` right before GPU upload!
       val stepDirty = if (isSplitBmp) { false } else { origDirty }
-      heap.bitmapDatas.push(VmBitmapData(true, w, h, transp, px, stepDirty, tid))
+      heap.bitmapDatas.push(VmBitmapData(true, w, h, transp, px, stepDirty, tid, i.truncU32() + 1u32))
     }
   }
 
@@ -1007,7 +1008,8 @@ fun decodeVmHeapDeltaEx(
           (fl2 & 0x01u8) != 0u8, SwfRgba(br, bg, bb, ba),
           (fl2 & 0x02u8) != 0u8, SwfRgba(rr, rg, rb, ra),
           al, (fl2 >> 3u8) & 0x03u8, (fl2 & 0x04u8) != 0u8, ssi,
-          fid, fnm, (fl2 & 0x20u8) != 0u8, (fl2 & 0x40u8) != 0u8, (fl2 & 0x80u8) != 0u8
+          fid, fnm, (fl2 & 0x20u8) != 0u8, (fl2 & 0x40u8) != 0u8, (fl2 & 0x80u8) != 0u8,
+          i.truncU32() + 1u32
         ))
       }
     }
@@ -1048,6 +1050,9 @@ fun decodeVmHeapDeltaEx(
     }
   }
 
+  var maxResUid = heap.graphics.len
+  if (heap.bitmapDatas.len > maxResUid) { maxResUid = heap.bitmapDatas.len }
+  if (tfs.len > maxResUid) { maxResUid = tfs.len }
   heap = heap.copy(
     xmlStoreBuf = xStoreBuf,
     xmlLists = xLists,
@@ -1057,7 +1062,8 @@ fun decodeVmHeapDeltaEx(
     rngState = rng,
     gcAllocSinceSweep = gcAlloc,
     gcCollections = gcCol,
-    diagSeen = diagSeen
+    diagSeen = diagSeen,
+    nextResUid = maxResUid.truncU32() + 1u32
   )
 }
 
