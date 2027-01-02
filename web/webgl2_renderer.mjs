@@ -1544,6 +1544,9 @@ export class WebGL2FlashRenderer {
     const gl = this.gl;
     const stepX = this.flashBlurStepPx(blurX * scale) / cw;
     const stepY = this.flashBlurStepPx(blurY * scale) / ch;
+    if (stepX <= 0.0 && stepY <= 0.0) {
+      return srcIdx;
+    }
     const nPasses = Math.max(1, Math.min(3, passes | 0));
 
     this.useProg(this.pBlur);
@@ -1564,21 +1567,27 @@ export class WebGL2FlashRenderer {
     gl.uniform1i(this.uBlur.tex, 0);
 
     let inIdx = srcIdx;
+    let outA = tmpIdx;
+    let outB = dstIdx;
     for (let p = 0; p < nPasses; p++) {
-      // Horizontal pass: inIdx -> tmpIdx
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpIdx].fbo);
-      gl.bindTexture(gl.TEXTURE_2D, this.filterPp[inIdx].tex);
-      gl.uniform2f(this.uBlur.dir, stepX, 0.0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      // Vertical pass: tmpIdx -> dstIdx
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[dstIdx].fbo);
-      gl.bindTexture(gl.TEXTURE_2D, this.filterPp[tmpIdx].tex);
-      gl.uniform2f(this.uBlur.dir, 0.0, stepY);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      inIdx = dstIdx;
+      if (stepX > 0.0) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[outA].fbo);
+        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[inIdx].tex);
+        gl.uniform2f(this.uBlur.dir, stepX, 0.0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        inIdx = outA;
+        const sw = outA; outA = outB; outB = sw;
+      }
+      if (stepY > 0.0) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[outA].fbo);
+        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[inIdx].tex);
+        gl.uniform2f(this.uBlur.dir, 0.0, stepY);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        inIdx = outA;
+        const sw = outA; outA = outB; outB = sw;
+      }
     }
+    return inIdx;
   }
 
   applyFilterChainAndComposite(frame, filters, scale, cw, ch, vpX, vpY, vpW, vpH) {
@@ -1695,18 +1704,19 @@ export class WebGL2FlashRenderer {
     for (const flt of filters) {
       const [tmpA, tmpB] = otherTwo(cur);
       if (flt.kind === 1) {
-        // BlurFilter: cur -> tmpA -> cur (repeated `passes` times)
-        this.runSeparableBlur(cur, tmpA, cur, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        // BlurFilter: ping-pong between cur and tmpA (skipping zero-radius axes)
+        cur = this.runSeparableBlur(cur, tmpA, cur, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
       } else if (flt.kind === 0 || flt.kind === 2 || flt.kind === 3) {
         // DropShadow (0) / Glow (2) / Bevel (3):
-        // Preserve unblurred source in `cur`, blur into `tmpB`, composite into `tmpA`
-        this.runSeparableBlur(cur, tmpA, tmpB, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        // Preserve unblurred source in `cur`, blur into `tmpA`/`tmpB`, composite into unused scratch slot
+        const blurIdx = this.runSeparableBlur(cur, tmpA, tmpB, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        const compIdx = (blurIdx === tmpA) ? tmpB : tmpA;
 
         const distPx = flt.distance * scale;
         const offU = (Math.cos(flt.angleRad) * distPx) / cw;
         const offV = (Math.sin(flt.angleRad) * distPx) / ch;
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[compIdx].fbo);
         gl.viewport(0, 0, cw, ch);
         this.disableBlend();
         this.useProg(this.pGlowShadow);
@@ -1715,7 +1725,7 @@ export class WebGL2FlashRenderer {
         gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
         gl.uniform1i(this.uGlowShadow.src, 0);
         gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[tmpB].tex);
+        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[blurIdx].tex);
         gl.uniform1i(this.uGlowShadow.blur, 1);
         gl.uniform4f(this.uGlowShadow.color, flt.r / 255, flt.g / 255, flt.b / 255, flt.a / 255);
         gl.uniform4f(this.uGlowShadow.params, flt.strength, offU, offV, flt.kind);
@@ -1727,7 +1737,7 @@ export class WebGL2FlashRenderer {
           0
         );
         gl.drawArrays(gl.TRIANGLES, 0, 3);
-        cur = tmpA;
+        cur = compIdx;
       } else if (flt.kind === 4 && flt.matrix && flt.matrix.length === 20) {
         // ColorMatrixFilter (4x5): cur -> tmpA
         const m = flt.matrix;
@@ -1825,14 +1835,15 @@ export class WebGL2FlashRenderer {
         }
       } else if (flt.kind === 7 || flt.kind === 8) {
         // GradientGlowFilter (7) / GradientBevelFilter (8):
-        // Preserve unblurred source in `cur`, blur into `tmpB`, composite gradient into `tmpA`
-        this.runSeparableBlur(cur, tmpA, tmpB, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        // Preserve unblurred source in `cur`, blur into `tmpA`/`tmpB`, composite gradient into unused scratch slot
+        const blurIdx = this.runSeparableBlur(cur, tmpA, tmpB, flt.blurX, flt.blurY, flt.passes, scale, cw, ch, workRect);
+        const compIdx = (blurIdx === tmpA) ? tmpB : tmpA;
 
         const distPx = flt.distance * scale;
         const offU = (Math.cos(flt.angleRad) * distPx) / cw;
         const offV = (Math.sin(flt.angleRad) * distPx) / ch;
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[tmpA].fbo);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.filterPp[compIdx].fbo);
         gl.viewport(0, 0, cw, ch);
         this.disableBlend();
         this.useProg(this.pGradientFilter);
@@ -1841,7 +1852,7 @@ export class WebGL2FlashRenderer {
         gl.bindTexture(gl.TEXTURE_2D, this.filterPp[cur].tex);
         gl.uniform1i(this.uGradientFilter.src, 0);
         gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[tmpB].tex);
+        gl.bindTexture(gl.TEXTURE_2D, this.filterPp[blurIdx].tex);
         gl.uniform1i(this.uGradientFilter.blur, 1);
         gl.uniform4f(this.uGradientFilter.fallbackColor, flt.r / 255, flt.g / 255, flt.b / 255, flt.a / 255);
         gl.uniform4f(this.uGradientFilter.params, flt.strength, offU, offV, flt.kind);
@@ -1856,7 +1867,7 @@ export class WebGL2FlashRenderer {
         gl.uniform1fv(this.uGradientFilter.gradRatios, flt.gradRatios);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.activeTexture(gl.TEXTURE0);
-        cur = tmpA;
+        cur = compIdx;
       }
     }
 
