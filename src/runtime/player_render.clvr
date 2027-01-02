@@ -694,10 +694,12 @@ data ChildSpriteTlEntry(
   val isStatic: Bool,
   val ops: Buf<SwfTimelineOp>,
   val frameStart: Buf<U32>,
-  val lastFrame: I32,
-  val lastNodes: Buf<ChildDisplayNode>,
-  val altFrame: I32,
-  val altNodes: Buf<ChildDisplayNode>
+  val staticNodes: Buf<ChildDisplayNode>,
+  val ringFrames: Buf<I32>,
+  val ringNodes: Buf<Buf<ChildDisplayNode>>,
+  val ringCursor: U32,
+  val ckptFrames: Buf<U32>,
+  val ckptNodes: Buf<Buf<ChildDisplayNode>>
 )
 
 data ChildSpriteFrameCache(
@@ -777,58 +779,138 @@ fun spriteFrameCachePutEntry(
   idx
 }
 
+private fun emptyChildSpriteTlEntry(): ChildSpriteTlEntry =
+  ChildSpriteTlEntry(
+    true, Buf<SwfTimelineOp>(), Buf<U32>(), Buf<ChildDisplayNode>(),
+    Buf<I32>(), Buf<Buf<ChildDisplayNode>>(), 0u32,
+    Buf<U32>(), Buf<Buf<ChildDisplayNode>>()
+  )
+
+private fun childSpriteOpEnd(opsLen: U64, fs: &Buf<U32>, frameZero: U32): U64 =
+  if (frameZero.toU64() + 1u64 < fs.len) {
+    fs[frameZero.toU64() + 1u64].toU64()
+  } else {
+    opsLen
+  }
+
+// Multi-cursor (16-slot ring) + lazy 32-frame sparse checkpoint renderer timeline cache.
+// Keeps up to 16 distinct active phases in O(1) ring slots and bounds random seeks to <= 31 frames!
 fun spriteFrameCacheStepEntry(
   c: &mut ChildSpriteFrameCache,
   slot: U64,
   targetF: U32
 ): Buf<ChildDisplayNode> {
-  val e = c.entries[slot].share()
-  if (e.isStatic) { return e.lastNodes.share() }
-  if (e.lastFrame >= 0i32 && e.lastFrame.truncU32() == targetF) {
-    return e.lastNodes.share()
+  if (c.entries[slot].isStatic) { return c.entries[slot].staticNodes.share() }
+  val rLen0 = c.entries[slot].ringFrames.len
+  for (ri in 0u64 until rLen0) {
+    val rf = c.entries[slot].ringFrames[ri]
+    if (rf >= 0i32 && rf.truncU32() == targetF) {
+      return c.entries[slot].ringNodes[ri].share()
+    }
   }
-  if (e.altFrame >= 0i32 && e.altFrame.truncU32() == targetF) {
-    return e.altNodes.share()
-  }
+
+  // Detach entry to RC=1 for zero-COW in-place mutation of ring & checkpoints
+  var e = c.entries[slot].share()
+  c.entries[slot] = emptyChildSpriteTlEntry()
   val ops = e.ops.share()
   val fs = e.frameStart.share()
-  val endIdx = if (targetF.toU64() + 1u64 < fs.len) {
-    fs[targetF.toU64() + 1u64].toU64()
-  } else {
-    ops.len
+  var ringFrames = e.ringFrames.share()
+  var ringNodes = e.ringNodes.share()
+  var ringCursor = e.ringCursor
+  var ckptFrames = e.ckptFrames.share()
+  var ckptNodes = e.ckptNodes.share()
+  e = emptyChildSpriteTlEntry()
+
+  var bestRing = -1i32
+  var bestRingF = 0u32
+  for (ri in 0u64 until ringFrames.len) {
+    val rf = ringFrames[ri]
+    if (rf >= 0i32) {
+      val rfu = rf.truncU32()
+      if (rfu < targetF && (bestRing < 0i32 || rfu > bestRingF)) {
+        bestRing = ri.truncI32()
+        bestRingF = rfu
+      }
+    }
   }
-  // Fast incremental advance on primary cursor (O(ops on delta frames), zero re-parse!)
-  if (e.lastFrame >= 0i32 && targetF > e.lastFrame.truncU32() &&
-      e.lastFrame.truncU32().toU64() + 1u64 < fs.len) {
-    var nodes = cloneChildDisplayNodes(e.lastNodes)
-    val startIdx = fs[e.lastFrame.truncU32().toU64() + 1u64].toU64()
-    applyChildTimelineOpRange(ops, startIdx, endIdx, targetF, nodes)
-    c.entries[slot] = e.copy(lastFrame = targetF.truncI32(), lastNodes = nodes.share())
-    return nodes
+  var bestCkpt = -1i32
+  var bestCkptF = 0u32
+  for (ci in 0u64 until ckptFrames.len) {
+    val cf = ckptFrames[ci]
+    if (cf <= targetF && (bestCkpt < 0i32 || cf > bestCkptF)) {
+      bestCkpt = ci.truncI32()
+      bestCkptF = cf
+    }
   }
-  // Fast incremental advance on secondary cursor (2nd concurrent animation phase!)
-  if (e.altFrame >= 0i32 && targetF > e.altFrame.truncU32() &&
-      e.altFrame.truncU32().toU64() + 1u64 < fs.len) {
-    var nodes = cloneChildDisplayNodes(e.altNodes)
-    val startIdx = fs[e.altFrame.truncU32().toU64() + 1u64].toU64()
-    applyChildTimelineOpRange(ops, startIdx, endIdx, targetF, nodes)
-    c.entries[slot] = e.copy(altFrame = targetF.truncI32(), altNodes = nodes.share())
-    return nodes
-  }
-  // Wraparound or earlier frame: evaluate 0..targetF from ALREADY-PARSED `ops` (zero SWF re-parse!)
+
   var nodes = Buf<ChildDisplayNode>()
-  applyChildTimelineOpRange(ops, 0u64, endIdx, targetF, nodes)
-  if (targetF == 0u32) {
-    // On loop wraparound to frame 0, promote to primary cursor and preserve previous phase in `alt`
-    c.entries[slot] = e.copy(
-      lastFrame = 0i32,
-      lastNodes = nodes.share(),
-      altFrame = e.lastFrame,
-      altNodes = e.lastNodes.share()
-    )
-  } else {
-    c.entries[slot] = e.copy(altFrame = targetF.truncI32(), altNodes = nodes.share())
+  var curF = 0u32
+  var hasBase = false
+  var advanceRingSlot = -1i32
+  if (bestCkpt >= 0i32 && (bestRing < 0i32 || bestCkptF >= bestRingF)) {
+    if (bestCkptF == targetF) {
+      nodes = ckptNodes[bestCkpt.truncU32().toU64()].share()
+      hasBase = true
+      curF = targetF
+    } else if (bestCkptF.toU64() + 1u64 < fs.len) {
+      nodes = cloneChildDisplayNodes(ckptNodes[bestCkpt.truncU32().toU64()])
+      hasBase = true
+      curF = bestCkptF
+    }
+  } else if (bestRing >= 0i32 && bestRingF.toU64() + 1u64 < fs.len) {
+    nodes = cloneChildDisplayNodes(ringNodes[bestRing.truncU32().toU64()])
+    hasBase = true
+    curF = bestRingF
+    if (targetF - bestRingF <= 4u32) {
+      advanceRingSlot = bestRing
+    }
   }
+
+  if (!hasBase || curF < targetF) {
+    var startIdx = if (hasBase) { fs[curF.toU64() + 1u64].toU64() } else { 0u64 }
+    if (ckptFrames.len < 128u64 && targetF >= 32u32) {
+      var nextCkpt = if (hasBase) { ((curF >> 5u32) + 1u32) << 5u32 } else { 32u32 }
+      var cGuard = 128u32
+      while (nextCkpt <= targetF && ckptFrames.len < 128u64 && cGuard > 0u32) decreases (cGuard) {
+        cGuard = cGuard - 1u32
+        val ckEnd = childSpriteOpEnd(ops.len, fs, nextCkpt)
+        applyChildTimelineOpRange(ops, startIdx, ckEnd, nextCkpt, nodes)
+        startIdx = ckEnd
+        var dupCk = false
+        for (ci in 0u64 until ckptFrames.len) {
+          if (ckptFrames[ci] == nextCkpt) { dupCk = true; break }
+        }
+        if (!dupCk) {
+          ckptFrames.push(nextCkpt)
+          ckptNodes.push(cloneChildDisplayNodes(nodes))
+        }
+        curF = nextCkpt
+        nextCkpt = nextCkpt + 32u32
+      }
+    }
+    val finalEnd = childSpriteOpEnd(ops.len, fs, targetF)
+    if (startIdx < finalEnd) {
+      applyChildTimelineOpRange(ops, startIdx, finalEnd, targetF, nodes)
+    }
+  }
+
+  val snap = nodes.share()
+  if (advanceRingSlot >= 0i32 && advanceRingSlot.truncU32().toU64() < ringFrames.len) {
+    val su = advanceRingSlot.truncU32().toU64()
+    ringFrames[su] = targetF.truncI32()
+    ringNodes[su] = snap
+  } else if (ringFrames.len < 16u64) {
+    ringFrames.push(targetF.truncI32())
+    ringNodes.push(snap)
+  } else {
+    val victim = (ringCursor & 15u32).toU64()
+    ringFrames[victim] = targetF.truncI32()
+    ringNodes[victim] = snap
+    ringCursor = ringCursor +% 1u32
+  }
+  c.entries[slot] = ChildSpriteTlEntry(
+    false, ops, fs, Buf<ChildDisplayNode>(), ringFrames, ringNodes, ringCursor, ckptFrames, ckptNodes
+  )
   nodes
 }
 
@@ -852,22 +934,27 @@ fun spriteFrameCacheEvalSprite(
     val nodes0 = evalTimelineOpsUpToFrame(ops0, 0u32)
     val _idx = spriteFrameCachePutEntry(
       c, key,
-      ChildSpriteTlEntry(true, Buf<SwfTimelineOp>(), Buf<U32>(), 0i32, nodes0.share(), -1i32, Buf<ChildDisplayNode>()),
+      ChildSpriteTlEntry(
+        true, Buf<SwfTimelineOp>(), Buf<U32>(), nodes0.share(),
+        Buf<I32>(), Buf<Buf<ChildDisplayNode>>(), 0u32,
+        Buf<U32>(), Buf<Buf<ChildDisplayNode>>()
+      ),
       false
     )
     return nodes0
   }
   val ops = parseSpriteTimeline(body, off.toU64(), off.toU64() + len.toU64(), charId, frameCount).ops.share()
   val fs = buildChildFrameStartIndex(ops)
-  val endIdx = if (targetF.toU64() + 1u64 < fs.len) { fs[targetF.toU64() + 1u64].toU64() } else { ops.len }
-  var nodes = Buf<ChildDisplayNode>()
-  applyChildTimelineOpRange(ops, 0u64, endIdx, targetF, nodes)
-  val _idx = spriteFrameCachePutEntry(
+  val newSlot = spriteFrameCachePutEntry(
     c, key,
-    ChildSpriteTlEntry(false, ops, fs, targetF.truncI32(), nodes.share(), -1i32, Buf<ChildDisplayNode>()),
+    ChildSpriteTlEntry(
+      false, ops, fs, Buf<ChildDisplayNode>(),
+      Buf<I32>(), Buf<Buf<ChildDisplayNode>>(), 0u32,
+      Buf<U32>(), Buf<Buf<ChildDisplayNode>>()
+    ),
     true
   )
-  nodes
+  spriteFrameCacheStepEntry(c, newSlot, targetF)
 }
 
 fun spriteFrameCacheEvalOps(
@@ -887,22 +974,27 @@ fun spriteFrameCacheEvalOps(
     val nodes0 = evalTimelineOpsUpToFrame(opsIn, 0u32)
     val _idx = spriteFrameCachePutEntry(
       c, key,
-      ChildSpriteTlEntry(true, Buf<SwfTimelineOp>(), Buf<U32>(), 0i32, nodes0.share(), -1i32, Buf<ChildDisplayNode>()),
+      ChildSpriteTlEntry(
+        true, Buf<SwfTimelineOp>(), Buf<U32>(), nodes0.share(),
+        Buf<I32>(), Buf<Buf<ChildDisplayNode>>(), 0u32,
+        Buf<U32>(), Buf<Buf<ChildDisplayNode>>()
+      ),
       false
     )
     return nodes0
   }
   val ops = opsIn.share()
   val fs = buildChildFrameStartIndex(ops)
-  val endIdx = if (targetF.toU64() + 1u64 < fs.len) { fs[targetF.toU64() + 1u64].toU64() } else { ops.len }
-  var nodes = Buf<ChildDisplayNode>()
-  applyChildTimelineOpRange(ops, 0u64, endIdx, targetF, nodes)
-  val _idx = spriteFrameCachePutEntry(
+  val newSlot = spriteFrameCachePutEntry(
     c, key,
-    ChildSpriteTlEntry(false, ops, fs, targetF.truncI32(), nodes.share(), -1i32, Buf<ChildDisplayNode>()),
+    ChildSpriteTlEntry(
+      false, ops, fs, Buf<ChildDisplayNode>(),
+      Buf<I32>(), Buf<Buf<ChildDisplayNode>>(), 0u32,
+      Buf<U32>(), Buf<Buf<ChildDisplayNode>>()
+    ),
     true
   )
-  nodes
+  spriteFrameCacheStepEntry(c, newSlot, targetF)
 }
 
 data ChildDisplayNode(

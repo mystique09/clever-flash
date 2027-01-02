@@ -212,8 +212,11 @@ data Avm2CachedSpriteTl(
   val ops: Buf<SwfTimelineOp>,
   val labels: Buf<SwfFrameLabel>,
   val frameStart: Buf<U32>,
-  val lastFrame: I32,
-  val lastActive: Buf<Avm2ActiveTlEntry>
+  val ringFrames: Buf<I32>,
+  val ringActives: Buf<Buf<Avm2ActiveTlEntry>>,
+  val ringCursor: U32,
+  val ckptFrames: Buf<U32>,
+  val ckptActives: Buf<Buf<Avm2ActiveTlEntry>>
 )
 
 data Avm2HitResult(
@@ -625,8 +628,8 @@ fun avm2SetPropFast(vm: &mut Avm2Vm, oid: U32, keyStr: U32, v: U64, isForce: Boo
 
 fun avm2EnsureCachedStrIds(vm: &mut Avm2Vm) {
   val curLen = vm.heap.strings.len.truncU32()
-  if (vm.cachedStrIds.len == 6u64 && vm.cachedStrIds[5u64] == curLen) { return }
-  while (vm.cachedStrIds.len < 6u64) decreases (6u64 - vm.cachedStrIds.len) {
+  if (vm.cachedStrIds.len == 12u64 && vm.cachedStrIds[11u64] == curLen) { return }
+  while (vm.cachedStrIds.len < 12u64) decreases (12u64 - vm.cachedStrIds.len) {
     vm.cachedStrIds.push(NO_STR)
   }
   if (vm.cachedStrIds[0u64] == NO_STR) { vm.cachedStrIds[0u64] = vmFindStr(vm.heap, "__cf_act_abc") }
@@ -634,14 +637,20 @@ fun avm2EnsureCachedStrIds(vm: &mut Avm2Vm) {
   if (vm.cachedStrIds[2u64] == NO_STR) { vm.cachedStrIds[2u64] = vmFindStr(vm.heap, "__catchSlot1Name") }
   if (vm.cachedStrIds[3u64] == NO_STR) { vm.cachedStrIds[3u64] = vmFindStr(vm.heap, "__cf_sg_abc") }
   if (vm.cachedStrIds[4u64] == NO_STR) { vm.cachedStrIds[4u64] = vmFindStr(vm.heap, "__cf_sg_scr") }
-  vm.cachedStrIds[5u64] = curLen
+  if (vm.cachedStrIds[5u64] == NO_STR) { vm.cachedStrIds[5u64] = vmFindStr(vm.heap, "__transform") }
+  if (vm.cachedStrIds[6u64] == NO_STR) { vm.cachedStrIds[6u64] = vmFindStr(vm.heap, "colorTransform") }
+  if (vm.cachedStrIds[7u64] == NO_STR) { vm.cachedStrIds[7u64] = vmFindStr(vm.heap, "__filters") }
+  if (vm.cachedStrIds[8u64] == NO_STR) { vm.cachedStrIds[8u64] = vmFindStr(vm.heap, "__cf_tl_depth") }
+  if (vm.cachedStrIds[9u64] == NO_STR) { vm.cachedStrIds[9u64] = vmFindStr(vm.heap, "__cf_tl_passive") }
+  if (vm.cachedStrIds[10u64] == NO_STR) { vm.cachedStrIds[10u64] = vmFindStr(vm.heap, "__cf_removed_names") }
+  vm.cachedStrIds[11u64] = curLen
 }
 
 fun avm2CachedStr(vm: &Avm2Vm, slot: U64, lit: &String): U32 {
-  if (vm.cachedStrIds.len == 6u64) {
+  if (vm.cachedStrIds.len == 12u64 && slot < 11u64) {
     val v = vm.cachedStrIds[slot]
     if (v != NO_STR) { return v }
-    if (vm.cachedStrIds[5u64].toU64() == vm.heap.strings.len) { return NO_STR }
+    if (vm.cachedStrIds[11u64].toU64() == vm.heap.strings.len) { return NO_STR }
   }
   vmFindStr(vm.heap, lit)
 }

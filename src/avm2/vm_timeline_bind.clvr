@@ -1358,11 +1358,41 @@ fun avm2GetOrParseSpriteTl(
   }
   fStart.push(ops.len.truncU32())
   val idx = vm.spriteTls.len
-  vm.spriteTls.push(Avm2CachedSpriteTl(key, ops, tl.labels.share(), fStart, -1i32, Buf<Avm2ActiveTlEntry>()))
+  vm.spriteTls.push(Avm2CachedSpriteTl(
+    key, ops, tl.labels.share(), fStart,
+    Buf<I32>(), Buf<Buf<Avm2ActiveTlEntry>>(), 0u32,
+    Buf<U32>(), Buf<Buf<Avm2ActiveTlEntry>>()
+  ))
   vm.spriteTlNext.push(vm.spriteTlHead[b])
   vm.spriteTlHead[b] = idx.truncU32().truncI32()
   idx
 }
+
+private fun avm2FindActiveDepthIdx(active: &Buf<Avm2ActiveTlEntry>, depth: U16): U64 {
+  val n = active.len
+  var lo = 0u64
+  var hi = n
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + ((hi - lo) >> 1u64)
+    val d = active[mid].depth
+    if (d == depth) { return mid }
+    if (d < depth) { lo = mid + 1u64 } else { hi = mid }
+  }
+  n
+}
+
+private fun avm2CloneActiveEntries(src: &Buf<Avm2ActiveTlEntry>): Buf<Avm2ActiveTlEntry> {
+  var out = Buf<Avm2ActiveTlEntry>.withCapacity(src.len)
+  for (i in 0u64 until src.len) { out.push(src[i].share()) }
+  out
+}
+
+private fun avm2EmptyCachedSpriteTl(): Avm2CachedSpriteTl =
+  Avm2CachedSpriteTl(
+    0u32, Buf<SwfTimelineOp>(), Buf<SwfFrameLabel>(), Buf<U32>(),
+    Buf<I32>(), Buf<Buf<Avm2ActiveTlEntry>>(), 0u32,
+    Buf<U32>(), Buf<Buf<Avm2ActiveTlEntry>>()
+  )
 
 fun avm2ApplyTimelineOpRange(
   ops: &Buf<SwfTimelineOp>,
@@ -1371,15 +1401,20 @@ fun avm2ApplyTimelineOpRange(
   targetZero: U32,
   active: &mut Buf<Avm2ActiveTlEntry>
 ) {
-  for (oi in startIdx until endIdx) {
+  val lim = if (endIdx <= ops.len) { endIdx } else { ops.len }
+  for (oi in startIdx until lim) {
     val op = ops[oi].share()
     if (op.frameIdx > targetZero) { break }
     if (op.kind == OP_REMOVE) {
-      var nextAct = Buf<Avm2ActiveTlEntry>.withCapacity(active.len)
-      for (ai in 0u64 until active.len) {
-        if (active[ai].depth != op.depth) { nextAct.push(active[ai].share()) }
+      val remIdx = avm2FindActiveDepthIdx(active, op.depth)
+      if (remIdx < active.len) {
+        val last = active.len - 1u64
+        for (k in remIdx until last) {
+          val nxt = active[k + 1u64].share()
+          active[k] = nxt
+        }
+        active.truncate(last)
       }
-      active = nextAct
     } else if (op.kind == OP_PLACE) {
       val hasMove = (op.flags & 0x01u8) != 0u8
       val hasChar = (op.flags & 0x02u8) != 0u8
@@ -1389,12 +1424,8 @@ fun avm2ApplyTimelineOpRange(
       val hasClip = (op.flags & 0x20u8) != 0u8
       val hasFilt = (op.flags2 & 0x01u8) != 0u8
       val hasBlend = (op.flags2 & 0x02u8) != 0u8
-      var foundIdx = -1i32
-      for (ai in 0u64 until active.len) {
-        if (active[ai].depth == op.depth) { foundIdx = ai.truncI32(); break }
-      }
-      if (foundIdx >= 0i32) {
-        val fu = foundIdx.truncU32().toU64()
+      val fu = avm2FindActiveDepthIdx(active, op.depth)
+      if (fu < active.len) {
         val old = active[fu].share()
         if (hasChar && (!hasMove || op.charId != old.charId)) {
           val inhName = if (hasName) { op.name.share() } else if (hasMove) { old.name.share() } else { "" }
@@ -1444,34 +1475,137 @@ fun avm2ApplyTimelineOpRange(
   }
 }
 
+private fun avm2SpriteTlOpEnd(opsLen: U64, fStart: &Buf<U32>, frameZero: U32): U64 =
+  if (frameZero.toU64() + 1u64 < fStart.len) {
+    fStart[frameZero.toU64() + 1u64].toU64()
+  } else {
+    opsLen
+  }
+
+// Multi-cursor (16-slot ring) + lazy 32-frame sparse checkpoint timeline evaluator.
+// Eliminates O(totalOps) frame-0 thrashing when many instances share a long multi-frame
+// sprite at distinct animation frames!
 fun avm2EvalCachedSpriteTl(
   vm: &mut Avm2Vm,
   tlIdx: U64,
   targetZero: U32
 ): Buf<Avm2ActiveTlEntry> {
-  val entry = vm.spriteTls[tlIdx].share()
-  if (entry.lastFrame >= 0i32 && entry.lastFrame.truncU32() == targetZero) {
-    return entry.lastActive.share()
+  // Fast O(1) read-only exact ring hit before detaching entry
+  val rLen0 = vm.spriteTls[tlIdx].ringFrames.len
+  for (ri in 0u64 until rLen0) {
+    val rf = vm.spriteTls[tlIdx].ringFrames[ri]
+    if (rf >= 0i32 && rf.truncU32() == targetZero) {
+      return vm.spriteTls[tlIdx].ringActives[ri].share()
+    }
   }
+
+  // Detach entry to RC=1 so ring & checkpoint buffers mutate in-place with zero COW copies
+  var entry = vm.spriteTls[tlIdx].share()
+  vm.spriteTls[tlIdx] = avm2EmptyCachedSpriteTl()
+  val key = entry.key
   val ops = entry.ops.share()
+  val labels = entry.labels.share()
   val fStart = entry.frameStart.share()
-  val endIdx = if (targetZero.toU64() + 1u64 < fStart.len) {
-    fStart[targetZero.toU64() + 1u64].toU64()
-  } else {
-    ops.len
+  var ringFrames = entry.ringFrames.share()
+  var ringActives = entry.ringActives.share()
+  var ringCursor = entry.ringCursor
+  var ckptFrames = entry.ckptFrames.share()
+  var ckptActives = entry.ckptActives.share()
+  entry = avm2EmptyCachedSpriteTl()
+
+  // Find closest prior state <= targetZero across both active ring cursors & 32-frame checkpoints
+  var bestRing = -1i32
+  var bestRingF = 0u32
+  for (ri in 0u64 until ringFrames.len) {
+    val rf = ringFrames[ri]
+    if (rf >= 0i32) {
+      val rfu = rf.truncU32()
+      if (rfu < targetZero && (bestRing < 0i32 || rfu > bestRingF)) {
+        bestRing = ri.truncI32()
+        bestRingF = rfu
+      }
+    }
   }
+  var bestCkpt = -1i32
+  var bestCkptF = 0u32
+  for (ci in 0u64 until ckptFrames.len) {
+    val cf = ckptFrames[ci]
+    if (cf <= targetZero && (bestCkpt < 0i32 || cf > bestCkptF)) {
+      bestCkpt = ci.truncI32()
+      bestCkptF = cf
+    }
+  }
+
   var active = Buf<Avm2ActiveTlEntry>()
-  var startIdx = 0u64
-  if (entry.lastFrame >= 0i32 && targetZero > entry.lastFrame.truncU32() &&
-      entry.lastFrame.truncU32().toU64() + 1u64 < fStart.len) {
-    active = entry.lastActive.share()
-    startIdx = fStart[entry.lastFrame.truncU32().toU64() + 1u64].toU64()
+  var curF = 0u32
+  var hasBase = false
+  var advanceRingSlot = -1i32
+  if (bestCkpt >= 0i32 && (bestRing < 0i32 || bestCkptF >= bestRingF)) {
+    if (bestCkptF == targetZero) {
+      active = ckptActives[bestCkpt.truncU32().toU64()].share()
+      hasBase = true
+      curF = targetZero
+    } else if (bestCkptF.toU64() + 1u64 < fStart.len) {
+      active = avm2CloneActiveEntries(ckptActives[bestCkpt.truncU32().toU64()])
+      hasBase = true
+      curF = bestCkptF
+    }
+  } else if (bestRing >= 0i32 && bestRingF.toU64() + 1u64 < fStart.len) {
+    active = avm2CloneActiveEntries(ringActives[bestRing.truncU32().toU64()])
+    hasBase = true
+    curF = bestRingF
+    if (targetZero - bestRingF <= 4u32) {
+      advanceRingSlot = bestRing
+    }
   }
-  avm2ApplyTimelineOpRange(ops, startIdx, endIdx, targetZero, active)
-  // Save incremental cursor (detach active clone before storing so future incremental step is fast)
-  var snap = Buf<Avm2ActiveTlEntry>.withCapacity(active.len)
-  for (i in 0u64 until active.len) { snap.push(active[i].share()) }
-  vm.spriteTls[tlIdx] = entry.copy(lastFrame = targetZero.truncI32(), lastActive = snap)
+
+  if (!hasBase || curF < targetZero) {
+    var startIdx = if (hasBase) { fStart[curF.toU64() + 1u64].toU64() } else { 0u64 }
+    // Lazily populate 32-frame sparse checkpoints while walking across large frame spans
+    if (ckptFrames.len < 128u64 && targetZero >= 32u32) {
+      var nextCkpt = if (hasBase) { ((curF >> 5u32) + 1u32) << 5u32 } else { 32u32 }
+      var cGuard = 128u32
+      while (nextCkpt <= targetZero && ckptFrames.len < 128u64 && cGuard > 0u32) decreases (cGuard) {
+        cGuard = cGuard - 1u32
+        val ckEnd = avm2SpriteTlOpEnd(ops.len, fStart, nextCkpt)
+        avm2ApplyTimelineOpRange(ops, startIdx, ckEnd, nextCkpt, active)
+        startIdx = ckEnd
+        var dupCk = false
+        for (ci in 0u64 until ckptFrames.len) {
+          if (ckptFrames[ci] == nextCkpt) { dupCk = true; break }
+        }
+        if (!dupCk) {
+          ckptFrames.push(nextCkpt)
+          ckptActives.push(avm2CloneActiveEntries(active))
+        }
+        curF = nextCkpt
+        nextCkpt = nextCkpt + 32u32
+      }
+    }
+    val finalEnd = avm2SpriteTlOpEnd(ops.len, fStart, targetZero)
+    if (startIdx < finalEnd) {
+      avm2ApplyTimelineOpRange(ops, startIdx, finalEnd, targetZero, active)
+    }
+  }
+
+  // Update active cursor ring (in-place when stepping a playing instance, else ring-rotate across 16 slots)
+  val snap = active.share()
+  if (advanceRingSlot >= 0i32 && advanceRingSlot.truncU32().toU64() < ringFrames.len) {
+    val su = advanceRingSlot.truncU32().toU64()
+    ringFrames[su] = targetZero.truncI32()
+    ringActives[su] = snap
+  } else if (ringFrames.len < 16u64) {
+    ringFrames.push(targetZero.truncI32())
+    ringActives.push(snap)
+  } else {
+    val victim = (ringCursor & 15u32).toU64()
+    ringFrames[victim] = targetZero.truncI32()
+    ringActives[victim] = snap
+    ringCursor = ringCursor +% 1u32
+  }
+  vm.spriteTls[tlIdx] = Avm2CachedSpriteTl(
+    key, ops, labels, fStart, ringFrames, ringActives, ringCursor, ckptFrames, ckptActives
+  )
   active
 }
 

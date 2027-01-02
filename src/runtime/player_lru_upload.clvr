@@ -57,9 +57,27 @@ fun evictLruForRoom(
   }
   if (minStale == 0xFFFFFFFFu32) { return }
 
-  // Evict stale resources in widening age-window passes (at most 4 linear passes, 1 in-place compaction!)
+  // Evict cold/stale resources first (>= 120 frames untouched) before widening age-window passes,
+  // preserving active multi-frame animation loops in a single in-place compaction pass!
   var evictedMask = Buf<U8>.withCapacity(resources.len)
   for (i in 0u64 until resources.len) { evictedMask.push(0u8) }
+  val coldCutoff = if (frameTick > 120u32) { frameTick - 120u32 } else { 0u32 }
+  if (coldCutoff > 0u32 && minStale <= coldCutoff) {
+    for (i in 0u64 until resources.len) {
+      if (curUsed <= targetBytes) { break }
+      val r = resources[i]
+      if (r.lastFrame <= coldCutoff) {
+        evictedMask[i] = 1u8
+        if (r.kind == RES_KIND_SHAPE) {
+          cmdEvictShape(cmd, r.charId)
+        } else {
+          cmdEvictTex(cmd, r.charId)
+        }
+        curUsed = satSubU64(curUsed, r.byteSize.toU64())
+        evCnt = evCnt + 1u32
+      }
+    }
+  }
   val span = maxStale - minStale
   for (pass in 0u32 until 4u32) {
     if (curUsed <= targetBytes) { break }
