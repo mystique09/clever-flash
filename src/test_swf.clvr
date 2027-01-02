@@ -5358,7 +5358,7 @@ fun testTimelineMasksKeyboardAndJpegCode(): U32 {
   var cb4 = 0u8; var fp4 = 0u32; var an4 = 0u32; var dc4 = 0u32; var vt4 = 0u32; var vc4 = 0u32
   renderChildSwfDrawWithBody(
     deepB.movie, deepB.body, 0u16, 0u16, 1u32, 0u16, 65535u16, Buf<String>(),
-    affineIdentity(), cxformIdentity(), 0u8, false, -10.0f32, -10.0f32, false, 1u32,
+    affineIdentity(), cxformIdentity(), 0u8, false, -10.0f32, -10.0f32, false, 1u32, 0u32,
     lru4, res4, cmap4, scache4, cmd4, cb4, fp4, an4, dc4, vt4, vc4
   )
   if (dc4 == 0u32 || vt4 == 0u32) { return 31u32 }
@@ -6849,3 +6849,346 @@ fun testHighSlotAndBatchLruCode(): U32 {
 
 fun testHighSlotAndBatchLru(): Bool =
   testHighSlotAndBatchLruCode() == 0u32
+
+// ---- Nested Animation, Timeline Sync, FrameScript & Domain Regression Tests --
+
+// Builds a library-only SWF (`frameCount = 1`, `rootTimeline.ops.len == 0`) with:
+//   - Shape 1 & Shape 2
+//   - Unnamed 2-frame DefineSprite (cid=3): frame 0 draws Shape 1 (1 draw), frame 1 draws Shape 1 + Shape 2 (2 draws)
+//   - Exported 1-frame wrapper DefineSprite (cid=4, SymbolClass "AnimWrapper"): places unnamed DefineSprite 3
+private fun buildNestedUnnamedSpriteSwf(): Bytes {
+  var tags = Bytes.withCapacity(512u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(1u16, 20i32, 20i32, 255u8, 0u8, 0u8, 255u8))
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(2u16, 30i32, 30i32, 0u8, 0u8, 255u8, 255u8))
+
+  // DefineSprite cid=3 (2 frames): frame 0 -> Shape 1; frame 1 -> Shape 1 + Shape 2
+  var sp3 = Bytes.withCapacity(128u64)
+  binPushU16(sp3, 3u16); binPushU16(sp3, 2u16)
+  writeSwfTag(sp3, 26u16, buildPlace2NamedClip(1u16, 1u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp3, 1u16, Bytes())
+  writeSwfTag(sp3, 26u16, buildPlace2NamedClip(2u16, 2u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 20.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp3, 1u16, Bytes())
+  writeSwfTag(sp3, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp3)
+
+  // DefineSprite cid=4 (1 frame): places unnamed multi-frame DefineSprite 3
+  var sp4 = Bytes.withCapacity(64u64)
+  binPushU16(sp4, 4u16); binPushU16(sp4, 1u16)
+  writeSwfTag(sp4, 26u16, buildPlace2NamedClip(1u16, 3u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp4, 1u16, Bytes())
+  writeSwfTag(sp4, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp4)
+
+  // SymbolClass: cid=4 -> "AnimWrapper", cid=3 -> "AnimLoop"
+  var sc = Bytes.withCapacity(48u64)
+  binPushU16(sc, 2u16)
+  binPushU16(sc, 3u16); sc.append("AnimLoop".utf8); sc.push(0u8)
+  binPushU16(sc, 4u16); sc.append("AnimWrapper".utf8); sc.push(0u8)
+  writeSwfTag(tags, 76u16, sc)
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 120i32, 120i32, 24u16, 1u16, tags)
+}
+
+// Builds a 2-frame child SWF placing named child "childA" on frame 0 and keeping it on frame 1
+private fun buildTwoFrameNamedChildSwf(): Bytes {
+  var tags = Bytes.withCapacity(512u64)
+  var fa = Bytes.withCapacity(4u64); binPushU32(fa, 0x08u32)
+  writeSwfTag(tags, 69u16, fa)
+  writeSwfTag(tags, 32u16, buildSolidRectShape3Tag(1u16, 20i32, 20i32, 0u8, 200u8, 0u8, 255u8))
+  var sp2 = Bytes.withCapacity(64u64)
+  binPushU16(sp2, 2u16); binPushU16(sp2, 1u16)
+  writeSwfTag(sp2, 26u16, buildPlace2NamedClip(1u16, 1u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(sp2, 1u16, Bytes())
+  writeSwfTag(sp2, 0u16, Bytes())
+  writeSwfTag(tags, 39u16, sp2)
+  // Frame 0: place "childA" (cid=2) at depth 1
+  writeSwfTag(tags, 26u16, buildPlace2NamedClip(1u16, 2u16, false, true, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 10.0f32, 10.0f32, "childA", 0u16))
+  writeSwfTag(tags, 1u16, Bytes())
+  // Frame 1: keep "childA" at depth 1 (moved to x=25)
+  writeSwfTag(tags, 26u16, buildPlace2NamedClip(1u16, 0u16, true, false, true, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 25.0f32, 10.0f32, "", 0u16))
+  writeSwfTag(tags, 1u16, Bytes())
+  writeSwfTag(tags, 0u16, Bytes())
+  finalizeFwsSwf(10u8, 120i32, 120i32, 24u16, 2u16, tags)
+}
+
+fun testNestedAnimationsAndPlaybackCode(): U32 {
+  // ---- 1. Unnamed nested multi-frame DefineSprite animates via `timelineTick` ----
+  val nestSwf = buildNestedUnnamedSpriteSwf()
+  val nestP = parseSwfMovie(nestSwf)
+  val nestB = when (nestP) { is Ok -> nestP.value.share(); is Err -> { return 1u32 } }
+  var lru1 = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
+  var res1 = Buf<CachedResource>()
+  var cmap1 = childResMapBuild(res1)
+  var sc1 = spriteFrameCacheNew()
+  var cmd1a = Buf<U8>()
+  var cb1a = 0u8; var fp1a = 0u32; var an1a = 0u32; var dc1a = 0u32; var vt1a = 0u32; var vc1a = 0u32
+  renderChildSwfDrawWithBody(
+    nestB.movie, nestB.body, 0u16, 4u16, 1u32, 0u16, 65535u16, Buf<String>(),
+    affineIdentity(), cxformIdentity(), 0u8, false, -10.0f32, -10.0f32, false, 1u32, 0u32,
+    lru1, res1, cmap1, sc1, cmd1a, cb1a, fp1a, an1a, dc1a, vt1a, vc1a
+  )
+  var cmd1b = Buf<U8>()
+  var cb1b = 0u8; var fp1b = 0u32; var an1b = 0u32; var dc1b = 0u32; var vt1b = 0u32; var vc1b = 0u32
+  renderChildSwfDrawWithBody(
+    nestB.movie, nestB.body, 0u16, 4u16, 1u32, 0u16, 65535u16, Buf<String>(),
+    affineIdentity(), cxformIdentity(), 0u8, false, -10.0f32, -10.0f32, false, 2u32, 1u32,
+    lru1, res1, cmap1, sc1, cmd1b, cb1b, fp1b, an1b, dc1b, vt1b, vc1b
+  )
+  if (dc1a != 1u32 || dc1b != 2u32) { return 2u32 }
+
+  // ---- 2. Library-only `Loader.content` inherits `firstSymCharId`'s `totalFrames` and ticks ----
+  var vm = avm2VmNew()
+  val ldrCls = avm2FindClassByNativeId(vm, NCLS_LOADER).truncU32()
+  val adCls = avm2FindClassByNativeId(vm, NCLS_APP_DOMAIN).truncU32()
+  val lcCls = avm2FindClassByNativeId(vm, NCLS_LOADER_CONTEXT).truncU32()
+  val customAd = avm2AllocInstanceRaw(vm, adCls)
+  val otherAd = avm2AllocInstanceRaw(vm, adCls)
+  val ctxObj = avm2AllocInstanceRaw(vm, lcCls)
+  var lcArgs = Buf<U64>(); lcArgs.push(valBool(false)); lcArgs.push(valObj(customAd))
+  avm2InitNativeInstance(vm, Bytes(), ctxObj, lcCls, NCLS_LOADER_CONTEXT, lcArgs)
+  val ldr1 = avm2AllocInstanceRaw(vm, ldrCls)
+  avm2InitNativeInstance(vm, Bytes(), ldr1, ldrCls, NCLS_LOADER, Buf<U64>())
+  val _la1 = avm2DisplayAddChildAt(vm, vm.stageObj, ldr1, 0i32)
+  // Pass LoaderContext via `Loader.loadBytes(ba, ctx)` so `LoaderContext.applicationDomain` is wired!
+  val baCls = avm2FindClassByNativeId(vm, NCLS_BYTEARRAY).truncU32()
+  val baObj = avm2AllocInstanceRaw(vm, baCls)
+  avm2InitNativeInstance(vm, Bytes(), baObj, baCls, NCLS_BYTEARRAY, Buf<U64>())
+  val baId = vmObjNativeHandle(vm.heap, baObj)
+  for (bi in 0u64 until nestSwf.len) {
+    val bv = nestSwf.get(bi)
+    vmBaWriteByte(vm.heap, baId, if (bv != null) { bv.toI32() } else { 0i32 })
+  }
+  var lbArgs = Buf<U64>(); lbArgs.push(valObj(baObj)); lbArgs.push(valObj(ctxObj))
+  val _lbRes = avm2CallNativeMethod(vm, Bytes(), valObj(ldr1), "loadBytes", lbArgs, AVM2_MAX_CALL_DEPTH)
+  val c1Val = vmGetPropByName(vm.heap, ldr1, "content", false)
+  if (valTag(c1Val) != VAL_TAG_OBJ) { return 10u32 }
+  val c1Obj = valPayloadU32(c1Val)
+  val c1Di = avm2GetObjDisplayIdx(vm, c1Obj)
+  if (c1Di < 0i32) { return 11u32 }
+  // First symbol in `nestSwf` is cid=3 ("AnimLoop", 2 frames) -> totalFrames MUST be 2 (not 1!)
+  if (vm.displays[c1Di.truncU32().toU64()].totalFrames != 2u32) { return 12u32 }
+  avm2TickFrame(vm, Bytes(), 42.0f32)
+  if (vm.displays[c1Di.truncU32().toU64()].curFrame != 2u32) { return 13u32 }
+
+  // Verify `LoaderContext.applicationDomain` + `hasDefinition` slot isolation!
+  val li1Val = vmGetPropByName(vm.heap, ldr1, "contentLoaderInfo", false)
+  if (valTag(li1Val) != VAL_TAG_OBJ) { return 14u32 }
+  val li1Ad = vmGetPropByName(vm.heap, valPayloadU32(li1Val), "applicationDomain", false)
+  if (valTag(li1Ad) != VAL_TAG_OBJ || valPayloadU32(li1Ad) != customAd) { return 15u32 }
+  var hdArgs = Buf<U64>(); hdArgs.push(avm2InternVal(vm, "AnimLoop"))
+  val hdCustom = avm2CallNativeMethod(vm, Bytes(), valObj(customAd), "hasDefinition", hdArgs, 8u32)
+  val hdOther = avm2CallNativeMethod(vm, Bytes(), valObj(otherAd), "hasDefinition", hdArgs, 8u32)
+  if (!hdCustom.found || !vmToBool(vm.heap, hdCustom.value)) { return 16u32 }
+  if (!hdOther.found || vmToBool(vm.heap, hdOther.value)) { return 17u32 }
+
+  // ---- 3. Script-reordered timeline child (`__cf_tl_depth = -1`) is NOT detached on parent frame advance ----
+  val tfSwf = buildTwoFrameNamedChildSwf()
+  val ldr2 = avm2AllocInstanceRaw(vm, ldrCls)
+  avm2InitNativeInstance(vm, Bytes(), ldr2, ldrCls, NCLS_LOADER, Buf<U64>())
+  val _la2 = avm2DisplayAddChildAt(vm, vm.stageObj, ldr2, 1i32)
+  if (!avm2LoadChildSwfBytes(vm, Bytes(), ldr2, "twoframe.swf", tfSwf, AVM2_MAX_CALL_DEPTH)) { return 20u32 }
+  val c2Obj = valPayloadU32(vmGetPropByName(vm.heap, ldr2, "content", false))
+  val chAVal = vmGetPropByName(vm.heap, c2Obj, "childA", false)
+  if (valTag(chAVal) != VAL_TAG_OBJ) { return 21u32 }
+  val chAObj = valPayloadU32(chAVal)
+  // Reorder childA via `addChildAt` (sets `__cf_tl_depth = -1i32`)
+  val _reord = avm2DisplayAddChildAt(vm, c2Obj, chAObj, 0i32)
+  avm2TickFrame(vm, Bytes(), 42.0f32)
+  val chADi = avm2GetObjDisplayIdx(vm, chAObj)
+  if (chADi < 0i32 || vm.displays[chADi.truncU32().toU64()].parentObj != c2Obj) { return 22u32 }
+
+  // ---- 4. `MovieClip.addFrameScript` replaces on overwrite and removes on `null` ----
+  val mcCls = avm2FindClassByNativeId(vm, NCLS_MOVIECLIP).truncU32()
+  val mcObj = avm2AllocInstanceRaw(vm, mcCls)
+  val _amc = avm2DisplayAddChildAt(vm, vm.stageObj, mcObj, 2i32)
+  val mcDi = avm2GetObjDisplayIdx(vm, mcObj).truncU32().toU64()
+  val mcUpd = vm.displays[mcDi].share().copy(totalFrames = 3u32, curFrame = 1u32, playing = true)
+  vm.displays[mcDi] = mcUpd
+  val fn1Obj = avm2AllocInstanceRaw(vm, 0u32)
+  val fn2Obj = avm2AllocInstanceRaw(vm, 0u32)
+  var afs1 = Buf<U64>(); afs1.push(valInt32(0i32)); afs1.push(valObj(fn1Obj))
+  val _rAfs1 = avm2CallNativeMethod(vm, Bytes(), valObj(mcObj), "addFrameScript", afs1, 8u32)
+  if (vm.displays[mcDi].frameScripts.len != 1u64) { return 30u32 }
+  var afs2 = Buf<U64>(); afs2.push(valInt32(0i32)); afs2.push(valObj(fn2Obj))
+  val _rAfs2 = avm2CallNativeMethod(vm, Bytes(), valObj(mcObj), "addFrameScript", afs2, 8u32)
+  if (vm.displays[mcDi].frameScripts.len != 1u64 || valPayloadU32(vm.displays[mcDi].frameScripts[0u64].callbackVal) != fn2Obj) { return 31u32 }
+  var afs3 = Buf<U64>(); afs3.push(valInt32(0i32)); afs3.push(valNull())
+  val _rAfs3 = avm2CallNativeMethod(vm, Bytes(), valObj(mcObj), "addFrameScript", afs3, 8u32)
+  if (vm.displays[mcDi].frameScripts.len != 0u64) { return 32u32 }
+
+  // ---- 5. Detached `__cf_pending_f0` MovieClip does not advance past frame 1 before `addChild` ----
+  val detMc = avm2AllocInstanceRaw(vm, mcCls)
+  val detDi = avm2GetObjDisplayIdx(vm, detMc).truncU32().toU64()
+  val detUpd = vm.displays[detDi].share().copy(totalFrames = 4u32, curFrame = 1u32, playing = true)
+  vm.displays[detDi] = detUpd
+  val pfKey = vmIntern(vm.heap, "__cf_pending_f0")
+  vmSetPropForce(vm.heap, detMc, pfKey, valBool(true), PROP_DONT_ENUM, false)
+  vm.pendingF0Objs.push(detMc)
+  if (!avm2HasTickListeners(vm)) { return 40u32 }
+  avm2TickFrame(vm, Bytes(), 42.0f32)
+  if (vm.displays[detDi].curFrame != 1u32) { return 41u32 }
+  // Stage-attached `mcObj` MUST have advanced `1 -> 2` on the same tick!
+  if (vm.displays[mcDi].curFrame != 2u32) { return 42u32 }
+
+  // ---- 6. `emitParentSym` works even inside a child-SWF container ----
+  val parSymObj = avm2AllocInstanceRaw(vm, mcCls)
+  val parSymDi = avm2GetObjDisplayIdx(vm, parSymObj).truncU32().toU64()
+  val parUpd = vm.displays[parSymDi].share().copy(childSlotIdx = -1i32, symbolCharId = 99u16, spriteIdx = NO_SPRITE)
+  vm.displays[parSymDi] = parUpd
+  val _addPar = avm2DisplayAddChildAt(vm, c1Obj, parSymObj, 0i32)
+  var draws6 = Buf<VmDynDrawCmd>()
+  var lru6 = lruBudgetNew(DEFAULT_LRU_LIMIT_BYTES)
+  var res6 = Buf<CachedResource>()
+  var cmap6 = childResMapBuild(res6)
+  var cmd6 = Buf<U8>()
+  avm2CollectDisplayRec(
+    vm, Bytes(), c1Obj, 0i32, false, affineIdentity(), cxformIdentity(),
+    Buf<U32>(), false, false, Bytes(), Buf<VmBmpCarryEntry>(), 1u32, lru6, res6, cmap6, cmd6, draws6, 16u32
+  )
+  var sawParentSym = false
+  for (di in 0u64 until draws6.len) {
+    if (draws6[di].kind == DYN_DRAW_PARENT_SYM && draws6[di].charId == 99u16) {
+      sawParentSym = true
+      break
+    }
+  }
+  if (!sawParentSym) { return 50u32 }
+
+  // ---- 7. `PlaceObject2` character-swap with `hasMove=true, hasMat=false` inherits `old.mat` ----
+  var swapOps = Buf<SwfTimelineOp>()
+  val placedMat = Affine2D(1.0f32, 0.0f32, 0.0f32, 1.0f32, 42.0f32, 17.0f32)
+  swapOps.push(SwfTimelineOp(OP_PLACE, 0u32, 1u16, 0x16u8, 0u8, 10u16, placedMat, cxformIdentity(), 0u16, 0u16, 0u64, 0u64, 0u8, Buf<SwfFilter>(), "slotA", 0u64, 0u64))
+  // Frame 1: Move(0x01) + HasChar(0x02) -> cid=11, NO matrix, NO name -> must inherit (42, 17) & "slotA"!
+  swapOps.push(SwfTimelineOp(OP_PLACE, 1u32, 1u16, 0x03u8, 0u8, 11u16, affineIdentity(), cxformIdentity(), 0u16, 0u16, 0u64, 0u64, 0u8, Buf<SwfFilter>(), "", 0u64, 0u64))
+  var swapAct = Buf<Avm2ActiveTlEntry>()
+  avm2ApplyTimelineOpRange(swapOps, 0u64, swapOps.len, 1u32, swapAct)
+  if (swapAct.len != 1u64 || swapAct[0u64].charId != 11u16) { return 60u32 }
+  if ((swapAct[0u64].mat.tx - 42.0f32).abs() > 0.01f32 || (swapAct[0u64].mat.ty - 17.0f32).abs() > 0.01f32) { return 61u32 }
+  if (!avm2StrEqLit(swapAct[0u64].name, b"slotA")) { return 62u32 }
+
+  // ---- 8. `stage.frameRate` override persists across frames & `PlayerState.timelineTick` codec ----
+  val _setFps = avm2SetNativeProp(vm, valObj(vm.stageObj), "frameRate", valFromF64(12.0f64))
+  if ((vm.frameRate - 12.0f32).abs() > 0.01f32) { return 70u32 }
+  val st0 = createInitialPlayerState(nestB.movie).copy(timelineTick = 37u32)
+  val stDec = decodePlayerState(encodePlayerState(st0), nestB.movie)
+  if (stDec.timelineTick != 37u32) { return 71u32 }
+
+  // ---- 9. Persistent `cfSessionStepBuf` advances `timelineTick` on 1-frame root SWF & freezes on pause ----
+  var root1Tags = Bytes.withCapacity(512u64)
+  writeSwfTag(root1Tags, 32u16, buildSolidRectShape3Tag(1u16, 20i32, 20i32, 255u8, 0u8, 0u8, 255u8))
+  writeSwfTag(root1Tags, 32u16, buildSolidRectShape3Tag(2u16, 30i32, 30i32, 0u8, 255u8, 0u8, 255u8))
+  var innerSp = Bytes.withCapacity(128u64)
+  binPushU16(innerSp, 3u16); binPushU16(innerSp, 2u16)
+  writeSwfTag(innerSp, 26u16, buildPlace2NamedClip(1u16, 1u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(innerSp, 1u16, Bytes())
+  writeSwfTag(innerSp, 26u16, buildPlace2NamedClip(2u16, 2u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 20.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(innerSp, 1u16, Bytes())
+  writeSwfTag(innerSp, 0u16, Bytes())
+  writeSwfTag(root1Tags, 39u16, innerSp)
+  var wrapSp = Bytes.withCapacity(64u64)
+  binPushU16(wrapSp, 4u16); binPushU16(wrapSp, 1u16)
+  writeSwfTag(wrapSp, 26u16, buildPlace2NamedClip(1u16, 3u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(wrapSp, 1u16, Bytes())
+  writeSwfTag(wrapSp, 0u16, Bytes())
+  writeSwfTag(root1Tags, 39u16, wrapSp)
+  // Root SWF is 1 frame placing wrapper sprite 4 (which nests unnamed 2-frame sprite 3)
+  writeSwfTag(root1Tags, 26u16, buildPlace2NamedClip(1u16, 4u16, false, true, false, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, "", 0u16))
+  writeSwfTag(root1Tags, 1u16, Bytes())
+  writeSwfTag(root1Tags, 0u16, Bytes())
+  val root1Swf = finalizeFwsSwf(10u8, 120i32, 120i32, 24u16, 1u16, root1Tags)
+  var sbox = cfSessionAllocBuf(root1Swf)
+  val env0 = cfSessionStepBuf(sbox, 0.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  val env1 = cfSessionStepBuf(sbox, 50.0f32, -10.0f32, -10.0f32, 0u8, 0u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (sbox.len == 0u64 || sbox[0u64].state.timelineTick != 1u32) { return 80u32 }
+  var c0a = binCurNew(4u64); val ns0 = curReadU32(env0, c0a).toU64(); val cmd0 = curReadU32(env0, c0a).toU64()
+  var c1a = binCurNew(4u64); val ns1 = curReadU32(env1, c1a).toU64(); val cmd1 = curReadU32(env1, c1a).toU64()
+  var c0t = binCurNew(28u64 + ns0 + cmd0 + 28u64); val dcS0 = curReadU32(env0, c0t)
+  var c1t = binCurNew(28u64 + ns1 + cmd1 + 28u64); val dcS1 = curReadU32(env1, c1t)
+  if (dcS0 != 1u32 || dcS1 != 2u32) { return 81u32 }
+  // Pause (`ctrlFlags = 0x01`): subsequent 50ms steps must NOT advance `timelineTick`!
+  val _envP = cfSessionStepBuf(sbox, 50.0f32, -10.0f32, -10.0f32, 0u8, 0x01u8, 0u32, 0u16, 0u16, Bytes(), 0u8)
+  if (sbox[0u64].state.timelineTick != 1u32) { return 82u32 }
+
+  // ---- 10. `SymbolClass` subclass inherits `symbolCharId` & `childSlotIdx` in `avm2CreateAbcClass` ----
+  var subStrs = Buf<String>()
+  val ssEmpty = d4AddStr(subStrs, "")
+  val ssFd    = d4AddStr(subStrs, "flash.display")
+  val ssMc    = d4AddStr(subStrs, "MovieClip")
+  val ssBase  = d4AddStr(subStrs, "BaseAssetClip")
+  val ssSub   = d4AddStr(subStrs, "SubAssetClip")
+  var subMn = Buf<U8>(); var subMnCnt = 0u32
+  val mnSubMc   = d4AddMnQ(subMn, subMnCnt, ABC_CONST_QNAME, 2u32, ssMc)
+  val mnSubBase = d4AddMnQ(subMn, subMnCnt, ABC_CONST_QNAME, 1u32, ssBase)
+  val mnSubSub  = d4AddMnQ(subMn, subMnCnt, ABC_CONST_QNAME, 1u32, ssSub)
+  var subAbc = Bytes.withCapacity(512u64)
+  binPushU16(subAbc, 16u16); binPushU16(subAbc, 46u16)
+  d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 0u32)
+  d4EmitU30(subAbc, subStrs.len.truncU32() + 1u32)
+  for (si in 0u64 until subStrs.len) {
+    val sb = subStrs[si].share().utf8
+    d4EmitU30(subAbc, sb.len.truncU32()); subAbc.append(sb)
+  }
+  d4EmitU30(subAbc, 3u32)
+  subAbc.push(0x16u8); d4EmitU30(subAbc, ssEmpty)
+  subAbc.push(0x16u8); d4EmitU30(subAbc, ssFd)
+  d4EmitU30(subAbc, 0u32)
+  d4EmitU30(subAbc, subMnCnt + 1u32); for (i in 0u64 until subMn.len) { subAbc.push(subMn[i]) }
+  // 5 methods: 0=script, 1=Base.cinit, 2=Base.iinit, 3=Sub.cinit, 4=Sub.iinit
+  d4EmitU30(subAbc, 5u32)
+  for (mi in 0u32 until 5u32) { d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 0u32); subAbc.push(0u8) }
+  d4EmitU30(subAbc, 0u32)
+  d4EmitU30(subAbc, 2u32)
+  // Inst 0: BaseAssetClip extends MovieClip
+  d4EmitU30(subAbc, mnSubBase); d4EmitU30(subAbc, mnSubMc); subAbc.push(0u8); d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 2u32); d4EmitU30(subAbc, 0u32)
+  // Inst 1: SubAssetClip extends BaseAssetClip
+  d4EmitU30(subAbc, mnSubSub); d4EmitU30(subAbc, mnSubBase); subAbc.push(0u8); d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 4u32); d4EmitU30(subAbc, 0u32)
+  d4EmitU30(subAbc, 1u32); d4EmitU30(subAbc, 0u32)
+  d4EmitU30(subAbc, 3u32); d4EmitU30(subAbc, 0u32)
+  d4EmitU30(subAbc, 1u32); d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 2u32)
+  d4EmitU30(subAbc, mnSubBase); subAbc.push(ABC_TRAIT_CLASS); d4EmitU30(subAbc, 1u32); d4EmitU30(subAbc, 0u32)
+  d4EmitU30(subAbc, mnSubSub);  subAbc.push(ABC_TRAIT_CLASS); d4EmitU30(subAbc, 2u32); d4EmitU30(subAbc, 1u32)
+  d4EmitU30(subAbc, 5u32)
+  // Body 0: script_init creating BaseAssetClip then SubAssetClip
+  var sb0 = Buf<U8>()
+  sb0.push(0xD0u8); sb0.push(0x30u8)
+  sb0.push(0x65u8); sb0.push(0u8); sb0.push(0x60u8); d4EmitU30(sb0, mnSubMc); sb0.push(0x30u8)
+  sb0.push(0x60u8); d4EmitU30(sb0, mnSubMc); sb0.push(0x58u8); d4EmitU30(sb0, 0u32); sb0.push(0x1Du8)
+  sb0.push(0x68u8); d4EmitU30(sb0, mnSubBase)
+  sb0.push(0x65u8); sb0.push(0u8); sb0.push(0x60u8); d4EmitU30(sb0, mnSubBase); sb0.push(0x30u8)
+  sb0.push(0x60u8); d4EmitU30(sb0, mnSubBase); sb0.push(0x58u8); d4EmitU30(sb0, 1u32); sb0.push(0x1Du8)
+  sb0.push(0x68u8); d4EmitU30(sb0, mnSubSub)
+  sb0.push(0x47u8)
+  d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 4u32); d4EmitU30(subAbc, 1u32); d4EmitU30(subAbc, 1u32); d4EmitU30(subAbc, 3u32)
+  d4EmitU30(subAbc, sb0.len.truncU32()); for (i in 0u64 until sb0.len) { subAbc.push(sb0[i]) }; d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 0u32)
+  for (mi in 1u32 until 5u32) {
+    d4EmitU30(subAbc, mi); d4EmitU30(subAbc, 2u32); d4EmitU30(subAbc, 1u32); d4EmitU30(subAbc, 2u32); d4EmitU30(subAbc, 3u32)
+    if (mi == 1u32 || mi == 3u32) {
+      d4EmitU30(subAbc, 3u32); subAbc.push(0xD0u8); subAbc.push(0x30u8); subAbc.push(0x47u8)
+    } else {
+      d4EmitU30(subAbc, 6u32); subAbc.push(0xD0u8); subAbc.push(0x30u8); subAbc.push(0xD0u8); subAbc.push(0x49u8); subAbc.push(0u8); subAbc.push(0x47u8)
+    }
+    d4EmitU30(subAbc, 0u32); d4EmitU30(subAbc, 0u32)
+  }
+  var subVm = avm2VmNew()
+  subVm.symbols.push(Avm2SymbolLink(2i32, 77u16, "BaseAssetClip", 0u64, 0u64))
+  val subAbcParsed = abcParseBytes(subAbc)
+  when (subAbcParsed) {
+    is Err -> { return 90u32 }
+    is Ok -> {
+      val sAi = avm2LoadAbc(subVm, subAbcParsed.value.share(), 2i32)
+      avm2RunScript(subVm, subAbc, sAi, 0u32, AVM2_MAX_CALL_DEPTH)
+      val subClsI = avm2FindClassInSlot(subVm, "SubAssetClip", 2i32)
+      if (subClsI < 0i32) { return 91u32 }
+      val subDef = subVm.classes[subClsI.truncU32().toU64()].share()
+      if (subDef.symbolCharId != 77u16 || subDef.childSlotIdx != 2i32) { return 92u32 }
+    }
+  }
+
+  0u32
+}
+
+fun testNestedAnimationsAndPlayback(): Bool =
+  testNestedAnimationsAndPlaybackCode() == 0u32
