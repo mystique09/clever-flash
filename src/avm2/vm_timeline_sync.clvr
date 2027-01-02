@@ -81,7 +81,12 @@ fun avm2SyncMovieClipFrameWithBody(
             val curProp = vmGetPropByName(vm.heap, mcObjId, cdName, false)
             if (valTag(curProp) == VAL_TAG_OBJ && valPayloadU32(curProp) == chObj) {
               val delKey = vmIntern(vm.heap, cdName)
-              val _del = vmDeleteProp(vm.heap, mcObjId, delKey, false)
+              val deleted = vmDeleteProp(vm.heap, mcObjId, delKey, false)
+              if (!deleted) {
+                // Sealed stage-instance trait slot (`PROP_DONT_DELETE`): clear to `null` per Flash spec
+                // so re-entering the frame instantiates a fresh timeline child instead of a detached zombie!
+                vmSetProp(vm.heap, mcObjId, delKey, valNull(), false)
+              }
             }
           }
         }
@@ -99,7 +104,7 @@ fun avm2SyncMovieClipFrameWithBody(
   var boundCnt = 0u32
   var matchedExistingCnt = 0u64
   val parentOnStage = avm2DisplayIsOnStage(vm, mcObjId)
-  val bindPassiveLeaves = active.len <= 128u64
+  val bindPassiveLeaves = !pd.playing && active.len <= 32u64
   val kEtOx = vmFindStr(vm.heap, "__cf_et_ox")
   val kEtOy = vmFindStr(vm.heap, "__cf_et_oy")
   val kXform = vmFindStr(vm.heap, "__transform")
@@ -133,6 +138,8 @@ fun avm2SyncMovieClipFrameWithBody(
         if (vmObjValid(vm.heap, candObj)) {
           val cdiE = avm2GetObjDisplayIdx(vm, candObj)
           if (cdiE >= 0i32 && cdiE.truncU32().toU64() < vm.displays.len &&
+              vm.displays[cdiE.truncU32().toU64()].alive &&
+              vm.displays[cdiE.truncU32().toU64()].parentObj == mcObjId &&
               vm.displays[cdiE.truncU32().toU64()].symbolCharId == e.charId) {
             existChild = candObj
             vmSetPropForce(vm.heap, existChild, kTlDepth, valInt32(e.depth.toI32()), PROP_DONT_ENUM, false)
@@ -390,11 +397,14 @@ fun avm2SyncMovieClipFrameWithBody(
   //     `npcLinkage`, `apopLinkage`, `strQuests`!) and on newly placed children BEFORE
   //     executing any newly placed child's `frame1` script!
   if (depth > 4u32 && vm.budgetBuf[0u64] > 0u64) {
-    avm2EmitSimpleEvent(vm, execBody, mcObjId, "frameConstructed", depth - 1u32)
-    avm2ClearAndLogException(vm, "avm2SyncMovieClipFrame.frameConstructed")
-    for (ni in 0u64 until newChildren.len) {
-      if (vm.budgetBuf[0u64] == 0u64) { break }
-      avm2EmitFrameConstructedRec(vm, execBody, newChildren[ni], depth - 1u32)
+    val fcEvtKey = vmFindStr(vm.heap, "frameConstructed")
+    if (fcEvtKey != NO_STR && avm2HasAnyEventListener(vm.heap, fcEvtKey)) {
+      avm2EmitSimpleEvent(vm, execBody, mcObjId, "frameConstructed", depth - 1u32)
+      avm2ClearAndLogException(vm, "avm2SyncMovieClipFrame.frameConstructed")
+      for (ni in 0u64 until newChildren.len) {
+        if (vm.budgetBuf[0u64] == 0u64) { break }
+        avm2EmitFrameConstructedRec(vm, execBody, newChildren[ni], depth - 1u32)
+      }
     }
     for (ni in 0u64 until newChildren.len) {
       if (vm.budgetBuf[0u64] == 0u64) { break }
@@ -967,7 +977,12 @@ fun avm2TickFrame(vm: &mut Avm2Vm, swfBody: &Bytes, dtMs: F32) {
       }
       val nextF = if (d.curFrame >= d.totalFrames) { 1u32 } else { d.curFrame + 1u32 }
       vm.displays[i] = d.copy(curFrame = nextF)
-      avm2SyncMovieClipFrame(vm, swfBody, d.objId, nextF, AVM2_MAX_CALL_DEPTH)
+      // Skip expensive timeline child reconciliation for off-stage detached clips with no frame scripts
+      // (prevents cached/detached off-stage animations from saturating CPU; synced when re-attached!)
+      val needSyncNow = d.frameScripts.len > 0u64 || avm2DisplayIsOnStage(vm, d.objId)
+      if (needSyncNow) {
+        avm2SyncMovieClipFrame(vm, swfBody, d.objId, nextF, AVM2_MAX_CALL_DEPTH)
+      }
       if (i < vm.displays.len && vm.displays[i].alive && vm.displays[i].curFrame == nextF && vm.budgetBuf[0u64] > 0u64) {
         val zeroFrame = nextF - 1u32
         val scripts = vm.displays[i].frameScripts.share()
