@@ -249,7 +249,7 @@ int main(int argc, char **argv) {
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                               NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
     NSWindow *win = [[NSWindow alloc] initWithContentRect:rect styleMask:style backing:NSBackingStoreBuffered defer:NO];
-    [win setTitle:@"CleverFlash v1.0.3"];
+    [win setTitle:@"CleverFlash v1.0.4"];
     [win setAcceptsMouseMovedEvents:YES];
     [win setDelegate:del];
 
@@ -323,7 +323,7 @@ int main(int argc, char **argv) {
           fps_frames++;
           if (now - hud_ms >= 400.0) {
             double fps = (double)fps_frames * 1000.0 / (now - hud_ms);
-            NSString *title = [NSString stringWithFormat:@"CleverFlash v1.0.3 - %s (%.0f FPS | Draws %u)",
+            NSString *title = [NSString stringWithFormat:@"CleverFlash v1.0.4 - %s (%.0f FPS | Draws %u)",
                                g_app.sess.label, fps, tel.draw_calls];
             [win setTitle:title];
             hud_ms = now;

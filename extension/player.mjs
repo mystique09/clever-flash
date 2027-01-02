@@ -646,7 +646,7 @@ async function bootExtensionPlayer() {
     if (urlInput) urlInput.value = initialSwf;
     await loadSwfUrl(initialSwf, params.get("base") || "", params.get("flashvars") || "");
   } else {
-    let ver = "1.0.3";
+    let ver = "1.0.4";
     try {
       if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function") {
         const m = chrome.runtime.getManifest();
